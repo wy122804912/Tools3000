@@ -48,6 +48,12 @@ export global ThemeTokens {
     out property <color> bg-elevated: root.dark ? #1c1e26 : #ffffff;
     out property <color> card-bg: root.dark ? #17191f : #ffffff;
     out property <color> card-hover: root.dark ? #1e212a : #f8f9fb;
+    // 置顶底色独立于主题强调色，选中和多选仍使用原有包边。
+    out property <color> pinned-bg: root.dark ? #352d20 : #fff5db;
+    out property <color> pinned-hover: root.dark ? #423623 : #ffedbf;
+    out property <color> pinned-rim: root.dark ? #756038 : #ebcc86;
+    out property <color> pinned-icon: root.dark ? #ffd176 : #995606;
+
     // 卡片五态洁净表面与双层同心圆角包边令牌（洁净白卡底 + 顺滑圆弧同心包边，100% 跟随 6 套动态主题色与深浅模式）
     // 注：Slint color.mix(other, factor) = self * factor + other * (1 - factor)
     out property <color> card-active-bg: root.dark
@@ -113,6 +119,8 @@ export global I18nStrings {
     in-out property <string> search-placeholder: "Search history, color, path or source app...";
     in-out property <string> filter-all: "All";
     in-out property <string> filter-pinned: "Pinned";
+    in-out property <string> filter-password: "Passwords";
+    in-out property <string> protect-text: "Move to passwords";
     in-out property <string> filter-text: "Text";
     in-out property <string> filter-image: "Images";
     in-out property <string> filter-files: "Files";

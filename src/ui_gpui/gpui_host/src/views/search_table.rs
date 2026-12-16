@@ -975,7 +975,7 @@ impl TableColId {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 列配置持久化模型 (`%LOCALAPPDATA%\Tools3000\search_columns.json`)
+// 列配置持久化模型 (`<data>/search_columns.json`)
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1232,12 +1232,7 @@ impl SearchColumnsConfig {
     }
 
     pub fn default_storage_path() -> Option<PathBuf> {
-        let base = std::env::var_os("LOCALAPPDATA")?;
-        Some(
-            PathBuf::from(base)
-                .join("Tools3000")
-                .join(COLUMNS_CONFIG_FILE_NAME),
-        )
+        Some(tools3000_todo_engine::app_data_root().join(COLUMNS_CONFIG_FILE_NAME))
     }
 
     pub fn load_from_default_path() -> Self {

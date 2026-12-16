@@ -1539,7 +1539,12 @@ fn main() {
 
     let rx = init_command_channel();
     let standalone = parse_standalone_mode();
-    let ipc_ok = try_connect_parent_pipe(&diag);
+    let toolbox = standalone.as_deref() == Some("dev_toolbox");
+    let _instance = if toolbox {
+        let Some(instance) = views::dev_toolbox::claim_instance() else { return; };
+        Some(instance)
+    } else { None };
+    let ipc_ok = !toolbox && try_connect_parent_pipe(&diag);
 
     let initial_dark = if has_flag("--dark") {
         true
@@ -1583,6 +1588,11 @@ fn main() {
                     }
                 })
                 .detach();
+            }
+
+            if toolbox {
+                views::dev_toolbox::open(initial_dark, initial_accent, cx);
+                return;
             }
 
             let wins = Rc::new(RefCell::new(OpenWindows::default()));

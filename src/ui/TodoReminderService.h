@@ -25,7 +25,7 @@ struct TodoDueReminder {
 };
 
 /// 零轮询后台待办提醒守护服务：
-///   - 监听 %LOCALAPPDATA%\Tools3000\todo 目录变更，平时无提醒时完全休眠 (0% CPU / 0 I/O)；
+///   - 监听 <data>/todo 目录变更，平时无提醒时完全休眠 (0% CPU / 0 I/O)；
 ///   - 有待触发提醒时按 (earliestReminderMs - now) 精确休眠到点唤醒，关闭 To Do 窗口照样准点弹出。
 class TodoReminderService {
 public:

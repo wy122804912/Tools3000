@@ -8,6 +8,7 @@
 #include "core/events/MainThreadDispatcher.h"
 #include "core/hotkey/HotkeyManager.h"
 #include "core/logger/Logger.h"
+#include "common/PrivateClipboard.h"
 
 #include <windows.h>
 #include <aclapi.h>
@@ -1917,6 +1918,7 @@ std::string WinUtils::getClipboardText() {
             struct ClipboardGuard {
                 ~ClipboardGuard() { CloseClipboard(); }
             } guard;
+            if (tools3000::common::isPasswordClipboard()) return {};
             HANDLE hData = GetClipboardData(CF_UNICODETEXT);
             if (hData) {
                 const SIZE_T maxChars = GlobalSize(hData) / sizeof(wchar_t);
@@ -4188,6 +4190,10 @@ void attachSelectionSilentClipboardMarkers() noexcept {
 std::vector<SelectionClipboardSlot> snapshotClipboardForSelection() noexcept {
     std::vector<SelectionClipboardSlot> slots;
     if (!openSelectionClipboardWithRetry(8)) return slots;
+    if (tools3000::common::isPasswordClipboard()) {
+        CloseClipboard();
+        return {};
+    }
     constexpr size_t kMaxFormatBytes = 8u * 1024u * 1024u;
     UINT fmt = 0;
     while ((fmt = EnumClipboardFormats(fmt)) != 0) {
@@ -5098,7 +5104,8 @@ bool launchShellTargetBoundedSta(const std::wstring& target,
                                  const std::wstring& workingDir,
                                  const std::wstring& verb,
                                  bool preferUnelevated,
-                                 bool suppressUiErrors) {
+                                 bool suppressUiErrors,
+                                 bool allowElevatedFallback = true) {
     const bool callerOwnedFg = isCurrentProcessHoldingForeground();
     const std::wstring assocExeLower = WinUtils::resolveShellTargetAssociatedExe(target, args);
     const std::wstring titleHintLower = WinUtils::extractShellTargetTitleHint(target, args);
@@ -5132,7 +5139,8 @@ bool launchShellTargetBoundedSta(const std::wstring& target,
     state->titleHintLower = titleHintLower;
     const bool useExplorerDeElevation = preferUnelevated && WinUtils::isCurrentProcessElevated();
 
-    std::thread staThread([state, target, args, workingDir, verb, useExplorerDeElevation, suppressUiErrors]() {
+    std::thread staThread([state, target, args, workingDir, verb, useExplorerDeElevation,
+                           suppressUiErrors, allowElevatedFallback]() {
         ScopedStaComGuard comGuard;
         bool launched = false;
         DWORD err = ERROR_SUCCESS;
@@ -5141,9 +5149,10 @@ bool launchShellTargetBoundedSta(const std::wstring& target,
 
         if (useExplorerDeElevation) {
             launched = tryShellExecuteViaDesktopExplorer(target, args, workingDir, verb, SW_SHOWNORMAL);
+            if (!launched && !allowElevatedFallback) err = ERROR_ACCESS_DENIED;
         }
 
-        if (!launched) {
+        if (!launched && (!useExplorerDeElevation || allowElevatedFallback)) {
             SHELLEXECUTEINFOW sei{};
             sei.cbSize = sizeof(sei);
             sei.fMask = SEE_MASK_ASYNCOK | (suppressUiErrors ? SEE_MASK_FLAG_NO_UI : 0u);
@@ -5264,6 +5273,14 @@ bool WinUtils::openProgram(const std::wstring& filePath,
         isShellUri ? L"" : L"open",
         /*preferUnelevated=*/true,
         /*suppressUiErrors=*/true);
+}
+
+bool WinUtils::openProgramAsDesktopUser(const std::filesystem::path& exe, const std::wstring& args) {
+    std::error_code ec;
+    if (!exe.is_absolute() || !std::filesystem::is_regular_file(exe, ec)) return false;
+    return launchShellTargetBoundedSta(
+        exe.wstring(), args, exe.parent_path().wstring(), L"open",
+        /*preferUnelevated=*/true, /*suppressUiErrors=*/true, /*allowElevatedFallback=*/false);
 }
 
 bool WinUtils::openFile(const std::wstring& filePath) {

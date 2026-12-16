@@ -8,10 +8,12 @@ use crate::model::{
     MAX_GROUPS, MAX_TEXT_BYTES,
 };
 use crate::storage::{
-    blobs_dir, gc_unreferenced_blobs, load_snapshot, save_snapshot_with_sync,
+    blobs_dir, commit_protected_removal, gc_unreferenced_blobs, load_snapshot,
+    remove_protected_blobs, save_snapshot_with_sync,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::os::raw::c_char;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -47,12 +49,16 @@ pub fn touch_active_store_item(id: u64, now_ms: u64) -> bool {
     false
 }
 
+pub type PasswordFilter = extern "C" fn(*const c_char, usize) -> i32;
+
 struct StoreInner {
     data_dir: PathBuf,
     next_id: u64,
     next_group_id: u64,
     groups: Vec<ClipboardGroup>,
     entries: Vec<ClipboardEntry>,
+    password_filter: Option<PasswordFilter>,
+    hidden_ids: HashSet<u64>,
     pending_durable_sync: bool,
     initial_blob_gc_done: bool,
     dedup_enabled: bool,
@@ -64,8 +70,12 @@ pub struct ClipboardStore {
 
 impl ClipboardStore {
     pub fn open(data_dir: PathBuf) -> Self {
+        Self::open_with_filter(data_dir, None)
+    }
+
+    pub(crate) fn open_with_filter(data_dir: PathBuf, filter: Option<PasswordFilter>) -> Self {
         let dedup_enabled = GLOBAL_DEDUP_ENABLED.load(Ordering::Acquire);
-        let store = Self::open_with_dedup(data_dir, dedup_enabled);
+        let store = Self::open_with_options(data_dir, dedup_enabled, filter);
         if let Ok(mut slot) = active_store_slot().lock() {
             *slot = Arc::downgrade(&store.inner);
         }
@@ -73,6 +83,14 @@ impl ClipboardStore {
     }
 
     pub fn open_with_dedup(data_dir: PathBuf, dedup_enabled: bool) -> Self {
+        Self::open_with_options(data_dir, dedup_enabled, None)
+    }
+
+    fn open_with_options(
+        data_dir: PathBuf,
+        dedup_enabled: bool,
+        filter: Option<PasswordFilter>,
+    ) -> Self {
         let _ = fs::create_dir_all(blobs_dir(&data_dir));
         let loaded = load_snapshot(&data_dir);
         let mut inner = StoreInner {
@@ -81,14 +99,30 @@ impl ClipboardStore {
             next_group_id: loaded.next_group_id,
             groups: loaded.groups,
             entries: loaded.entries,
+            password_filter: None,
+            hidden_ids: HashSet::new(),
             pending_durable_sync: false,
             initial_blob_gc_done: false,
             dedup_enabled,
         };
+        inner.set_password_filter(filter);
         inner.migrate_and_dedup_on_open();
         Self {
             inner: Arc::new(Mutex::new(inner)),
         }
+    }
+
+    pub(crate) fn set_password_filter(&mut self, filter: Option<PasswordFilter>) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.set_password_filter(filter);
+        }
+    }
+
+    pub(crate) fn password_hidden(&self, id: u64) -> bool {
+        self.inner
+            .lock()
+            .map(|inner| inner.hidden_ids.contains(&id))
+            .unwrap_or(true)
     }
 
     pub fn set_dedup_enabled(&mut self, enabled: bool) {
@@ -201,6 +235,60 @@ impl ClipboardStore {
             .unwrap_or(false)
     }
 
+    /// 只有外层已保存加密条目才可调用。0 未删除，1 完成，-1 已删除但有附件未清理。
+    pub fn remove_protected_source(&mut self, id: u64, expected: &str) -> i32 {
+        let Ok(mut inner) = self.inner.lock() else {
+            return 0;
+        };
+        if id == 0 || expected.trim().is_empty() {
+            return 0;
+        }
+        let Some(index) = inner.entries.iter().position(|e| e.id == id) else {
+            return 0;
+        };
+        let source = &inner.entries[index];
+        if source.kind != ClipKind::Text
+            || source.text != expected
+            || inner.entries[index + 1..].iter().any(|e| e.id == id)
+        {
+            return 0;
+        }
+
+        // 比较、删除和同步落盘全程持有同一把锁，写失败保留源记录、顺序和附件。
+        let mut removed = inner.entries.remove(index);
+        if commit_protected_removal(
+            &inner.data_dir,
+            inner.next_id,
+            inner.next_group_id,
+            &inner.groups,
+            &inner.entries,
+        )
+        .is_err()
+        {
+            inner.entries.insert(index, removed);
+            return 0;
+        }
+        inner.pending_durable_sync = false;
+        inner.hidden_ids.remove(&id);
+        for text in [
+            &mut removed.text,
+            &mut removed.preview,
+            &mut removed.search_blob_lower,
+        ] {
+            // SAFETY: 整个缓冲区改写为 NUL 仍是有效 UTF-8，且未向外暴露可变引用。
+            unsafe {
+                for byte in text.as_bytes_mut() {
+                    std::ptr::write_volatile(byte, 0);
+                }
+            }
+        }
+        if remove_protected_blobs(&inner.data_dir, &removed, &inner.entries) {
+            1
+        } else {
+            -1
+        }
+    }
+
     pub fn delete_items_batch(&mut self, ids: &[u64], skip_pinned: bool) -> u32 {
         self.inner
             .lock()
@@ -286,6 +374,44 @@ impl ClipboardStore {
 }
 
 impl StoreInner {
+    fn matches_password(&self, text: &str) -> bool {
+        self.password_filter
+            .is_some_and(|check| check(text.as_ptr().cast(), text.len()) != 0)
+    }
+
+    // 密码规则只存在于内存中。重设相同的回调也必须重新匹配，密码库可能已变更。
+    fn set_password_filter(&mut self, filter: Option<PasswordFilter>) {
+        self.password_filter = filter;
+        self.hidden_ids.clear();
+        if filter.is_some() {
+            self.hidden_ids = self
+                .entries
+                .iter()
+                .filter(|e| matches!(e.kind, ClipKind::Text | ClipKind::Color))
+                .filter(|e| self.matches_password(&e.text))
+                .map(|e| e.id)
+                .collect();
+        }
+    }
+
+    fn visible_entries(&self) -> impl Iterator<Item = &ClipboardEntry> {
+        self.entries
+            .iter()
+            .filter(|e| !self.hidden_ids.contains(&e.id))
+    }
+
+    fn accepted_text(&self, kind: ClipKind, raw: &str) -> Option<String> {
+        let text = truncate_utf8_bytes(raw, MAX_TEXT_BYTES);
+        // 全文或截断后实际入库的内容任一命中即拒绝。大小写和前后空格原样保留。
+        if matches!(kind, ClipKind::Text | ClipKind::Color)
+            && (self.matches_password(raw)
+                || (raw.len() != text.len() && self.matches_password(text)))
+        {
+            return None;
+        }
+        Some(text.to_string())
+    }
+
     /// 启动加载历史快照时，按归一化文本指纹执行一次幂等去重合并：
     /// 保留置顶态与收藏分组、累加复制次数、保留最大 updated_ms，并清理被淘汰的孤儿富文本 blob。
     fn migrate_and_dedup_on_open(&mut self) {
@@ -315,7 +441,10 @@ impl StoreInner {
                 }
             }
 
-            if self.dedup_enabled && !entry.content_hash.is_empty() {
+            if self.dedup_enabled
+                && !self.hidden_ids.contains(&entry.id)
+                && !entry.content_hash.is_empty()
+            {
                 let key = (entry.kind as u8, entry.content_hash.clone());
                 if let Some(&master_idx) = seen.get(&key) {
                     changed = true;
@@ -393,6 +522,9 @@ impl StoreInner {
     }
 
     fn touch_item(&mut self, id: u64, now_ms: u64) -> bool {
+        if self.hidden_ids.contains(&id) {
+            return false;
+        }
         let Some(pos) = self.entries.iter().position(|e| e.id == id) else {
             return false;
         };
@@ -424,10 +556,8 @@ impl StoreInner {
         raw_rtf_file: &str,
     ) -> u64 {
         let mut kind = ClipKind::from_u8(raw_kind);
-        let mut text = if raw_text.len() > MAX_TEXT_BYTES {
-            truncate_utf8_bytes(raw_text, MAX_TEXT_BYTES)
-        } else {
-            raw_text.to_string()
+        let Some(mut text) = self.accepted_text(kind, raw_text) else {
+            return 0;
         };
         let image_rel_path = sanitize_blob_filename(raw_image_file);
         let html_rel_path = sanitize_blob_filename(raw_html_file);
@@ -474,7 +604,10 @@ impl StoreInner {
         // 去重浮顶：命中同类型 + 同归一化内容指纹时更新时间戳、计数、最新文本与富文本，保留置顶与分组归属
         if self.dedup_enabled {
             if let Some(existing) = self.entries.iter_mut().find(|e| {
-                e.kind == kind && !e.content_hash.is_empty() && e.content_hash == content_hash
+                !self.hidden_ids.contains(&e.id)
+                    && e.kind == kind
+                    && !e.content_hash.is_empty()
+                    && e.content_hash == content_hash
             }) {
                 let mut replaced_blob = false;
                 existing.updated_ms = now;
@@ -584,12 +717,14 @@ impl StoreInner {
         let cap = if limit == 0 { 100 } else { limit.min(5000) };
         let should_exclude_pinned = exclude_pinned && kind_filter != "pinned";
 
+        let mut total_visible = 0usize;
         let mut total_matched = 0usize;
         let mut total_pinned = 0usize;
         let mut hidden_pinned = 0usize;
         let mut matched: Vec<&ClipboardEntry> = Vec::with_capacity(cap);
 
-        for entry in &self.entries {
+        for entry in self.visible_entries() {
+            total_visible += 1;
             if entry.pinned {
                 total_pinned += 1;
             }
@@ -618,7 +753,7 @@ impl StoreInner {
 
         let mut out = String::with_capacity(matched.len().saturating_mul(288) + 128);
         out.push_str("{\"total\":");
-        out.push_str(&self.entries.len().to_string());
+        out.push_str(&total_visible.to_string());
         out.push_str(",\"matched\":");
         out.push_str(&total_matched.to_string());
         out.push_str(",\"pinnedCount\":");
@@ -637,6 +772,9 @@ impl StoreInner {
     }
 
     pub fn get_item_json(&self, id: u64) -> Option<String> {
+        if self.hidden_ids.contains(&id) {
+            return None;
+        }
         self.entries
             .iter()
             .find(|e| e.id == id)
@@ -644,6 +782,9 @@ impl StoreInner {
     }
 
     pub fn toggle_pin(&mut self, id: u64) -> Option<bool> {
+        if self.hidden_ids.contains(&id) {
+            return None;
+        }
         let entry = self.entries.iter_mut().find(|e| e.id == id)?;
         entry.pinned = !entry.pinned;
         let now_pinned = entry.pinned;
@@ -653,6 +794,9 @@ impl StoreInner {
     }
 
     pub fn delete_item(&mut self, id: u64) -> bool {
+        if self.hidden_ids.contains(&id) {
+            return false;
+        }
         let before = self.entries.len();
         let mut removed_had_blob = false;
         self.entries.retain(|e| {
@@ -683,7 +827,7 @@ impl StoreInner {
         let before = self.entries.len();
         let mut removed_had_blob = false;
         self.entries.retain(|e| {
-            if !target.contains(&e.id) {
+            if !target.contains(&e.id) || self.hidden_ids.contains(&e.id) {
                 return true;
             }
             let keep = skip_pinned && e.pinned;
@@ -704,10 +848,11 @@ impl StoreInner {
     }
 
     fn update_item_text(&mut self, id: u64, raw_text: &str) -> bool {
-        let text = if raw_text.len() > MAX_TEXT_BYTES {
-            truncate_utf8_bytes(raw_text, MAX_TEXT_BYTES)
-        } else {
-            raw_text.to_string()
+        if self.hidden_ids.contains(&id) {
+            return false;
+        }
+        let Some(text) = self.accepted_text(ClipKind::Text, raw_text) else {
+            return false;
         };
         if text.trim().is_empty() {
             return false;
@@ -755,7 +900,7 @@ impl StoreInner {
             let mut merged_min_created = u64::MAX;
             let mut conflict_ids: HashSet<u64> = HashSet::new();
 
-            for other in &self.entries {
+            for other in self.visible_entries() {
                 if other.id != id && other.kind == new_kind && other.content_hash == new_hash {
                     conflict_ids.insert(other.id);
                     if other.pinned {
@@ -809,7 +954,10 @@ impl StoreInner {
             if idx > 0 {
                 out.push(',');
             }
-            let count = self.entries.iter().filter(|e| e.group_id == g.id).count();
+            let count = self
+                .visible_entries()
+                .filter(|e| e.group_id == g.id)
+                .count();
             out.push_str(&g.to_json(count));
         }
         out.push_str("]}");
@@ -894,7 +1042,7 @@ impl StoreInner {
         let target: HashSet<u64> = ids.iter().copied().collect();
         let mut updated = 0u32;
         for e in &mut self.entries {
-            if target.contains(&e.id) && e.group_id != trimmed {
+            if target.contains(&e.id) && !self.hidden_ids.contains(&e.id) && e.group_id != trimmed {
                 e.group_id = trimmed.to_string();
                 updated += 1;
             }
@@ -913,6 +1061,7 @@ impl StoreInner {
                 if e.pinned {
                     true
                 } else {
+                    self.hidden_ids.remove(&e.id);
                     if entry_has_blob(e) {
                         removed_had_blob = true;
                     }
@@ -922,6 +1071,7 @@ impl StoreInner {
         } else {
             removed_had_blob = self.entries.iter().any(entry_has_blob);
             self.entries.clear();
+            self.hidden_ids.clear();
         }
         let removed = before.saturating_sub(self.entries.len()) as u32;
         if removed > 0 {
@@ -950,7 +1100,7 @@ impl StoreInner {
         let mut color_count = 0usize;
         let mut total_bytes = 0u64;
 
-        for e in &self.entries {
+        for e in self.visible_entries() {
             if e.pinned {
                 pinned_count += 1;
             }
@@ -976,7 +1126,7 @@ impl StoreInner {
 
         let mut out = String::with_capacity(288);
         out.push_str("{\"totalCount\":");
-        out.push_str(&self.entries.len().to_string());
+        out.push_str(&(text_count + image_count + files_count + color_count).to_string());
         out.push_str(",\"pinnedCount\":");
         out.push_str(&pinned_count.to_string());
         out.push_str(",\"groupCount\":");
@@ -1008,6 +1158,9 @@ impl StoreInner {
             let cutoff_ms = now_ms.saturating_sub((max_days as u64).saturating_mul(86_400_000));
             self.entries.retain(|e| {
                 let keep = e.pinned || !e.group_id.is_empty() || e.updated_ms >= cutoff_ms;
+                if !keep {
+                    self.hidden_ids.remove(&e.id);
+                }
                 if !keep && entry_has_blob(e) {
                     removed_had_blob = true;
                 }
@@ -1026,7 +1179,7 @@ impl StoreInner {
         };
         let mut transient_seen = 0usize;
         self.entries.retain(|e| {
-            if e.pinned || !e.group_id.is_empty() {
+            if e.pinned || !e.group_id.is_empty() || self.hidden_ids.contains(&e.id) {
                 true
             } else {
                 transient_seen += 1;
@@ -1121,15 +1274,15 @@ fn sort_entries(entries: &mut [ClipboardEntry]) {
     });
 }
 
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
-        return s.to_string();
+        return s;
     }
     let mut end = max_bytes;
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    s[..end].to_string()
+    &s[..end]
 }
 
 #[cfg(test)]
@@ -1142,6 +1295,227 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn password_filter_hides_matches_from_queries_counts_and_mutations_without_deleting() {
+        extern "C" fn matches(data: *const c_char, len: usize) -> i32 {
+            let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
+            i32::from(bytes == " 演示AbC ".as_bytes() || bytes == b"#AB34EF")
+        }
+
+        let dir = make_temp_dir("filter");
+        let mut store = ClipboardStore::open_with_dedup(dir.clone(), false);
+        let mut add = |s| store.add_item(0, s, "", 0, 0, "", "", 0, 50, 0, "", "");
+        let visible = add("first");
+        let source = add(" 演示AbC ");
+        let same = add(" 演示AbC ");
+        let second = add("second");
+        let color = add("#AB34EF");
+        assert!(store.create_group("group").is_some());
+        assert_eq!(store.set_items_group(&[visible, source], "grp_1"), 2);
+        assert_eq!(store.toggle_pin(source), Some(true));
+        let path = crate::storage::snapshot_path(&dir);
+        let before = fs::read(&path).unwrap();
+        store.set_password_filter(Some(matches));
+        let page = store.query_json_with_options("", "all", "", 1, 0, true);
+        assert_eq!(extract_item_ids_in_order(&page), vec![second]);
+        assert!(page.contains(r#""total":2,"matched":2,"pinnedCount":0,"hiddenPinnedCount":0"#));
+        let next = store.query_json("", "all", "", 1, 1);
+        assert_eq!(extract_item_ids_in_order(&next), vec![visible]);
+        assert!(store.list_groups_json().contains(r#""count":1"#));
+        assert!(store.stats_json().contains(r#""totalCount":2"#));
+        for (query, kind) in [("演示", "all"), ("", "pinned"), ("", "color")] {
+            assert!(store
+                .query_json(query, kind, "", 50, 0)
+                .contains(r#""matched":0"#));
+        }
+        for id in [source, same, color] {
+            assert!(store.get_item_json(id).is_none());
+            assert!(!store.touch_item(id, 0));
+            assert!(!store.update_item_text(id, "edit"));
+            assert!(store.toggle_pin(id).is_none());
+            assert!(!store.delete_item(id));
+        }
+        assert_eq!(store.delete_items_batch(&[source, same, color], false), 0);
+        assert_eq!(store.set_items_group(&[source], ""), 0);
+        for value in [" 演示AbC ", "#AB34EF"] {
+            assert!(!store.update_item_text(visible, value));
+            let added = store.add_item(0, value, "", 0, 0, "", "", 0, 50, 0, "", "");
+            assert_eq!(added, 0);
+        }
+        assert_eq!(before, fs::read(&path).unwrap());
+        for value in ["演示AbC", " 演示abc ", "#ab34ef"] {
+            let added = store.add_item(0, value, "", 0, 0, "", "", 0, 50, 0, "", "");
+            assert_ne!(added, 0);
+        }
+        assert_eq!(store.remove_protected_source(source, " 演示AbC "), 1);
+        store.set_password_filter(None);
+        assert!(store.get_item_json(source).is_none());
+        assert!(store.get_item_json(same).is_some());
+        assert!(store.get_item_json(color).is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn password_filter_checks_both_input_and_utf8_truncation_before_insertion_or_edit() {
+        extern "C" fn matches(data: *const c_char, len: usize) -> i32 {
+            let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
+            i32::from(
+                (len == MAX_TEXT_BYTES - 1 && bytes[0] == b'a')
+                    || (len > MAX_TEXT_BYTES && bytes[0] == b'b'),
+            )
+        }
+        let dir = make_temp_dir("filter_long");
+        let mut store = ClipboardStore::open_with_options(dir.clone(), true, Some(matches));
+        let visible = store.add_item(0, "visible", "", 0, 0, "", "", 0, 50, 0, "", "");
+        for prefix in ["a", "b"] {
+            let value = prefix.repeat(MAX_TEXT_BYTES - 1) + "文";
+            assert!(!store.update_item_text(visible, &value));
+            let added = store.add_item(0, &value, "", 0, 0, "", "", 0, 50, 0, "", "");
+            assert_eq!(added, 0);
+        }
+        assert!(store.get_item_json(visible).unwrap().contains("visible"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn password_filter_ffi_refreshes_before_open_and_on_repeated_registration() {
+        use crate::ffi::*;
+        use std::ffi::CString;
+        static SHOULD_HIDE: AtomicBool = AtomicBool::new(true);
+        extern "C" fn matches(data: *const c_char, len: usize) -> i32 {
+            let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
+            i32::from(SHOULD_HIDE.load(Ordering::Acquire) && bytes == b"one\r\ntwo")
+        }
+
+        let dir = make_temp_dir("filter_ffi");
+        let path = CString::new(dir.to_str().unwrap()).unwrap();
+        let mut store = ClipboardStore::open_with_dedup(dir.clone(), false);
+        let hidden = store.add_item(0, "one\r\ntwo", "", 0, 0, "", "", 0, 50, 0, "", "");
+        let visible = store.add_item(0, "one\ntwo", "", 0, 0, "", "", 0, 50, 0, "", "");
+        drop(store);
+        // 换行归一化的去重指纹相同，但原始字节不同，禁止合并可见项与隐藏项。
+        t3k_clip_set_password_filter(Some(matches));
+        assert_eq!(unsafe { t3k_clip_init(path.as_ptr()) }, 1);
+        assert!(t3k_clip_get_item_json(hidden).is_null());
+        let item = t3k_clip_get_item_json(visible);
+        assert!(!item.is_null());
+        unsafe { t3k_clip_free_string(item) };
+        SHOULD_HIDE.store(false, Ordering::Release);
+        t3k_clip_set_password_filter(Some(matches));
+        let restored = t3k_clip_get_item_json(hidden);
+        assert!(!restored.is_null());
+        unsafe { t3k_clip_free_string(restored) };
+        t3k_clip_set_password_filter(None);
+        t3k_clip_shutdown();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn protected_source_checks_kind_and_exact_text_then_commits_only_one_record() {
+        let dir = make_temp_dir("protect_source");
+        let mut store = ClipboardStore::open_with_dedup(dir.clone(), false);
+        let text = "  protected fixture Ω  ";
+        let id = store.add_item(0, text, "", 0, 0, "", "", 0, 50, 0, "one.htm", "shared.rtf");
+        let keep = store.add_item(0, "unrelated", "", 0, 0, "", "", 0, 50, 0, "", "SHARED.RTF");
+        let color = store.add_item(0, "#AB34EF", "", 0, 0, "", "", 0, 50, 0, "", "");
+        assert_eq!(store.toggle_pin(id), Some(true));
+        let blobs = blobs_dir(&dir);
+        for name in ["one.htm", "shared.rtf", "unrelated.html"] {
+            fs::write(blobs.join(name), b"test").unwrap();
+        }
+        let primary = crate::storage::snapshot_path(&dir);
+        let backup = dir.join("history.t3k.bak");
+        let old = fs::read(&primary).unwrap();
+        fs::copy(&primary, &backup).unwrap();
+        for (key, input) in [
+            (id, ""),
+            (0, text),
+            (id, text.trim()),
+            (keep, text),
+            (color, "#AB34EF"),
+        ] {
+            assert_eq!(store.remove_protected_source(key, input), 0);
+        }
+        assert_eq!(fs::read(&primary).unwrap(), old);
+        assert_eq!(store.remove_protected_source(id, text), 1);
+        assert!(!store.is_pending_durable_sync());
+        assert_eq!(store.remove_protected_source(id, text), 0);
+        assert!(!backup.exists());
+        assert!(!blobs.join("one.htm").exists());
+        assert!(blobs.join("shared.rtf").exists());
+        assert!(blobs.join("unrelated.html").exists());
+        let bytes = fs::read(&primary).unwrap();
+        assert!(!bytes.windows(text.len()).any(|w| w == text.as_bytes()));
+        let reopened = ClipboardStore::open_with_dedup(dir.clone(), false);
+        assert!(reopened.get_item_json(id).is_none());
+        assert!(reopened.get_item_json(keep).is_some());
+        assert!(reopened.get_item_json(color).is_some());
+        fs::write(&primary, b"simulate damaged primary").unwrap();
+        assert!(load_snapshot(&dir).entries.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn protected_source_failed_commit_preserves_memory_snapshot_and_blobs() {
+        let dir = make_temp_dir("protect_rollback");
+        let mut store = ClipboardStore::open_with_dedup(dir.clone(), false);
+        let id = store.add_item(0, "sample", "", 0, 0, "", "", 0, 50, 0, "sample.html", "");
+        let blob = blobs_dir(&dir).join("sample.html");
+        fs::write(&blob, b"fixture").unwrap();
+        let before = store.get_item_json(id).unwrap();
+        let primary = crate::storage::snapshot_path(&dir);
+        let old = fs::read(&primary).unwrap();
+        for name in ["history.t3k.tmp", "history.t3k.bak"] {
+            let blocker = dir.join(name);
+            fs::create_dir(&blocker).unwrap();
+            assert_eq!(store.remove_protected_source(id, "sample"), 0);
+            assert_eq!(store.get_item_json(id).unwrap(), before);
+            assert!(store.is_pending_durable_sync());
+            assert_eq!(fs::read(&primary).unwrap(), old);
+            assert!(blob.exists());
+            fs::remove_dir(blocker).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // 阻止 MOVEFILE_REPLACE_EXISTING，验证临时文件已刷盘但原子覆盖失败的回滚。
+            let _guard = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&primary)
+                .unwrap();
+            assert_eq!(store.remove_protected_source(id, "sample"), 0);
+            assert_eq!(store.get_item_json(id).unwrap(), before);
+            assert_eq!(fs::read(&primary).unwrap(), old);
+            assert!(!dir.join("history.t3k.tmp").exists());
+            assert!(blob.exists());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn protected_source_handles_backup_only_and_reports_attachment_failure() {
+        let dir = make_temp_dir("protect_recovery");
+        let mut store = ClipboardStore::open_with_dedup(dir.clone(), false);
+        let id = store.add_item(0, "sample", "", 0, 0, "", "", 0, 50, 0, "x.htm", "ok.rtf");
+        let keep = store.add_item(0, "sample", "", 0, 0, "", "", 0, 50, 0, "", "");
+        let primary = crate::storage::snapshot_path(&dir);
+        let backup = dir.join("history.t3k.bak");
+        fs::rename(&primary, &backup).unwrap();
+        let mut reopened = ClipboardStore::open_with_dedup(dir.clone(), false);
+        let blobs = blobs_dir(&dir);
+        fs::create_dir(blobs.join("x.htm")).unwrap();
+        fs::write(blobs.join("ok.rtf"), b"fixture").unwrap();
+        assert_eq!(reopened.remove_protected_source(id, "sample"), -1);
+        assert!(!backup.exists());
+        assert!(!blobs.join("ok.rtf").exists());
+        assert!(blobs.join("x.htm").is_dir());
+        let snapshot = load_snapshot(&dir);
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries[0].id, keep);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1397,6 +1397,9 @@ bool isBuiltinModuleEnabled(const ConfigManager& cfg, std::string_view code) {
     if (code == "fl") {
         return FileLocksmithEngine::isExplorerContextMenuRegistered(nullptr);
     }
+    if (code == "dt") {
+        return cfg.get<bool>("/plugins/dev_toolbox/enabled", cfg.get<bool>("/dev_toolbox/enabled", false));
+    }
     if (code == "td") {
         return cfg.has("/plugins/todo/enabled")
             ? cfg.get<bool>("/plugins/todo/enabled", true)
@@ -1411,11 +1414,12 @@ struct BuiltinModuleInsightSpec {
 };
 
 // 单一事实源：内置模块 ID 与脱钩统计短码 1:1 映射表（按短码字典序；新增内置模块时同步追加此处与 Worker MODULE_CATALOG）
-constexpr std::array<BuiltinModuleInsightSpec, 15> kBuiltinModuleSpecs = {{
+constexpr std::array<BuiltinModuleInsightSpec, 16> kBuiltinModuleSpecs = {{
     {"capture", "cap"},
     {"keyboard_remapper", "cl"},
     {"clipboard", "clp"},
     {"dialogenhancer", "dlg"},
+    {"dev_toolbox", "dt"},
     {"file_locksmith", "fl"},
     {"gesture", "gst"},
     {"keycast", "kc"},
@@ -1899,12 +1903,13 @@ std::string UpdateChecker::getStateJsonString() const {
     const bool dismissed = s.hasUpdate && isSameVersionTag(s.latestVersion, dismissedVersion);
     const bool badgeVisible = s.hasUpdate && !dismissed;
     const json payload = {
-        {"status", s.status},
+        {"updatesEnabledForBuild", updatesEnabledForBuild},
+        {"status", updatesEnabledForBuild ? s.status : std::string("unavailable")},
         {"hasUpdate", s.hasUpdate},
         {"badgeVisible", badgeVisible},
         {"dismissed", dismissed},
         {"dismissedVersion", dismissedVersion},
-        {"isPortable", s.isPortable},
+        {"isPortable", updatesEnabledForBuild ? s.isPortable : WinUtils::isPortableMode()},
         {"currentVersion", s.currentVersion},
         {"latestVersion", s.latestVersion},
         {"releaseUrl", s.releaseUrl},
@@ -1914,7 +1919,7 @@ std::string UpdateChecker::getStateJsonString() const {
         {"downloadedBytes", s.downloadedBytes},
         {"progress", s.progress},
         {"readyToInstall", readyToInstall},
-        {"autoDownloadUpdates", ConfigManager::instance().get<bool>("/general/autoDownloadUpdates", true)},
+        {"autoDownloadUpdates", updatesEnabledForBuild && ConfigManager::instance().get<bool>("/general/autoDownloadUpdates", true)},
         {"receiveBetaUpdates", ConfigManager::instance().get<bool>(ReceiveBetaUpdatesConfigKey, false)},
         {"isPreRelease", isPreReleaseVersion(s.latestVersion)},
         {"currentIsPreRelease", isPreReleaseVersion(s.currentVersion)},
@@ -1930,12 +1935,13 @@ void UpdateChecker::broadcastStateLocked(bool emitLegacyResult, bool emitToast) 
     const bool dismissed = s.hasUpdate && isSameVersionTag(s.latestVersion, dismissedVersion);
     const bool badgeVisible = s.hasUpdate && !dismissed;
     const json statePayload = {
-        {"status", s.status},
+        {"updatesEnabledForBuild", updatesEnabledForBuild},
+        {"status", updatesEnabledForBuild ? s.status : std::string("unavailable")},
         {"hasUpdate", s.hasUpdate},
         {"badgeVisible", badgeVisible},
         {"dismissed", dismissed},
         {"dismissedVersion", dismissedVersion},
-        {"isPortable", s.isPortable},
+        {"isPortable", updatesEnabledForBuild ? s.isPortable : WinUtils::isPortableMode()},
         {"currentVersion", s.currentVersion},
         {"latestVersion", s.latestVersion},
         {"releaseUrl", s.releaseUrl},
@@ -1945,7 +1951,7 @@ void UpdateChecker::broadcastStateLocked(bool emitLegacyResult, bool emitToast) 
         {"downloadedBytes", s.downloadedBytes},
         {"progress", s.progress},
         {"readyToInstall", readyToInstall},
-        {"autoDownloadUpdates", ConfigManager::instance().get<bool>("/general/autoDownloadUpdates", true)},
+        {"autoDownloadUpdates", updatesEnabledForBuild && ConfigManager::instance().get<bool>("/general/autoDownloadUpdates", true)},
         {"receiveBetaUpdates", ConfigManager::instance().get<bool>(ReceiveBetaUpdatesConfigKey, false)},
         {"isPreRelease", isPreReleaseVersion(s.latestVersion)},
         {"currentIsPreRelease", isPreReleaseVersion(s.currentVersion)},
@@ -2109,6 +2115,7 @@ bool UpdateChecker::shouldRunAutomaticCheck(
 }
 
 bool UpdateChecker::checkAsync(bool force) {
+    if (!updatesEnabledForBuild) return false;
     if (m_stopping.load()) return false;
     if (!force && isAutomatedTestEnvironment()) {
         LOG_DEBUG("UpdateChecker: skipping automatic update check in automated test/CI environment");
@@ -2159,6 +2166,7 @@ bool UpdateChecker::downloadUpdateAsync() {
 }
 
 bool UpdateChecker::startDownloadInternal(bool isAutoTriggered) {
+    if (!updatesEnabledForBuild) return false;
     if (m_stopping.load()) return false;
     std::string downloadUrl;
     std::string assetName;
@@ -2204,6 +2212,7 @@ void UpdateChecker::setScheduleRetryCallback(std::function<void(uint32_t delayMs
 }
 
 void UpdateChecker::onPeriodicTick(bool isSystemResume) {
+    if (!updatesEnabledForBuild) return;
     if (m_stopping.load() || isAutomatedTestEnvironment()) return;
     auto& cfg = ConfigManager::instance();
     const bool checkEnabled = cfg.get<bool>("/general/checkUpdates", true);
@@ -2237,6 +2246,7 @@ void UpdateChecker::onPeriodicTick(bool isSystemResume) {
 }
 
 void UpdateChecker::onSettingsChanged(bool checkUpdatesEnabled, bool autoDownloadEnabled) {
+    if (!updatesEnabledForBuild) return;
     if (m_stopping.load() || isAutomatedTestEnvironment()) return;
     if (!checkUpdatesEnabled) return;
 
@@ -2394,6 +2404,7 @@ std::wstring UpdateChecker::buildPortableUpdaterScript(
     script += L"$logPath = '" + logEsc + L"'\r\n";
     script += L"$parentPid = " + std::to_wstring(parentPid) + L"\r\n";
     script += L"$relaunch = " + relaunchLit + L"\r\n";
+    // Keep each wide string literal below the MSVC 19.44 size limit (C2026).
     script += LR"PS(
 function Write-UpdLog([string]$msg) {
     try {
@@ -2507,7 +2518,8 @@ try {
     } catch {
         Write-UpdLog "[WARN] SCM service check/stop warning: $($_.Exception.Message)"
     }
-
+)PS"
+              LR"PS(
     # 3. Stop all Tools3000 companion processes strictly inside targetDir (graceful then force)
     $companionNames = @(
         'Tools3000',
@@ -2600,7 +2612,8 @@ try {
         }
     }
     Write-UpdLog "[INFO] Phase 1 backup completed into $backupDir"
-
+)PS"
+              LR"PS(
     # 6. Phase 2 (Transactional Write + Verification): copy new payload and verify core binaries
     $copiedCount = 0
     foreach ($f in $payloadFiles) {
@@ -2827,6 +2840,10 @@ void UpdateChecker::setExitForUpdateCallback(std::function<void()> callback) {
 }
 
 bool UpdateChecker::installDownloadedUpdate(std::string& outError) {
+    if (!updatesEnabledForBuild) {
+        outError = "updatesDisabledForBuild";
+        return false;
+    }
     if (m_stopping.load()) {
         outError = "stopping";
         return false;
@@ -4355,7 +4372,7 @@ void UpdateChecker::sendDecoupledMonthlyInsights(
 
 std::string UpdateChecker::getPrivacyPingPreviewJsonString() const {
     const auto& cfg = ConfigManager::instance();
-    const bool checkUpdatesEnabled = cfg.get<bool>("/general/checkUpdates", true);
+    const bool checkUpdatesEnabled = updatesEnabledForBuild && cfg.get<bool>("/general/checkUpdates", true);
     const bool anonymousPingEnabled = cfg.get<bool>(AnonymousUpdatePingConfigKey, true);
     const int64_t now = unixNow();
     const auto todayBuckets = computeUtcCalendarBuckets(now);

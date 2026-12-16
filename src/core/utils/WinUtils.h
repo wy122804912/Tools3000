@@ -481,6 +481,9 @@ public:
                             const std::wstring& args = L"",
                             const std::wstring& workingDir = L"");
 
+    /// 以桌面用户权限启动本地程序。管理员宿主委托 Explorer 失败时禁止回退至继承管理员令牌。
+    static bool openProgramAsDesktopUser(const std::filesystem::path& exe, const std::wstring& args);
+
     /// 非阻塞在系统默认浏览器中打开指定 HTTP/HTTPS 网址
     static bool openUrl(const std::wstring& url);
 

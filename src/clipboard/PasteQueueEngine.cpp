@@ -240,7 +240,9 @@ bool PasteQueueEngine::appendItem(PasteQueueItem item) {
     return enqueueItems(std::move(batch), true) > 0;
 }
 
-size_t PasteQueueEngine::enqueueSplitLines(std::string_view rawTextUtf8, bool append) {
+size_t PasteQueueEngine::enqueueSplitLines(std::string_view rawTextUtf8, bool append,
+                                          bool (*exclude)(std::string_view)) {
+    if (exclude && exclude(rawTextUtf8)) return 0;
     const auto lines = splitNonEmptyLines(rawTextUtf8, kMaxQueueItems);
     if (lines.empty()) {
         return 0;
@@ -248,6 +250,7 @@ size_t PasteQueueEngine::enqueueSplitLines(std::string_view rawTextUtf8, bool ap
     std::vector<PasteQueueItem> batch;
     batch.reserve(lines.size());
     for (const auto& line : lines) {
+        if (exclude && exclude(line)) continue;
         PasteQueueItem item{};
         item.historyId = 0;
         item.kind = "text";

@@ -4,6 +4,9 @@
 
 #include "clipboard/ClipboardManager.h"
 #include "clipboard/ClipboardRustFfi.h"
+#include "clipboard/PasswordClipboardPolicy.h"
+#include "clipboard/PasswordVault.h"
+#include "common/PrivateClipboard.h"
 
 extern "C" char* t3k_clip_query_json_v2(
     const char* query_utf8,
@@ -1053,6 +1056,7 @@ bool ClipboardManager::loadStoreOnCurrentThread(bool useBackgroundIo) {
 
         const std::string dataDirUtf8 = tools3000::core::WinUtils::wstringToUtf8(dataDir.wstring());
         t3k_clip_set_dedup_enabled(getSettings().dedupEnabled ? 1 : 0);
+        PasswordVault::bindHistory(dataDir);
         ok = (t3k_clip_init(dataDirUtf8.c_str()) != 0);
         if (!ok) {
             LOG_ERROR("ClipboardManager: Rust persistent store init failed for {}", dataDirUtf8);
@@ -1134,6 +1138,7 @@ bool ClipboardManager::initialize(
     loaded.keepOpenAfterDrag = cfg.get<bool>("/clipboard/keepOpenAfterDrag", true);
     loaded.singleClickPaste = cfg.get<bool>("/clipboard/singleClickPaste", false);
     loaded.autoFocusSearchOnShow = cfg.get<bool>("/clipboard/autoFocusSearchOnShow", false);
+    loaded.clearQueryOnShow = cfg.get<bool>("/clipboard/clearQueryOnShow", false);
     loaded.listDensity = normalizeListDensity(cfg.get<std::string>("/clipboard/listDensity", "comfortable"));
     loaded.showPreviewPane = cfg.get<bool>("/clipboard/showPreviewPane", true);
     loaded.minimalMode = cfg.get<bool>("/clipboard/minimalMode", false);
@@ -1314,6 +1319,8 @@ void ClipboardManager::shutdown() {
     if (m_storeInitOk.load(std::memory_order_acquire)) {
         t3k_clip_shutdown();
     }
+    PasswordVault::unbindHistory();
+    m_protectedCaptureSequence = 0;
     {
         std::lock_guard<std::mutex> lock(m_storeReadyMutex);
         m_storeLoadRequested.store(false, std::memory_order_release);
@@ -1325,6 +1332,7 @@ void ClipboardManager::shutdown() {
 }
 
 void ClipboardManager::ensureListenerRegistered(bool shouldListen) {
+    if (!shouldListen) lockPasswords();
     if (!m_listenerHwnd || !IsWindow(m_listenerHwnd)) return;
     if (shouldListen && !m_listenerRegistered) {
         if (AddClipboardFormatListener(m_listenerHwnd)) {
@@ -1404,6 +1412,7 @@ bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
             {"keepOpenAfterDrag", clamped.keepOpenAfterDrag},
             {"singleClickPaste", clamped.singleClickPaste},
             {"autoFocusSearchOnShow", clamped.autoFocusSearchOnShow},
+            {"clearQueryOnShow", clamped.clearQueryOnShow},
             {"listDensity", clamped.listDensity},
             {"showPreviewPane", clamped.showPreviewPane},
             {"minimalMode", clamped.minimalMode},
@@ -1449,6 +1458,7 @@ bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
             {"keepOpenAfterDrag", clamped.keepOpenAfterDrag},
             {"singleClickPaste", clamped.singleClickPaste},
             {"autoFocusSearchOnShow", clamped.autoFocusSearchOnShow},
+            {"clearQueryOnShow", clamped.clearQueryOnShow},
             {"listDensity", clamped.listDensity},
             {"showPreviewPane", clamped.showPreviewPane},
             {"minimalMode", clamped.minimalMode},
@@ -1503,6 +1513,12 @@ LRESULT CALLBACK ClipboardManager::listenerWndProc(HWND hwnd, UINT msg, WPARAM w
                 // 45ms 轻量防抖，合并 Office/浏览器单次复制产生的多段写入
                 SetTimer(hwnd, IDT_CLIP_DEBOUNCE, kDebounceMs, nullptr);
             }
+            return 0;
+        }
+        if (msg == WM_TIMER && wp == IDT_PASSWORD_CLEAR) {
+            const auto remaining = PasswordClipboardPolicy::remaining(self->m_passwordClearAt, GetTickCount64());
+            if (remaining) SetTimer(hwnd, IDT_PASSWORD_CLEAR, remaining, nullptr);
+            else self->clearTemporaryPassword();
             return 0;
         }
         if (msg == WM_TIMER && wp == IDT_CLIP_DEBOUNCE) {
@@ -1786,7 +1802,7 @@ void ClipboardManager::syncSystemClipboardIfNeeded() {
         return;
     }
     const DWORD seq = GetClipboardSequenceNumber();
-    if (seq == 0 || seq == m_lastProcessedSeq) {
+    if (seq == 0 || seq == m_lastProcessedSeq || seq == m_protectedCaptureSequence.load(std::memory_order_acquire)) {
         return;
     }
     if (seq == m_suppressedSeq.load(std::memory_order_acquire) ||
@@ -1813,7 +1829,7 @@ void ClipboardManager::handleClipboardUpdateDebounced() {
     }
 
     const DWORD seq = GetClipboardSequenceNumber();
-    if (seq == 0 || seq == m_lastProcessedSeq) {
+    if (seq == 0 || seq == m_lastProcessedSeq || seq == m_protectedCaptureSequence.load(std::memory_order_acquire)) {
         m_openRetryCount = 0;
         return;
     }
@@ -1867,6 +1883,13 @@ void ClipboardManager::handleClipboardUpdateDebounced() {
     struct ClipboardGuard {
         ~ClipboardGuard() { CloseClipboard(); }
     } clipGuard;
+
+    const DWORD openedSeq = GetClipboardSequenceNumber();
+    if (common::isPasswordClipboard() ||
+        (openedSeq && openedSeq == m_protectedCaptureSequence.load(std::memory_order_acquire))) {
+        m_protectedCaptureSequence = openedSeq;
+        return;
+    }
 
     // 3. 严格尊重 Windows 官方隐私协议（密码管理器与文本扩展器临时短语自动免录）
     if ((m_fmtExcludeMonitor != 0 && IsClipboardFormatAvailable(m_fmtExcludeMonitor)) ||
@@ -1978,11 +2001,27 @@ void ClipboardManager::handleClipboardUpdateDebounced() {
             const auto* wptr = static_cast<const wchar_t*>(GlobalLock(hText));
             if (wptr) {
                 const SIZE_T maxChars = GlobalSize(hText) / sizeof(wchar_t);
-                const size_t safeLen = wcsnlen(wptr, (std::min<size_t>)(maxChars, 262144u));
-                const std::wstring wtext(wptr, safeLen);
+                // Match before applying the original 256K UTF-16 capture limit. A 512 KiB
+                // vault entry can expand to twice as many code units after LF -> CRLF.
+                constexpr size_t historyChars = 262144;
+                const size_t safeLen = wcsnlen(wptr, (std::min<size_t>)(maxChars, 1024u * 1024u + 1));
+                std::wstring wtext(wptr, safeLen);
+                WipeString<wchar_t> wipe{wtext};
                 GlobalUnlock(hText);
                 task.textUtf8 = tools3000::core::WinUtils::wstringToUtf8(wtext);
                 if (!task.textUtf8.empty()) {
+                    if (PasswordVault::protectedText(task.textUtf8)) {
+                        m_protectedCaptureSequence = GetClipboardSequenceNumber();
+                        SecureZeroMemory(task.textUtf8.data(), task.textUtf8.size());
+                        return;
+                    }
+                    if (safeLen > historyChars) {
+                        size_t n = historyChars;
+                        if (IS_HIGH_SURROGATE(wtext[n - 1]) && IS_LOW_SURROGATE(wtext[n])) --n;
+                        task.textCaptureBytes = WideCharToMultiByte(CP_UTF8, 0, wtext.data(),
+                            static_cast<int>(n), nullptr, 0, nullptr, nullptr);
+                        if (!task.textCaptureBytes) return;
+                    }
                     // 仅非电子表格的普通富文本来源才拉取 CF_HTML / CF_RTF；
                     // 电子表格单元格（CapturePlainTextOnly）严格跳过延迟渲染 HTML/RTF，
                     // 既不打断 WPS/Excel 内部复制态，又避免历史回贴带出残缺 HTML 表格源码。
@@ -2276,6 +2315,26 @@ void ClipboardManager::processTask(PendingCaptureTask& task, std::stop_token st)
             "");
     } else {
         if (task.textUtf8.empty()) return;
+        // The store may still have been loading, or the vault changed, while this
+        // capture waited in the queue. Check before writing even a rich-text blob.
+        auto guard = PasswordVault::guardHistoryWrite();
+        if (task.kind == 0) {
+            constexpr size_t maxTextBytes = 512 * 1024; // rust_clipboard MAX_TEXT_BYTES
+            const auto& text = task.textUtf8;
+            size_t limit = (std::min)(maxTextBytes, task.textCaptureBytes ? task.textCaptureBytes : text.size());
+            while (limit && limit < text.size() && (text[limit] & 0xc0) == 0x80) --limit;
+            if (PasswordVault::protectedText(text) ||
+                (limit < text.size() && PasswordVault::protectedText(std::string_view(text).substr(0, limit)))) {
+                SecureZeroMemory(task.textUtf8.data(), task.textUtf8.size());
+                for (auto* bytes : {&task.rawHtmlBytes, &task.rawRtfBytes}) {
+                    if (!bytes->empty()) SecureZeroMemory(bytes->data(), bytes->size());
+                }
+                return;
+            }
+            if (task.textCaptureBytes && task.textCaptureBytes < text.size()) {
+                task.textUtf8.resize(task.textCaptureBytes);
+            }
+        }
         auto persistRichBlob = [&](const std::vector<uint8_t>& bytes, const char* prefix, const char* ext) -> std::string {
             if (bytes.empty() || bytes.size() > kMaxRichTextBytes) return {};
             const std::string h = fnv1a128Hex(bytes.data(), bytes.size());
@@ -2323,6 +2382,8 @@ void ClipboardManager::processTask(PendingCaptureTask& task, std::stop_token st)
             recordSourceAppMetadataForPath(task.sourceApp, task.sourceExePath);
         }
         if (m_pasteQueue.isRecordingFast()) {
+            // A vault update must not land between fetching the preview and caching it.
+            auto guard = PasswordVault::guardHistoryWrite();
             const auto stored = getItem(addedId);
             if (stored.is_object()) {
                 PasteQueueItem qi{};
@@ -3617,7 +3678,8 @@ PasteQueueSnapshot ClipboardManager::getPasteQueueSnapshot() const {
 }
 
 size_t ClipboardManager::enqueueClipboardIds(const std::vector<uint64_t>& ids, bool append) {
-    if (ids.empty()) return 0;
+    if (ids.empty() || !waitForStoreReady()) return 0;
+    auto guard = PasswordVault::guardHistoryWrite();
     std::vector<PasteQueueItem> batch;
     batch.reserve((std::min)(ids.size(), PasteQueueEngine::kMaxQueueItems));
 
@@ -3647,10 +3709,12 @@ size_t ClipboardManager::enqueueClipboardIds(const std::vector<uint64_t>& ids, b
 }
 
 size_t ClipboardManager::enqueueSplitLines(const std::string& rawTextUtf8, bool append) {
+    if (!waitForStoreReady()) return 0;
+    auto guard = PasswordVault::guardHistoryWrite();
     if (!append) {
         m_autoFillGeneration.fetch_add(1, std::memory_order_acq_rel);
     }
-    const size_t added = m_pasteQueue.enqueueSplitLines(rawTextUtf8, append);
+    const size_t added = m_pasteQueue.enqueueSplitLines(rawTextUtf8, append, PasswordVault::protectedText);
     LOG_INFO("PasteQueue: enqueued {} split lines (append={})", added, append);
     return added;
 }
@@ -3984,6 +4048,8 @@ bool ClipboardManager::handlePasteQueueLowLevelKey(const KBDLLHOOKSTRUCT& data, 
     }
 
     // 2. 仅当用户主动开启「队列激活期间接管 Ctrl+V」且队列尚有待贴条目时才介入
+    const DWORD privateSeq = m_protectedCaptureSequence.load(std::memory_order_acquire);
+    if (privateSeq && privateSeq == GetClipboardSequenceNumber()) return false;
     if (!m_pasteQueueHijackCtrlVFast.load(std::memory_order_acquire) || !m_pasteQueue.hasPendingFast()) {
         return false;
     }

@@ -73,8 +73,7 @@ pub fn configure_gpu_fallback_before_app_start() -> (GpuEnvironmentReport, bool)
 }
 
 fn gpu_policy_cache_path() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    Some(std::path::PathBuf::from(base).join("Tools3000").join("gpui_gpu_policy.cache"))
+    Some(tools3000_todo_engine::app_data_root().join("gpui_gpu_policy.cache"))
 }
 
 /// 零 DXGI 极速冷启预判（命中缓存 <0.1 ms）：
@@ -881,7 +880,7 @@ pub fn build_search_window_options(title: &str, width_px: f32, height_px: f32, c
 // 搜索窗口多显示器 / 混合 DPI / 多虚拟桌面世界级位置与尺寸记忆引擎
 //
 // 核心策略（对标 Raycast / PowerToys Run / Everything）：
-//   1. 落盘 `%LOCALAPPDATA%\Tools3000\search_window_placement.json`：
+//   1. 落盘 `<data>/search_window_placement.json`：
 //      同时记录逻辑宽高 (DIP)、原显示器物理坐标、显示器设备名、工作区相对锚点 (rel_x, rel_y) 与最大化态；
 //   2. 呼出锚定当前鼠标所在显示器（Cursor Monitor）+ 当前活动虚拟桌面（IVirtualDesktopManager）：
 //      - 若窗口此前停留在其他虚拟桌面：先 SW_HIDE 再迁入当前桌面显现，绝不把用户强拉回旧桌面；
@@ -926,12 +925,7 @@ fn default_placement_version() -> u32 {
 
 impl SearchWindowPlacement {
     pub fn storage_path_for(file_name: &str) -> Option<std::path::PathBuf> {
-        let base = std::env::var_os("LOCALAPPDATA")?;
-        Some(
-            std::path::PathBuf::from(base)
-                .join("Tools3000")
-                .join(file_name),
-        )
+        Some(tools3000_todo_engine::app_data_root().join(file_name))
     }
 
     pub fn storage_path() -> Option<std::path::PathBuf> {

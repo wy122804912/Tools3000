@@ -2,7 +2,7 @@
 // ffi.rs — C ABI 零开销导出层（供 C++ ClipboardManager 线程安全调用）
 // ─────────────────────────────────────────────────────────────────────────────
 
-use crate::store::ClipboardStore;
+use crate::store::{ClipboardStore, PasswordFilter};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::path::PathBuf;
@@ -10,10 +10,36 @@ use std::ptr;
 use std::slice;
 use std::sync::{Mutex, OnceLock};
 
-static GLOBAL_STORE: OnceLock<Mutex<Option<ClipboardStore>>> = OnceLock::new();
+#[derive(Default)]
+struct StoreSlot {
+    store: Option<ClipboardStore>,
+    filter: Option<PasswordFilter>,
+}
 
-fn store_slot() -> &'static Mutex<Option<ClipboardStore>> {
-    GLOBAL_STORE.get_or_init(|| Mutex::new(None))
+static GLOBAL_STORE: OnceLock<Mutex<StoreSlot>> = OnceLock::new();
+
+fn store_slot() -> &'static Mutex<StoreSlot> {
+    GLOBAL_STORE.get_or_init(|| Mutex::new(StoreSlot::default()))
+}
+
+#[no_mangle]
+pub extern "C" fn t3k_clip_set_password_filter(matches: Option<PasswordFilter>) {
+    if let Ok(mut guard) = store_slot().lock() {
+        guard.filter = matches;
+        if let Some(store) = guard.store.as_mut() {
+            store.set_password_filter(matches);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn t3k_clip_password_hidden(id: u64) -> i32 {
+    if let Ok(guard) = store_slot().lock() {
+        if let Some(store) = guard.store.as_ref() {
+            return i32::from(store.password_hidden(id));
+        }
+    }
+    1
 }
 
 unsafe fn cstr_to_str<'a>(ptr: *const c_char) -> &'a str {
@@ -39,7 +65,10 @@ pub unsafe extern "C" fn t3k_clip_init(data_dir_utf8: *const c_char) -> i32 {
         return 0;
     }
     if let Ok(mut guard) = store_slot().lock() {
-        *guard = Some(ClipboardStore::open(PathBuf::from(dir_str)));
+        guard.store = Some(ClipboardStore::open_with_filter(
+            PathBuf::from(dir_str),
+            guard.filter,
+        ));
         return 1;
     }
     0
@@ -48,10 +77,10 @@ pub unsafe extern "C" fn t3k_clip_init(data_dir_utf8: *const c_char) -> i32 {
 #[no_mangle]
 pub extern "C" fn t3k_clip_shutdown() {
     if let Ok(mut guard) = store_slot().lock() {
-        if let Some(store) = guard.as_mut() {
+        if let Some(store) = guard.store.as_mut() {
             store.flush_durable();
         }
-        *guard = None;
+        guard.store = None;
     }
 }
 
@@ -78,7 +107,7 @@ pub unsafe extern "C" fn t3k_clip_add_item(
     let rtf_file = cstr_to_str(rtf_file_utf8);
 
     if let Ok(mut guard) = store_slot().lock() {
-        if let Some(store) = guard.as_mut() {
+        if let Some(store) = guard.store.as_mut() {
             return store.add_item(
                 kind,
                 text,
@@ -122,7 +151,7 @@ pub unsafe extern "C" fn t3k_clip_query_json_v2(
     let filter_kind = cstr_to_str(filter_kind_utf8);
     let group_id = cstr_to_str(group_id_utf8);
     if let Ok(guard) = store_slot().lock() {
-        if let Some(store) = guard.as_ref() {
+        if let Some(store) = guard.store.as_ref() {
             return string_to_c_ptr(store.query_json_with_options(
                 query,
                 filter_kind,
@@ -142,7 +171,7 @@ pub unsafe extern "C" fn t3k_clip_query_json_v2(
 #[no_mangle]
 pub extern "C" fn t3k_clip_get_item_json(id: u64) -> *mut c_char {
     if let Ok(guard) = store_slot().lock() {
-        if let Some(store) = guard.as_ref() {
+        if let Some(store) = guard.store.as_ref() {
             if let Some(json) = store.get_item_json(id) {
                 return string_to_c_ptr(json);
             }
@@ -154,7 +183,7 @@ pub extern "C" fn t3k_clip_get_item_json(id: u64) -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn t3k_clip_toggle_pin(id: u64) -> i32 {
     if let Ok(mut guard) = store_slot().lock() {
-        if let Some(store) = guard.as_mut() {
+        if let Some(store) = guard.store.as_mut() {
             return match store.toggle_pin(id) {
                 Some(true) => 1,
                 Some(false) => 0,
@@ -168,8 +197,22 @@ pub extern "C" fn t3k_clip_toggle_pin(id: u64) -> i32 {
 #[no_mangle]
 pub extern "C" fn t3k_clip_delete_item(id: u64) -> i32 {
     if let Ok(mut guard) = store_slot().lock() {
-        if let Some(store) = guard.as_mut() {
+        if let Some(store) = guard.store.as_mut() {
             return if store.delete_item(id) { 1 } else { 0 };
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn t3k_clip_remove_protected_source(
+    id: u64,
+    expected_text_utf8: *const c_char,
+) -> i32 {
+    let expected = cstr_to_str(expected_text_utf8);
+    if let Ok(mut guard) = store_slot().lock() {
+        if let Some(store) = guard.store.as_mut() {
+            return store.remove_protected_source(id, expected);
         }
     }
     0
@@ -186,7 +229,7 @@ pub unsafe extern "C" fn t3k_clip_delete_items_batch(
     }
     let slice_ids = slice::from_raw_parts(ids, count as usize);
     if let Ok(mut guard) = store_slot().lock() {
-        if let Some(store) = guard.as_mut() {
+        if let Some(store) = guard.store.as_mut() {
             return store.delete_items_batch(slice_ids, skip_pinned != 0);
         }
     }
@@ -197,7 +240,7 @@ pub unsafe extern "C" fn t3k_clip_delete_items_batch(
 pub unsafe extern "C" fn t3k_clip_update_item_text(id: u64, new_text_utf8: *const c_char) -> i32 {
     let text = cstr_to_str(new_text_utf8);
     if let Ok(mut guard) = store_slot().lock() {
-        if let Some(store) = guard.as_mut() {
+        if let Some(store) = guard.store.as_mut() {
             return if store.update_item_text(id, text) { 1 } else { 0 };
         }
     }
@@ -207,7 +250,7 @@ pub unsafe extern "C" fn t3k_clip_update_item_text(id: u64, new_text_utf8: *cons
 #[no_mangle]
 pub extern "C" fn t3k_clip_list_groups_json() -> *mut c_char {
     if let Ok(guard) = store_slot().lock() {
-        if let Some(store) = guard.as_ref() {
+        if let Some(store) = guard.store.as_ref() {
             return string_to_c_ptr(store.list_groups_json());
         }
     }
@@ -218,7 +261,7 @@ pub extern "C" fn t3k_clip_list_groups_json() -> *mut c_char {
 pub unsafe extern "C" fn t3k_clip_create_group(name_utf8: *const c_char) -> *mut c_char {
     let name = cstr_to_str(name_utf8);
     if let Ok(mut guard) = store_slot().lock() {
-        if let Some(store) = guard.as_mut() {
+        if let Some(store) = guard.store.as_mut() {
             if let Some(json) = store.create_group(name) {
                 return string_to_c_ptr(json);
             }
@@ -235,7 +278,7 @@ pub unsafe extern "C" fn t3k_clip_rename_group(
     let gid = cstr_to_str(group_id_utf8);
     let new_name = cstr_to_str(new_name_utf8);
     if let Ok(mut guard) = store_slot().lock() {
-        if let Some(store) = guard.as_mut() {
+        if let Some(store) = guard.store.as_mut() {
             return if store.rename_group(gid, new_name) { 1 } else { 0 };
         }
     }
@@ -246,7 +289,7 @@ pub unsafe extern "C" fn t3k_clip_rename_group(
 pub unsafe extern "C" fn t3k_clip_delete_group(group_id_utf8: *const c_char) -> i32 {
     let gid = cstr_to_str(group_id_utf8);
     if let Ok(mut guard) = store_slot().lock() {
-        if let Some(store) = guard.as_mut() {
+        if let Some(store) = guard.store.as_mut() {
             return if store.delete_group(gid) { 1 } else { 0 };
         }
     }
@@ -265,7 +308,7 @@ pub unsafe extern "C" fn t3k_clip_set_items_group(
     let slice_ids = slice::from_raw_parts(ids, count as usize);
     let gid = cstr_to_str(group_id_utf8);
     if let Ok(mut guard) = store_slot().lock() {
-        if let Some(store) = guard.as_mut() {
+        if let Some(store) = guard.store.as_mut() {
             return store.set_items_group(slice_ids, gid);
         }
     }
@@ -275,7 +318,7 @@ pub unsafe extern "C" fn t3k_clip_set_items_group(
 #[no_mangle]
 pub extern "C" fn t3k_clip_clear_history(keep_pinned: i32) -> u32 {
     if let Ok(mut guard) = store_slot().lock() {
-        if let Some(store) = guard.as_mut() {
+        if let Some(store) = guard.store.as_mut() {
             return store.clear_history(keep_pinned != 0);
         }
     }
@@ -285,7 +328,7 @@ pub extern "C" fn t3k_clip_clear_history(keep_pinned: i32) -> u32 {
 #[no_mangle]
 pub extern "C" fn t3k_clip_prune(max_items: u32, max_days: u32) -> u32 {
     if let Ok(mut guard) = store_slot().lock() {
-        if let Some(store) = guard.as_mut() {
+        if let Some(store) = guard.store.as_mut() {
             return store.prune(max_items, max_days);
         }
     }
@@ -295,7 +338,7 @@ pub extern "C" fn t3k_clip_prune(max_items: u32, max_days: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn t3k_clip_stats_json() -> *mut c_char {
     if let Ok(guard) = store_slot().lock() {
-        if let Some(store) = guard.as_ref() {
+        if let Some(store) = guard.store.as_ref() {
             return string_to_c_ptr(store.stats_json());
         }
     }

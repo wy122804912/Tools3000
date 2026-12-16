@@ -241,7 +241,7 @@ struct SearchPipeClient::Impl {
             LOG_ERROR("SearchPipeClient: failed to resolve current user SID (err={})", GetLastError());
             return false;
         }
-        forcePortableService = hasCommandLineFlagW(L"--force-portable-search-service");
+        forcePortableService = WinUtils::isPortableMode() || hasCommandLineFlagW(L"--force-portable-search-service");
         kernelServicePipeW = WinUtils::utf8ToWstring(
             std::string(tools3000::service::pipe_endpoint::KernelAuthPipeName));
 

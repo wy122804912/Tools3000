@@ -59,7 +59,7 @@ struct EnvInsightSnapshot {
 };
 
 /// 槽 3（/v1/mod）内置模块目录修订号单一事实源（随新增模块/子模块递增，供服务端分母精准统计零稀释）
-inline constexpr int kBuiltinModuleCatalogRev = 3;
+inline constexpr int kBuiltinModuleCatalogRev = 4;
 
 /// 槽 3（/v1/mod）稳态内置模块与引擎粗桶快照（满 72h 生效，不含版本/硬件/OS）
 struct ModInsightSnapshot {
@@ -73,6 +73,8 @@ struct ModInsightSnapshot {
 class TOOLS3000CORE_API UpdateChecker final {
 public:
     static UpdateChecker& instance();
+    // Custom builds are updated by merging upstream source, never by installing official binaries.
+    static constexpr bool updatesEnabledForBuild = false;
 
     /// Starts a background check. A started check emits `update.result` and `update.state`.
     bool checkAsync(bool force = false);
@@ -137,7 +139,7 @@ public:
 
     static const char* currentVersion() noexcept;
     static constexpr int64_t SteadyStateMinAgeSeconds = 72LL * 3600LL;
-    static constexpr int BuiltinModuleCatalogRev = 3;
+    static constexpr int BuiltinModuleCatalogRev = kBuiltinModuleCatalogRev;
     static UtcCalendarBuckets computeUtcCalendarBuckets(int64_t unixSeconds);
     static bool parseServerUtcBucketsHeader(std::string_view headerValue, UtcCalendarBuckets& outBuckets);
     static std::string classifyWindowsOsClass(

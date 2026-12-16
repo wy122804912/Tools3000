@@ -11,6 +11,7 @@
 #include "core/plugin/PluginManager.h"
 #include "core/utils/TraceId.h"
 #include "core/config/ConfigManager.h"
+#include "core/config/DevToolboxSettings.h"
 #include "core/config/TrayClickPolicy.h"
 #include "core/hotkey/HotkeyManager.h"
 #include "core/hotkey/MouseHook.h"
@@ -1076,7 +1077,13 @@ void syncRuntimeSettingsFromConfig(const char* source) {
     tools3000::core::KeyboardHook::instance().syncConfigCache();
 
     auto& hotkeyMgr = tools3000::core::HotkeyManager::instance();
+    // 禁用模块不会出现在 getAllHotkeys 中，导入或重置时单独同步其保留键位。
+    namespace toolbox = tools3000::core::dev_toolbox;
+    hotkeyMgr.setHotkeyFeatureEnabled(toolbox::kHotkeyName, false);
+    hotkeyMgr.rebindHotkey(toolbox::kHotkeyName, toolbox::configuredHotkey());
+    hotkeyMgr.setHotkeyFeatureEnabled(toolbox::kHotkeyName, toolbox::isEnabled());
     for (const auto& entry : hotkeyMgr.getAllHotkeys()) {
+        if (entry.name == toolbox::kHotkeyName) continue;
         const std::string cfgKey = "/hotkeys/" + entry.name;
         if (!config.has(cfgKey)) {
             continue;
@@ -1925,7 +1932,7 @@ bool isCoreBuiltinPlugin(const std::string& id) {
            id == "keyboard_remapper" || id == "keyboardremapper" ||
            id == "file_locksmith" || id == "filelocksmith" ||
            id == "quick_look" || id == "quicklook" ||
-           id == "todo" || id == "todo_list" || id == "todolist";
+           id == "dev_toolbox" || id == "todo" || id == "todo_list" || id == "todolist";
 }
 
 constexpr wchar_t PicasaViewerExeName[] = L"Tools3000_Picasa_Viewer.exe";
@@ -2452,6 +2459,40 @@ bool applyPicasaViewerEnabledState(bool enabled, std::string& error) {
     return true;
 }
 
+json updateDevToolboxSettings(const json& params) {
+    if (!params.is_object()) return {{"success", false}, {"error", "expected settings object"}};
+    for (const auto& [key, value] : params.items()) {
+        if (!dev_toolbox::isValidField(key, value)) {
+            return {{"success", false}, {"error", "invalid developer toolbox setting"}, {"field", key}};
+        }
+    }
+
+    // 插件开关与两组历史设置可由不同 IPC 工作线程更新，串行化读取、合并与落盘。
+    static std::mutex writeMutex;
+    {
+        std::lock_guard lock(writeMutex);
+        auto& cfg = ConfigManager::instance();
+        const auto previous = dev_toolbox::settings();
+        auto next = previous;
+        next.update(params);
+        if (!cfg.mergePatch(dev_toolbox::configPatch(next), "/dev_toolbox") || !cfg.flush()) {
+            // 独立进程只读磁盘快照。写入失败时避免主进程继续使用未保存的开关。
+            cfg.mergePatch(dev_toolbox::configPatch(previous), "/dev_toolbox");
+            return {{"success", false}, {"error", "failed to persist developer toolbox settings"}};
+        }
+    }
+
+    const auto settings = dev_toolbox::settings();
+    if (params.contains("enabled")) {
+        const bool enabled = settings.at("enabled").get<bool>();
+        HotkeyManager::instance().setHotkeyFeatureEnabled(dev_toolbox::kHotkeyName, enabled);
+        MessageBridge::instance().pushEvent("plugins:changed", {{"id", "dev_toolbox"}, {"enabled", enabled}});
+        MessageBridge::instance().pushEvent("hotkeys:changed", {{"source", "dev_toolbox"}, {"enabled", enabled}});
+    }
+    MessageBridge::instance().pushEvent("devToolbox:settingsChanged", settings);
+    return {{"success", true}, {"restartRequired", false}, {"settings", settings}};
+}
+
 void releasePluginResourcesAndTrim() {
     tools3000::core::WinUtils::trimWorkingSet();
 }
@@ -2806,8 +2847,29 @@ void MessageBridge::registerBuiltinHandlers() {
             {"isExtension", false}
         });
         existingIds.insert("todo");
+
+        const bool toolboxEnabled = dev_toolbox::isEnabled();
+        plugins.push_back({
+            {"id", "dev_toolbox"},
+            {"name", "开发工具箱"},
+            {"version", tools3000::version::string()},
+            {"fileName", "Tools3000_GpuiHost.exe"},
+            {"abiVersion", 1},
+            {"capabilities", {"json-format", "encoding-conversion", "image-base64", "local-history"}},
+            {"permissions", {"local-storage", "global-hotkey"}},
+            {"executionModel", "standalone-rust-process"},
+            {"enabled", toolboxEnabled},
+            {"active", toolboxEnabled},
+            {"restartRequired", false},
+            {"state", toolboxEnabled ? "running" : "disabled"},
+            {"error", ""},
+            {"isExtension", false}
+        });
         return plugins;
     });
+
+    registerHostHandler("devToolbox.getSettings", [](const json&) { return dev_toolbox::settings(); });
+    registerAsyncHostHandler("devToolbox.updateSettings", updateDevToolboxSettings);
 
     registerHandler("plugins.setEnabled", [](const json& params) -> json {
         if (!params.is_object() || !params.contains("id") || !params["id"].is_string() ||
@@ -2884,6 +2946,10 @@ void MessageBridge::registerBuiltinHandlers() {
             }
             releasePluginResourcesAndTrim();
             return {{"success", true}, {"restartRequired", false}};
+        }
+
+        if (id == "dev_toolbox") {
+            return updateDevToolboxSettings({{"enabled", enabled}});
         }
 
         if (id == "todo" || id == "todo_list" || id == "todolist") {
@@ -3608,8 +3674,8 @@ void MessageBridge::registerBuiltinHandlers() {
             {"runAsAdmin", config.get<bool>("/general/runAsAdmin", true)},
             {"elevated", WinUtils::isCurrentProcessElevated()},
             {"minimizeToTray", config.get<bool>("/general/minimizeToTray", true)},
-            {"checkUpdates", config.get<bool>("/general/checkUpdates", true)},
-            {"autoDownloadUpdates", config.get<bool>("/general/autoDownloadUpdates", true)},
+            {"checkUpdates", UpdateChecker::updatesEnabledForBuild && config.get<bool>("/general/checkUpdates", true)},
+            {"autoDownloadUpdates", UpdateChecker::updatesEnabledForBuild && config.get<bool>("/general/autoDownloadUpdates", true)},
             {"anonymousUpdatePing", config.get<bool>("/general/anonymousUpdatePing", true)},
             {"showChangelogOnUpdate", config.get<bool>("/general/showChangelogOnUpdate", true)},
             {"autoReleaseSettingsMemory", config.get<bool>("/general/autoReleaseSettingsMemory", true)},
@@ -3723,7 +3789,8 @@ void MessageBridge::registerBuiltinHandlers() {
         const bool previousAutoStart = config.get<bool>("/general/autoStart", false);
         json sanitizedPatch = json::object();
         for (const auto& [key, value] : params.items()) {
-            if (readOnlyKeys.contains(key)) {
+            if (readOnlyKeys.contains(key) ||
+                (!UpdateChecker::updatesEnabledForBuild && (key == "checkUpdates" || key == "autoDownloadUpdates"))) {
                 continue;
             }
             if (boolKeys.contains(key) && !value.is_boolean()) {
@@ -4546,6 +4613,8 @@ void MessageBridge::registerBuiltinHandlers() {
     });
     registerSystemInteractionHandlers(*this);
     registerHostHandler("app.checkForUpdates", [](const json&) -> json {
+        if (!UpdateChecker::updatesEnabledForBuild)
+            return {{"success", false}, {"started", false}, {"error", "updatesDisabledForBuild"}};
         const bool started = UpdateChecker::instance().checkAsync(true);
         return {{"success", true}, {"started", started}};
     });
@@ -4576,6 +4645,8 @@ void MessageBridge::registerBuiltinHandlers() {
         };
     });
     registerHostHandler("app.downloadUpdate", [](const json&) -> json {
+        if (!UpdateChecker::updatesEnabledForBuild)
+            return {{"success", false}, {"started", false}, {"error", "updatesDisabledForBuild"}};
         const bool started = UpdateChecker::instance().downloadUpdateAsync();
         auto state = json::parse(UpdateChecker::instance().getStateJsonString(), nullptr, false);
         if (!state.is_object()) state = json::object();

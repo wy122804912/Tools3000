@@ -1,5 +1,5 @@
 // ─────────────────────────────────────────────────────────────────────────────
-// schema.rs — 全量 24 页设置中心真后端 RPC 契约单一事实源 (SSOT)
+// schema.rs — 全量 25 页设置中心真后端 RPC 契约单一事实源 (SSOT)
 //
 // 铁律:
 //   1. 100% 绑定原版真实 C++ *.getSettings / *.updateSettings / *.saveSettings RPC 契约，
@@ -250,6 +250,7 @@ pub fn action_label_en(zh: &str) -> &str {
         "导出诊断日志" => "Export Diagnostic Logs",
         "打开日志目录" => "Open Log Folder",
         "重置所有设置" => "Reset All Settings",
+        "打开开发工具箱" => "Open Developer Toolbox",
         "立即体验截图" => "Try Screenshot Now",
         "打开目录" => "Open Folder",
         "救援屏外失踪窗口" => "Rescue Offscreen Windows",
@@ -299,7 +300,7 @@ pub const PAGES: &[PageDef] = &[
     PageDef { id: "plugins", label_key: "nav.plugins", subtitle_key: "navSubtitle.plugins", fallback_zh: "功能模块", fallback_en: "Modules", sub_fallback_zh: "自由启用或停用各项工具模块，停用模块零后台占用并自动隐藏侧栏入口", sub_fallback_en: "Enable or disable modules freely; disabled modules hide from sidebar", category: PageCategory::System, icon_id: "boxes", tone_hex: "#6366f1", requires_plugin: None },
     PageDef { id: "hotkeys", label_key: "nav.hotkeys", subtitle_key: "navSubtitle.hotkeys", fallback_zh: "快捷键一览", fallback_en: "Shortcuts", sub_fallback_zh: "统一管理全站 38+ 条全局快捷键、单键排除应用与功能内热键", sub_fallback_en: "Manage all global shortcuts, per-hotkey exclusions & contextual keys", category: PageCategory::System, icon_id: "command", tone_hex: "#0ea5e9", requires_plugin: None },
     PageDef { id: "workflows", label_key: "", subtitle_key: "", fallback_zh: "动作流与超级面板", fallback_en: "Workflows & Super Panel", sub_fallback_zh: "自由编排 4 段式多模态动作流、静默原位翻译替换与上下文超级面板", sub_fallback_en: "Compose custom multi-step action pipelines & context-aware Super Panel", category: PageCategory::System, icon_id: "zap", tone_hex: "#8b5cf6", requires_plugin: None },
-    // ── 核心效率工具 (17 页，停用自动隐藏) ───────────────────────────────────
+    // ── 核心效率工具 (18 页，停用自动隐藏) ───────────────────────────────────
     PageDef { id: "capture", label_key: "nav.capture", subtitle_key: "navSubtitle.capture", fallback_zh: "截图与录屏", fallback_en: "Capture & Record", sub_fallback_zh: "截图输出、美化外壳、贴图分组、固定选区、录屏音频与演播室水印", sub_fallback_en: "Screenshot, beauty shell, pins, regions, recording & studio watermark", category: PageCategory::CoreTools, icon_id: "camera", tone_hex: "#f43f5e", requires_plugin: Some("capture") },
     PageDef { id: "history", label_key: "nav.history", subtitle_key: "navSubtitle.history", fallback_zh: "截图历史", fallback_en: "Capture History", sub_fallback_zh: "浏览近期截图缩略图，一键重新贴图、复制、另存或清理", sub_fallback_en: "Browse recent screenshots to pin, copy, save or remove", category: PageCategory::CoreTools, icon_id: "history", tone_hex: "#06b6d4", requires_plugin: Some("capture") },
     PageDef { id: "ocr", label_key: "nav.ocr", subtitle_key: "navSubtitle.ocr", fallback_zh: "文本识别与翻译", fallback_en: "OCR & Translate", sub_fallback_zh: "高精度离线 PP-OCRv6、三通道划词与截屏翻译及离线模型管理", sub_fallback_en: "Offline PP-OCRv6, multi-channel translation & offline model downloads", category: PageCategory::CoreTools, icon_id: "scan-text", tone_hex: "#10b981", requires_plugin: Some("capture") },
@@ -315,11 +316,12 @@ pub const PAGES: &[PageDef] = &[
     PageDef { id: "picasa_viewer", label_key: "nav.picasa_viewer", subtitle_key: "navSubtitle.picasa_viewer", fallback_zh: "Picasa 看图器", fallback_en: "Picasa Viewer", sub_fallback_zh: "经典浮动极速看图行为与 41 种常规/RAW/HDR 图像格式关联", sub_fallback_en: "Floating instant image viewer preferences & 41 format associations", category: PageCategory::CoreTools, icon_id: "image", tone_hex: "#f97316", requires_plugin: Some("picasa_viewer") },
     PageDef { id: "keycast", label_key: "nav.keycast", subtitle_key: "navSubtitle.keycast", fallback_zh: "按键回显", fallback_en: "Keycast", sub_fallback_zh: "演示录屏快捷键可视化、过滤策略、6 方位显示器沙盘与样式动效", sub_fallback_en: "On-screen keystroke OSD, filtering, 6-position dock & styling", category: PageCategory::CoreTools, icon_id: "keyboard", tone_hex: "#eab308", requires_plugin: Some("keycast") },
     PageDef { id: "spotlight", label_key: "nav.spotlight", subtitle_key: "navSubtitle.spotlight", fallback_zh: "聚光灯与鼠标特效", fallback_en: "Spotlight & Mouse FX", sub_fallback_zh: "演示聚光灯与电影级平滑放大、10 种点击波纹与 9 种流光轨迹", sub_fallback_en: "Presentation spotlight, smooth zoom, 10 click ripples & 9 cursor trails", category: PageCategory::CoreTools, icon_id: "sparkles", tone_hex: "#ec4899", requires_plugin: Some("spotlight") },
+    PageDef { id: "dev_toolbox", label_key: "devToolboxSettings.title", subtitle_key: "devToolboxSettings.subtitle", fallback_zh: "开发工具箱", fallback_en: "Developer Toolbox", sub_fallback_zh: "离线工具包括 JSON 格式化、编码与时间戳转换、图片、密码、Token、二维码、数学计算器和文本统计", sub_fallback_en: "Offline tools for JSON, encodings, timestamps, images, passwords, tokens, QR codes, math and text statistics", category: PageCategory::CoreTools, icon_id: "terminal", tone_hex: "#0d9488", requires_plugin: Some("dev_toolbox") },
     PageDef { id: "todo", label_key: "", subtitle_key: "", fallback_zh: "待办清单 (To Do)", fallback_en: "To Do List", sub_fallback_zh: "可独立固定到 Windows 任务栏的纯原生本地待办应用与快速录入", sub_fallback_en: "Standalone native local To Do app pin-ready for taskbar", category: PageCategory::CoreTools, icon_id: "square-check", tone_hex: "#2563eb", requires_plugin: Some("todo") },
     PageDef { id: "remote_boost", label_key: "nav.remote_boost", subtitle_key: "navSubtitle.remote_boost", fallback_zh: "远程控制增强", fallback_en: "Remote Boost", sub_fallback_zh: "远程桌面热键隧道直通、输入法防卡死、一键急救冲刷与客户端白名单", sub_fallback_en: "RDP/ToDesk hotkey tunnel, IME sanitizer, stuck-key flush & whitelist", category: PageCategory::CoreTools, icon_id: "cast", tone_hex: "#14b8a6", requires_plugin: Some("remote_boost") },
     // ── 洞察与关于 (3 页) ────────────────────────────────────────────────────
     PageDef { id: "stats", label_key: "nav.stats", subtitle_key: "navSubtitle.stats", fallback_zh: "按键统计", fallback_en: "Key Statistics", sub_fallback_zh: "今日/历史敲击指标、周期趋势与 104/87/60 键机械键盘热力图", sub_fallback_en: "Daily & lifetime stats, trend history & keyboard heatmap", category: PageCategory::Insights, icon_id: "chart-column", tone_hex: "#22c55e", requires_plugin: None },
-    PageDef { id: "performance", label_key: "nav.performance", subtitle_key: "navSubtitle.performance", fallback_zh: "性能与内存治理", fallback_en: "Performance & Memory", sub_fallback_zh: "实时物理内存监控、跨硬件自适应档案与 22 项按需生命周期策略", sub_fallback_en: "Live memory telemetry, adaptive hardware tier & 22 lifecycle policies", category: PageCategory::Insights, icon_id: "memory-stick", tone_hex: "#06b6d4", requires_plugin: None },
+    PageDef { id: "performance", label_key: "nav.performance", subtitle_key: "navSubtitle.performance", fallback_zh: "性能与内存治理", fallback_en: "Performance & Memory", sub_fallback_zh: "实时物理内存监控、跨硬件自适应档案与 23 项按需生命周期策略", sub_fallback_en: "Live memory telemetry, adaptive hardware tier & 23 lifecycle policies", category: PageCategory::Insights, icon_id: "memory-stick", tone_hex: "#06b6d4", requires_plugin: None },
     PageDef { id: "about", label_key: "nav.about", subtitle_key: "navSubtitle.about", fallback_zh: "关于与更新", fallback_en: "About & Updates", sub_fallback_zh: "版本检查更新、离线更新日志、问题反馈、诊断日志与开源许可", sub_fallback_en: "Updates, offline release notes, feedback, logs & open-source license", category: PageCategory::Insights, icon_id: "info", tone_hex: "#6366f1", requires_plugin: None },
 ];
 
@@ -361,6 +363,7 @@ pub fn normalize_plugin_id(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "dialogenhancer" | "dialog_enhancer" => "dialog_enhancer".to_string(),
         "filelocksmith" | "file_locksmith" => "file_locksmith".to_string(),
+        "devtoolbox" | "dev_toolbox" => "dev_toolbox".to_string(),
         "textexpander" | "text_expander" => "text_expander".to_string(),
         "remote" | "remote_boost" => "remote_boost".to_string(),
         "picasaviewer" | "picasa_viewer" => "picasa_viewer".to_string(),
@@ -766,7 +769,7 @@ const SPOT_TRAIL_COLOR_MODE_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "accent", label_key: "", fallback_zh: "跟随主题强调色", fallback_en: "Brand Accent" },
 ];
 
-// 辅助宏，大幅提升全量 24 页 Schema 可读性与零错位保障
+// 辅助宏，大幅提升全量 25 页 Schema 可读性与零错位保障
 macro_rules! def_toggle {
     ($id:expr, $page:expr, $tab:expr, $sec_zh:expr, $sec_en:expr, $lvl:expr, $dom:expr, $fp:expr, $rpc:expr, $dft:expr, $zh:expr, $en:expr, $dzh:expr, $den:expr, $kw:expr) => {
         SettingDef {
@@ -894,7 +897,7 @@ macro_rules! def_action {
     };
 }
 
-/// 全量 24 页 100% 真后端 RPC 契约配置项矩阵（覆盖全部标量、下拉、数值、浮点、热键、路径、取色与操作）
+/// 全量 25 页 100% 真后端 RPC 契约配置项矩阵（覆盖全部标量、下拉、数值、浮点、热键、路径、取色与操作）
 pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     // ═══════════════════════════════════════════════════════════════════════════
     // 1. 常规设置 (general) — general.updateSettings / autoStart.set
@@ -1113,6 +1116,7 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_toggle!("clip-keep-drag", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Advanced, "clipboard", "keepOpenAfterDrag", "clipboard.updateSettings", "true", "拖拽移动面板后保持打开", "Keep Open After Drag", "拖动面板微调位置后不因焦点抖动误关闭", "Prevent closing after dragging clipboard window", "keepOpenAfterDrag"),
     def_toggle!("clip-single-click", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Standard, "clipboard", "singleClickPaste", "clipboard.updateSettings", "false", "单击条目直接粘贴（免双击）", "Single-Click to Paste", "开启后鼠标单击列表条目即刻粘贴", "Paste immediately on single click", "singleClickPaste"),
     def_toggle!("clip-focus-search", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Standard, "clipboard", "autoFocusSearchOnShow", "clipboard.updateSettings", "false", "呼出时自动聚焦顶部搜索框", "Auto-Focus Search on Open", "打开面板瞬间直接打字筛选（100% 兼容中文输入法）", "Focus search input on open", "autoFocusSearchOnShow"),
+    def_toggle!("clip-clear-query-on-show", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Standard, "clipboard", "clearQueryOnShow", "clipboard.updateSettings", "false", "再次呼出时自动清空上次搜索词", "Clear Previous Query on Re-Open", "关闭后，重新打开剪贴板历史时保留上次搜索词。", "When off, clipboard history keeps your last search when you reopen it.", "clearQueryOnShow"),
     def_toggle!("clip-hide-pin-other", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Advanced, "clipboard", "hidePinnedInOtherCategories", "clipboard.updateSettings", "false", "在非「置顶」分类中隐藏已置顶条目", "Hide Pinned in Other Categories", "保持文本/图片等常规分类列表更清爽不重复", "Avoid repeating pinned entries inside other tabs", "hidePinnedInOtherCategories"),
     def_toggle!("clip-preview-pane", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Standard, "clipboard", "showPreviewPane", "clipboard.updateSettings", "true", "显示右侧完整内容预览栏", "Show Preview Pane", "查看长代码片段、高清图片与文件元数据详情", "Display side preview pane for selected item", "showPreviewPane")
         .with_dep("clip-minimal", DepCondition::Falsy, DepUnmetBehavior::Disable, "极简单列紧凑模式会收起右侧预览栏", "Minimal single-column mode collapses the side preview pane"),
@@ -1447,6 +1451,19 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     // ═══════════════════════════════════════════════════════════════════════════
     def_hotkey!("todo-hk-open", "todo", "", "待办快捷键", "To Do Shortcuts", SettingLevel::Essential, "Open To Do", "呼出待办清单主窗口快捷键", "Open To Do Shortcut", "随时一键唤醒独立待办任务清单并记录灵感（默认 Alt+T）", "Open standalone To Do window anywhere", "todo shortcut daiban alt+t"),
     def_hotkey!("todo-hk-quick", "todo", "", "待办快捷键", "To Do Shortcuts", SettingLevel::Standard, "Quick Add Todo", "极速添加一条待办快捷键", "Quick Add To Do Shortcut", "不打断当前工作流，弹出轻量快速录入框记下待办", "Quickly capture a new task without switching context", "todo quick add shortcut daiban"),
+
+    // 18. 开发工具箱 (dev_toolbox) · 由 devToolbox.updateSettings 同步插件状态和快捷键注册
+    def_toggle!("dev-enabled", "dev_toolbox", "", "开发工具箱", "Developer Toolbox", SettingLevel::Essential, "dev_toolbox", "enabled", "devToolbox.updateSettings", "false", "启用开发工具箱", "Enable Developer Toolbox", "仅在打开时启动独立进程，关闭窗口后释放资源。", "The toolbox runs in a separate process that exits when you close its window.", "developer toolbox kaifa gongjuxiang"),
+    def_action!("dev-open", "dev_toolbox", "", "开发工具箱", "Developer Toolbox", SettingLevel::Essential, "打开开发工具箱", "", false, "开发工具箱", "Developer Toolbox", "离线工具包括 JSON 格式化、编码与时间戳转换、图片、密码、Token、二维码、数学计算器和文本统计", "Offline tools for JSON, encodings, timestamps, images, passwords, tokens, QR codes, math and text statistics", "JSON Unicode UTF-8 URL Base64 Unix time image 格式化 压缩 编码 转换 图片 时间戳 password generator 密码生成器 Token JWT 解析 QR code 二维码 数学计算器 calculator math 文本统计 字符数 单词数 statistics word count 分隔转换 分隔符 逗号 竖线 SQL IN delimiter separator 备注 置顶"),
+    def_hotkey!("dev-hotkey", "dev_toolbox", "", "开发工具箱", "Developer Toolbox", SettingLevel::Essential, "Open Developer Toolbox", "打开开发工具箱", "Open Developer Toolbox", "默认 Ctrl+Alt+J，可更改或解绑。", "Defaults to Ctrl+Alt+J. Change or clear the shortcut here.", "hotkey shortcut ctrl+alt+j 快捷键"),
+    def_toggle!("dev-json-history", "dev_toolbox", "", "JSON 格式化历史", "JSON Formatting History", SettingLevel::Essential, "dev_toolbox", "jsonHistoryEnabled", "devToolbox.updateSettings", "true", "自动保存历史", "Save history automatically", "历史以明文保存在本地。处理敏感信息前请关闭记录，或在工具箱的历史面板中暂停或清空记录。", "History is stored locally in plain text. Turn it off before handling sensitive data. You can pause or clear it in the history panel.", "开发工具箱 developer toolbox JSON history 明文 隐私 privacy"),
+    def_int!("dev-json-days", "dev_toolbox", "", "JSON 格式化历史", "JSON Formatting History", SettingLevel::Essential, "dev_toolbox", "jsonMaxDays", "devToolbox.updateSettings", "90", 1, 3650, 1, "", "保留天数", "Days to keep", "", "", "开发工具箱 developer toolbox JSON MaxDays"),
+    def_int!("dev-json-items", "dev_toolbox", "", "JSON 格式化历史", "JSON Formatting History", SettingLevel::Essential, "dev_toolbox", "jsonMaxItems", "devToolbox.updateSettings", "500", 1, 5000, 1, "", "最大条数", "Maximum entries", "", "", "开发工具箱 developer toolbox JSON MaxItems"),
+    def_int!("dev-json-size", "dev_toolbox", "", "JSON 格式化历史", "JSON Formatting History", SettingLevel::Essential, "dev_toolbox", "jsonMaxMiB", "devToolbox.updateSettings", "100", 1, 2048, 1, "", "最大存储空间 (MiB)", "Maximum storage (MiB)", "达到任一上限时，自动清理最早的记录。", "The oldest entries are removed when any limit is reached.", "开发工具箱 developer toolbox JSON MaxMiB"),
+    def_toggle!("dev-codec-history", "dev_toolbox", "", "编码转换历史", "Conversion History", SettingLevel::Essential, "dev_toolbox", "codecHistoryEnabled", "devToolbox.updateSettings", "true", "自动保存历史", "Save history automatically", "编码历史会在本地明文保存 Token 和二维码内容，不记录生成的密码。处理敏感信息前请关闭或暂停记录。", "Conversion history stores tokens and QR content locally in plain text. Generated passwords are never logged. Pause or turn off history before handling sensitive data.", "开发工具箱 developer toolbox 编码转换 conversion Base64 Unix Unicode URL UTF-8 history 明文 隐私 privacy Token JWT 二维码 QR"),
+    def_int!("dev-codec-days", "dev_toolbox", "", "编码转换历史", "Conversion History", SettingLevel::Essential, "dev_toolbox", "codecMaxDays", "devToolbox.updateSettings", "90", 1, 3650, 1, "", "保留天数", "Days to keep", "", "", "开发工具箱 developer toolbox 编码转换 conversion Base64 Unix Unicode URL UTF-8 MaxDays"),
+    def_int!("dev-codec-items", "dev_toolbox", "", "编码转换历史", "Conversion History", SettingLevel::Essential, "dev_toolbox", "codecMaxItems", "devToolbox.updateSettings", "500", 1, 5000, 1, "", "最大条数", "Maximum entries", "", "", "开发工具箱 developer toolbox 编码转换 conversion Base64 Unix Unicode URL UTF-8 MaxItems"),
+    def_int!("dev-codec-size", "dev_toolbox", "", "编码转换历史", "Conversion History", SettingLevel::Essential, "dev_toolbox", "codecMaxMiB", "devToolbox.updateSettings", "100", 1, 2048, 1, "", "最大存储空间 (MiB)", "Maximum storage (MiB)", "达到任一上限时，自动清理最早的记录。", "The oldest entries are removed when any limit is reached.", "开发工具箱 developer toolbox 编码转换 conversion Base64 Unix Unicode URL UTF-8 MaxMiB"),
 ];
 
 pub fn find_page_by_id(id: &str) -> Option<&'static PageDef> {
@@ -2033,10 +2050,10 @@ pub fn query_settings(
 mod tests {
     use super::*;
 
-    /// 自动化契约守卫：确保 0 重复 ID、0 裸 config.set 猜键名、0 禁用营销字样、24 页完整覆盖
+    /// 自动化契约守卫：确保 0 重复 ID、0 裸 config.set 猜键名、0 禁用营销字样、25 页完整覆盖
     #[test]
-    fn schema_enforces_real_rpc_contracts_zero_geek_wording_and_24_pages() {
-        assert_eq!(PAGES.len(), 24);
+    fn schema_enforces_real_rpc_contracts_zero_geek_wording_and_25_pages() {
+        assert_eq!(PAGES.len(), 25);
         assert!(find_page_by_id("workflows").is_some());
         let todo_page = find_page_by_id("todo").unwrap();
         assert!(!todo_page.sub_fallback_zh.contains("SQLite"));
@@ -2051,6 +2068,7 @@ mod tests {
             "ocr.updateSettings",
             "translate.updateSettings",
             "clipboard.updateSettings",
+            "devToolbox.updateSettings",
             "gesture.updateSettings",
             "hotcorner.updateSettings",
             "textExpander.updateSettings",
@@ -2131,7 +2149,7 @@ mod tests {
                 }
             }
         }
-        assert!(SETTINGS_SCHEMA.len() >= 180, "expected full 24-page calibrated schema coverage");
+        assert!(SETTINGS_SCHEMA.len() >= 180, "expected full 25-page calibrated schema coverage");
     }
 
     #[test]
@@ -2382,6 +2400,13 @@ mod tests {
         assert_eq!(clip_dedup.rpc_method, "clipboard.updateSettings");
         assert_eq!(default_value(clip_dedup), json!(true));
 
+        let clear_query = find_setting_by_id("clip-clear-query-on-show").expect("clipboard search toggle");
+        assert_eq!(clear_query.domain, "clipboard");
+        assert_eq!(default_value(clear_query), json!(false));
+        let (method, params) = build_domain_update_rpc(clear_query, json!(true)).unwrap();
+        assert_eq!(method, "clipboard.updateSettings");
+        assert_eq!(params, json!({ "clearQueryOnShow": true }));
+
         let clip_promote = find_setting_by_id("clip-promote-paste").expect("clip-promote-paste must exist");
         assert_eq!(clip_promote.domain, "clipboard");
         assert_eq!(clip_promote.field_path, "promoteOnPaste");
@@ -2455,6 +2480,39 @@ mod tests {
 
         active.insert("todo".to_string());
         assert!(is_page_visible_in_sidebar(todo_page, &active));
+    }
+
+    #[test]
+    fn developer_toolbox_is_opt_in_with_independent_history_and_rebindable_shortcut() {
+        let page = find_page_by_id("dev_toolbox").unwrap();
+        let mut active = default_active_plugins();
+        assert!(!is_page_visible_in_sidebar(page, &active));
+        active.insert(normalize_plugin_id("devToolbox"));
+        assert!(is_page_visible_in_sidebar(page, &active));
+        assert_eq!(default_value(find_setting_by_id("dev-enabled").unwrap()), json!(false));
+        for (suffix, value) in [
+            ("HistoryEnabled", json!(true)),
+            ("MaxDays", json!(90)),
+            ("MaxItems", json!(500)),
+            ("MaxMiB", json!(100)),
+        ] {
+            for prefix in ["json", "codec"] {
+                let field = format!("{prefix}{suffix}");
+                let def = SETTINGS_SCHEMA.iter()
+                    .find(|d| d.domain == page.id && d.field_path == field)
+                    .unwrap();
+                assert_eq!(default_value(def), value);
+                let (method, payload) = build_domain_update_rpc(def, value.clone()).unwrap();
+                assert_eq!(method, "devToolbox.updateSettings");
+                assert_eq!(payload, json!({ (field): value }));
+            }
+        }
+        let shortcut = find_setting_by_id("dev-hotkey").unwrap();
+        for binding in ["Ctrl+Alt+J", ""] {
+            let (method, payload) = build_domain_update_rpc(shortcut, json!(binding)).unwrap();
+            assert_eq!(method, "hotkey.rebind");
+            assert_eq!(payload, json!({ "name": "Open Developer Toolbox", "hotkey": binding }));
+        }
     }
 
     #[test]

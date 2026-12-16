@@ -107,7 +107,8 @@ public:
     bool bindClientUserContext(
         HANDLE clientToken,
         bool isSameUserProcessSid,
-        const std::wstring& clientSid
+        const std::wstring& clientSid,
+        const std::wstring& portableDir = {}
     );
 
     // 记录运行/打开事件

@@ -12,6 +12,7 @@
 #include "core/hotkey/KeyboardHook.h"
 #include "core/ipc/MessageBridge.h"
 #include "core/logger/Logger.h"
+#include "common/PrivateClipboard.h"
 #include "core/utils/WinUtils.h"
 
 #include <bcrypt.h>
@@ -1288,6 +1289,7 @@ TextExpanderManager::ClipboardSnapshot TextExpanderManager::captureClipboardSnap
     } closer;
 
     const auto& fmt = PrivateClipboardFormats::get();
+    if (tools3000::common::isPasswordClipboard()) return snap;
     const int totalFormats = CountClipboardFormats();
     if (totalFormats <= 0) {
         snap.captured = true;

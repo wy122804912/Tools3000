@@ -1695,12 +1695,14 @@ private:
 
 }  // namespace
 
-void InitLogger() {
+void InitLogger(const std::filesystem::path& portableRoot) {
     try {
         auto console_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
         std::filesystem::path logDir;
         PWSTR programData = nullptr;
-        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_CREATE, nullptr,
+        if (!portableRoot.empty()) {
+            logDir = portableRoot / L"logs";
+        } else if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_CREATE, nullptr,
                                            &programData)) && programData) {
             logDir = std::filesystem::path(programData) / L"Tools3000" / L"logs";
             CoTaskMemFree(programData);
@@ -3739,7 +3741,8 @@ void PipeWorkerThread(
     std::string pipeName,
     std::wstring pipeExpectedSid,
     PSECURITY_DESCRIPTOR pipeDescriptor,
-    SECURITY_ATTRIBUTES* pipeSecurity
+    SECURITY_ATTRIBUTES* pipeSecurity,
+    const std::wstring& portableHistoryDir
 ) {
     namespace frame = tools3000::service::pipe;
 
@@ -3824,18 +3827,17 @@ void PipeWorkerThread(
                         break;
                     }
 
-                    // Bind per-user history stores under client impersonation (`CRIT-05`):
-                    // resolves `%LOCALAPPDATA%\Tools3000\service_user_data` using client token
-                    // so `LocalSystem` never writes into user-writable directories as SYSTEM.
                     tools3000::service::db::RunHistoryManager::instance().bindClientUserContext(
                         authSession.clientToken,
                         authSession.isSameUserProcessSid,
-                        authSession.clientSid
+                        authSession.clientSid,
+                        portableHistoryDir
                     );
                     tools3000::service::db::SearchHistoryManager::instance().bindClientUserContext(
                         authSession.clientToken,
                         authSession.isSameUserProcessSid,
-                        authSession.clientSid
+                        authSession.clientSid,
+                        portableHistoryDir
                     );
                 }
 
@@ -3863,6 +3865,14 @@ void PipeWorkerThread(
 }
 
 void IPCServerThread() {
+    // Select a single data root before opening any pipe. Never use a portable
+    // directory for a Windows service, even if a user supplied --db-dir.
+    const std::wstring resolvedDbPath = g_RunningAsWindowsService.load() ? L"" : resolveServiceDbPath();
+    const auto portableRoot = std::filesystem::path(resolvedDbPath).parent_path();
+    const std::wstring portableHistoryDir = portableRoot.empty()
+        ? L"" : (portableRoot / L"service_user_data").wstring();
+    InitLogger(portableRoot);
+    tools3000::service::db::DatabaseManager::instance().init(resolvedDbPath);
     spdlog::info("IPC Server Thread started.");
 
     // Build restricted DACL + Medium Mandatory Integrity Label (`S:(ML;;NW;;;ME)`) before creating pipes.
@@ -3906,7 +3916,8 @@ void IPCServerThread() {
             g_SearchPipeName,
             g_SearchClientSid,
             pipeDescriptor,
-            &pipeSecurity
+            &pipeSecurity,
+            portableHistoryDir
         );
     }
     if (compatPipeDescriptor != nullptr) {
@@ -3916,17 +3927,13 @@ void IPCServerThread() {
                 g_CompatTokenPipeName,
                 g_CompatTokenClientSid,
                 compatPipeDescriptor,
-                &compatPipeSecurity
+                &compatPipeSecurity,
+                portableHistoryDir
             );
         }
     }
-    spdlog::info("Launched {} restricted named pipe worker(s) before index initialization", pipeWorkers.size());
+    spdlog::info("Launched {} restricted named pipe worker(s) before index loading", pipeWorkers.size());
 
-    // Note (`CRIT-05`): RunHistoryManager and SearchHistoryManager are bound per-connection
-    // under the authenticated low-privilege client token (`%LOCALAPPDATA%\Tools3000\service_user_data`),
-    // never initialized globally under `LocalSystem` in user-writable directories.
-    const std::wstring resolvedDbPath = resolveServiceDbPath();
-    tools3000::service::db::DatabaseManager::instance().init(resolvedDbPath);
     spdlog::info("Search index snapshot path initialized: {}",
                  WStringToString(tools3000::service::db::DatabaseManager::instance().getDbPath()));
 
@@ -4301,7 +4308,6 @@ static SingleInstanceLockResult AcquireSingleInstanceLock() {
 }
 
 int main(int argc, char** argv) {
-    InitLogger();
     const auto lockResult = AcquireSingleInstanceLock();
     if (lockResult == SingleInstanceLockResult::AlreadyRunning) {
         spdlog::info("Another Tools3000_Service instance is already running, exiting.");

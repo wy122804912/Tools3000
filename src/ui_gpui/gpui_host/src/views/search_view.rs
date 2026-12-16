@@ -8001,11 +8001,7 @@ impl SearchAppView {
             cx.notify();
             return;
         }
-        let base_dir = std::env::var("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| std::env::temp_dir())
-            .join("Tools3000")
-            .join("exports");
+        let base_dir = tools3000_todo_engine::app_data_root().join("exports");
         if let Err(e) = std::fs::create_dir_all(&base_dir) {
             let err_s = e.to_string();
             self.action_notice = Some(i18n::tr_zh_fmt_str(

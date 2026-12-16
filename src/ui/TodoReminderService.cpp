@@ -155,12 +155,7 @@ TodoReminderService::~TodoReminderService() {
 }
 
 std::filesystem::path TodoReminderService::defaultTodoDataDir() {
-    wchar_t localBuf[MAX_PATH * 2]{};
-    const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", localBuf, static_cast<DWORD>(std::size(localBuf)));
-    if (len > 0 && len < std::size(localBuf)) {
-        return std::filesystem::path(localBuf) / L"Tools3000" / L"todo";
-    }
-    return std::filesystem::temp_directory_path() / L"Tools3000" / L"todo";
+    return tools3000::core::WinUtils::getAppDataDirectory() / L"todo";
 }
 
 int64_t TodoReminderService::parseReminderEpochMs(const std::string& raw) {
@@ -591,7 +586,7 @@ nlohmann::json printHtmlDocument(const std::string& htmlUtf8) {
     if (htmlUtf8.empty()) {
         return {{"success", false}, {"error", "empty_html"}};
     }
-    const auto tempDir = std::filesystem::temp_directory_path() / L"Tools3000";
+    const auto tempDir = tools3000::core::WinUtils::getAppDataDirectory() / L"temp";
     std::error_code ec;
     std::filesystem::create_directories(tempDir, ec);
     const auto outPath = tempDir / (L"todo_print_" + std::to_wstring(currentEpochMs()) + L".html");

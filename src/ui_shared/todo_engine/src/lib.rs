@@ -2,6 +2,9 @@
 // todo_engine — Tools3000 纯 Rust 待办事务核心引擎（零 C 依赖、WAL 自愈）
 // ─────────────────────────────────────────────────────────────────────────────
 
+mod data_root;
+pub use data_root::app_data_root;
+
 pub mod import_export;
 pub mod model;
 pub mod store;

@@ -650,10 +650,13 @@ struct UiControllerState {
     multi_select_mode: bool,
     merge_sep_index: i32,
     ctx_menu_row: i32,
+    ctx_protect_target: Option<(u64, u64)>, // 打开菜单时的 (id, updated_at)
+    transfer_pending: bool,
     last_reported_preview_image_id: u64,
     last_click_item_id: u64,
     last_click_instant: Option<Instant>,
     suppress_next_click_item_id: u64,
+    show_epoch: u64,
     latest_query_seq: u64,
     toast_timer: Option<Timer>,
     search_debounce_timer: Option<Timer>,
@@ -663,7 +666,66 @@ struct UiControllerState {
     pending_fixed_toast: bool,
 }
 
+const PASSWORD_LABELS: &[&str] = &[
+    "filterPassword", "protectText", "pwNew", "pwName", "pwSecret", "pwSave", "pwDelete",
+    "pwUse", "pwLock", "pwClose", "pwCancel", "pwHint", "pwEmpty", "pwTransferHint",
+    "pwDeleteConfirm", "pwInvalid", "pwError", "pwPartial", "pwAuth", "pwUnavailable",
+    "pwWaiting", "pwUnlocked", "pwCopied", "pwSearch", "pwLocked", "pwQueue",
+    "pwNoDevice", "pwNotConfigured", "pwPolicy", "pwBusy", "pwCancelled", "pwRetry",
+    "pwRdpAuth", "pwRdpFailed", "pwRdpWait", "pwPlaceholder", "pwCreate",
+];
+
 impl UiControllerState {
+    // 仅传递宿主可核对的标识和本地化标签，绝不把剪贴板正文拼进动作消息。
+    fn password_action(&self, row: Option<usize>) -> Option<serde_json::Value> {
+        if self.show_epoch == 0 || self.transfer_pending {
+            return None;
+        }
+        let mut request = if let Some(idx) = row {
+            let inner = self.list_model.inner.borrow();
+            let item = inner.items.get(idx)?;
+            if self.ctx_menu_row != idx as i32 || item.kind != "text" || item.id == 0
+                || self.ctx_protect_target != Some((item.id, item.updated_at))
+            {
+                return None;
+            }
+            json!({"action": "protectText", "showEpoch": self.show_epoch, "id": item.id, "updatedAt": item.updated_at})
+        } else {
+            json!({"action": "openPasswords", "showEpoch": self.show_epoch})
+        };
+        request["labels"] = serde_json::Value::Object(
+            PASSWORD_LABELS.iter().map(|&key| (key.to_owned(), self.locale.tr(key).into())).collect()
+        );
+        Some(request)
+    }
+
+    // 转入动作期间拒收旧查询和详情。即使用户最终取消，也等下一次呼出再重新查询。
+    fn begin_password_transfer(&mut self) {
+        self.transfer_pending = true;
+        // A search used to find the source can itself contain the password.
+        self.search_query.clear();
+        self.ctx_protect_target = None;
+        self.search_debounce_timer = None;
+        self.detail_texts.clear();
+        self.total_count = 0;
+        self.pinned_count = 0;
+        {
+            let mut inner = self.list_model.inner.borrow_mut();
+            inner.items.clear();
+            inner.selection = SelectionState::default();
+        }
+        self.list_model.reset_all();
+    }
+
+    fn prepare_search_on_show(&mut self, payload: &ShowPayload) {
+        // 只在 Slint 线程实际应用呼出请求时切换代际，避免旧查询被标记为新窗口的查询。
+        self.show_epoch = payload.show_epoch;
+        if payload.clear_query_on_show {
+            self.search_debounce_timer = None;
+            self.search_query.clear();
+        }
+    }
+
     fn new(media: Option<SharedMediaCache>) -> Self {
         Self {
             window: None,
@@ -696,10 +758,13 @@ impl UiControllerState {
             multi_select_mode: false,
             merge_sep_index: 0,
             ctx_menu_row: -1,
+            ctx_protect_target: None,
+            transfer_pending: false,
             last_reported_preview_image_id: 0,
             last_click_item_id: 0,
             last_click_instant: None,
             suppress_next_click_item_id: 0,
+            show_epoch: 0,
             latest_query_seq: 0,
             toast_timer: None,
             search_debounce_timer: None,
@@ -803,6 +868,8 @@ fn apply_i18n_and_theme_to_window(win: &ClipboardPopupWindow) {
     tr.set_search_placeholder(SharedString::from(locale.tr("searchPlaceholder")));
     tr.set_filter_all(SharedString::from(locale.tr("filterAll")));
     tr.set_filter_pinned(SharedString::from(locale.tr("filterPinned")));
+    tr.set_filter_password(SharedString::from(locale.tr("filterPassword")));
+    tr.set_protect_text(SharedString::from(locale.tr("protectText")));
     tr.set_filter_text(SharedString::from(locale.tr("filterText")));
     tr.set_filter_image(SharedString::from(locale.tr("filterImage")));
     tr.set_filter_files(SharedString::from(locale.tr("filterFiles")));
@@ -1245,6 +1312,7 @@ fn trigger_host_query() {
             st.filter_kind != "pinned" && st.settings.hide_pinned_in_other_categories;
         json!({
             "action": "query",
+            "showEpoch": st.show_epoch,
             "requestSeq": st.latest_query_seq,
             "query": st.search_query,
             "kind": st.filter_kind,
@@ -1255,6 +1323,29 @@ fn trigger_host_query() {
     if let Some(p) = payload {
         emit_host_action(p);
     }
+}
+
+fn request_password_dialog(row: Option<usize>) {
+    let Some(win) = clone_window() else { return };
+    let request = with_state(|st| {
+        let request = st.password_action(row)?;
+        if row.is_some() {
+            st.begin_password_transfer();
+        }
+        Some(request)
+    })
+    .flatten();
+    let Some(request) = request else { return };
+    if row.is_some() {
+        win.set_search_query(SharedString::default());
+        win.set_detail_has_selection(false);
+        win.set_detail_is_editing(false);
+        win.set_detail_item_id(SharedString::default());
+        win.set_detail_text(SharedString::default());
+        win.set_detail_edit_draft(SharedString::default());
+        request_full_window_redraw(&win);
+    }
+    emit_host_action(request);
 }
 
 fn prepare_window_before_host_paste(hide_after: bool, auto_paste: bool) {
@@ -1708,6 +1799,8 @@ fn wire_window_callbacks(win: &ClipboardPopupWindow) {
             });
         }
     });
+
+    win.on_open_passwords(|| request_password_dialog(None));
 
     win.on_select_filter(|kind| {
         let k = kind.to_string();
@@ -2198,11 +2291,15 @@ fn wire_window_callbacks(win: &ClipboardPopupWindow) {
             let info = with_state(|st| {
                 st.ctx_menu_row = row_idx;
                 let inner = st.list_model.inner.borrow();
-                inner.items.get(row_idx as usize).map(|i| (i.has_rich_text, i.pinned))
+                let item = inner.items.get(row_idx as usize)?;
+                let can_protect = item.kind == "text" && item.id != 0;
+                st.ctx_protect_target = can_protect.then_some((item.id, item.updated_at));
+                Some((item.has_rich_text, item.pinned, can_protect))
             })
             .flatten();
-            if let (Some((has_rich, pinned)), Some(w)) = (info, clone_window()) {
+            if let (Some((has_rich, pinned, can_protect)), Some(w)) = (info, clone_window()) {
                 w.set_ctx_menu_row(row_idx);
+                w.set_ctx_menu_can_protect(can_protect);
                 w.set_ctx_menu_has_rich(has_rich);
                 w.set_ctx_menu_pinned(pinned);
                 w.set_ctx_menu_x(gx);
@@ -2274,6 +2371,7 @@ fn wire_window_callbacks(win: &ClipboardPopupWindow) {
                 "paste" => activate_item_index(idx, None, Some(true)),
                 "pastePlain" => activate_item_index(idx, Some(true), Some(true)),
                 "copy" => activate_item_index(idx, None, Some(false)),
+                "protectText" => request_password_dialog(Some(idx)),
                 "queue" => {
                     if let Some(id) = with_state(|st| {
                         st.list_model.inner.borrow().items.get(idx).map(|i| i.id)
@@ -3340,9 +3438,11 @@ pub fn show_window(payload: ShowPayload) -> bool {
                 fixed_locked: payload.fixed_locked,
                 lock_bounds: payload.lock_bounds,
             };
+            st.prepare_search_on_show(&payload);
             // 每次呼出重置瞬态多选、首行激活与拖拽标记，确保回到干净首行体验
             st.multi_select_mode = false;
             st.ctx_menu_row = -1;
+            st.ctx_protect_target = None;
             st.suppress_next_click_item_id = 0;
             {
                 let mut inner = st.list_model.inner.borrow_mut();
@@ -3381,6 +3481,9 @@ pub fn show_window(payload: ShowPayload) -> bool {
             win.set_split_ratio(payload.split_ratio);
         }
         sync_all_state_to_window(&win);
+        if with_state(|st| std::mem::take(&mut st.transfer_pending)).unwrap_or(false) {
+            trigger_host_query();
+        }
         if want_auto_focus_search {
             win.invoke_focus_search();
         } else {
@@ -3626,7 +3729,7 @@ pub fn set_items_snapshot(snapshot: QuerySnapshotDto, request_seq: u64) {
     }
     let _ = slint::invoke_from_event_loop(move || {
         let info = with_state(|st| {
-            if request_seq != 0 && request_seq < st.latest_query_seq {
+            if st.transfer_pending || (request_seq != 0 && request_seq < st.latest_query_seq) {
                 return None;
             }
             st.total_count = snapshot.total;
@@ -3810,6 +3913,9 @@ pub fn set_item_detail(item_id: u64, item: ClipboardItemDto) {
     }
     let _ = slint::invoke_from_event_loop(move || {
         let should_sync = with_state(|st| {
+            if st.transfer_pending {
+                return false;
+            }
             if let Some(t) = item.text {
                 if st.detail_texts.len() >= 64 {
                     st.detail_texts.clear();
@@ -4085,6 +4191,77 @@ pub fn diagnostics_json() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn password_dialog_messages_expose_only_localized_labels_and_target_ids() {
+        let mut state = UiControllerState::new(None);
+        assert!(state.password_action(None).is_none());
+        state.show_epoch = 12;
+        state.locale.overrides.insert("pwName".into(), "描述".into());
+        let open = state.password_action(None).unwrap();
+        assert_eq!(open["action"], "openPasswords");
+        assert_eq!(open["showEpoch"], 12);
+        assert_eq!(open["labels"]["pwName"], "描述");
+        assert_eq!(open["labels"].as_object().unwrap().len(), PASSWORD_LABELS.len());
+        assert_eq!(open.as_object().unwrap().len(), 3);
+
+        state.ctx_menu_row = 0;
+        state.ctx_protect_target = Some((11, 4));
+        state.list_model.inner.borrow_mut().items.push(ClipboardItemDto {
+            id: 11,
+            updated_at: 4,
+            kind: "text".into(),
+            preview: "sample-preview".into(),
+            text: Some("sample-item".into()),
+            ..Default::default()
+        });
+        let transfer = state.password_action(Some(0)).unwrap();
+        assert_eq!(transfer, json!({
+            "action": "protectText", "showEpoch": 12, "id": 11, "updatedAt": 4, "labels": open["labels"]
+        }));
+        assert!(!transfer.to_string().contains("sample-"));
+        state.detail_texts.insert(11, "sample-detail".into());
+        state.search_query = "sample-query".into();
+        state.begin_password_transfer();
+        assert!(state.search_query.is_empty());
+        assert!(state.detail_texts.is_empty());
+        assert!(state.list_model.inner.borrow().items.is_empty());
+        assert!(state.password_action(Some(0)).is_none());
+    }
+
+    #[test]
+    fn password_transfer_rejects_stale_or_non_text_context_rows() {
+        let mut state = UiControllerState::new(None);
+        state.show_epoch = 2;
+        state.ctx_menu_row = 0;
+        state.ctx_protect_target = Some((11, 4));
+        for (id, updated_at, kind) in [(12, 4, "text"), (11, 5, "text"), (11, 4, "image")] {
+            state.list_model.inner.borrow_mut().items = vec![ClipboardItemDto {
+                id, updated_at, kind: kind.into(), ..Default::default()
+            }];
+            assert!(state.password_action(Some(0)).is_none());
+        }
+    }
+
+    #[test]
+    fn reopening_clears_only_the_search_text_when_enabled() {
+        let mut state = UiControllerState::new(None);
+        state.search_query = "上次输入".into();
+        state.filter_kind = "text".into();
+        state.active_group_id = "notes".into();
+        state.prepare_search_on_show(&ShowPayload {
+            auto_focus_search: true,
+            ..Default::default()
+        });
+        assert_eq!(state.search_query, "上次输入");
+
+        let payload = serde_json::from_str(r#"{"clearQueryOnShow":true,"showEpoch":2}"#).unwrap();
+        state.prepare_search_on_show(&payload);
+        assert!(state.search_query.is_empty());
+        assert_eq!(state.show_epoch, 2);
+        assert_eq!(state.filter_kind, "text");
+        assert_eq!(state.active_group_id, "notes");
+    }
 
     #[test]
     fn shutdown_flag_resets_cleanly_when_runtime_stopped() {

@@ -17,6 +17,7 @@
 namespace tools3000::core {
 
 namespace {
+std::atomic<HWND> privateInputWindow{nullptr};
 constexpr uint8_t kPhysBitLCtrl  = KeyboardHook::kPhysBitLCtrl;
 constexpr uint8_t kPhysBitRCtrl  = KeyboardHook::kPhysBitRCtrl;
 constexpr uint8_t kPhysBitLAlt   = KeyboardHook::kPhysBitLAlt;
@@ -691,6 +692,10 @@ void KeyboardHook::notifyMouseActivity() noexcept {
     }
 }
 
+void KeyboardHook::setPrivateInputWindow(HWND hwnd) noexcept {
+    privateInputWindow.store(hwnd, std::memory_order_release);
+}
+
 void KeyboardHook::setRecordingMode(bool enabled) {
     m_recordingMode.store(enabled, std::memory_order_release);
     if (enabled) {
@@ -1247,6 +1252,11 @@ LRESULT CALLBACK KeyboardHook::lowLevelKeyboardProc(int nCode, WPARAM wParam, LP
                 const bool fullscreenSuspended = self.m_fullscreenSuspended.load(std::memory_order_relaxed);
                 const bool remoteSuspended = self.m_remoteSuspended.load(std::memory_order_relaxed);
                 const bool localHotkeysSuspended = fullscreenSuspended || remoteSuspended;
+                // 已维护键盘修饰键状态。密码对话框的按键不进入回显、录制、扩展和统计。
+                if (const auto privateHwnd = privateInputWindow.load(std::memory_order_acquire);
+                    privateHwnd && privateHwnd == GetForegroundWindow()) {
+                    return CallNextHookEx(self.m_hookHandle.load(std::memory_order_relaxed), nCode, wParam, lParam);
+                }
 
                 if (!localHotkeysSuspended) {
                     // 优先执行键盘活动监听器（例如鼠标聚光灯双击 Ctrl 与退场检测）— 0 锁原子读

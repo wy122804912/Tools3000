@@ -341,16 +341,6 @@ void drawCrispExportIcon(ID2D1RenderTarget* rt, ID2D1Brush* brush, float cx, flo
     rt->DrawLine({cx + 5.0f, cy + 4.6f}, {cx + 5.0f, cy + 2.0f}, brush, 1.55f, roundSt);
 }
 
-std::wstring queryKnownFolderPath(REFKNOWNFOLDERID rfid) {
-    PWSTR raw = nullptr;
-    std::wstring res;
-    if (SUCCEEDED(SHGetKnownFolderPath(rfid, 0, nullptr, &raw)) && raw) {
-        res = raw;
-        CoTaskMemFree(raw);
-    }
-    return res;
-}
-
 bool isTextLikeAnnotation(StudioAnnotationKind k) noexcept {
     return k == StudioAnnotationKind::Text ||
            k == StudioAnnotationKind::TextPlain ||
@@ -637,22 +627,19 @@ void StudioPreviewWindow::discoverLocalWallpapers() {
         m_allWallpapers.push_back(std::move(entry));
     }
 
-    // 2. 扫描用户本地扩展壁纸目录 (%LOCALAPPDATA%\Tools3000\wallpapers)，统一归入「自定义」分类
+    // 2. 扫描用户本地扩展壁纸目录 (<data>/wallpapers)，统一归入「自定义」分类
     std::set<std::wstring> seenNames;
     std::vector<std::filesystem::path> foundFiles;
     std::error_code ec;
-    const std::wstring localAppData = queryKnownFolderPath(FOLDERID_LocalAppData);
-    if (!localAppData.empty()) {
-        const auto userWallDir = std::filesystem::path(localAppData) / L"Tools3000" / L"wallpapers";
-        if (std::filesystem::is_directory(userWallDir, ec)) {
-            for (const auto& de : std::filesystem::directory_iterator(userWallDir, ec)) {
-                if (!de.is_regular_file(ec)) continue;
-                const std::wstring ext = tools3000::core::WinUtils::toLower(de.path().extension().wstring());
-                if (ext != L".jpg" && ext != L".jpeg" && ext != L".png" && ext != L".webp") continue;
-                const std::wstring fnameLower = tools3000::core::WinUtils::toLower(de.path().filename().wstring());
-                if (seenNames.insert(fnameLower).second) {
-                    foundFiles.push_back(de.path());
-                }
+    const auto userWallDir = tools3000::core::WinUtils::getAppDataDirectory() / L"wallpapers";
+    if (std::filesystem::is_directory(userWallDir, ec)) {
+        for (const auto& de : std::filesystem::directory_iterator(userWallDir, ec)) {
+            if (!de.is_regular_file(ec)) continue;
+            const std::wstring ext = tools3000::core::WinUtils::toLower(de.path().extension().wstring());
+            if (ext != L".jpg" && ext != L".jpeg" && ext != L".png" && ext != L".webp") continue;
+            const std::wstring fnameLower = tools3000::core::WinUtils::toLower(de.path().filename().wstring());
+            if (seenNames.insert(fnameLower).second) {
+                foundFiles.push_back(de.path());
             }
         }
     }
@@ -718,7 +705,7 @@ void StudioPreviewWindow::rebuildFilteredWallpapers() {
             }
         }
     } else {
-        // 5=自定义（+选图 导入与 %LOCALAPPDATA%\Tools3000\wallpapers 用户扩展图）
+        // 5=自定义（+选图 导入与 <data>/wallpapers 用户扩展图）
         for (int i = 0; i < static_cast<int>(m_allWallpapers.size()); ++i) {
             if (!m_allWallpapers[static_cast<size_t>(i)].isBuiltin) {
                 m_filteredWallpaperIndices.push_back(i);

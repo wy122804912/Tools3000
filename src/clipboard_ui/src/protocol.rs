@@ -30,6 +30,7 @@ pub struct ShowPayload {
     pub dpi: u32,
     pub preserve_focus: bool,
     pub auto_focus_search: bool,
+    pub clear_query_on_show: bool,
     pub pinned: bool,
     pub maximized: bool,
     pub position_mode: String,
@@ -231,6 +232,7 @@ mod tests {
             .expect("valid show payload");
         assert!(parsed.preserve_focus);
         assert!(!parsed.auto_focus_search);
+        assert!(!parsed.clear_query_on_show);
         assert_eq!(parsed.dpi, 144);
     }
 

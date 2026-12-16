@@ -65,6 +65,7 @@ pub const HOTKEY_CATALOG: &[HotkeyCatalogEntry] = &[
     HotkeyCatalogEntry { raw_name: "Super Panel", label_zh: "呼出超级动作面板", label_en: "Open Super Panel", domain: HotkeyDomainId::Core, rank: 15, supports_app_exclusion: false },
     HotkeyCatalogEntry { raw_name: "Open To Do", label_zh: "打开待办清单 (To Do)", label_en: "Open To Do", domain: HotkeyDomainId::Core, rank: 16, supports_app_exclusion: true },
     HotkeyCatalogEntry { raw_name: "Quick Add Todo", label_zh: "极速添加待办任务", label_en: "Quick Add To Do", domain: HotkeyDomainId::Core, rank: 17, supports_app_exclusion: true },
+    HotkeyCatalogEntry { raw_name: "Open Developer Toolbox", label_zh: "打开开发工具箱", label_en: "Open Developer Toolbox", domain: HotkeyDomainId::Core, rank: 18, supports_app_exclusion: true },
     // Paste Queue
     HotkeyCatalogEntry { raw_name: "Paste Queue Next", label_zh: "粘贴队列下一条", label_en: "Paste Queue Next", domain: HotkeyDomainId::PasteQueue, rank: 20, supports_app_exclusion: false },
     HotkeyCatalogEntry { raw_name: "Toggle Paste Queue Recording", label_zh: "开关粘贴队列连续录制", label_en: "Toggle Queue Recording", domain: HotkeyDomainId::PasteQueue, rank: 21, supports_app_exclusion: false },

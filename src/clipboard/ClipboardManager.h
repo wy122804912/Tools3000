@@ -63,6 +63,7 @@ struct ClipboardSettings {
     bool keepOpenAfterDrag = true;
     bool singleClickPaste = false;
     bool autoFocusSearchOnShow = false;
+    bool clearQueryOnShow = false;
     /// 历史列表显示密度: "comfortable" (舒适卡片 116px) | "standard" (标准双行 68px) | "compact" (紧凑单行 34px)
     std::string listDensity = "comfortable";
     /// 是否显示右侧预览详情面板（默认开启；关闭后以单栏高密度呈现，且支持拉窄至 380px）
@@ -191,6 +192,13 @@ public:
     /// 返回图片历史条目的绝对文件路径（供一键贴图 / 离线 OCR / 原位翻译直连）
     std::filesystem::path resolveImageBlobPath(uint64_t id) const;
     std::filesystem::path getDataDir() const;
+
+    // Password operations are local to the native UI thread, never exposed on MessageBridge.
+    bool copyPassword(std::string_view value);
+    void refreshPasswordProtection();
+    void lockPasswords();
+    bool passwordSourceBusy(uint64_t id) const;
+    int removeProtectedSource(uint64_t id, const std::string& original);
     std::filesystem::path getBlobsDir() const;
 
     /// 核对系统剪贴板序列号，若存在尚未捕获的新内容立即触发一次补采（微秒级无变更短路）
@@ -300,6 +308,7 @@ public:
     void endInternalClipboardBypass(DWORD finalSeqToSuppress = 0) noexcept;
 
 private:
+    friend struct ClipboardCaptureTestAccess;
     ClipboardManager() = default;
     ~ClipboardManager();
     ClipboardManager(const ClipboardManager&) = delete;
@@ -311,6 +320,7 @@ private:
         DWORD expectedSeq = 0;
         size_t maxImageBytes = 0;
         std::string textUtf8;
+        size_t textCaptureBytes = 0; // Preserve the full input for matching before truncating history.
         std::vector<uint8_t> rawHtmlBytes;
         std::vector<uint8_t> rawRtfBytes;
         std::vector<uint8_t> rawPngBytes;
@@ -353,6 +363,11 @@ private:
     };
 
     static constexpr UINT_PTR IDT_CLIP_DEBOUNCE = 4101;
+    static constexpr UINT_PTR IDT_PASSWORD_CLEAR = 4102;
+    void clearTemporaryPassword();
+    std::atomic<DWORD> m_passwordSequence{0};
+    std::atomic<DWORD> m_protectedCaptureSequence{0};
+    uint64_t m_passwordClearAt = 0;
     static constexpr UINT kDebounceMs = 85;
     static constexpr size_t kMaxRichTextBytes = 512u * 1024u; // 单条富文本 HTML/RTF 上限 512 KB
 

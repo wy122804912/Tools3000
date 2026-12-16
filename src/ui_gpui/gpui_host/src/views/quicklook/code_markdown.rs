@@ -138,6 +138,13 @@ fn syntax_colors(pal: GpuiPalette) -> SyntaxColors {
     }
 }
 
+/// Shared foreground palette for QuickLook and the toolbox's virtual JSON viewer.
+pub(crate) fn json_palette(pal: GpuiPalette) -> [Hsla; 6] {
+    let c = syntax_colors(pal);
+    [c.normal, c.keyword, c.string, c.number, c.type_name,
+     hex_rgb(if pal.dark { 0xFDA49C } else { 0xA33620 })]
+}
+
 fn is_keyword(lang: CodeLang, word: &str) -> bool {
     match lang {
         CodeLang::Rust => matches!(

@@ -944,6 +944,25 @@ TEST(PerformanceMonitorTest, RejectsUnboundedDiagnosticCardinality) {
 // -----------------------------------------------------------------------------
 // 13. 版本升级比较测试套件
 // -----------------------------------------------------------------------------
+TEST(UpdateCheckerTest, CustomBuildBlocksOfficialUpdatePaths) {
+    using tools3000::core::UpdateChecker;
+    ASSERT_FALSE(UpdateChecker::updatesEnabledForBuild);
+    auto& checker = UpdateChecker::instance();
+    EXPECT_FALSE(checker.checkAsync(false));
+    EXPECT_FALSE(checker.checkAsync(true));
+    checker.onSettingsChanged(true, true);
+    checker.onPeriodicTick(true);
+    EXPECT_FALSE(checker.downloadUpdateAsync());
+    std::string error;
+    EXPECT_FALSE(checker.installDownloadedUpdate(error));
+    EXPECT_EQ(error, "updatesDisabledForBuild");
+    const auto state = nlohmann::json::parse(checker.getStateJsonString());
+    EXPECT_EQ(state.at("status"), "unavailable");
+    EXPECT_FALSE(state.at("updatesEnabledForBuild").get<bool>());
+    EXPECT_FALSE(state.at("readyToInstall").get<bool>());
+    EXPECT_FALSE(state.at("autoDownloadUpdates").get<bool>());
+}
+
 TEST(UpdateCheckerTest, SemVerComparison) {
     using tools3000::core::UpdateChecker;
     EXPECT_TRUE(UpdateChecker::isNewerVersion("v1.2.3", "1.2.2"));
@@ -13124,12 +13143,13 @@ TEST(CoreMouseHookInjectedPolicyTest, BiosDetectionSelfLoopGuardAndPolicyMatrix)
 }
 
 // #146 防回退：剪贴板「唤起时自动聚焦搜索框」默认关闭（false），并支持持久化往返
-TEST(ClipboardManagerTest, AutoFocusSearchOnShowDefaultsFalseAndPersists) {
+TEST(ClipboardManagerTest, SearchOnShowOptionsDefaultOffAndPersistIndependently) {
     using tools3000::clipboard::ClipboardManager;
     using tools3000::clipboard::ClipboardSettings;
 
     ClipboardSettings defaults;
     EXPECT_FALSE(defaults.autoFocusSearchOnShow);
+    EXPECT_FALSE(defaults.clearQueryOnShow);
 
     auto& cfg = tools3000::core::ConfigManager::instance();
     const bool needTempInit = cfg.configFilePath().empty();
@@ -13160,14 +13180,20 @@ TEST(ClipboardManagerTest, AutoFocusSearchOnShowDefaultsFalseAndPersists) {
 
     auto updated = prevSettings;
     updated.autoFocusSearchOnShow = true;
+    updated.clearQueryOnShow = false;
     mgr.updateSettings(updated);
     EXPECT_TRUE(mgr.getSettings().autoFocusSearchOnShow);
     EXPECT_TRUE(cfg.get<bool>("/clipboard/autoFocusSearchOnShow", false));
+    EXPECT_FALSE(mgr.getSettings().clearQueryOnShow);
+    EXPECT_FALSE(cfg.get<bool>("/clipboard/clearQueryOnShow", true));
 
     updated.autoFocusSearchOnShow = false;
+    updated.clearQueryOnShow = true;
     mgr.updateSettings(updated);
     EXPECT_FALSE(mgr.getSettings().autoFocusSearchOnShow);
     EXPECT_FALSE(cfg.get<bool>("/clipboard/autoFocusSearchOnShow", true));
+    EXPECT_TRUE(mgr.getSettings().clearQueryOnShow);
+    EXPECT_TRUE(cfg.get<bool>("/clipboard/clearQueryOnShow", false));
 }
 
 // EDR 最小权限降敏防回退：对自身窗口与桌面壳层 explorer.exe 免跨进程句柄探测，且查询仅用最小只读权限

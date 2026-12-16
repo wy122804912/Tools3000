@@ -90,10 +90,7 @@ pub struct TodoStore {
 
 impl TodoStore {
     pub fn default_data_dir() -> PathBuf {
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            return PathBuf::from(local).join("Tools3000").join("todo");
-        }
-        std::env::temp_dir().join("Tools3000").join("todo")
+        crate::app_data_root().join("todo")
     }
 
     pub fn attachments_dir(&self) -> PathBuf {

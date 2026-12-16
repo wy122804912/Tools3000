@@ -9393,11 +9393,7 @@ impl SettingsAppView {
                                         .on_click({
                                             let imp_load = import_area.clone();
                                             cx.listener(move |this, _, window, cx| {
-                                                let base = std::env::var("LOCALAPPDATA")
-                                                    .map(PathBuf::from)
-                                                    .unwrap_or_else(|_| std::env::temp_dir());
-                                                let p = base
-                                                    .join("Tools3000")
+                                                let p = tools3000_todo_engine::app_data_root()
                                                     .join("exports")
                                                     .join("text_expander_export.json");
                                                 match std::fs::read_to_string(&p) {

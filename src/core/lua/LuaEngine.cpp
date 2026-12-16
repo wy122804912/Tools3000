@@ -22,6 +22,7 @@
 #include "core/lua/LuaEngine.h"
 #include "core/events/EventBus.h"
 #include "core/logger/Logger.h"
+#include "common/PrivateClipboard.h"
 #include "core/utils/WinUtils.h"
 #include "core/Tools3000Version.h"
 
@@ -203,6 +204,10 @@ void sendKeys(const std::string& combo) {
 // ── 剪贴板读取 (UTF-8，带 GlobalSize 边界保护) ────────────────────────────────
 std::string clipboardGetText() {
     if (!OpenClipboard(nullptr)) return {};
+    if (tools3000::common::isPasswordClipboard()) {
+        CloseClipboard();
+        return {};
+    }
     std::string result;
     if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
         const SIZE_T byteSize = GlobalSize(h);

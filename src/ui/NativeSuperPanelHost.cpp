@@ -14,6 +14,7 @@
 #include "core/i18n/UiI18n.h"
 #include "core/ipc/MessageBridge.h"
 #include "core/logger/Logger.h"
+#include "common/PrivateClipboard.h"
 #include "core/utils/FileLocksmithEngine.h"
 #include "core/utils/QuickLookSelectionProvider.h"
 #include "core/utils/ThemeUtils.h"
@@ -79,6 +80,10 @@ void writeUtf8ToClipboardPublic(const std::string& utf8) noexcept {
 
 std::string readCurrentClipboardTextUtf8() noexcept {
     if (!OpenClipboard(nullptr)) return {};
+    if (tools3000::common::isPasswordClipboard()) {
+        CloseClipboard();
+        return {};
+    }
     std::wstring wide;
     if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
         if (const auto* ptr = static_cast<const wchar_t*>(GlobalLock(h))) {

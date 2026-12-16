@@ -510,7 +510,7 @@ impl TodoAppView {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut store = TodoStore::open(TodoStore::default_data_dir()).unwrap_or_else(|_| {
-            let tmp = std::env::temp_dir().join("tools3000_todo_fallback");
+            let tmp = tools3000_todo_engine::app_data_root().join("temp/tools3000_todo_fallback");
             TodoStore::open(tmp).expect("fallback todo store")
         });
         store.refresh_my_day_for_today(&today_iso_date());
@@ -1622,7 +1622,9 @@ impl TodoAppView {
             });
             self.spawn_async_outcome_poller(cx, 120);
         } else {
-            let path = std::env::temp_dir().join(format!("tools3000_todo_print_{}.html", now_unix_ms()));
+            let temp = tools3000_todo_engine::app_data_root().join("temp");
+            let _ = std::fs::create_dir_all(&temp);
+            let path = temp.join(format!("tools3000_todo_print_{}.html", now_unix_ms()));
             if std::fs::write(&path, html).is_ok() {
                 let _ = std::process::Command::new("cmd")
                     .args(["/C", "start", "", &path.display().to_string()])

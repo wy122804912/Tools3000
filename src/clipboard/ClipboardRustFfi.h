@@ -6,12 +6,17 @@
 #ifndef TOOLS3000_CLIPBOARD_CLIPBOARDRUSTFFI_H
 #define TOOLS3000_CLIPBOARD_CLIPBOARDRUSTFFI_H
 
+#include <cstddef>
 #include <cstdint>
 
 extern "C" {
 
 int32_t t3k_clip_init(const char* data_dir_utf8);
 void t3k_clip_shutdown();
+// 可在初始化前注册。回调只读且不能回调剪贴板 API，utf8 仅在调用期间有效，不保证以 NUL 结尾。
+// 非零表示受保护。规则变化后重新注册以刷新旧记录，nullptr 清除内存过滤。
+void t3k_clip_set_password_filter(int32_t (*matches)(const char* utf8, std::size_t len));
+int32_t t3k_clip_password_hidden(uint64_t id);
 
 uint64_t t3k_clip_add_item(
     uint8_t kind,
@@ -37,6 +42,8 @@ char* t3k_clip_query_json(
 char* t3k_clip_get_item_json(uint64_t id);
 int32_t t3k_clip_toggle_pin(uint64_t id);
 int32_t t3k_clip_delete_item(uint64_t id);
+// 转入密码后按 ID + 文本精确删除。0 未删，1 已提交，-1 已提交但存在附件清理异常。
+int32_t t3k_clip_remove_protected_source(uint64_t id, const char* expected_text_utf8);
 uint32_t t3k_clip_delete_items_batch(const uint64_t* ids, uint32_t count, int32_t skip_pinned);
 int32_t t3k_clip_update_item_text(uint64_t id, const char* new_text_utf8);
 

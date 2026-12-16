@@ -214,9 +214,9 @@ DatabaseManager& DatabaseManager::instance() {
     return s_mgr;
 }
 
-DatabaseManager::DatabaseManager() {
-    init();
-}
+// The service resolves its data root before starting any worker. Eager init would
+// create and clean the installed profile even for a standalone portable process.
+DatabaseManager::DatabaseManager() = default;
 
 DatabaseManager::~DatabaseManager() {
 }

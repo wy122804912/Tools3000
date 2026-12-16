@@ -752,11 +752,17 @@ FeedbackBundlePreview FeedbackDiagnosticService::buildDiagnosticPreview(
             redactions += r.totalReplacements;
         }
 
-        PWSTR programData = nullptr;
-        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &programData)) && programData) {
-            const std::filesystem::path svcLogPath =
-                std::filesystem::path(programData) / L"Tools3000" / L"logs" / L"Tools3000_Service.log";
-            CoTaskMemFree(programData);
+        std::filesystem::path svcLogPath;
+        if (WinUtils::isPortableMode()) {
+            svcLogPath = WinUtils::getLogDirectory() / L"Tools3000_Service.log";
+        } else {
+            PWSTR programData = nullptr;
+            if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &programData)) && programData) {
+                svcLogPath = std::filesystem::path(programData) / L"Tools3000" / L"logs" / L"Tools3000_Service.log";
+                CoTaskMemFree(programData);
+            }
+        }
+        if (!svcLogPath.empty()) {
             const std::string rawSvc = readTailLinesUtf8(svcLogPath, maxLogLines);
             if (!rawSvc.empty()) {
                 auto r = redactSensitiveText(rawSvc);

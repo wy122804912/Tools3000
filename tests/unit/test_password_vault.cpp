@@ -1,0 +1,333 @@
+#include <gtest/gtest.h>
+#include <windows.h>
+#include <filesystem>
+#include <fstream>
+#include "clipboard/PasswordVault.h"
+#include "ui/PasswordVerification.h"
+#include "clipboard/ClipboardManager.h"
+#include "clipboard/ClipboardRustFfi.h"
+#include "clipboard/PasswordClipboardPolicy.h"
+#include "core/backup/BackupCrypto.h"
+
+namespace tools3000::clipboard {
+// Exercise the actual worker without reading or replacing the desktop clipboard.
+struct ClipboardCaptureTestAccess {
+    static void record(ClipboardManager& manager) { manager.m_pasteQueue.startRecording(true); }
+    static void capture(ClipboardManager& manager, std::string text, bool rich, size_t limit = 0) {
+        ClipboardManager::PendingCaptureTask task{};
+        task.textUtf8 = std::move(text);
+        task.textCaptureBytes = limit;
+        if (rich) {
+            task.rawHtmlBytes.assign(task.textUtf8.begin(), task.textUtf8.end());
+            task.rawRtfBytes = task.rawHtmlBytes;
+        }
+        manager.processTask(task, {});
+    }
+};
+}  // namespace tools3000::clipboard
+
+namespace {
+using namespace tools3000::clipboard;
+
+TEST(PasswordVerificationTest, OnlyAbsentDeviceOnRdpOffersWindowsAccount) {
+    using namespace tools3000::ui::password_auth;
+    EXPECT_EQ(route(Availability::DeviceNotPresent, true), State::PromptAccount);
+    EXPECT_EQ(route(Availability::DeviceNotPresent, false), State::NoDevice);
+    EXPECT_EQ(outcome(Result::DeviceNotPresent, true), State::PromptAccount);
+    EXPECT_EQ(outcome(Result::DeviceNotPresent, false), State::NoDevice);
+    for (const bool rdp : {true, false}) {
+        EXPECT_EQ(route(Availability::Available, rdp), State::Waiting);
+        EXPECT_EQ(route(Availability::NotConfiguredForUser, rdp), State::NotConfigured);
+        EXPECT_EQ(route(Availability::DisabledByPolicy, rdp), State::Policy);
+        EXPECT_EQ(route(Availability::DeviceBusy, rdp), State::Busy);
+        EXPECT_EQ(outcome(Result::NotConfiguredForUser, rdp), State::NotConfigured);
+        EXPECT_EQ(outcome(Result::DisabledByPolicy, rdp), State::Policy);
+        EXPECT_EQ(outcome(Result::DeviceBusy, rdp), State::Busy);
+        EXPECT_EQ(outcome(Result::Canceled, rdp), State::Cancelled);
+        EXPECT_EQ(outcome(Result::RetriesExhausted, rdp), State::Exhausted);
+        EXPECT_EQ(outcome(Result::Verified, rdp), State::Verified);
+        EXPECT_EQ(outcome(static_cast<Result>(999), rdp), State::Failed);
+    }
+}
+
+TEST(PasswordAccessTest, HourIsAbsoluteAndLockInvalidatesPendingVerification) {
+    PasswordAccess access;
+    EXPECT_FALSE(access.active(0));
+    const auto start = 15000ULL;
+    const auto request = access.generation();
+    ASSERT_TRUE(access.verified(request, start));
+    EXPECT_TRUE(access.active(start));
+    EXPECT_TRUE(access.active(start + 3599999));
+    EXPECT_FALSE(access.active(start + 3600000));
+    EXPECT_FALSE(access.active(start - 1));
+    access.lock();
+    EXPECT_FALSE(access.verified(request, start + 3600001));
+    EXPECT_FALSE(access.active(start + 3600002));
+    ASSERT_TRUE(access.verified(access.generation(), start + 3600003));
+    access.lock();
+    EXPECT_FALSE(access.active(start + 3600004));
+}
+
+class PasswordVaultTest : public testing::Test {
+protected:
+    std::filesystem::path dir;
+    void SetUp() override {
+        dir = std::filesystem::temp_directory_path() /
+              (L"T3k-Synthetic-Vault-" + std::to_wstring(GetCurrentProcessId()) +
+               L"-" + std::to_wstring(GetTickCount64()));
+        ASSERT_TRUE(std::filesystem::create_directory(dir));
+        passwordAccess().lock();
+    }
+    void allow() {
+        ASSERT_TRUE(passwordAccess().verified(passwordAccess().generation(), GetTickCount64()));
+    }
+    void TearDown() override {
+        passwordAccess().lock();
+        std::error_code ec;
+        std::filesystem::remove(dir / "passwords.dpapi", ec);
+        std::filesystem::remove(dir / "history.t3k", ec);
+        std::filesystem::remove(dir / "history.t3k.bak", ec);
+        std::filesystem::remove(dir / "blobs", ec);
+        std::filesystem::remove(dir, ec);
+    }
+};
+
+TEST_F(PasswordVaultTest, EncryptedReopenAndReadOnlyLabelsWhileLocked) {
+    PasswordVault store(dir);
+    ASSERT_TRUE(store.load());
+    const std::string label = "Example description";
+    const auto sample = " 合成数据 " + std::to_string(GetTickCount64()) + "  ";
+    EXPECT_FALSE(store.add(label, sample));
+    allow();
+    ASSERT_TRUE(store.add(label, sample));
+    passwordAccess().lock();
+    std::ifstream file(dir / "passwords.dpapi", std::ios::binary);
+    std::string bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    file.close();
+    ASSERT_TRUE(bytes.starts_with("dpapi:v1:"));
+    EXPECT_EQ(bytes.find(sample), std::string::npos);
+    EXPECT_EQ(bytes.find(label), std::string::npos);
+    PasswordVault reopened(dir);
+    ASSERT_TRUE(reopened.load());
+    ASSERT_EQ(reopened.size(), 1u);
+    EXPECT_EQ(reopened.description(0), label);
+    unsigned int calls = 0;
+    auto consume = [&](std::string_view value) { ++calls; return value == sample; };
+    EXPECT_FALSE(reopened.use(0, consume));
+    EXPECT_FALSE(reopened.remove(0));
+    EXPECT_EQ(calls, 0u);
+    allow();
+    EXPECT_TRUE(reopened.use(0, consume));
+    EXPECT_EQ(calls, 1u);
+    ASSERT_TRUE(reopened.remove(0));
+    ASSERT_TRUE(store.load());
+    EXPECT_EQ(store.size(), 0u);
+}
+
+TEST_F(PasswordVaultTest, CorruptFileIsNeverOverwritten) {
+    std::ofstream(dir / "passwords.dpapi", std::ios::binary) << "broken";
+    PasswordVault store(dir);
+    allow();
+    EXPECT_FALSE(store.load());
+    EXPECT_FALSE(store.add("Label", "test"));
+    EXPECT_EQ(std::filesystem::file_size(dir / "passwords.dpapi"), 6u);
+}
+
+TEST_F(PasswordVaultTest, RejectsEmptyInputAndPasswordInLabel) {
+    EXPECT_FALSE(PasswordVault::valid("  ", "example"));
+    EXPECT_FALSE(PasswordVault::valid("Label", ""));
+    EXPECT_FALSE(PasswordVault::valid("example: test", "test"));
+    EXPECT_FALSE(PasswordVault::valid("Label", std::string_view("abc\0def", 7)));
+    EXPECT_TRUE(PasswordVault::valid("Label", " 0 "));
+}
+TEST_F(PasswordVaultTest, HeadlessTransferAndQueueGuard) {
+    auto& manager = ClipboardManager::instance();
+    struct Shutdown {
+        ClipboardManager& manager;
+        std::filesystem::path path;
+        ~Shutdown() {
+            manager.shutdown();
+            std::error_code ec;
+            std::filesystem::remove(path / "history.t3k", ec);
+            std::filesystem::remove(path / "blobs", ec);
+        }
+    } cleanup{manager, dir};
+    ASSERT_TRUE(manager.initialize(nullptr, dir));
+    manager.setEnabled(true);
+    ASSERT_TRUE(manager.getDataDir() == dir);
+    const auto sample = "测试-" + std::to_string(GetTickCount64());
+    ASSERT_FALSE(manager.copyPassword(sample));
+    allow();
+    const uint64_t id = t3k_clip_add_item(0, sample.c_str(), "", 0, 0, "", "test", sample.size(), 100, 30, "", "");
+    ASSERT_NE(id, 0u);
+    ASSERT_TRUE(manager.enqueueClipboardIds({id}, false));
+    EXPECT_TRUE(manager.passwordSourceBusy(id));
+    EXPECT_EQ(manager.removeProtectedSource(id, sample), 0);
+    manager.clearPasteQueue();
+    PasswordVault vault(dir);
+    ASSERT_TRUE(vault.load());
+    ASSERT_TRUE(vault.add("Synthetic", sample));
+    ASSERT_EQ(manager.removeProtectedSource(id, sample), 1);
+    EXPECT_FALSE(manager.getItem(id).is_object());
+    ASSERT_TRUE(vault.use(0, [&](std::string_view value) { return value == sample; }));
+    EXPECT_TRUE(manager.queryItems("", "all")["items"].empty());
+    manager.lockPasswords();
+    EXPECT_FALSE(passwordAccess().active(GetTickCount64()));
+}
+
+struct HeadlessHistory {
+    ClipboardManager& manager = ClipboardManager::instance();
+    ~HeadlessHistory() {
+        manager.stopPasteQueueRecording();
+        manager.clearPasteQueue();
+        manager.shutdown();
+    }
+    bool open(const std::filesystem::path& dir) {
+        if (!manager.initialize(nullptr, dir)) return false;
+        manager.setEnabled(true);
+        return manager.getDataDir() == dir;
+    }
+    static uint64_t add(const std::string& value) {
+        return t3k_clip_add_item(0, value.c_str(), "", 0, 0, "", "fixture", value.size(), 100, 30, "", "");
+    }
+};
+
+TEST_F(PasswordVaultTest, UnmarkedRemoteReplaySkipsPlainRichAndQueueWhileLocked) {
+    HeadlessHistory history;
+    ASSERT_TRUE(history.open(dir));
+    auto& manager = history.manager;
+    const std::string sample = " Abc-样例\n第二行 ";
+    PasswordVault vault(dir);
+    ASSERT_TRUE(vault.load());
+    allow();
+    ASSERT_TRUE(vault.add("Synthetic", sample));
+    ASSERT_TRUE(vault.add("Color", "#FE0123"));
+    ASSERT_TRUE(vault.add("Long", std::string(262145, 'x')));
+    passwordAccess().lock();
+    ClipboardCaptureTestAccess::record(manager);
+    const std::string redirected = " Abc-样例\r\n第二行 ";
+    EXPECT_TRUE(PasswordVault::protectedText(redirected));
+    EXPECT_FALSE(PasswordVault::protectedText(" abc-样例\n第二行 "));
+    EXPECT_FALSE(PasswordVault::protectedText("Abc-样例\n第二行 "));
+    ClipboardCaptureTestAccess::capture(manager, redirected, true);
+    ClipboardCaptureTestAccess::capture(manager, std::string(262145, 'x'), true, 262144);
+    ClipboardCaptureTestAccess::capture(manager, "#FE0123-other", true, 7);
+    EXPECT_TRUE(std::filesystem::is_empty(dir / "blobs"));
+    EXPECT_EQ(history.add(sample), 0u);
+    EXPECT_EQ(history.add("#FE0123"), 0u);
+    EXPECT_TRUE(manager.queryItems("", "all")["items"].empty());
+    EXPECT_TRUE(manager.getPasteQueueSnapshot().items.empty());
+    ClipboardCaptureTestAccess::capture(manager, "next regular copy", false);
+    EXPECT_EQ(manager.queryItems("", "all")["items"].size(), 1u);
+    EXPECT_EQ(manager.getPasteQueueSnapshot().items.size(), 1u);
+    EXPECT_EQ(manager.enqueueSplitLines("#FE0123\nordinary", false), 1u);
+    EXPECT_EQ(manager.enqueueSplitLines(redirected, true), 0u);
+    EXPECT_FALSE(passwordAccess().active(GetTickCount64()));
+}
+
+TEST_F(PasswordVaultTest, ExistingCopiesHiddenThroughRestartUntilLastMatchingPasswordRemoved) {
+    const std::string value = "fixture-text-123";
+    HeadlessHistory history;
+    ASSERT_TRUE(history.open(dir));
+    auto& manager = history.manager;
+    const auto id = history.add(value);
+    ASSERT_NE(id, 0u);
+    ASSERT_TRUE(t3k_clip_toggle_pin(id));
+    ASSERT_EQ(manager.enqueueClipboardIds({id}), 1u);
+    PasswordVault vault(dir);
+    ASSERT_TRUE(vault.load());
+    allow();
+    ASSERT_TRUE(vault.add("One", value));
+    manager.refreshPasswordProtection();
+    EXPECT_TRUE(manager.getPasteQueueSnapshot().items.empty());
+    EXPECT_FALSE(manager.getItem(id).is_object());
+    EXPECT_TRUE(manager.queryItems("fixture", "all")["items"].empty());
+    manager.shutdown();
+    passwordAccess().lock();
+    ASSERT_TRUE(history.open(dir));
+    EXPECT_FALSE(manager.getItem(id).is_object());
+    EXPECT_EQ(history.add(value), 0u);
+    PasswordVault reopened(dir);
+    ASSERT_TRUE(reopened.load());
+    allow();
+    ASSERT_TRUE(reopened.add("Two", value));
+    ASSERT_TRUE(reopened.remove(0));
+    EXPECT_EQ(history.add(value), 0u);
+    ASSERT_TRUE(reopened.remove(0));
+    EXPECT_TRUE(manager.getItem(id).is_object());
+    EXPECT_FALSE(PasswordVault::protectedText(value));
+}
+
+TEST_F(PasswordVaultTest, LegacyVaultFiltersBeforeUnlockAndUpgradesOnlyOnVerifiedUse) {
+    using Crypto = tools3000::core::backup::BackupCrypto;
+    const std::string value = "fixture-legacy";
+    std::string encrypted, bytes;
+    ASSERT_TRUE(Crypto::dpapiProtectUtf8(value, encrypted));
+    const nlohmann::json row{{"description", "Test"}, {"encrypted", encrypted}};
+    const nlohmann::json index{{"version", 1}, {"entries", nlohmann::json::array({row})}};
+    ASSERT_TRUE(Crypto::dpapiProtectUtf8(index.dump(), bytes));
+    const auto path = dir / "passwords.dpapi";
+    std::ofstream(path, std::ios::binary) << bytes;
+    auto read = [&]() {
+        std::ifstream file(path, std::ios::binary);
+        return std::string{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    };
+    HeadlessHistory history;
+    ASSERT_TRUE(history.open(dir));
+    ASSERT_EQ(history.add(value), 0u);
+    PasswordVault vault(dir);
+    ASSERT_TRUE(vault.load());
+    EXPECT_FALSE(vault.use(0, [](auto) { return true; }));
+    EXPECT_TRUE(read() == bytes);
+    allow();
+    EXPECT_TRUE(vault.use(0, [&](auto input) { return input == value; }));
+    EXPECT_TRUE(read() != bytes);
+    EXPECT_TRUE(PasswordVault::protectedText(value));
+}
+
+TEST_F(PasswordVaultTest, BrokenVaultBlocksTextCaptureInsteadOfLeaking) {
+    std::ofstream(dir / "passwords.dpapi", std::ios::binary) << "broken";
+    HeadlessHistory history;
+    ASSERT_TRUE(history.open(dir));
+    EXPECT_EQ(history.add("synthetic"), 0u);
+    EXPECT_TRUE(PasswordVault::protectedText("synthetic"));
+}
+
+TEST(PasswordClipboardPolicyTest, WritesPrivacyFlagsFirstAndFailsClosed) {
+    using Policy = PasswordClipboardPolicy;
+    const std::wstring value = L"sample";
+    for (size_t fail = 0; fail <= 6; ++fail) {
+        std::vector<UINT> formats;
+        const auto write = [&](UINT format, const void* data, size_t length) {
+            if (formats.size() == fail) return false;
+            if (format == CF_UNICODETEXT) {
+                EXPECT_EQ(formats.size(), 5u);
+                EXPECT_EQ(length, (value.size() + 1) * sizeof(wchar_t));
+                EXPECT_TRUE(static_cast<const wchar_t*>(data) == value);
+            } else {
+                EXPECT_EQ(length, sizeof(DWORD));
+                EXPECT_EQ(*static_cast<const DWORD*>(data), format < 103 ? 1u : 0u);
+            }
+            formats.push_back(format);
+            return true;
+        };
+        EXPECT_EQ(Policy::publish(write, 100, 101, 102, 103, 104, value), fail == 6);
+        EXPECT_EQ(formats.size(), fail);
+        EXPECT_EQ(std::count(formats.begin(), formats.end(), CF_UNICODETEXT), fail == 6 ? 1 : 0);
+    }
+}
+
+TEST(PasswordClipboardPolicyTest, TimeoutDoesNotClearNewOrUnmarkedData) {
+    using Policy = PasswordClipboardPolicy;
+    const uint64_t deadline = 2300 + Policy::lifetimeMs;
+    EXPECT_EQ(Policy::remaining(deadline, 2300), 30000u);
+    EXPECT_EQ(Policy::remaining(deadline, 32299), 1u);
+    EXPECT_EQ(Policy::remaining(deadline, 32300), 0u);
+    EXPECT_EQ(Policy::remaining(deadline, 33000), 0u);
+    EXPECT_TRUE(Policy::mayClear(81, 81, true, true));
+    EXPECT_FALSE(Policy::mayClear(81, 82, true, true));
+    EXPECT_FALSE(Policy::mayClear(81, 81, false, true));
+    EXPECT_FALSE(Policy::mayClear(81, 81, true, false));
+    EXPECT_FALSE(Policy::mayClear(0, 0, true, true));
+}
+}  // namespace

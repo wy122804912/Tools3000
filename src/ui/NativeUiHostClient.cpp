@@ -79,18 +79,32 @@ bool readExactPipe(HANDLE hPipe, void* data, size_t len) noexcept {
 
 std::wstring quoteCommandArg(const std::wstring& s) {
     std::wstring out = L"\"";
+    // Windows argv 解析时，引号前的反斜杠须成对转义，包含目录结尾的分隔符。
+    size_t backslashes = 0;
     for (wchar_t ch : s) {
-        if (ch == L'"') {
-            out += L"\\\"";
-        } else {
-            out += ch;
+        if (ch == L'\\') {
+            ++backslashes;
+            continue;
         }
+        out.append(ch == L'"' ? backslashes * 2 + 1 : backslashes, L'\\');
+        out.push_back(ch);
+        backslashes = 0;
     }
-    out += L"\"";
+    out.append(backslashes * 2, L'\\');
+    out.push_back(L'"');
     return out;
 }
 
 }  // namespace
+
+std::wstring NativeUiHostClient::devToolboxArguments(
+    const std::filesystem::path& dataRoot, DWORD ownerPid, const std::wstring& lang,
+    const std::wstring& accent, bool dark) {
+    return L"--standalone=dev_toolbox --dev-root=" + quoteCommandArg(dataRoot.wstring()) +
+           L" --dev-owner=" + std::to_wstring(ownerPid) +
+           L" --lang=" + quoteCommandArg(lang) + L" --accent=" + quoteCommandArg(accent) +
+           (dark ? L" --dark" : L" --light");
+}
 
 NativeUiHostClient& NativeUiHostClient::gpuiInstance() {
     static NativeUiHostClient inst(kGpuiHostExeName, L"Tools3000_GpuiHost", "gpui_ui_host", true);

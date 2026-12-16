@@ -10,6 +10,7 @@
 #include "core/events/MainThreadDispatcher.h"
 #include "core/i18n/UiI18n.h"
 #include "core/logger/Logger.h"
+#include "common/PrivateClipboard.h"
 #include "core/translate/TranslationService.h"
 #include "core/utils/DpiUtils.h"
 #include "core/utils/ThemeUtils.h"
@@ -229,6 +230,10 @@ bool openClipboardWithRetry(int attempts = 10) noexcept {
 
 std::wstring readClipboardUnicodeTextNow() noexcept {
     if (!openClipboardWithRetry(8)) return {};
+    if (tools3000::common::isPasswordClipboard()) {
+        CloseClipboard();
+        return {};
+    }
     std::wstring result;
     HANDLE h = GetClipboardData(CF_UNICODETEXT);
     if (h) {
@@ -485,6 +490,10 @@ InPlaceReplaceOutcome InPlaceTextReplacer::decideReplaceOutcome(
 std::vector<ClipboardFormatBlob> InPlaceTextReplacer::snapshotClipboardLocked() noexcept {
     std::vector<ClipboardFormatBlob> blobs;
     if (!openClipboardWithRetry(8)) return blobs;
+    if (tools3000::common::isPasswordClipboard()) {
+        CloseClipboard();
+        return {};
+    }
 
     constexpr size_t kMaxSingleFormatBytes = 8u * 1024u * 1024u;
     UINT fmt = 0;

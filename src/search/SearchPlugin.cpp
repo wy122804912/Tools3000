@@ -210,7 +210,7 @@ bool initializePipeEndpoint() {
         LOG_ERROR("SearchPlugin: 无法取得当前用户 SID，拒绝创建搜索 IPC 端点");
         return false;
     }
-    g_forcePortableService = hasCommandLineFlag(L"--force-portable-search-service");
+    g_forcePortableService = tools3000::core::WinUtils::isPortableMode() || hasCommandLineFlag(L"--force-portable-search-service");
     g_kernelServicePipe = std::string(tools3000::service::pipe_endpoint::KernelAuthPipeName);
     auto sidPipe = tools3000::service::pipe_endpoint::makeUserSidPipeName(*sid);
     if (!sidPipe) {
@@ -360,7 +360,7 @@ ScmEndpointResult startScmServiceAndWait(DWORD& error) {
     error = ERROR_SUCCESS;
     // Lifecycle verification needs to exercise the packaged service binary,
     // independent of any older SCM registration on the developer machine.
-    if (hasCommandLineFlag(L"--force-portable-search-service")) {
+    if (g_forcePortableService) {
         return ScmEndpointResult::AllowPortableFallback;
     }
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);

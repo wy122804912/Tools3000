@@ -63,6 +63,7 @@
 #include "core/utils/ThemeUtils.h"
 #include "core/utils/ElevationPolicy.h"
 #include "core/config/ConfigManager.h"
+#include "core/config/DevToolboxSettings.h"
 #include "core/hotkey/ContextualShortcutPolicy.h"
 #include "core/hotkey/HotkeyManager.h"
 #include "core/hotkey/KeyboardHook.h"
@@ -152,6 +153,7 @@ static UINT g_wmWindowKitAlwaysOnTopResult = 0;
 static UINT g_wmLaunchWorkspaceRequest = 0;
 static UINT g_wmPinImageRequest = 0;
 static UINT g_wmOpenSettingsPageRequest = 0;
+static UINT g_wmDevToolboxSettings = 0;
 static UINT g_wmOpenTodoListRequest = 0;
 static constexpr wchar_t kLaunchWorkspaceBroadcastName[] = L"Tools3000_LaunchWorkspace_Request";
 static constexpr wchar_t kPinImageBroadcastName[] = L"Tools3000_PinImage_Request";
@@ -1458,6 +1460,12 @@ HWND createMessageWindow(HINSTANCE hInstance) {
         if (g_wmOpenSettingsPageRequest != 0) {
             ChangeWindowMessageFilterEx(hwnd, g_wmOpenSettingsPageRequest, MSGFLT_ALLOW, nullptr);
         }
+        // 只放行当前实例的固定设置页请求，不接受路径、参数或其他指令。
+        const auto toolboxMessage = L"Tools3000_DevToolbox_Settings_" + std::to_wstring(GetCurrentProcessId());
+        g_wmDevToolboxSettings = RegisterWindowMessageW(toolboxMessage.c_str());
+        if (g_wmDevToolboxSettings != 0) {
+            ChangeWindowMessageFilterEx(hwnd, g_wmDevToolboxSettings, MSGFLT_ALLOW, nullptr);
+        }
         g_wmOpenTodoListRequest = RegisterWindowMessageW(kOpenTodoListBroadcastName);
         if (g_wmOpenTodoListRequest != 0) {
             ChangeWindowMessageFilterEx(hwnd, g_wmOpenTodoListRequest, MSGFLT_ALLOW, nullptr);
@@ -2214,6 +2222,37 @@ void initializeSubsystems(HWND hwnd) {
     // 注册核心基础 IPC 处理器
     tools3000::core::MessageBridge::instance().registerBuiltinHandlers();
 
+    // 开发工具箱按需独立启动。管理员宿主经 Explorer 启动，保留从桌面拖入文件的能力。
+    {
+        using namespace tools3000::core;
+        MessageBridge::instance().registerAsyncHostHandler("devToolbox.open", [](const nlohmann::json&) -> nlohmann::json {
+            if (!dev_toolbox::isEnabled()) {
+                return {{"success", false}, {"error", "developer toolbox is disabled"}};
+            }
+            const auto exe = tools3000::ui::NativeUiHostClient::resolveHostExePath();
+            const auto root = WinUtils::getAppDataDirectory();
+            auto& cfg = ConfigManager::instance();
+            if (exe.empty() || !root.is_absolute() || !cfg.flush()) {
+                return {{"success", false}, {"error", "developer toolbox host or settings unavailable"}};
+            }
+            const auto args = tools3000::ui::NativeUiHostClient::devToolboxArguments(
+                root, GetCurrentProcessId(), WinUtils::utf8ToWstring(UiI18n::getEffectiveLanguageTag()),
+                WinUtils::utf8ToWstring(cfg.get<std::string>("/general/accentColor", "blue")),
+                NativeThemePalette::isEffectiveDarkMode());
+            if (!WinUtils::openProgramAsDesktopUser(exe, args)) {
+                return {{"success", false}, {"error", "failed to start developer toolbox as desktop user"}};
+            }
+            return {{"success", true}};
+        });
+
+        auto& hotkeys = HotkeyManager::instance();
+        hotkeys.setHotkeyFeatureEnabled(dev_toolbox::kHotkeyName, dev_toolbox::isEnabled());
+        hotkeys.registerHotkey(dev_toolbox::kHotkeyName, dev_toolbox::configuredHotkey(), []() {
+            MessageBridge::instance().handleMessageAsync(
+                R"({"id":0,"method":"devToolbox.open","params":{}})", [](std::string) {});
+        });
+    }
+
     // 注册统一多模态动作流、超级面板与待办联动 IPC 处理器
     tools3000::core::MessageBridge::instance().registerHostHandler("workflow.getAll", [](const nlohmann::json&) -> nlohmann::json {
         return tools3000::core::ActionPipelineEngine::instance().buildCatalogJson();
@@ -2934,7 +2973,7 @@ void initializeSubsystems(HWND hwnd) {
 
         // 同步附带系统服务日志尾部（ProgramData\Tools3000\logs\Tools3000_Service.log，最多 512 KiB），
         // 避免排查机械盘索引、USN 追赶与服务内存占用时缺少后台服务第一手诊断上下文。
-        {
+        if (!tools3000::core::WinUtils::isPortableMode()) {
             wchar_t progDataBuf[MAX_PATH]{};
             const DWORD pdLen = GetEnvironmentVariableW(L"ProgramData", progDataBuf, MAX_PATH);
             std::filesystem::path serviceLogPath = (pdLen > 0 && pdLen < MAX_PATH)
@@ -3656,6 +3695,7 @@ void initializeSubsystems(HWND hwnd) {
                 {"keepOpenAfterDrag", s.keepOpenAfterDrag},
                 {"singleClickPaste", s.singleClickPaste},
                 {"autoFocusSearchOnShow", s.autoFocusSearchOnShow},
+                {"clearQueryOnShow", s.clearQueryOnShow},
                 {"listDensity", s.listDensity},
                 {"showPreviewPane", s.showPreviewPane},
                 {"minimalMode", s.minimalMode},
@@ -3707,6 +3747,9 @@ void initializeSubsystems(HWND hwnd) {
             }
             if (params.contains("autoFocusSearchOnShow") && params["autoFocusSearchOnShow"].is_boolean()) {
                 s.autoFocusSearchOnShow = params["autoFocusSearchOnShow"].get<bool>();
+            }
+            if (params.contains("clearQueryOnShow") && params["clearQueryOnShow"].is_boolean()) {
+                s.clearQueryOnShow = params["clearQueryOnShow"].get<bool>();
             }
             if (params.contains("listDensity") && params["listDensity"].is_string()) {
                 s.listDensity = tools3000::clipboard::ClipboardManager::normalizeListDensity(
@@ -4975,6 +5018,14 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         return 0;
     }
 
+    if (g_wmDevToolboxSettings != 0 && msg == g_wmDevToolboxSettings) {
+        if (wParam == 0 && lParam == 0 && tools3000::core::dev_toolbox::isEnabled()) {
+            showSettingsWindow("dev_toolbox");
+            tools3000::core::MessageBridge::instance().pushEvent("settings:navigate", {{"page", "dev_toolbox"}});
+        }
+        return 0;
+    }
+
     if (g_wmOpenSettingsPageRequest != 0 && msg == g_wmOpenSettingsPageRequest) {
         const auto reqPath = tools3000::core::WinUtils::getConfigDirectory() / L"cli_open_settings.json";
         std::ifstream ifs(reqPath, std::ios::binary);
@@ -5043,6 +5094,7 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     }
 
     if (msg == WM_WTSSESSION_CHANGE) {
+        tools3000::clipboard::ClipboardManager::instance().lockPasswords();
         tools3000::core::EventBus::instance().publish(tools3000::core::CancelTransientUiEvent{});
         tools3000::core::EventBus::instance().publish(tools3000::core::SystemSessionChangedEvent{static_cast<uint32_t>(wParam)});
         if (wParam == WTS_SESSION_LOCK || wParam == WTS_SESSION_LOGOFF) {
@@ -5064,6 +5116,7 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         tools3000::core::EventBus::instance().publish(tools3000::core::CancelTransientUiEvent{});
         tools3000::core::EventBus::instance().publish(tools3000::core::SystemPowerChangedEvent{static_cast<uint32_t>(wParam)});
         if (wParam == PBT_APMSUSPEND) {
+            tools3000::clipboard::ClipboardManager::instance().lockPasswords();
             LOG_INFO("检测到系统进入休眠或睡眠 (0x{:X})，主动挂起渲染并释放物理内存", wParam);
             tools3000::keyboard_remapper::KeyboardRemapper::instance().resetRuntimeState();
             tools3000::ui::CinemaZoomEngine::instance().handleSystemInterruption("power_suspend");

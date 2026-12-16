@@ -1,5 +1,6 @@
 #include "core/plugin/PluginManager.h"
 #include "core/config/ConfigManager.h"
+#include "core/config/DevToolboxSettings.h"
 #include "core/events/EventBus.h"
 #include "core/events/MainThreadDispatcher.h"
 #include "core/hotkey/HotkeyManager.h"
@@ -121,6 +122,7 @@ bool configuredEnabled(const std::string& id) {
         if (config.has("/keyboardRemapper/enabled")) return config.get<bool>("/keyboardRemapper/enabled", false);
         return false;
     }
+    if (id == "dev_toolbox") return dev_toolbox::isEnabled();
     const auto key = pluginConfigKey(id);
     if (config.has(key)) return config.get<bool>(key, true);
     return true;
@@ -294,6 +296,8 @@ void PluginManager::reconcilePluginConfigs() {
     patch["general"]["shellMenuLocksmithEnabled"] = fileLocksmithEnabled;
     patch["plugins"]["file_locksmith"]["enabled"] = fileLocksmithEnabled;
 
+    // 15. 开发工具箱默认关闭，启动时补齐两个独立的历史策略及插件开关。
+    patch.merge_patch(dev_toolbox::configPatch(dev_toolbox::settings()));
     cfg.mergePatch(patch, "/plugins");
 }
 

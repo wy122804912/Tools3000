@@ -91,7 +91,8 @@ public:
     bool appendItem(PasteQueueItem item);
 
     /// 将多行纯文本按非空行拆分为独立队列条目（过滤纯空白行并自动裁剪首尾空白）
-    size_t enqueueSplitLines(std::string_view rawTextUtf8, bool append = false);
+    size_t enqueueSplitLines(std::string_view rawTextUtf8, bool append = false,
+                             bool (*exclude)(std::string_view) = nullptr);
 
     /// 开启 / 结束 / 切换“连续 Ctrl+C 自动装弹”录制模式
     bool startRecording(bool clearExisting = false);

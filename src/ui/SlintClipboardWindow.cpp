@@ -4,6 +4,7 @@
 
 #include "ui/SlintClipboardWindow.h"
 #include "ui/ClipboardPopupPolicy.h"
+#include "ui/PasswordDialog.h"
 #include "clipboard/ClipboardManager.h"
 #include "clipboard/ClipboardNativeDrag.h"
 #include "core/config/ConfigManager.h"
@@ -1179,6 +1180,7 @@ void SlintClipboardWindow::toggle(HINSTANCE hInstance) {
 }
 
 void SlintClipboardWindow::show(HINSTANCE /*hInstance*/) {
+    if (activatePasswordDialog()) return;
     tools3000::clipboard::ClipboardManager::instance().syncSystemClipboardIfNeeded();
 
     const HWND fg = GetForegroundWindow();
@@ -1255,6 +1257,7 @@ void SlintClipboardWindow::completeShowOnMainThread() {
         {"dpi", resolved.targetDpi},
         {"preserveFocus", preserveFocus},
         {"autoFocusSearch", autoFocusSearch},
+        {"clearQueryOnShow", cfg.clearQueryOnShow},
         {"pinned", m_pinned},
         {"maximized", m_maximized},
         {"positionMode", cfg.windowPositionMode},
@@ -1267,6 +1270,8 @@ void SlintClipboardWindow::completeShowOnMainThread() {
     pushSettingsNow();
     pushGroupsNow();
     pushQueueStateNow();
+    // 首帧和后续刷新使用同一个搜索词，保留当前分类和分组。
+    if (cfg.clearQueryOnShow) m_lastQuery.clear();
     const bool excludePinned = (m_lastKind != "pinned") && cfg.hidePinnedInOtherCategories;
     pushQueryAsync(m_lastQuery, m_lastKind, m_lastGroupId, excludePinned, 0);
     m_dirtyWhileHidden.store(false, std::memory_order_release);
@@ -1712,6 +1717,21 @@ void SlintClipboardWindow::handleUiActionOnMainThread(const std::string& actionJ
     const std::string action = msg.value("action", "");
     auto& mgr = tools3000::clipboard::ClipboardManager::instance();
 
+    if (action == "openPasswords" || action == "protectText") {
+        const auto epoch = msg.value("showEpoch", uint64_t{0});
+        if (!epoch || epoch != m_showEpoch.load() || !m_visible.load()) return;
+        hide();
+        if (!mgr.isEnabled() || !msg.contains("labels") || !msg["labels"].is_object()) return;
+        const bool move = action == "protectText";
+        const auto source = move ? msg.value("id", uint64_t{0}) : 0;
+        if (move && !source) return;
+        if (move) {
+            m_lastQuery.clear();
+            m_queryDispatchEpoch.fetch_add(1, std::memory_order_acq_rel);
+        }
+        showPasswordDialog(msg["labels"], source, msg.value("updatedAt", uint64_t{0}));
+        return;
+    }
     if (action == "runtimeExited") {
         LOG_WARN("SlintClipboardWindow: Slint UI runtime thread exited unexpectedly; recycling runtime for next show");
         destroy();
@@ -1912,6 +1932,11 @@ void SlintClipboardWindow::handleUiActionOnMainThread(const std::string& actionJ
         return;
     }
     if (action == "query") {
+        // 上次弹窗排队中的查询不能覆盖刚重置的首屏。
+        const auto epoch = msg.value("showEpoch", uint64_t{0});
+        if (!ClipboardPopupPolicy::isPopupActionEpochFresh(epoch, m_showEpoch.load(std::memory_order_acquire))) {
+            return;
+        }
         pushQueryAsync(
             msg.value("query", ""),
             msg.value("kind", "all"),

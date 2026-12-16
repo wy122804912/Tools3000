@@ -40,6 +40,10 @@ public:
     static std::filesystem::path resolveHostExePath(const wchar_t* exeName = L"Tools3000_GpuiHost.exe");
     static bool isGpuiHostAvailable();
 
+    /// 独立工具箱采用桌面用户权限，不连接主程序的 GPUI 管道。
+    static std::wstring devToolboxArguments(const std::filesystem::path& dataRoot, DWORD ownerPid,
+                                            const std::wstring& lang, const std::wstring& accent, bool dark);
+
     /// 惰性确保 Tools3000_GpuiHost.exe 已启动并完成双管道握手（线程安全）
     bool ensureConnected(uint32_t timeoutMs = 4000);
 

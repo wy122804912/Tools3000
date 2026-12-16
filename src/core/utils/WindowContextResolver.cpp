@@ -4,6 +4,7 @@
 
 #include "core/utils/WindowContextResolver.h"
 #include "core/logger/Logger.h"
+#include "common/PrivateClipboard.h"
 #include "core/utils/ArkeIntegrationClient.h"
 #include "core/utils/WinUtils.h"
 
@@ -753,6 +754,10 @@ WindowContextInfo resolveWindowContext(HWND targetHwnd) {
 std::string readClipboardPlainTextSnapshot(size_t maxChars) {
     if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return {};
     if (!OpenClipboard(nullptr)) return {};
+    if (tools3000::common::isPasswordClipboard()) {
+        CloseClipboard();
+        return {};
+    }
     std::wstring outW;
     if (HANDLE hData = GetClipboardData(CF_UNICODETEXT)) {
         if (const auto* raw = static_cast<const wchar_t*>(GlobalLock(hData))) {

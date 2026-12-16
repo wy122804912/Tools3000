@@ -98,16 +98,12 @@ pub fn save_snapshot(
     save_snapshot_with_sync(data_dir, next_id, next_group_id, groups, entries, true)
 }
 
-pub fn save_snapshot_with_sync(
-    data_dir: &Path,
+fn encode_snapshot(
     next_id: u64,
     next_group_id: u64,
     groups: &[ClipboardGroup],
     entries: &[ClipboardEntry],
-    flush_to_disk: bool,
-) -> Result<(), String> {
-    fs::create_dir_all(data_dir).map_err(|e| format!("create_dir_all failed: {}", e))?;
-
+) -> Vec<u8> {
     let mut payload = Vec::with_capacity(
         entries.len().saturating_mul(288) + groups.len().saturating_mul(64) + 96,
     );
@@ -146,6 +142,19 @@ pub fn save_snapshot_with_sync(
 
     let checksum = fnv1a_64(&payload);
     payload.extend_from_slice(&checksum.to_le_bytes());
+    payload
+}
+
+pub fn save_snapshot_with_sync(
+    data_dir: &Path,
+    next_id: u64,
+    next_group_id: u64,
+    groups: &[ClipboardGroup],
+    entries: &[ClipboardEntry],
+    flush_to_disk: bool,
+) -> Result<(), String> {
+    fs::create_dir_all(data_dir).map_err(|e| format!("create_dir_all failed: {}", e))?;
+    let payload = encode_snapshot(next_id, next_group_id, groups, entries);
 
     let target = snapshot_path(data_dir);
     let tmp = data_dir.join("history.t3k.tmp");
@@ -174,6 +183,54 @@ pub fn save_snapshot_with_sync(
     }
     let _ = fs::remove_file(&bak);
     Ok(())
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// 转入密码必须同步提交。旧主文件不要移入 .bak，否则可能在下次恢复时重新显示原文。
+pub(crate) fn commit_protected_removal(
+    data_dir: &Path,
+    next_id: u64,
+    next_group_id: u64,
+    groups: &[ClipboardGroup],
+    entries: &[ClipboardEntry],
+) -> std::io::Result<()> {
+    let target = snapshot_path(data_dir);
+    let tmp = data_dir.join("history.t3k.tmp");
+    let bak = data_dir.join("history.t3k.bak");
+    let payload = encode_snapshot(next_id, next_group_id, groups, entries);
+    if payload.len() > MAX_SNAPSHOT_BYTES || entries.len() > 50_000 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+
+    remove_if_present(&tmp)?;
+    let mut file = File::create_new(&tmp)?;
+    let result = (|| {
+        file.write_all(&payload)?;
+        file.sync_all()?;
+        drop(file);
+        // 上次若是从唯一可用的备份恢复，先把它转正。提交失败时仍能读取原记录。
+        if bak.try_exists()? {
+            if load_snapshot_file(&target).is_some() {
+                remove_if_present(&bak)?;
+            } else if load_snapshot_file(&bak).is_some() {
+                fs::rename(&bak, &target)?;
+            } else {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+        }
+        // 同目录原子覆盖。任一步失败都不允许退回到先删除原文件的路径。
+        fs::rename(&tmp, &target)
+    })();
+    if result.is_err() {
+        let _ = remove_if_present(&tmp);
+    }
+    result
 }
 
 pub fn load_snapshot(data_dir: &Path) -> LoadedSnapshot {
@@ -314,15 +371,7 @@ fn load_snapshot_file(path: &Path) -> Option<LoadedSnapshot> {
     })
 }
 
-/// 清理不再被任何历史条目引用的孤儿图片、派生缩略图 (`*_thumb.jpg`) 及富文本 (HTML/RTF) 磁盘文件。
-/// 使用 O(entries + files) HashSet 查表替代 O(files * entries) 线性扫描，降低大历史库及机械盘 I/O 抖动。
-pub fn gc_unreferenced_blobs(data_dir: &Path, entries: &[ClipboardEntry]) {
-    let dir = blobs_dir(data_dir);
-    let read_dir = match fs::read_dir(&dir) {
-        Ok(rd) => rd,
-        Err(_) => return,
-    };
-
+fn referenced_blobs(entries: &[ClipboardEntry]) -> HashSet<String> {
     let mut referenced: HashSet<String> = HashSet::with_capacity(entries.len().saturating_mul(2));
     for e in entries {
         if !e.image_rel_path.is_empty() {
@@ -339,6 +388,53 @@ pub fn gc_unreferenced_blobs(data_dir: &Path, entries: &[ClipboardEntry]) {
             referenced.insert(e.rtf_rel_path.to_ascii_lowercase());
         }
     }
+    referenced
+}
+
+/// 仅清理本条独占的附件，不扫描或删除其它文件。拒绝沿目录链接清理。
+pub(crate) fn remove_protected_blobs(
+    data_dir: &Path,
+    removed: &ClipboardEntry,
+    entries: &[ClipboardEntry],
+) -> bool {
+    let files = referenced_blobs(std::slice::from_ref(removed));
+    if files.is_empty() {
+        return true;
+    }
+    let dir = blobs_dir(data_dir);
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() && !meta.is_symlink() => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return false;
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        _ => return false,
+    };
+    let keep = referenced_blobs(entries);
+    let mut ok = true;
+    for file in files.difference(&keep) {
+        if sanitize_blob_filename(file) != *file || remove_if_present(&dir.join(file)).is_err() {
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// 清理不再被任何历史条目引用的孤儿图片、派生缩略图 (`*_thumb.jpg`) 及富文本 (HTML/RTF) 磁盘文件。
+/// 使用 O(entries + files) HashSet 查表替代 O(files * entries) 线性扫描，降低大历史库及机械盘 I/O 抖动。
+pub fn gc_unreferenced_blobs(data_dir: &Path, entries: &[ClipboardEntry]) {
+    let dir = blobs_dir(data_dir);
+    let read_dir = match fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(_) => return,
+    };
+    let referenced = referenced_blobs(entries);
 
     for item in read_dir.flatten() {
         let name = match item.file_name().into_string() {

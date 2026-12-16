@@ -336,7 +336,8 @@ void RunHistoryManager::initForSid(const std::wstring& sid) {
 bool RunHistoryManager::bindClientUserContext(
     HANDLE clientToken,
     bool isSameUserProcessSid,
-    const std::wstring& clientSid
+    const std::wstring& clientSid,
+    const std::wstring& portableDir
 ) {
     stopFlushWorker();
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
@@ -359,7 +360,10 @@ bool RunHistoryManager::bindClientUserContext(
         }
     }
 
-    const std::wstring targetUserDir = resolveLocalAppDataUserServiceDir(hasKernelToken ? duplicatedToken : nullptr);
+    // Only the authenticated same-user process may use the host's portable directory.
+    const std::wstring targetUserDir = isSameUserProcessSid && !hasKernelToken && !portableDir.empty()
+        ? portableDir
+        : resolveLocalAppDataUserServiceDir(hasKernelToken ? duplicatedToken : nullptr);
     if (targetUserDir.empty()) {
         if (duplicatedToken) CloseHandle(duplicatedToken);
         return false;

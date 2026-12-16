@@ -12,7 +12,7 @@
 //   4. workflows   — 上下文超级面板直达、5 内置预设 + 自定义动作流新建/启停/运行/删除；
 //   5. stats       — 已抽离至独立高内聚模块 views/stats_studio.rs（CNC 3D 机械键盘热力图与趋势工作台）；
 //   6. performance — 实时双进程遥测、4 维全中文硬件自适应画像、3 大内存支柱、
-//                    6 态机制筛选 + 6 架构层 22 项透明治理策略与设置直达；
+//                    6 态机制筛选 + 6 架构层 23 项透明治理策略与设置直达；
 //   7. about       — 旗舰品牌名片、完整中文化更新通道状态机、产品缘起 3 支柱与作者自述、
 //                    官网透明双卡 (compare/stats)、可折叠 4 梯队技术栈矩阵、SignPath 致谢。
 // ─────────────────────────────────────────────────────────────────────────────
@@ -41,7 +41,7 @@ use tools3000_settings_model::{
 };
 
 use super::{
-    format_bytes_human, metric_tile, selectable_chip, std_button, ActiveModal,
+    format_bytes_human, icon_button, metric_tile, selectable_chip, std_button, ActiveModal,
     SettingsAppView,
 };
 use crate::assets_icons::lucide_svg;
@@ -135,7 +135,7 @@ fn sys_pipeline_flow_chips(steps: &[(String, u32)], pal: GpuiPalette) -> Div {
     row
 }
 
-/// 15 个内置功能模块静态目录元信息（与 C++ plugins.getAll 返回合并，离线亦可完整浏览）
+/// 16 个内置功能模块静态目录元信息（与 C++ plugins.getAll 返回合并，离线亦可完整浏览）
 struct BuiltinModuleSpec {
     id: &'static str,
     page_id: Option<&'static str>,
@@ -174,6 +174,15 @@ const BUILTIN_MODULES: &[BuiltinModuleSpec] = &[
         name_zh: "待办清单 (To Do)",
         desc_zh: "纯原生本地持久化待办应用，支持任务栏独立固定与 Microsoft To Do 无损导入",
         icon: "square-check",
+    },
+    BuiltinModuleSpec {
+        id: "dev_toolbox",
+        page_id: Some("dev_toolbox"),
+        related_pages: &[],
+        domain: "capture",
+        name_zh: "开发工具箱",
+        desc_zh: "离线工具包括 JSON 格式化、编码与时间戳转换、图片、密码、Token、二维码、数学计算器和文本统计",
+        icon: "terminal",
     },
     // 域 2：输入、手势与窗口掌控
     BuiltinModuleSpec {
@@ -4053,7 +4062,7 @@ impl SettingsAppView {
 
         let builtin_ids: HashSet<&'static str> = BUILTIN_MODULES.iter().map(|m| m.id).collect();
 
-        // 统一 5 态模块模型（兼容内置 15 项 + 任意动态外部扩展）
+        // 统一 5 态模块模型（兼容内置 16 项 + 任意动态外部扩展）
         struct ResolvedPluginRow {
             norm_id: String,
             rpc_id: String,
@@ -4431,6 +4440,8 @@ impl SettingsAppView {
                                 || row.is_external;
 
                             let (st_label, st_col) = match row.state {
+                                // 开发工具箱按需启动，启用只代表入口可用。
+                                "running" if row.norm_id == "dev_toolbox" => (i18n::tr_zh_str("已启用"), pal.success),
                                 "running" => (i18n::tr_zh_str("运行中"), pal.success),
                                 "pendingRestart" => (i18n::tr_zh_str("待重启生效"), pal.warning),
                                 "failed" => (i18n::tr_zh_str("加载失败"), pal.danger),
@@ -4615,6 +4626,19 @@ impl SettingsAppView {
                                                 .flex_shrink_0()
                                                 .gap(px(6.0))
                                                 .items_center()
+                                                .when(row_enabled && row.norm_id == "dev_toolbox", |r| {
+                                                    r.child(
+                                                        icon_button(
+                                                            "plg-open-dev-toolbox",
+                                                            "external-link",
+                                                            i18n::tr_zh("打开开发工具箱"),
+                                                            BTN_H_COMPACT,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.open_dev_toolbox(cx);
+                                                        })),
+                                                    )
+                                                })
                                                 .when_some(row.page_id, |r, pid| {
                                                     if row_enabled {
                                                         r.child(
@@ -6952,7 +6976,7 @@ impl SettingsAppView {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // 6. 性能与内存治理工作台 (performance) — 4 维全中文画像 + 3 支柱 + 6 态筛选 + 22 项 6 层策略矩阵
+    // 6. 性能与内存治理工作台 (performance) — 4 维全中文画像 + 3 支柱 + 6 态筛选 + 23 项 6 层策略矩阵
     // ═══════════════════════════════════════════════════════════════════════════
     pub(super) fn render_performance_page(
         &mut self,
@@ -7157,7 +7181,7 @@ impl SettingsAppView {
         let search_gpui_destroy_hint = format_duration_zh(eff_search_destroy_sec);
         let ql_gpui_destroy_hint = format_duration_zh(eff_ql_destroy_sec);
 
-        // 22 项 6 大架构层级透明治理策略模型
+        // 23 项 6 大架构层级透明治理策略模型
         struct PerfPolicyItem {
             layer: &'static str,
             mech: &'static str, // "on_demand" | "budget_cap" | "release_on_close" | "idle_reclaim" | "kernel_guard"
@@ -7345,7 +7369,16 @@ impl SettingsAppView {
                 param_badge: i18n::tr_zh_str("按需冷释放"),
                 nav_target: Some(("ocr", "translate", i18n::tr_zh_str("翻译设置"))),
             },
-            // 层级 5 · 剪贴板、待办与动作流 (3)
+            // 层级 5 · 剪贴板、待办、开发工具箱与动作流 (4)
+            PerfPolicyItem {
+                layer: "productivity",
+                mech: "release_on_close",
+                core: false,
+                title: i18n::tr_zh_str("开发工具箱"),
+                desc: i18n::tr_zh_str("仅在打开时启动独立进程，关闭窗口后释放资源。"),
+                param_badge: i18n::tr_zh_str("按需冷释放"),
+                nav_target: Some(("dev_toolbox", "", i18n::tr_zh_str("开发工具箱"))),
+            },
             PerfPolicyItem {
                 layer: "productivity",
                 mech: "idle_reclaim",
@@ -7911,7 +7944,7 @@ impl SettingsAppView {
                     ),
             );
 
-        // 4. 22 项底层策略矩阵接入 self.view_mode 三档渐进式披露
+        // 4. 23 项底层策略矩阵接入 self.view_mode 三档渐进式披露
         let is_simple_vm = matches!(self.view_mode, SettingsViewMode::Simple);
         let is_standard_vm = matches!(self.view_mode, SettingsViewMode::Standard);
         let simple_matrix_open = self
@@ -8024,7 +8057,7 @@ impl SettingsAppView {
                                     if std_matrix_all {
                                         i18n::tr_zh_str("仅看核心 6 项")
                                     } else {
-                                        i18n::tr_zh_str("展开全部 22 项")
+                                        i18n::tr_zh_str("展开全部 23 项")
                                     },
                                     BTN_H_COMPACT,
                                 )
@@ -8068,7 +8101,7 @@ impl SettingsAppView {
                 ),
         );
 
-        // 5. 6 大架构层级完整 22 项策略清单（带防截断 Tooltip 与精准设置子页直达按钮）
+        // 5. 6 大架构层级完整 23 项策略清单（带防截断 Tooltip 与精准设置子页直达按钮）
         for (layer_id, layer_title, layer_icon) in layers {
             let matched: Vec<&PerfPolicyItem> = policies
                 .iter()
@@ -8250,6 +8283,11 @@ impl SettingsAppView {
             .unwrap_or(false);
 
         // 严格对齐 UpdateChecker.cpp 更新通道状态机，100% 消灭裸英文枚举
+        // Default to disabled until the host has supplied its update policy.
+        let updates_enabled = self.update_state
+            .get("updatesEnabledForBuild")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let upd_status_raw = self
             .update_state
             .get("status")
@@ -8332,7 +8370,7 @@ impl SettingsAppView {
             && !is_downloading
             && !is_dismissed;
         let is_up_to_date = upd_status_raw.eq_ignore_ascii_case("upToDate") && !is_dismissed;
-        let is_unavailable = upd_status_raw.eq_ignore_ascii_case("unavailable");
+        let is_unavailable = !updates_enabled || upd_status_raw.eq_ignore_ascii_case("unavailable");
 
         let (upd_badge_zh, upd_badge_col) = if is_ready {
             (i18n::tr_zh_str("安装包已校验就绪"), pal.success)
@@ -8426,7 +8464,7 @@ impl SettingsAppView {
                                             BTN_H_STANDARD,
                                         )
                                         .primary()
-                                        .disabled(is_checking || is_downloading)
+                                        .disabled(!updates_enabled || is_checking || is_downloading)
                                         .icon(t3k_btn_icon("refresh-cw"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some(obj) = this.update_state.as_object_mut() {
@@ -8816,6 +8854,8 @@ impl SettingsAppView {
                             i18n::tr_zh_fmt_str("当前运行的 v{{app_ver}} 已是最新正式版本。", &[("app_ver", &format!("{}", app_ver))])
                         } else if is_checking {
                             i18n::tr_zh_str("正在连接 GitHub Releases 核对最新发行版本...")
+                        } else if !updates_enabled {
+                            i18n::tr_zh_str("已禁用")
                         } else if is_unavailable {
                             i18n::tr_zh_str("当前构建或离线环境未启用自动更新，可随时前往 GitHub Releases 获取最新版。")
                         } else {

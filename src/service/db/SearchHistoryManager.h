@@ -33,7 +33,8 @@ public:
     bool bindClientUserContext(
         HANDLE clientToken,
         bool isSameUserProcessSid,
-        const std::wstring& clientSid
+        const std::wstring& clientSid,
+        const std::wstring& portableDir = {}
     );
 
     // 记录搜索表达式

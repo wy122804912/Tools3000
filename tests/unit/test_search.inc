@@ -599,6 +599,31 @@ TEST(ContentSearchTest, ZipXmlTagStrippingNoSpuriousSpaces) {
     EXPECT_TRUE(engine.canSearchContent(L"pptx"));
 }
 
+TEST(PortableHistoryTest, SameUserHistoryIsBoundToServiceDataRoot) {
+    const auto root = std::filesystem::temp_directory_path() /
+        (L"T3kPortableHistory-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    ASSERT_TRUE(std::filesystem::create_directory(root));
+    const auto dir = root / L"service_user_data";
+    auto& runs = tools3000::service::db::RunHistoryManager::instance();
+    auto& searches = tools3000::service::db::SearchHistoryManager::instance();
+    EXPECT_FALSE(runs.bindClientUserContext(nullptr, false, L"fixture", dir.wstring()));
+    EXPECT_FALSE(searches.bindClientUserContext(nullptr, false, L"fixture", dir.wstring()));
+    ASSERT_TRUE(runs.bindClientUserContext(nullptr, true, L"fixture", dir.wstring()));
+    ASSERT_TRUE(searches.bindClientUserContext(nullptr, true, L"fixture", dir.wstring()));
+    runs.recordRun(L"D:\\fixture\\example.exe");
+    searches.recordSearch(L"example-query");
+    ASSERT_TRUE(runs.save());
+    ASSERT_TRUE(searches.save());
+    EXPECT_TRUE(std::filesystem::is_regular_file(dir / L"Run History.csv"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(dir / L"Search History.csv"));
+    runs.init((dir / L"Run History.csv").wstring());
+    searches.init((dir / L"Search History.csv").wstring());
+    EXPECT_EQ(runs.getRunCount(L"D:\\fixture\\example.exe"), 1u);
+    EXPECT_EQ(searches.size(), 1u);
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
 TEST(RunHistoryTest, PersistenceAndFrecencyCalculation) {
     wchar_t tempPath[MAX_PATH]{};
     GetTempPathW(MAX_PATH, tempPath);

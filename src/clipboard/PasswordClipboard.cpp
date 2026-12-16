@@ -1,0 +1,145 @@
+#include "clipboard/ClipboardManager.h"
+#include "clipboard/ClipboardRustFfi.h"
+#include "clipboard/PasswordVault.h"
+#include "clipboard/PasswordClipboardPolicy.h"
+#include "common/PrivateClipboard.h"
+#include "core/utils/WinUtils.h"
+#include <algorithm>
+
+namespace tools3000::clipboard {
+namespace {
+
+bool putBytes(UINT format, const void* bytes, size_t len) {
+    if (!format) return false;
+    HGLOBAL block = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len);
+    if (!block) return false;
+    if (void* p = GlobalLock(block)) {
+        memcpy(p, bytes, len);
+        GlobalUnlock(block);
+        if (SetClipboardData(format, block)) return true;
+        if (void* failed = GlobalLock(block)) {
+            SecureZeroMemory(failed, len);
+            GlobalUnlock(block);
+        }
+    }
+    GlobalFree(block);
+    return false;
+}
+
+// A moved entry may still be the current unmarked clipboard text.
+bool clearMatchingOriginal(HWND owner, const std::string& original) {
+    if (!owner || !IsClipboardFormatAvailable(CF_UNICODETEXT)) return true;
+    if (!OpenClipboard(owner)) return false;
+    bool ok = true;
+    if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+        auto text = core::WinUtils::utf8ToWstring(original);
+        WipeString<wchar_t> wipe{text};
+        const HANDLE handle = GetClipboardData(CF_UNICODETEXT);
+        const auto* data = handle ? static_cast<const wchar_t*>(GlobalLock(handle)) : nullptr;
+        if (data) {
+            const auto n = GlobalSize(handle) / sizeof(wchar_t);
+            const bool match = !text.empty() && n > text.size() && data[text.size()] == 0 &&
+                               std::equal(text.begin(), text.end(), data);
+            GlobalUnlock(handle);
+            if (match) ok = EmptyClipboard() != FALSE;
+        } else {
+            ok = false;
+        }
+    }
+    CloseClipboard();
+    return ok;
+}
+}  // namespace
+
+bool ClipboardManager::passwordSourceBusy(uint64_t id) const {
+    const auto queue = getPasteQueueSnapshot();
+    return queue.autoFilling || std::any_of(queue.items.begin(), queue.items.end(),
+        [id](const auto& item) { return item.historyId == id; });
+}
+
+int ClipboardManager::removeProtectedSource(uint64_t id, const std::string& original) {
+    if (!id || !isEnabled() || passwordSourceBusy(id) ||
+        !passwordAccess().active(GetTickCount64())) return 0;
+    const int result = t3k_clip_remove_protected_source(id, original.c_str());
+    if (result != 0) {
+        notifyChanged({{"deletedId", id}});
+        if (!clearMatchingOriginal(m_listenerHwnd, original)) return -1;
+    }
+    return result;
+}
+
+bool ClipboardManager::copyPassword(std::string_view value) {
+    if (!m_listenerHwnd || !isEnabled() || !passwordAccess().active(GetTickCount64()) ||
+        value.empty() || value.size() > 512 * 1024 || value.find('\0') != std::string_view::npos)
+        return false;
+    const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
+                                          static_cast<int>(value.size()), nullptr, 0);
+    if (!count) return false;
+    std::wstring text(count, L'\0');
+    WipeString<wchar_t> wipe{text};
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
+                             static_cast<int>(value.size()), text.data(), count)) return false;
+    const UINT privateFmt = common::passwordClipboardFormat();
+    const UINT cloud = RegisterClipboardFormatW(L"CanUploadToCloudClipboard");
+    if (!privateFmt || !cloud || !m_fmtExcludeMonitor || !m_fmtViewerIgnore || !m_fmtCanIncludeHistory ||
+        !OpenClipboard(m_listenerHwnd)) return false;
+
+    bool ok = false;
+    if (isEnabled() && passwordAccess().active(GetTickCount64()) && EmptyClipboard()) {
+        // Set every privacy marker and arm cleanup before exposing any text.
+        m_passwordClearAt = GetTickCount64() + PasswordClipboardPolicy::lifetimeMs;
+        ok = SetTimer(m_listenerHwnd, IDT_PASSWORD_CLEAR, PasswordClipboardPolicy::lifetimeMs, nullptr) &&
+             PasswordClipboardPolicy::publish(putBytes, privateFmt, m_fmtExcludeMonitor, m_fmtViewerIgnore,
+                                              m_fmtCanIncludeHistory, cloud, text);
+        if (!ok) {
+            EmptyClipboard();
+            KillTimer(m_listenerHwnd, IDT_PASSWORD_CLEAR);
+            m_passwordSequence = 0;
+        }
+    }
+    // Snapshot while we own the clipboard. A remote writer can replace it immediately on close.
+    if (ok) {
+        const DWORD seq = GetClipboardSequenceNumber();
+        m_passwordSequence = seq;
+        m_protectedCaptureSequence = seq;
+    }
+    CloseClipboard();
+    return ok;
+}
+
+void ClipboardManager::clearTemporaryPassword() {
+    if (!m_listenerHwnd) return;
+    KillTimer(m_listenerHwnd, IDT_PASSWORD_CLEAR);
+    const DWORD seq = m_passwordSequence.load();
+    if (!seq || GetClipboardSequenceNumber() != seq || GetClipboardOwner() != m_listenerHwnd) {
+        m_passwordSequence = 0;
+        return;
+    }
+    bool retry = true;
+    if (OpenClipboard(m_listenerHwnd)) {
+        retry = PasswordClipboardPolicy::mayClear(seq, GetClipboardSequenceNumber(),
+                    GetClipboardOwner() == m_listenerHwnd, common::isPasswordClipboard()) && !EmptyClipboard();
+        CloseClipboard();
+    }
+    if (retry) SetTimer(m_listenerHwnd, IDT_PASSWORD_CLEAR, PasswordClipboardPolicy::retryMs, nullptr);
+    else m_passwordSequence = 0;
+}
+
+void ClipboardManager::refreshPasswordProtection() {
+    // A pre-existing row may already have cached a preview in the paste queue.
+    const auto snapshot = m_pasteQueue.snapshot();
+    for (const auto& item : snapshot.items) {
+        const bool hidden = item.historyId ? t3k_clip_password_hidden(item.historyId) != 0
+                                           : PasswordVault::protectedText(item.inlineText);
+        if (hidden) m_pasteQueue.removeByQueueItemId(item.queueItemId);
+    }
+    notifyChanged({{"passwordFilterChanged", true}});
+}
+
+void ClipboardManager::lockPasswords() {
+    passwordAccess().lock();
+    m_passwordClearAt = 0;
+    clearTemporaryPassword();
+}
+
+}  // namespace tools3000::clipboard

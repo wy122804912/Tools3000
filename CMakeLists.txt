@@ -387,6 +387,8 @@ add_custom_target(tools3000_kbd_remap_rs_target DEPENDS "${RUST_KBD_REMAP_LIB}")
 set(UI_OBJECT_SOURCES
     src/keyboard_remapper/KeyboardRemapper.cpp
     src/clipboard/ClipboardManager.cpp
+    src/clipboard/PasswordVault.cpp
+    src/clipboard/PasswordClipboard.cpp
     src/clipboard/ClipboardNativeDrag.cpp
     src/clipboard/PasteQueueEngine.cpp
     src/ui/PasteQueueOverlay.cpp
@@ -579,6 +581,9 @@ set_target_properties(Plugin_DialogEnhancer PROPERTIES RUNTIME_OUTPUT_DIRECTORY 
 set(HOST_OTHER_SOURCES
     src/main.cpp
     src/ui/SlintClipboardWindow.cpp
+    src/ui/PasswordDialog.cpp
+    src/ui/PasswordDialogStyle.cpp
+    src/ui/PasswordVerification.cpp
     src/ui/FileLocksmithWindow.cpp
     src/ui/QuickLookWindow.cpp
     src/ui/ToastOverlay.cpp
@@ -591,7 +596,7 @@ set_target_properties(Tools3000 PROPERTIES OUTPUT_NAME "Tools3000")
 tools3000_add_version_resource(Tools3000 "Tools3000 Desktop Productivity Toolkit" "Tools3000.exe" VFT_APP)
 target_include_directories(Tools3000 PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(Tools3000 PRIVATE "${RUST_CLIPBOARD_LIB}" "${RUST_KBD_REMAP_LIB}" Tools3000Core
-    shlwapi shell32 user32 gdi32 ole32 oleaut32 advapi32 comctl32 comdlg32 shcore d2d1 dwrite wtsapi32 dwmapi windowscodecs version propsys ${TOOLS3000_RUST_STD_WIN_LIBS}
+    shlwapi shell32 user32 gdi32 ole32 oleaut32 advapi32 comctl32 comdlg32 shcore d2d1 dwrite wtsapi32 dwmapi windowscodecs version propsys credui secur32 gdiplus ${TOOLS3000_RUST_STD_WIN_LIBS}
 )
 
 # A runnable host build must contain the same validated plugin bundle that the
@@ -740,6 +745,10 @@ if(BUILD_TESTING)
             ${CMAKE_SOURCE_DIR}/tests/unit
             ${SUITE_INCLUDE_DIRS}
         )
+        if(MSVC)
+            # GoogleTest stringifies assertions containing raw JSON with escaped quotes.
+            target_compile_options(${SUITE_TARGET} PRIVATE /Zc:preprocessor)
+        endif()
         if(MSVC AND SUITE_BIGOBJ)
             target_compile_options(${SUITE_TARGET} PRIVATE /bigobj)
         endif()
@@ -795,6 +804,8 @@ if(BUILD_TESTING)
         BIGOBJ
         SOURCES
             tests/unit/test_core_suite.cpp
+            tests/unit/test_dev_toolbox.cpp
+            tests/unit/test_password_vault.cpp
             tests/unit/test_industry_preview_suite.cpp
         OBJECT_LIBS ui_objects gesture_objects service_objects dialog_objects
         CMAKE_DEPS tools3000_content_rs_target tools3000_clipboard_rs_target tools3000_kbd_remap_rs_target
@@ -804,7 +815,7 @@ if(BUILD_TESTING)
             ole32 oleaut32 wbemuuid shcore advapi32 shlwapi d2d1 dwrite winmm winhttp
             windowsapp dbghelp version propsys uiautomationcore ${TOOLS3000_RUST_STD_WIN_LIBS}
         OWNED_DIRS src/core src/common src/clipboard src/keyboard_remapper src/text_expander
-        TEST_SOURCES tests/unit/test_core.inc tests/unit/test_industry_preview.inc
+        TEST_SOURCES tests/unit/test_core.inc tests/unit/test_dev_toolbox.cpp tests/unit/test_password_vault.cpp tests/unit/test_industry_preview.inc
         FALLBACK_DIRS src/core src/common src/ui src/clipboard src/keyboard_remapper src/gesture src/service
     )
 

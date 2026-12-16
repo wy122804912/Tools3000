@@ -23,6 +23,7 @@ namespace tools3000::core {
 class TOOLS3000CORE_API KeyboardHook {
 public:
     static KeyboardHook& instance();
+    static void setPrivateInputWindow(HWND hwnd) noexcept;
 
     bool install();
     void uninstall();

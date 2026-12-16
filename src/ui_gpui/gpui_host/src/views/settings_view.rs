@@ -1,5 +1,5 @@
 // ─────────────────────────────────────────────────────────────────────────────
-// settings_view.rs — Tools3000 GPUI 0.3.0 全量 24 页设置中心主壳体、通用控件引擎与模态窗
+// settings_view.rs — Tools3000 GPUI 0.3.0 全量 25 页设置中心主壳体、通用控件引擎与模态窗
 //
 // 架构分层（高内聚、低耦合、SSOT 单一事实源）：
 //   - settings_view.rs         : 主壳体、顶栏、可折叠响应式左侧栏、全局搜索、10 类通用控件引擎
@@ -1845,6 +1845,10 @@ impl SettingsAppView {
                     self.fetch_rpc_into("_capture_history", "capture.getHistory", json!({}), cx);
                 }
             }
+            "devToolbox:settingsChanged" => {
+                self.domains.insert("dev_toolbox".into(), payload);
+                cx.notify();
+            }
             "clipboard:updated" | "clipboard:settingsChanged" => {
                 if self.active_page == "clipboard" {
                     self.fetch_rpc_into("clipboard", "clipboard.getSettings", json!({}), cx);
@@ -2311,6 +2315,10 @@ impl SettingsAppView {
         self.fetch_rpc_into("_changelog_state", "app.getChangelogState", json!({}), cx);
         self.fetch_rpc_into("_onboarding_done", "config.get", json!({ "key": "/app/onboardingCompleted" }), cx);
         self.fetch_rpc_into("_stats_layout_pref", "config.get", json!({ "key": "/stats/keyboardLayout" }), cx);
+        // 全局搜索可直接编辑工具箱设置，首次打开设置中心也需要真实值。
+        if self.active_page != "dev_toolbox" {
+            self.fetch_rpc_into("dev_toolbox", "devToolbox.getSettings", json!({}), cx);
+        }
         self.fetch_rpc_into("_stats_palette_pref", "config.get", json!({ "key": "/stats/heatmapPalette" }), cx);
     }
 
@@ -2341,6 +2349,10 @@ impl SettingsAppView {
             }
             "workflows" => {
                 self.fetch_rpc_into("_workflows", "workflow.getAll", json!({}), cx);
+                self.fetch_rpc_into("_hotkeys", "hotkey.getAll", json!({}), cx);
+            }
+            "dev_toolbox" => {
+                self.fetch_rpc_into("dev_toolbox", "devToolbox.getSettings", json!({}), cx);
                 self.fetch_rpc_into("_hotkeys", "hotkey.getAll", json!({}), cx);
             }
             "todo" => {
@@ -3164,10 +3176,7 @@ impl SettingsAppView {
                 match serde_json::to_string_pretty(&val) {
                     Ok(pretty_json) => {
                         cx.write_to_clipboard(ClipboardItem::new_string(pretty_json.clone()));
-                        let base_dir = std::env::var("LOCALAPPDATA")
-                            .map(std::path::PathBuf::from)
-                            .unwrap_or_else(|_| std::env::temp_dir());
-                        let export_dir = base_dir.join("Tools3000").join("exports");
+                        let export_dir = tools3000_todo_engine::app_data_root().join("exports");
                         let export_path = export_dir.join("text_expander_export.json");
                         let write_res = std::fs::create_dir_all(&export_dir)
                             .and_then(|_| std::fs::write(&export_path, pretty_json.as_bytes()));
@@ -4242,10 +4251,29 @@ impl SettingsAppView {
             }
             st
         });
-        let sub = cx.subscribe_in(&input, window, move |this, state, ev: &InputEvent, _, cx| {
+        let sub = cx.subscribe_in(&input, window, move |this, state, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                 let next = state.read(cx).value().to_string();
                 let existing = resolve_setting_display_string(&resolve_domain_value(&this.domains, def));
+                if def.kind == ControlKind::IntStepper {
+                    // 仅提交有效整数。输入未完成或越界时保留原上限，避免误触发历史清理。
+                    let valid = next.trim().parse::<i32>().ok()
+                        .filter(|n| (def.min_val..=def.max_val).contains(n));
+                    let text = valid.map(|n| n.to_string()).unwrap_or_else(|| existing.clone());
+                    if text != next {
+                        state.update(cx, |st, cx| st.set_value(text.clone(), window, cx));
+                    }
+                    if let Some(n) = valid {
+                        if text != existing {
+                            this.text_input_last_backend.insert(def.id.to_string(), text);
+                            this.commit_setting(def, json!(n), cx);
+                        }
+                    } else {
+                        this.toast_text = Some((format!("{} · {}–{}", i18n::tr_zh_str(def.fallback_zh), def.min_val, def.max_val), true));
+                        cx.notify();
+                    }
+                    return;
+                }
                 if next != existing {
                     this.text_input_last_backend
                         .insert(def.id.to_string(), next.clone());
@@ -4261,6 +4289,20 @@ impl SettingsAppView {
     }
 
     /// 执行 schema.rs 中的全部 ActionRow 主/次动作
+    fn open_dev_toolbox(&mut self, cx: &mut Context<Self>) {
+        if !self.active_plugins.contains("dev_toolbox") {
+            self.toast_text = Some((i18n::tr_zh_str("请先启用此模块"), true));
+            cx.notify();
+            return;
+        }
+        self.invoke_host_action(
+            "devToolbox.open",
+            json!({}),
+            i18n::tr_zh_str("正在打开开发工具箱"),
+            cx,
+        );
+    }
+
     fn trigger_schema_action(
         &mut self,
         def: &'static SettingDef,
@@ -4268,6 +4310,7 @@ impl SettingsAppView {
         cx: &mut Context<Self>,
     ) {
         match (def.id, secondary) {
+            ("dev-open", false) => self.open_dev_toolbox(cx),
             ("gen-act-config-io", false) => {
                 self.invoke_host_action(
                     "config.export",
@@ -4510,7 +4553,10 @@ impl SettingsAppView {
         let modified = is_modified(&self.domains, def);
         let dep_eval = evaluate_dependency(&self.domains, def);
         let policy_locked = is_setting_locked(&self.domains, def);
+        let update_locked = matches!(def.id, "gen-check-updates" | "gen-auto-dl")
+            && self.update_state.get("updatesEnabledForBuild").and_then(Value::as_bool) != Some(true);
         let dep_disabled_hint: Option<SharedString> = match evaluate_dependency_hints(&self.domains, def) {
+            _ if update_locked => Some(i18n::tr_zh_str("当前环境不可自动更新").into()),
             Some((h_zh, h_en)) if !h_zh.is_empty() || !h_en.is_empty() => {
                 Some(i18n::t_or("", h_zh, h_en))
             }
@@ -4579,6 +4625,19 @@ impl SettingsAppView {
                     .on_change(cx.listener(move |this, checked, _, cx| {
                         this.commit_setting(def, json!(*checked), cx);
                     }))
+                    .into_any_element()
+            }
+            ControlKind::IntStepper if def.domain == "dev_toolbox" => {
+                let input = self.ensure_setting_input(
+                    def, &resolve_setting_display_string(&val), window, cx,
+                );
+                h_flex()
+                    .gap(px(8.0))
+                    .items_center()
+                    .text_size(px(crate::typography::TYPE_CAPTION))
+                    .text_color(pal.text_muted)
+                    .child(ltr_isolate(&format!("{}–{}", def.min_val, def.max_val)))
+                    .child(div().w(px(88.0)).child(Input::new(&input)))
                     .into_any_element()
             }
             ControlKind::IntStepper => {
@@ -5430,7 +5489,7 @@ impl SettingsAppView {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let dft = default_value(def);
                                 if let Some(inp) = this.text_inputs.get(def.id).cloned() {
-                                    let s = dft.as_str().unwrap_or("").to_string();
+                                    let s = resolve_setting_display_string(&dft);
                                     inp.update(cx, |st, cx| st.set_value(s, window, cx));
                                 }
                                 this.commit_setting(def, dft, cx);
@@ -5784,7 +5843,7 @@ impl SettingsAppView {
                         }),
                 ),
             )
-            // 2. 24 页世界级黄金排版导航列表（支持全语种截断 + 悬停完整标题 Tooltip）
+            // 2. 25 页世界级黄金排版导航列表（支持全语种截断 + 悬停完整标题 Tooltip）
             .child(
                 v_flex()
                     .flex_1()
@@ -5975,7 +6034,7 @@ impl SettingsAppView {
     }
 
 
-    // ── 页面专属工作台路由分发（全部 24 页 0 空屏） ────────────────────────
+    // ── 页面专属工作台路由分发（全部 25 页 0 空屏） ────────────────────────
     fn render_page_workbench(
         &mut self,
         pal: GpuiPalette,
