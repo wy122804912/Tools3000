@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "core/utils/Export.h"
 #include "core/Tools3000Version.h"
@@ -73,8 +73,21 @@ struct ModInsightSnapshot {
 class TOOLS3000CORE_API UpdateChecker final {
 public:
     static UpdateChecker& instance();
-    // Custom builds are updated by merging upstream source, never by installing official binaries.
-    static constexpr bool updatesEnabledForBuild = false;
+    // Only the fork's stable portable releases are eligible for updates.
+    static constexpr bool updatesEnabledForBuild = true;
+
+    struct PortableRelease {
+        std::string tag;
+        std::string releaseUrl;
+        std::string notes;
+        std::string assetName;
+        std::string downloadUrl;
+        std::string sha256;
+        uint64_t size = 0;
+    };
+    static bool parsePortableRelease(std::string_view body, PortableRelease& out);
+    static bool verifyPortablePackage(const std::filesystem::path& path,
+                                      uint64_t expectedSize, std::string_view expectedSha256);
 
     /// Starts a background check. A started check emits `update.result` and `update.state`.
     bool checkAsync(bool force = false);
@@ -109,7 +122,7 @@ public:
     /// Returns a JSON snapshot string of the latest update & download state.
     std::string getStateJsonString() const;
 
-    /// Returns a verbatim JSON preview of the exact decoupled gateway URLs & state
+    /// Returns a preview of the fork update request and disabled analytics slots
     /// that this installation would send (for Settings -> General -> Privacy transparency UI).
     /// Strictly read-only: never starts Tools3000_Service.exe or loads OCR models.
     std::string getPrivacyPingPreviewJsonString() const;
@@ -209,8 +222,6 @@ public:
         int64_t nowUnix,
         int64_t lastAttemptUnix,
         int64_t lastSuccessUnix) noexcept;
-    /// 强校验边缘网关响应（防域名到期停放页或第三方抢注伪造 JSON，未通过时自动静默回退 GitHub 官方源）
-    static bool isTrustedGatewayReleasePayload(std::string_view jsonBody);
     static bool isPreReleaseVersion(std::string_view version) noexcept;
     static bool isNewerVersion(std::string_view candidate, std::string_view current);
     static std::string selectBestReleaseJsonFromList(
@@ -239,14 +250,16 @@ public:
         const std::filesystem::path& targetDir,
         const std::filesystem::path& logFilePath,
         uint32_t parentPid,
-        bool relaunchAfterUpdate = true);
+        bool relaunchAfterUpdate = true,
+        std::string_view expectedSha256 = {});
     static bool launchPortableInPlaceUpdater(
         const std::filesystem::path& zipPath,
         const std::filesystem::path& targetDir,
         uint32_t parentPid,
         std::string& outError,
         bool relaunchAfterUpdate = true,
-        std::filesystem::path* outScriptPath = nullptr);
+        std::filesystem::path* outScriptPath = nullptr,
+        std::string_view expectedSha256 = {});
 
 private:
     struct UpdateStateSnapshot {
@@ -259,7 +272,7 @@ private:
         std::string releaseNotes;
         std::string assetName;
         std::string downloadUrl;
-        std::string checksumUrl;
+        std::string expectedSha256;
         uint64_t assetSize = 0;
         uint64_t downloadedBytes = 0;
         int progress = 0;
@@ -273,7 +286,6 @@ private:
     UpdateChecker& operator=(const UpdateChecker&) = delete;
 
     void workerMain(std::stop_token stopToken, bool autoDownloadIfAvailable);
-    void sendDecoupledMonthlyInsights(std::stop_token stopToken, const UtcCalendarBuckets& todayBuckets);
     void downloadWorkerMain(std::stop_token stopToken, bool isAutoTriggered);
     bool startDownloadInternal(bool isAutoTriggered);
     void broadcastStateLocked(bool emitLegacyResult, bool emitToast);

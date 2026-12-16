@@ -3743,7 +3743,7 @@ impl SettingsAppView {
                         } else {
                             "Slot 1".to_string()
                         },
-                        i18n::tr_zh_str("版本更新检查 (/v1/latest)"),
+                        i18n::tr_zh_str("检查更新"),
                         if !s1_active {
                             i18n::tr_zh_str("自动检查更新已关闭，本槽不会发起任何网络请求。")
                         } else if s1_param_free {
@@ -8263,11 +8263,12 @@ impl SettingsAppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let app_ver = self
-            .system_info
-            .get("appVersion")
+            .update_state
+            .get("currentVersion")
+            .or_else(|| self.system_info.get("appVersion"))
             .or_else(|| self.system_info.get("version"))
             .and_then(Value::as_str)
-            .unwrap_or("2.3.x")
+            .unwrap_or(env!("CARGO_PKG_VERSION"))
             .to_string();
         let build_date = self
             .system_info
@@ -8308,13 +8309,14 @@ impl SettingsAppView {
             .get("latestVersion")
             .and_then(Value::as_str)
             .unwrap_or("")
+            .trim_start_matches(['v', 'V'])
             .to_string();
         let release_url = self
             .update_state
             .get("releaseUrl")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("https://github.com/yuan278501381/tools3000/releases")
+            .filter(|s| s.starts_with(super::settings_modals::GITHUB_RELEASES_URL))
+            .unwrap_or(super::settings_modals::GITHUB_RELEASES_URL)
             .to_string();
         let asset_size = self.update_state.get("assetSize").and_then(Value::as_u64).unwrap_or(0);
         let downloaded_bytes = self
@@ -8591,7 +8593,7 @@ impl SettingsAppView {
                                         div()
                                             .text_size(px(crate::typography::TYPE_SUBHEAD))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child(i18n::tr_zh_str("版本更新通道")),
+                                            .child(format!("{} · wy122804912/Tools3000", i18n::tr_zh_str("版本更新通道"))),
                                     )
                                     .child(status_pill(upd_badge_col, upd_badge_zh, pal))
                                     .when(
@@ -8706,7 +8708,7 @@ impl SettingsAppView {
                                                 })),
                                         )
                                     })
-                                    .when(is_available || is_error, |row| {
+                                    .when(is_available || is_error || is_unavailable, |row| {
                                         let u = rel_url_open.clone();
                                         let dl_label = if is_error {
                                             i18n::tr_zh_str("重试下载")
@@ -8717,6 +8719,7 @@ impl SettingsAppView {
                                         };
                                         row.child(
                                             std_button("about-dl-upd", dl_label, BTN_H_STANDARD)
+                                                .disabled(!has_update || is_checking)
                                                 .primary()
                                                 .icon(t3k_btn_icon("download"))
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -8849,9 +8852,9 @@ impl SettingsAppView {
                         let note = if is_ready {
                             i18n::tr_zh_fmt_str("新版本 v{{latest_ver}} 已下载并通过 SHA-256 哈希验真，点击「立即安装并重启」无缝就地升级。", &[("latest_ver", &format!("{}", latest_ver))])
                         } else if is_available {
-                            i18n::tr_zh_fmt_str("检测到官方新版本 v{{latest_ver}}，安装包支持自动校验与零数据丢失就地升级。", &[("latest_ver", &format!("{}", latest_ver))])
+                            i18n::tr_zh_fmt_str("发现新版本 {{version}}", &[("version", &format!("v{latest_ver}"))])
                         } else if is_up_to_date {
-                            i18n::tr_zh_fmt_str("当前运行的 v{{app_ver}} 已是最新正式版本。", &[("app_ver", &format!("{}", app_ver))])
+                            i18n::tr_zh_str("Tools3000 已是最新版本")
                         } else if is_checking {
                             i18n::tr_zh_str("正在连接 GitHub Releases 核对最新发行版本...")
                         } else if !updates_enabled {
@@ -8859,7 +8862,7 @@ impl SettingsAppView {
                         } else if is_unavailable {
                             i18n::tr_zh_str("当前构建或离线环境未启用自动更新，可随时前往 GitHub Releases 获取最新版。")
                         } else {
-                            i18n::tr_zh_str("所有官方发行包均经 SHA-256 校验与代码签名保护；点击上方「检查更新」即可获取最新版本。")
+                            i18n::tr_zh_str("仅拉取公开发行版本号与校验信息，不携带任何统计查询参数或用户标识。")
                         };
                         col.child(div().text_size(px(crate::typography::TYPE_CAPTION)).text_color(pal.text_muted).child(note))
                     }),

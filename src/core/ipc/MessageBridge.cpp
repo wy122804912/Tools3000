@@ -3676,7 +3676,7 @@ void MessageBridge::registerBuiltinHandlers() {
             {"minimizeToTray", config.get<bool>("/general/minimizeToTray", true)},
             {"checkUpdates", UpdateChecker::updatesEnabledForBuild && config.get<bool>("/general/checkUpdates", true)},
             {"autoDownloadUpdates", UpdateChecker::updatesEnabledForBuild && config.get<bool>("/general/autoDownloadUpdates", true)},
-            {"anonymousUpdatePing", config.get<bool>("/general/anonymousUpdatePing", true)},
+            {"anonymousUpdatePing", false},
             {"showChangelogOnUpdate", config.get<bool>("/general/showChangelogOnUpdate", true)},
             {"autoReleaseSettingsMemory", config.get<bool>("/general/autoReleaseSettingsMemory", true)},
             {"gpuiMemoryPolicy", config.get<std::string>("/general/gpuiMemoryPolicy", currentDefaultGpuiMemoryPolicyId())},
@@ -3758,7 +3758,7 @@ void MessageBridge::registerBuiltinHandlers() {
     });
     registerHandler("general.updateSettings", [](const json& params) -> json {
         static const std::unordered_set<std::string> boolKeys = {
-            "autoStart", "runAsAdmin", "minimizeToTray", "checkUpdates", "autoDownloadUpdates", "anonymousUpdatePing", "showChangelogOnUpdate", "autoReleaseSettingsMemory", "keycastEnabled", "showOnboarding"
+            "autoStart", "runAsAdmin", "minimizeToTray", "checkUpdates", "autoDownloadUpdates", "showChangelogOnUpdate", "autoReleaseSettingsMemory", "keycastEnabled", "showOnboarding"
         };
         static const std::unordered_set<std::string> themes = {"system", "light", "dark"};
         static const std::unordered_set<std::string> trayIconThemes = {"system", "auto", "light", "dark", "color"};

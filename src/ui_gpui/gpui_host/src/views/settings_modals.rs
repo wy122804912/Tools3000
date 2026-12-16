@@ -56,7 +56,7 @@ use crate::ui_primitives::{
     BTN_H_STANDARD, R_CARD, R_CHIP, R_CONTROL, R_OVERLAY,
 };
 
-const GITHUB_RELEASES_URL: &str = "https://github.com/yuan278501381/Tools3000/releases";
+pub(super) const GITHUB_RELEASES_URL: &str = "https://github.com/wy122804912/Tools3000/releases";
 const GITHUB_ISSUES_URL: &str = "https://github.com/yuan278501381/Tools3000/issues";
 const FEEDBACK_MAX_IMAGE_BYTES: usize = 6 * 1024 * 1024;
 
@@ -1253,7 +1253,11 @@ impl SettingsAppView {
                                         BTN_H_COMPACT,
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let url = format!("{GITHUB_RELEASES_URL}/tag/{tag_open}");
+                                        let url = if tag_open.contains("-custom.") {
+                                            format!("{GITHUB_RELEASES_URL}/tag/{tag_open}")
+                                        } else {
+                                            GITHUB_RELEASES_URL.to_owned()
+                                        };
                                         this.invoke_host_action(
                                             "system.openUrl",
                                             json!({ "url": url }),

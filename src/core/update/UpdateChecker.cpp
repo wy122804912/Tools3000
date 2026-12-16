@@ -36,24 +36,10 @@
 namespace tools3000::core {
 namespace {
 
-constexpr wchar_t GatewayHost[] = L"api.tools3000.org";
-constexpr const char* GatewayOrigin = "https://api.tools3000.org";
-constexpr wchar_t GatewayRequestHeaders[] = L"Accept: application/json\r\n";
-constexpr wchar_t GatewayInsightsUserAgent[] = L"Tools3000-Insights/1";
-constexpr int GatewayTimeoutMs = 5500;
-constexpr int EnvSlotStaggerDelayMs = 900;
-constexpr int ModSlotStaggerDelayMs = 1800;
 constexpr wchar_t ApiHost[] = L"api.github.com";
-constexpr wchar_t LatestReleasePath[] =
-    L"/repos/yuan278501381/Tools3000/releases/latest";
-constexpr wchar_t AllReleasesPath[] =
-    L"/repos/yuan278501381/Tools3000/releases?per_page=15";
-constexpr wchar_t ReleaseWebHost[] = L"github.com";
-constexpr wchar_t ReleaseWebLatestPath[] =
-    L"/yuan278501381/Tools3000/releases/latest";
-constexpr wchar_t RawGitHubHost[] = L"raw.githubusercontent.com";
-constexpr wchar_t ScoopManifestPath[] =
-    L"/yuan278501381/Tools3000/main/bucket/tools3000.json";
+constexpr wchar_t LatestReleasePath[] = L"/repos/wy122804912/Tools3000/releases/latest";
+constexpr std::string_view ReleaseRoot = "https://github.com/wy122804912/Tools3000/releases/";
+constexpr std::string_view CustomRevision = "-custom.2";
 constexpr wchar_t RequestHeaders[] =
     L"Accept: application/vnd.github+json\r\n"
     L"X-GitHub-Api-Version: 2022-11-28\r\n";
@@ -66,17 +52,8 @@ constexpr uint64_t MaxInstallerBytes = 512ULL * 1024ULL * 1024ULL;
 constexpr const char* DismissedVersionConfigKey = "/update/dismissedVersion";
 constexpr const char* LastSeenVersionConfigKey = "/app/lastSeenVersion";
 constexpr const char* ShowChangelogOnUpdateConfigKey = "/general/showChangelogOnUpdate";
-constexpr const char* ReceiveBetaUpdatesConfigKey = "/general/receiveBetaUpdates";
-constexpr const char* AnonymousUpdatePingConfigKey = "/general/anonymousUpdatePing";
 constexpr uint64_t MaxPreUpgradeBackupSingleFileBytes = 32ULL * 1024ULL * 1024ULL;
 constexpr const char* FirstSeenUnixConfigKey = "/app/firstSeenUnix";
-constexpr const char* LastPingDayConfigKey = "/update/lastPingDay";
-constexpr const char* LastPingDayVersionConfigKey = "/update/lastPingDayVersion";
-constexpr const char* LastPingWeekConfigKey = "/update/lastPingWeek";
-constexpr const char* LastPingMonthConfigKey = "/update/lastPingMonth";
-constexpr const char* LastEnvPingMonthConfigKey = "/update/lastEnvPingMonth";
-constexpr const char* LastModPingMonthConfigKey = "/update/lastModPingMonth";
-constexpr const char* LastModPingCatalogRevConfigKey = "/update/lastModPingCatalogRev";
 constexpr const char* OcrLastActiveBackendConfigKey = "/ocr/lastActiveBackend";
 constexpr const char* SearchLastKnownTotalRecordsConfigKey = "/search/lastKnownTotalRecords";
 
@@ -188,6 +165,7 @@ std::string trimAscii(std::string_view sv) {
 
 struct ParsedSemVer {
     std::vector<int> numeric;
+    int customRevision = 0;
     bool isPreRelease = false;
     int preChannelRank = 0; // 1 = alpha, 2 = beta, 3 = rc
     std::string preChannel;
@@ -243,7 +221,7 @@ ParsedSemVer parseSemVerFull(std::string_view input) {
                 out.numeric = std::move(parts);
                 out.canonical = numericStr;
 
-                // 严格识别标准预发布后缀: -(alpha|beta|rc).<digits>（不误吞 -Setup/-win-x64 等构建标识）
+                // 定制版编号独立递增，不作为 GitHub 预发布版本处理。
                 if (end < input.size() && input[end] == '-') {
                     size_t chStart = end + 1;
                     size_t chEnd = chStart;
@@ -254,7 +232,7 @@ ParsedSemVer parseSemVerFull(std::string_view input) {
                     const std::string chanLower =
                         toLowerAscii(input.substr(chStart, chEnd - chStart));
                     const int rank = preReleaseChannelRank(chanLower);
-                    if (rank > 0 && chEnd < input.size() && input[chEnd] == '.') {
+                    if ((rank > 0 || chanLower == "custom") && chEnd < input.size() && input[chEnd] == '.') {
                         size_t numStart = chEnd + 1;
                         size_t numEnd = numStart;
                         while (numEnd < input.size() &&
@@ -263,12 +241,16 @@ ParsedSemVer parseSemVerFull(std::string_view input) {
                         }
                         if (numEnd > numStart) {
                             try {
-                                out.preNumber =
-                                    std::stoi(std::string(input.substr(numStart, numEnd - numStart)));
-                                out.isPreRelease = true;
-                                out.preChannelRank = rank;
-                                out.preChannel = chanLower;
-                                out.canonical += "-" + chanLower + "." + std::to_string(out.preNumber);
+                                const int revision = std::stoi(std::string(input.substr(numStart, numEnd - numStart)));
+                                if (chanLower == "custom") {
+                                    out.customRevision = revision;
+                                } else {
+                                    out.isPreRelease = true;
+                                    out.preChannelRank = rank;
+                                    out.preChannel = chanLower;
+                                    out.preNumber = revision;
+                                }
+                                out.canonical += "-" + chanLower + "." + std::to_string(revision);
                             } catch (...) {
                             }
                         }
@@ -282,6 +264,18 @@ ParsedSemVer parseSemVerFull(std::string_view input) {
         }
     }
     return out;
+}
+
+bool isCustomReleaseTag(std::string_view tag) {
+    if (tag.size() > 64 || !tag.starts_with("v")) return false;
+    const auto v = parseSemVerFull(tag.substr(1));
+    if (v.numeric.size() != 3 || v.customRevision <= 0) return false;
+    return tag == "v" + std::to_string(v.numeric[0]) + "." + std::to_string(v.numeric[1]) + "." +
+                  std::to_string(v.numeric[2]) + "-custom." + std::to_string(v.customRevision);
+}
+
+bool isSha256(std::string_view hex) {
+    return hex.size() == 64 && hex.find_first_not_of("0123456789abcdef") == std::string_view::npos;
 }
 
 std::string extractVersionString(const std::string& input) {
@@ -448,53 +442,6 @@ bool isSafeAssetFileName(std::string_view name) noexcept {
     return name.find("..") == std::string_view::npos;
 }
 
-std::string readRegistryWindowsProductName() {
-    HKEY hKey = nullptr;
-    if (RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
-            0,
-            KEY_QUERY_VALUE,
-            &hKey) != ERROR_SUCCESS) {
-        return {};
-    }
-    wchar_t buf[128]{};
-    DWORD bytes = sizeof(buf) - sizeof(wchar_t);
-    DWORD type = 0;
-    std::string result;
-    if (RegQueryValueExW(hKey, L"ProductName", nullptr, &type, reinterpret_cast<LPBYTE>(buf), &bytes) == ERROR_SUCCESS &&
-        (type == REG_SZ || type == REG_EXPAND_SZ)) {
-        buf[std::size(buf) - 1] = L'\0';
-        result = WinUtils::wstringToUtf8(buf);
-    }
-    RegCloseKey(hKey);
-    return result;
-}
-
-std::string detectWindowsOsClass() noexcept {
-    using RtlGetVersionFn = LONG(WINAPI*)(PRTL_OSVERSIONINFOW);
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (!ntdll) return "w10";
-    auto fn = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion"));
-    if (!fn) return "w10";
-
-    RTL_OSVERSIONINFOEXW ovi{};
-    ovi.dwOSVersionInfoSize = sizeof(ovi);
-    if (fn(reinterpret_cast<PRTL_OSVERSIONINFOW>(&ovi)) != 0) {
-        return "w10";
-    }
-    const bool isWorkstation = (ovi.wProductType == VER_NT_WORKSTATION);
-    std::string productName;
-    try {
-        if (isWorkstation && ovi.dwMajorVersion >= 10) {
-            productName = readRegistryWindowsProductName();
-        }
-    } catch (...) {
-    }
-    return UpdateChecker::classifyWindowsOsClass(
-        ovi.dwMajorVersion, ovi.dwBuildNumber, isWorkstation, productName);
-}
-
 struct HttpsGetOutcome {
     DWORD statusCode = 0;
     std::string body;
@@ -524,7 +471,10 @@ HttpsGetOutcome fetchHttpsJsonGet(
 
     if (session) {
         WinHttpSetTimeouts(session, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
-        connection = WinHttpConnect(session, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+        DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        if (WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy))) {
+            connection = WinHttpConnect(session, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+        }
     }
     if (connection && !stopToken.stop_requested()) {
         request = WinHttpOpenRequest(
@@ -699,311 +649,18 @@ ParsedUrl crackHttpsUrl(std::string_view urlUtf8) {
     return out;
 }
 
-bool fetchSmallHttpsText(
-    std::string_view url,
-    std::stop_token stopToken,
-    std::mutex& reqMutex,
-    void*& activeReqSlot,
-    std::string& outBody) {
-    if (!UpdateChecker::isTrustedReleaseDownloadUrl(url)) return false;
-    const ParsedUrl parsed = crackHttpsUrl(url);
-    if (!parsed.valid) return false;
-
-    HINTERNET session = WinHttpOpen(
-        L"Tools3000/1.0 (Update Checker)", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session) return false;
-    WinHttpSetTimeouts(session, RequestTimeoutMs, RequestTimeoutMs, RequestTimeoutMs, RequestTimeoutMs);
-    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-    WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
-
-    HINTERNET connection = WinHttpConnect(session, parsed.host.c_str(), parsed.port, 0);
-    HINTERNET request = nullptr;
-    bool registered = false;
-    bool ok = false;
-    if (connection && !stopToken.stop_requested()) {
-        request = WinHttpOpenRequest(
-            connection, L"GET", parsed.path.c_str(), nullptr, WINHTTP_NO_REFERER,
-            WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-    }
-    if (request) {
-        {
-            std::lock_guard lock(reqMutex);
-            if (!stopToken.stop_requested()) {
-                activeReqSlot = request;
-                registered = true;
-            }
-        }
-        if (!stopToken.stop_requested() &&
-            WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-            WinHttpReceiveResponse(request, nullptr)) {
-            DWORD statusCode = 0;
-            DWORD statusSize = sizeof(statusCode);
-            WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
-            if (statusCode == 200) {
-                outBody.clear();
-                bool readOk = true;
-                while (!stopToken.stop_requested()) {
-                    DWORD avail = 0;
-                    if (!WinHttpQueryDataAvailable(request, &avail)) { readOk = false; break; }
-                    if (avail == 0) break;
-                    if (outBody.size() + avail > MaxResponseBytes) { readOk = false; break; }
-                    const size_t off = outBody.size();
-                    outBody.resize(off + avail);
-                    DWORD got = 0;
-                    if (!WinHttpReadData(request, outBody.data() + off, avail, &got)) { readOk = false; break; }
-                    outBody.resize(off + got);
-                    if (got == 0) break;
-                }
-                ok = readOk && !stopToken.stop_requested();
-            }
-        }
-    }
-    bool closedExternally = false;
-    {
-        std::lock_guard lock(reqMutex);
-        if (registered) {
-            if (activeReqSlot == request) activeReqSlot = nullptr;
-            else closedExternally = true;
-        }
-    }
-    if (request && !closedExternally) WinHttpCloseHandle(request);
-    if (connection) WinHttpCloseHandle(connection);
-    if (session) WinHttpCloseHandle(session);
-    return ok;
-}
-
-std::string resolveLatestVersionFromWebRedirect(
-    std::stop_token stopToken,
-    std::mutex& reqMutex,
-    void*& activeReqSlot) {
-    if (stopToken.stop_requested()) return {};
-
-    HINTERNET session = WinHttpOpen(
-        L"Tools3000/1.0 (Update Checker)", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session) return {};
-    WinHttpSetTimeouts(session, RequestTimeoutMs, RequestTimeoutMs, RequestTimeoutMs, RequestTimeoutMs);
-    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
-
-    HINTERNET connection = WinHttpConnect(session, ReleaseWebHost, INTERNET_DEFAULT_HTTPS_PORT, 0);
-    HINTERNET request = nullptr;
-    bool registered = false;
-    std::string resolvedVersion;
-
-    if (connection && !stopToken.stop_requested()) {
-        request = WinHttpOpenRequest(
-            connection, L"GET", ReleaseWebLatestPath, nullptr, WINHTTP_NO_REFERER,
-            WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-    }
-    if (request) {
-        WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
-        {
-            std::lock_guard lock(reqMutex);
-            if (!stopToken.stop_requested()) {
-                activeReqSlot = request;
-                registered = true;
-            }
-        }
-        if (!stopToken.stop_requested() &&
-            WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                               WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-            WinHttpReceiveResponse(request, nullptr)) {
-            DWORD statusCode = 0;
-            DWORD statusSize = sizeof(statusCode);
-            WinHttpQueryHeaders(
-                request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize,
-                WINHTTP_NO_HEADER_INDEX);
-            if (statusCode == 301 || statusCode == 302 || statusCode == 307 || statusCode == 308) {
-                DWORD locBytes = 0;
-                WinHttpQueryHeaders(
-                    request, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
-                    WINHTTP_NO_OUTPUT_BUFFER, &locBytes, WINHTTP_NO_HEADER_INDEX);
-                if (GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
-                    locBytes >= sizeof(wchar_t) && locBytes <= 8192) {
-                    std::wstring locW((locBytes + sizeof(wchar_t) - 1) / sizeof(wchar_t), L'\0');
-                    if (WinHttpQueryHeaders(
-                            request, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
-                            locW.data(), &locBytes, WINHTTP_NO_HEADER_INDEX)) {
-                        locW.resize(locBytes / sizeof(wchar_t));
-                        while (!locW.empty() && locW.back() == L'\0') {
-                            locW.pop_back();
-                        }
-                        resolvedVersion = UpdateChecker::parseReleaseTagFromRedirectLocation(
-                            WinUtils::wstringToUtf8(locW));
-                    }
-                }
-            }
-        }
-    }
-
-    bool closedExternally = false;
-    {
-        std::lock_guard lock(reqMutex);
-        if (registered) {
-            if (activeReqSlot == request) activeReqSlot = nullptr;
-            else closedExternally = true;
-        }
-    }
-    if (request && !closedExternally) WinHttpCloseHandle(request);
-    if (connection) WinHttpCloseHandle(connection);
-    if (session) WinHttpCloseHandle(session);
-    return resolvedVersion;
-}
-
-std::string resolveLatestVersionFromScoopManifest(
-    std::stop_token stopToken,
-    std::mutex& reqMutex,
-    void*& activeReqSlot) {
-    if (stopToken.stop_requested()) return {};
-
-    HINTERNET session = WinHttpOpen(
-        L"Tools3000/1.0 (Update Checker)", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session) return {};
-    WinHttpSetTimeouts(session, RequestTimeoutMs, RequestTimeoutMs, RequestTimeoutMs, RequestTimeoutMs);
-    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-    WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
-
-    HINTERNET connection = WinHttpConnect(session, RawGitHubHost, INTERNET_DEFAULT_HTTPS_PORT, 0);
-    HINTERNET request = nullptr;
-    bool registered = false;
-    std::string resolvedVersion;
-
-    if (connection && !stopToken.stop_requested()) {
-        request = WinHttpOpenRequest(
-            connection, L"GET", ScoopManifestPath, nullptr, WINHTTP_NO_REFERER,
-            WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-    }
-    if (request) {
-        {
-            std::lock_guard lock(reqMutex);
-            if (!stopToken.stop_requested()) {
-                activeReqSlot = request;
-                registered = true;
-            }
-        }
-        if (!stopToken.stop_requested() &&
-            WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                               WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-            WinHttpReceiveResponse(request, nullptr)) {
-            DWORD statusCode = 0;
-            DWORD statusSize = sizeof(statusCode);
-            WinHttpQueryHeaders(
-                request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize,
-                WINHTTP_NO_HEADER_INDEX);
-            if (statusCode == 200) {
-                std::string body;
-                bool readOk = true;
-                while (!stopToken.stop_requested()) {
-                    DWORD avail = 0;
-                    if (!WinHttpQueryDataAvailable(request, &avail)) {
-                        readOk = false;
-                        break;
-                    }
-                    if (avail == 0) break;
-                    if (body.size() + avail > MaxScoopManifestBytes) {
-                        readOk = false;
-                        break;
-                    }
-                    const size_t off = body.size();
-                    body.resize(off + avail);
-                    DWORD got = 0;
-                    if (!WinHttpReadData(request, body.data() + off, avail, &got)) {
-                        readOk = false;
-                        break;
-                    }
-                    body.resize(off + got);
-                    if (got == 0) break;
-                }
-                if (readOk && !stopToken.stop_requested()) {
-                    resolvedVersion = UpdateChecker::parseLatestVersionFromScoopManifest(body);
-                }
-            }
-        }
-    }
-
-    bool closedExternally = false;
-    {
-        std::lock_guard lock(reqMutex);
-        if (registered) {
-            if (activeReqSlot == request) activeReqSlot = nullptr;
-            else closedExternally = true;
-        }
-    }
-    if (request && !closedExternally) WinHttpCloseHandle(request);
-    if (connection) WinHttpCloseHandle(connection);
-    if (session) WinHttpCloseHandle(session);
-    return resolvedVersion;
-}
-
 void cleanupOldUpdateFiles(const std::filesystem::path& updatesDir, const std::wstring& keepFileName) {
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator(updatesDir, ec)) {
         if (!entry.is_regular_file()) continue;
         const std::wstring name = entry.path().filename().wstring();
+        if (!name.starts_with(L"Tools3000-v") || name.find(L"-custom.") == std::wstring::npos ||
+            (!name.ends_with(L"-portable.zip") && !name.ends_with(L"-portable.zip.part"))) continue;
         if (!keepFileName.empty() && _wcsicmp(name.c_str(), keepFileName.c_str()) == 0) {
             continue;
         }
         std::filesystem::remove(entry.path(), ec);
     }
-}
-
-struct SelectedReleaseAsset {
-    std::string assetName;
-    std::string downloadUrl;
-    std::string checksumUrl;
-    uint64_t sizeBytes = 0;
-};
-
-SelectedReleaseAsset pickBestAsset(const json& releaseObj, bool portableMode) {
-    SelectedReleaseAsset picked{};
-    if (!releaseObj.contains("assets") || !releaseObj["assets"].is_array()) return picked;
-
-#if defined(_M_ARM64) || defined(__aarch64__)
-    const bool wantArm64 = true;
-#else
-    const bool wantArm64 = false;
-#endif
-
-    int bestScore = -1;
-    for (const auto& asset : releaseObj["assets"]) {
-        if (!asset.is_object()) continue;
-        const std::string name = asset.value("name", "");
-        const std::string url = asset.value("browser_download_url", "");
-        if (!isSafeAssetFileName(name) || !UpdateChecker::isTrustedReleaseDownloadUrl(url)) {
-            continue;
-        }
-        const std::string low = toLowerAscii(name);
-        if (low.find("sha256") != std::string::npos && low.ends_with(".txt")) {
-            picked.checksumUrl = url;
-            continue;
-        }
-
-        const bool isArmAsset = (low.find("arm64") != std::string::npos);
-        const bool isSetupExe = low.ends_with(".exe") && low.find("setup") != std::string::npos;
-        const bool isPortableZip = low.ends_with(".zip") && low.find("portable") != std::string::npos;
-        if (!isSetupExe && !isPortableZip) continue;
-        if (wantArm64 && !isArmAsset) continue;
-        if (!wantArm64 && isArmAsset) continue;
-
-        int score = 0;
-        if (portableMode && isPortableZip) score = 100;
-        else if (!portableMode && isSetupExe) score = 100;
-        else score = 40;
-
-        if (score > bestScore) {
-            bestScore = score;
-            picked.assetName = name;
-            picked.downloadUrl = url;
-            picked.sizeBytes = asset.value("size", uint64_t{0});
-        }
-    }
-    return picked;
 }
 
 bool sleepInterruptibleMs(int totalMs, std::stop_token stopToken) {
@@ -1507,7 +1164,7 @@ std::vector<std::string> collectEnabledBuiltinModuleCodes(const ConfigManager& c
     return out;
 }
 
-EnvInsightSnapshot collectLocalEnvSnapshot() {
+[[maybe_unused]] EnvInsightSnapshot collectLocalEnvSnapshot() {
     EnvInsightSnapshot snap{};
     snap.diskTopology = detectFixedDiskTopology();
     detectMonitorAndDpiBuckets(snap.monitorBucket, snap.dpiBucket);
@@ -1524,7 +1181,7 @@ EnvInsightSnapshot collectLocalEnvSnapshot() {
     return snap;
 }
 
-ModInsightSnapshot collectLocalModSnapshot() {
+[[maybe_unused]] ModInsightSnapshot collectLocalModSnapshot() {
     const auto& cfg = ConfigManager::instance();
     ModInsightSnapshot snap{};
     snap.enabledModuleCodes = collectEnabledBuiltinModuleCodes(cfg);
@@ -1547,14 +1204,6 @@ bool isWhitelistedModuleShortcode(std::string_view code) noexcept {
         if (code == sub.shortcode) return true;
     }
     return false;
-}
-
-bool isProductionPingBuild() noexcept {
-#ifdef _DEBUG
-    return false;
-#else
-    return true;
-#endif
 }
 
 }  // namespace
@@ -1585,7 +1234,7 @@ bool UpdateChecker::isNewerVersion(std::string_view candidate, std::string_view 
     }
 
     // SemVer 2.0: 相同数字段时，正式版 > 预发布版；同为预发布版按 alpha < beta < rc 及序号递增比较
-    if (!left.isPreRelease && !right.isPreRelease) return false;
+    if (!left.isPreRelease && !right.isPreRelease) return left.customRevision > right.customRevision;
     if (!left.isPreRelease && right.isPreRelease) return true;
     if (left.isPreRelease && !right.isPreRelease) return false;
     if (left.preChannelRank != right.preChannelRank) {
@@ -1755,19 +1404,71 @@ PreUpgradeBackupResult UpdateChecker::ensurePreUpgradeSafetyBackup(
 }
 
 bool UpdateChecker::isTrustedReleaseDownloadUrl(std::string_view url) noexcept {
-    const std::string low = toLowerAscii(trimAscii(url));
-    if (low.rfind("https://", 0) != 0) return false;
-    if (low.rfind("https://github.com/yuan278501381/tools3000/", 0) == 0) {
-        return true;
+    try {
+        if (!url.starts_with(ReleaseRoot)) return false;
+        url.remove_prefix(ReleaseRoot.size());
+        if (!url.starts_with("download/")) return false;
+        url.remove_prefix(sizeof("download/") - 1);
+        const auto slash = url.find('/');
+        if (slash == std::string_view::npos) return false;
+        const auto tag = url.substr(0, slash);
+        if (!isCustomReleaseTag(tag)) return false;
+#if defined(_M_ARM64) || defined(__aarch64__)
+        constexpr bool arm64 = true;
+#else
+        constexpr bool arm64 = false;
+#endif
+        return url.substr(slash + 1) == buildStandardReleaseAssetName(tag, true, arm64);
+    } catch (...) {
+        return false;
     }
-    const size_t hostStart = 8;
-    const size_t slash = low.find('/', hostStart);
-    const std::string_view host = (slash == std::string::npos)
-        ? std::string_view(low).substr(hostStart)
-        : std::string_view(low).substr(hostStart, slash - hostStart);
-    return host == "objects.githubusercontent.com" ||
-           host == "release-assets.githubusercontent.com" ||
-           host == "github-releases.githubusercontent.com";
+}
+
+bool UpdateChecker::parsePortableRelease(std::string_view body, PortableRelease& out) {
+    out = {};
+    if (body.empty() || body.size() > MaxResponseBytes) return false;
+    try {
+        const auto release = json::parse(body);
+        if (release.value("draft", true) || release.value("prerelease", true)) return false;
+        PortableRelease result;
+        result.tag = release.at("tag_name").get<std::string>();
+        if (!isCustomReleaseTag(result.tag)) return false;
+        result.releaseUrl = std::string(ReleaseRoot) + "tag/" + result.tag;
+        if (release.at("html_url") != result.releaseUrl || !release.at("assets").is_array()) return false;
+        if (release.contains("body") && release["body"].is_string()) {
+            result.notes = formatReleaseNotesSummary(release["body"].get_ref<const std::string&>(), 600);
+        }
+        for (const auto& asset : release.at("assets")) {
+            if (!asset.is_object() || asset.value("state", "") != "uploaded") continue;
+            const auto name = asset.value("name", "");
+            const auto url = asset.value("browser_download_url", "");
+            if (!isTrustedReleaseDownloadUrl(url) ||
+                url != std::string(ReleaseRoot) + "download/" + result.tag + "/" + name) continue;
+            if (!result.assetName.empty() || !asset.at("size").is_number_unsigned()) return false;
+            const std::string digest = asset.value("digest", "");
+            if (!digest.starts_with("sha256:") || !isSha256(std::string_view(digest).substr(7))) return false;
+            result.sha256 = digest.substr(7);
+            result.size = asset.at("size").get<uint64_t>();
+            if (!result.size || result.size > MaxInstallerBytes) return false;
+            result.assetName = name;
+            result.downloadUrl = url;
+        }
+        if (result.assetName.empty()) return false;
+        out = std::move(result);
+        return true;
+    } catch (const json::exception&) {
+        return false;
+    }
+}
+
+bool UpdateChecker::verifyPortablePackage(const std::filesystem::path& path,
+                                          uint64_t expectedSize, std::string_view expectedSha256) {
+    std::error_code ec;
+    std::string actual;
+    return expectedSize > 0 && expectedSize <= MaxInstallerBytes && isSha256(expectedSha256) &&
+           std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec)) && !ec &&
+           std::filesystem::file_size(path, ec) == expectedSize && !ec &&
+           computeFileSha256Hex(path, actual) && actual == expectedSha256;
 }
 
 std::string UpdateChecker::parseReleaseTagFromRedirectLocation(std::string_view location) {
@@ -1785,9 +1486,9 @@ std::string UpdateChecker::parseReleaseTagFromRedirectLocation(std::string_view 
 
     const std::string low = toLowerAscii(cleaned);
     constexpr std::string_view kFullPrefix =
-        "https://github.com/yuan278501381/tools3000/releases/tag/";
+        "https://github.com/wy122804912/tools3000/releases/tag/";
     constexpr std::string_view kRelPrefix =
-        "/yuan278501381/tools3000/releases/tag/";
+        "/wy122804912/tools3000/releases/tag/";
 
     size_t tagStart = std::string::npos;
     if (low.rfind(kFullPrefix, 0) == 0) {
@@ -1804,7 +1505,7 @@ std::string UpdateChecker::parseReleaseTagFromRedirectLocation(std::string_view 
         tagSegment.find('\\') != std::string_view::npos) {
         return {};
     }
-    return parseStrictSemVerString(tagSegment);
+    return isCustomReleaseTag(tagSegment) ? std::string(tagSegment.substr(1)) : std::string{};
 }
 
 std::string UpdateChecker::parseLatestVersionFromScoopManifest(std::string_view manifestJson) {
@@ -1832,7 +1533,8 @@ std::string UpdateChecker::buildStandardReleaseAssetName(
     std::string_view version,
     bool portableMode,
     bool arm64) {
-    const std::string cleanVer = parseStrictSemVerString(version);
+    const std::string cleanVer = isCustomReleaseTag(version)
+        ? std::string(version.substr(1)) : parseStrictSemVerString(version);
     if (cleanVer.empty()) return {};
 
     std::string name;
@@ -1920,7 +1622,7 @@ std::string UpdateChecker::getStateJsonString() const {
         {"progress", s.progress},
         {"readyToInstall", readyToInstall},
         {"autoDownloadUpdates", updatesEnabledForBuild && ConfigManager::instance().get<bool>("/general/autoDownloadUpdates", true)},
-        {"receiveBetaUpdates", ConfigManager::instance().get<bool>(ReceiveBetaUpdatesConfigKey, false)},
+        {"receiveBetaUpdates", false},
         {"isPreRelease", isPreReleaseVersion(s.latestVersion)},
         {"currentIsPreRelease", isPreReleaseVersion(s.currentVersion)},
         {"error", s.error}
@@ -1952,7 +1654,7 @@ void UpdateChecker::broadcastStateLocked(bool emitLegacyResult, bool emitToast) 
         {"progress", s.progress},
         {"readyToInstall", readyToInstall},
         {"autoDownloadUpdates", updatesEnabledForBuild && ConfigManager::instance().get<bool>("/general/autoDownloadUpdates", true)},
-        {"receiveBetaUpdates", ConfigManager::instance().get<bool>(ReceiveBetaUpdatesConfigKey, false)},
+        {"receiveBetaUpdates", false},
         {"isPreRelease", isPreReleaseVersion(s.latestVersion)},
         {"currentIsPreRelease", isPreReleaseVersion(s.currentVersion)},
         {"error", s.error}
@@ -2144,7 +1846,7 @@ bool UpdateChecker::checkAsync(bool force) {
     }
 
     std::lock_guard lock(m_workerMutex);
-    if (m_stopping.load() || m_busy.exchange(true)) return false;
+    if (m_stopping.load() || m_downloading.load() || m_launchingInstaller.load() || m_busy.exchange(true)) return false;
     if (m_worker.joinable()) m_worker.join();
     config.set("/update/lastAttemptUnix", now);
     const bool autoDl = config.get<bool>("/general/autoDownloadUpdates", true);
@@ -2198,7 +1900,7 @@ bool UpdateChecker::startDownloadInternal(bool isAutoTriggered) {
     }
 
     std::lock_guard lock(m_workerMutex);
-    if (m_stopping.load() || m_downloading.exchange(true)) return false;
+    if (m_stopping.load() || m_busy.load() || m_launchingInstaller.load() || m_downloading.exchange(true)) return false;
     if (m_downloadWorker.joinable()) m_downloadWorker.join();
     m_downloadWorker = std::jthread([this, isAutoTriggered](std::stop_token stopToken) {
         downloadWorkerMain(stopToken, isAutoTriggered);
@@ -2390,7 +2092,9 @@ std::wstring UpdateChecker::buildPortableUpdaterScript(
     const std::filesystem::path& targetDir,
     const std::filesystem::path& logFilePath,
     uint32_t parentPid,
-    bool relaunchAfterUpdate) {
+    bool relaunchAfterUpdate,
+    std::string_view expectedSha256) {
+    if (!expectedSha256.empty() && !isSha256(expectedSha256)) return {};
     const std::wstring zipEsc = escapePowerShellSingleQuoted(zipPath.wstring());
     const std::wstring targetEsc = escapePowerShellSingleQuoted(targetDir.wstring());
     const std::wstring logEsc = escapePowerShellSingleQuoted(logFilePath.wstring());
@@ -2400,6 +2104,7 @@ std::wstring UpdateChecker::buildPortableUpdaterScript(
     script.reserve(9216);
     script += L"$ErrorActionPreference = 'Stop'\r\n";
     script += L"$zipPath = '" + zipEsc + L"'\r\n";
+    script += L"$expectedSha256 = '" + std::wstring(expectedSha256.begin(), expectedSha256.end()) + L"'\r\n";
     script += L"$targetDir = '" + targetEsc + L"'\r\n";
     script += L"$logPath = '" + logEsc + L"'\r\n";
     script += L"$parentPid = " + std::to_wstring(parentPid) + L"\r\n";
@@ -2467,6 +2172,8 @@ $backupName = ".update_backup_" + [DateTime]::UtcNow.ToString("yyyyMMddHHmmss") 
 $backupDir = Join-Path $targetDir $backupName
 $backupCreated = $false
 $committed = $false
+$writtenFiles = [System.Collections.Generic.List[string]]::new()
+$zipLock = $null
 
 try {
     Write-UpdLog "[INFO] Portable transactional update started: zip=$zipPath target=$targetDir parentPid=$parentPid"
@@ -2477,6 +2184,17 @@ try {
         throw "Target directory not found: $targetDir"
     }
 
+    # Lock the verified file until extraction, including across the app shutdown.
+    $zipLock = [System.IO.File]::OpenRead($zipPath)
+    if ($expectedSha256) {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $digest = [BitConverter]::ToString($sha.ComputeHash($zipLock)).Replace('-', '')
+            if ($digest -ne $expectedSha256) { throw "Portable ZIP checksum mismatch" }
+        } finally {
+            $sha.Dispose()
+        }
+    }
     $normTarget = [System.IO.Path]::GetFullPath($targetDir).TrimEnd('\') + '\'
 
     # 1. Wait gracefully for parent Tools3000.exe process to exit (force stop on timeout)
@@ -2557,6 +2275,8 @@ try {
     # 4. Extract verified portable ZIP to isolated staging folder and validate payload
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $stageDir)
+    $zipLock.Dispose()
+    $zipLock = $null
     $payloadRoot = $stageDir
     if (-not (Test-Path -LiteralPath (Join-Path $payloadRoot 'Tools3000.exe') -PathType Leaf)) {
         $subDirs = @(Get-ChildItem -LiteralPath $stageDir -Directory)
@@ -2569,41 +2289,44 @@ try {
         throw "Invalid portable package: Tools3000.exe missing or empty in extracted archive"
     }
     $stagedCorePath = Join-Path $payloadRoot 'Tools3000Core.dll'
-    $payloadHasCoreDll = Test-Path -LiteralPath $stagedCorePath -PathType Leaf
+    if (-not (Test-Path -LiteralPath $stagedCorePath -PathType Leaf) -or (Get-Item -LiteralPath $stagedCorePath).Length -eq 0) {
+        throw "Invalid portable package: Tools3000Core.dll missing or empty"
+    }
 
     $rootFull = [System.IO.Path]::GetFullPath($payloadRoot).TrimEnd('\') + '\'
     $payloadFiles = @()
-    $payloadRelSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($f in @(Get-ChildItem -LiteralPath $payloadRoot -Recurse -File)) {
         $rel = $f.FullName.Substring($rootFull.Length)
         $firstSeg = ($rel -split '[\\/]')[0]
-        if (Test-IsProtectedTopEntry $firstSeg $true) {
-            continue
-        }
-        if ($firstSeg.Equals('unins000.exe', [System.StringComparison]::OrdinalIgnoreCase) -or
-            $firstSeg.Equals('unins000.dat', [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ((Test-IsProtectedTopEntry $firstSeg $true) -or (Test-IsProtectedTopEntry $firstSeg $false)) {
             continue
         }
         $payloadFiles += $f
-        [void]$payloadRelSet.Add(($rel -replace '/', '\'))
     }
     if ($payloadFiles.Count -eq 0) {
         throw "Invalid portable package: no deployable files found in extracted archive"
     }
 
-    # 5. Phase 1 (Transactional Backup): move existing app binaries/resources into .update_backup_<ts>
-    #    Strictly never touches .tools3000 / data / portable_data or other protected user directories.
-    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+    # 5. Back up only files present in this package. Leave local scripts and user files in place.
+    New-Item -ItemType Directory -Path $backupDir | Out-Null
     $backupCreated = $true
-    $existingTopItems = @(Get-ChildItem -LiteralPath $targetDir -Force)
-    foreach ($item in $existingTopItems) {
-        if (Test-IsProtectedTopEntry $item.Name $item.PSIsContainer) {
-            continue
+    foreach ($f in $payloadFiles) {
+        $rel = $f.FullName.Substring($rootFull.Length)
+        $dest = $targetDir
+        foreach ($seg in ($rel -split '[\\/]')) {
+            $dest = Join-Path $dest $seg
+            if ((Test-Path -LiteralPath $dest) -and
+                ((Get-Item -LiteralPath $dest -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Cannot replace redirected path: $rel"
+            }
         }
-        $backupDest = Join-Path $backupDir $item.Name
+        if (-not (Test-Path -LiteralPath $dest)) { continue }
+        if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) { throw "Expected file: $rel" }
+        $backupDest = Join-Path $backupDir $rel
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $backupDest))
         for ($attempt = 1; $attempt -le 8; $attempt++) {
             try {
-                Move-Item -LiteralPath $item.FullName -Destination $backupDest -Force
+                Move-Item -LiteralPath $dest -Destination $backupDest -Force
                 break
             } catch {
                 if ($attempt -eq 8) { throw }
@@ -2623,6 +2346,7 @@ try {
         if ($destParent -and -not (Test-Path -LiteralPath $destParent)) {
             New-Item -ItemType Directory -Path $destParent -Force | Out-Null
         }
+        [void]$writtenFiles.Add($destFile)
         $copied = $false
         for ($attempt = 1; $attempt -le 8; $attempt++) {
             try {
@@ -2643,12 +2367,10 @@ try {
     if (-not (Test-Path -LiteralPath $destExePath -PathType Leaf) -or (Get-Item -LiteralPath $destExePath).Length -ne $srcExeLen) {
         throw "Integrity check failed: Tools3000.exe missing or truncated after copy"
     }
-    if ($payloadHasCoreDll) {
-        $destCorePath = Join-Path $targetDir 'Tools3000Core.dll'
-        $srcCoreLen = (Get-Item -LiteralPath $stagedCorePath).Length
-        if (-not (Test-Path -LiteralPath $destCorePath -PathType Leaf) -or (Get-Item -LiteralPath $destCorePath).Length -ne $srcCoreLen) {
-            throw "Integrity check failed: Tools3000Core.dll missing or truncated after copy"
-        }
+    $destCorePath = Join-Path $targetDir 'Tools3000Core.dll'
+    $srcCoreLen = (Get-Item -LiteralPath $stagedCorePath).Length
+    if (-not (Test-Path -LiteralPath $destCorePath -PathType Leaf) -or (Get-Item -LiteralPath $destCorePath).Length -ne $srcCoreLen) {
+        throw "Integrity check failed: Tools3000Core.dll missing or truncated after copy"
     }
 
     # Guarantee portable.flag stays present so subsequent updates stay in portable mode
@@ -2657,28 +2379,9 @@ try {
         [System.IO.File]::WriteAllText($flagPath, "Tools3000 Portable Edition", (New-Object System.Text.UTF8Encoding($false)))
     }
 
-    # 7. Commit transaction: mark committed, clean backup and any legacy obsolete binaries not in new payload
+    # 7. Commit only the verified package contents.
     $committed = $true
     Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
-
-    foreach ($obsoleteRel in @('Tools3000_UiHost.exe', 'Tools3000_NativeUi.dll')) {
-        if (-not $payloadRelSet.Contains($obsoleteRel)) {
-            $obsPath = Join-Path $targetDir $obsoleteRel
-            if (Test-Path -LiteralPath $obsPath -PathType Leaf) {
-                Remove-Item -LiteralPath $obsPath -Force -ErrorAction SilentlyContinue
-            }
-        }
-    }
-    foreach ($pluginDir in @($targetDir, (Join-Path $targetDir 'plugins'))) {
-        if (Test-Path -LiteralPath $pluginDir -PathType Container) {
-            foreach ($pf in @(Get-ChildItem -LiteralPath $pluginDir -Filter 'Plugin_*.dll' -File -ErrorAction SilentlyContinue)) {
-                $relCheck = $pf.FullName.Substring($normTarget.Length)
-                if (-not $payloadRelSet.Contains($relCheck)) {
-                    Remove-Item -LiteralPath $pf.FullName -Force -ErrorAction SilentlyContinue
-                }
-            }
-        }
-    }
 
     Write-UpdLog "[OK] Portable transactional update committed ($copiedCount files) into $targetDir"
 
@@ -2694,19 +2397,14 @@ try {
     if ($backupCreated -and -not $committed -and (Test-Path -LiteralPath $backupDir -PathType Container)) {
         Write-UpdLog "[WARN] Rolling back targetDir from backup: $backupDir"
         try {
-            foreach ($partial in @(Get-ChildItem -LiteralPath $targetDir -Force -ErrorAction SilentlyContinue)) {
-                if (Test-IsProtectedTopEntry $partial.Name $partial.PSIsContainer) {
-                    continue
+            foreach ($partial in $writtenFiles) {
+                if (Test-Path -LiteralPath $partial -PathType Leaf) {
+                    Remove-Item -LiteralPath $partial -Force
                 }
-                Remove-Item -LiteralPath $partial.FullName -Recurse -Force -ErrorAction SilentlyContinue
             }
-            foreach ($orig in @(Get-ChildItem -LiteralPath $backupDir -Force -ErrorAction SilentlyContinue)) {
-                $restoreDest = Join-Path $targetDir $orig.Name
-                try {
-                    Move-Item -LiteralPath $orig.FullName -Destination $restoreDest -Force
-                } catch {
-                    Copy-Item -LiteralPath $orig.FullName -Destination $restoreDest -Recurse -Force -ErrorAction SilentlyContinue
-                }
+            foreach ($orig in @(Get-ChildItem -LiteralPath $backupDir -Recurse -File -Force)) {
+                $rel = $orig.FullName.Substring($backupDir.Length + 1)
+                Move-Item -LiteralPath $orig.FullName -Destination (Join-Path $targetDir $rel) -Force
             }
             Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
             Write-UpdLog "[OK] Rollback completed; previous working installation restored."
@@ -2719,6 +2417,7 @@ try {
     }
     exit 1
 } finally {
+    if ($zipLock) { $zipLock.Dispose() }
     if (Test-Path -LiteralPath $stageDir) {
         Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -2739,7 +2438,8 @@ bool UpdateChecker::launchPortableInPlaceUpdater(
     uint32_t parentPid,
     std::string& outError,
     bool relaunchAfterUpdate,
-    std::filesystem::path* outScriptPath) {
+    std::filesystem::path* outScriptPath,
+    std::string_view expectedSha256) {
     std::error_code ec;
     if (!std::filesystem::exists(zipPath, ec) || !std::filesystem::is_directory(targetDir, ec)) {
         outError = "file_missing";
@@ -2752,7 +2452,11 @@ bool UpdateChecker::launchPortableInPlaceUpdater(
     const std::filesystem::path logPath = scriptDir / L"portable-update.log";
 
     const std::wstring scriptW =
-        buildPortableUpdaterScript(zipPath, targetDir, logPath, parentPid, relaunchAfterUpdate);
+        buildPortableUpdaterScript(zipPath, targetDir, logPath, parentPid, relaunchAfterUpdate, expectedSha256);
+    if (scriptW.empty()) {
+        outError = "checksumMismatch";
+        return false;
+    }
     const std::string scriptUtf8 = WinUtils::wstringToUtf8(scriptW);
     {
         std::ofstream ofs(scriptPath, std::ios::binary | std::ios::trunc);
@@ -2786,7 +2490,7 @@ bool UpdateChecker::launchPortableInPlaceUpdater(
         sei.lpVerb = L"runas";
         sei.lpFile = psExe.c_str();
         sei.lpParameters = psArgs.c_str();
-        sei.lpDirectory = scriptDir.wstring().c_str();
+        sei.lpDirectory = scriptDir.c_str();
         sei.nShow = SW_HIDE;
         const BOOL elevatedOk = ShellExecuteExW(&sei);
         const DWORD elevErr = elevatedOk ? ERROR_SUCCESS : GetLastError();
@@ -2861,7 +2565,8 @@ bool UpdateChecker::installDownloadedUpdate(std::string& outError) {
     } guard{m_launchingInstaller, true};
 
     std::string filePathUtf8;
-    bool portableMode = false;
+    std::string assetName, expectedSha256;
+    uint64_t expectedSize = 0;
     std::function<void()> exitCallback;
     {
         std::lock_guard stLock(m_stateMutex);
@@ -2870,125 +2575,49 @@ bool UpdateChecker::installDownloadedUpdate(std::string& outError) {
             return false;
         }
         filePathUtf8 = m_state.downloadedFilePath;
-        portableMode = m_state.isPortable;
+        if (!m_state.isPortable || !isTrustedReleaseDownloadUrl(m_state.downloadUrl) ||
+            !isNewerVersion(m_state.latestVersion, currentVersion())) {
+            outError = "unsupported_asset";
+            return false;
+        }
+        assetName = m_state.assetName;
+        expectedSha256 = m_state.expectedSha256;
+        expectedSize = m_state.assetSize;
         exitCallback = m_exitForUpdateCallback;
     }
 
     const std::filesystem::path targetPath(WinUtils::utf8ToWstring(filePathUtf8));
     const std::filesystem::path updatesDir = getUpdatesDirectory();
     std::error_code ec;
-    const auto canonTarget = std::filesystem::weakly_canonical(targetPath, ec);
-    const auto canonUpdates = std::filesystem::weakly_canonical(updatesDir, ec);
-    if (!std::filesystem::exists(canonTarget, ec)) {
+    const auto canonical = std::filesystem::canonical(targetPath, ec);
+    if (ec || canonical.empty()) {
         outError = "file_missing";
         return false;
     }
-    // 路径防穿越：严禁执行 updates 目录外的任何文件
-    const std::wstring targetW = canonTarget.wstring();
-    const std::wstring dirW = canonUpdates.wstring();
-    if (targetW.size() <= dirW.size() ||
-        _wcsnicmp(targetW.c_str(), dirW.c_str(), dirW.size()) != 0) {
+    const auto updateRoot = std::filesystem::canonical(updatesDir, ec);
+    if (ec || canonical.parent_path() != updateRoot || canonical.filename() != WinUtils::utf8ToWstring(assetName) ||
+        canonical.extension() != L".zip") {
         outError = "invalid_path";
         return false;
     }
-
-    const std::wstring extW = canonTarget.extension().wstring();
-    const bool isZipExt = (_wcsicmp(extW.c_str(), L".zip") == 0);
-    const bool isExeExt = (_wcsicmp(extW.c_str(), L".exe") == 0);
-    // 严格按下载资产真实扩展名路由执行路径，彻底杜绝把 .exe 误喂给 ZIP 解压器或把 .zip 误当安装器执行
-    if (isZipExt) {
-        if (!portableMode) {
-            LOG_WARN("UpdateChecker: downloaded asset is .zip while portableMode=false; routing strictly by .zip extension");
-        }
-        const auto currentExeDir = WinUtils::getExeDirectory();
-        if (!launchPortableInPlaceUpdater(
-                canonTarget, currentExeDir, static_cast<uint32_t>(GetCurrentProcessId()),
-                outError, /*relaunchAfterUpdate=*/true)) {
-            LOG_WARN("UpdateChecker: portable in-place updater launch failed (err={}), opening folder fallback", outError);
-            return WinUtils::openFolderAndSelectItem(targetW);
-        }
-        guard.release = false;
-        LOG_INFO("UpdateChecker: launched portable in-place updater for targetDir");
-        if (exitCallback) {
-            exitCallback();
-        }
-        return true;
-    }
-
-    if (!isExeExt) {
-        outError = "unsupported_asset";
+    if (!verifyPortablePackage(canonical, expectedSize, expectedSha256)) {
+        outError = "checksumMismatch";
+        std::lock_guard stLock(m_stateMutex);
+        m_state.status = "available";
+        m_state.error = outError;
+        m_state.downloadedFilePath.clear();
+        m_state.progress = 0;
+        m_state.downloadedBytes = 0;
+        broadcastStateLocked(false, false);
         return false;
     }
-    if (portableMode) {
-        LOG_WARN("UpdateChecker: downloaded asset is .exe while portableMode=true; routing strictly to installer");
-    }
-
-    const std::wstring installerParams = buildInstallerParametersForDir(WinUtils::getExeDirectory());
-    const std::wstring workDir = canonTarget.parent_path().wstring();
-    bool launched = false;
-    DWORD launchErr = ERROR_SUCCESS;
-
-    // 当当前进程已提权时，优先使用 CreateProcessW + CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP
-    // 直接启动安装包（零额外 UAC 弹窗且彻底脱离当前进程 Job Object）；否则经 ShellExecuteExW("runas")
-    // 交由系统 Appinfo 服务跨进程提权启动（天然脱离父进程树与 Job Object）。
-    if (WinUtils::isCurrentProcessElevated()) {
-        std::wstring cmdLine = L"\"" + targetW + L"\" " + installerParams;
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_SHOWNORMAL;
-        PROCESS_INFORMATION pi{};
-        const DWORD flags = CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP;
-        if (CreateProcessW(targetW.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, flags,
-                           nullptr, workDir.c_str(), &si, &pi)) {
-            if (pi.hThread) CloseHandle(pi.hThread);
-            if (pi.hProcess) CloseHandle(pi.hProcess);
-            launched = true;
-        } else {
-            launchErr = GetLastError();
-            LOG_WARN("UpdateChecker: CreateProcessW breakaway launch failed (err={}), falling back to ShellExecuteExW",
-                     launchErr);
-        }
-    }
-
-    if (!launched) {
-        const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        const bool needUninit = SUCCEEDED(comHr);
-        SHELLEXECUTEINFOW sei{};
-        sei.cbSize = sizeof(sei);
-        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
-        sei.lpVerb = WinUtils::isCurrentProcessElevated() ? L"open" : L"runas";
-        sei.lpFile = targetW.c_str();
-        sei.lpParameters = installerParams.c_str();
-        sei.lpDirectory = workDir.c_str();
-        sei.nShow = SW_SHOWNORMAL;
-        if (ShellExecuteExW(&sei)) {
-            if (sei.hProcess) CloseHandle(sei.hProcess);
-            launched = true;
-        } else {
-            launchErr = GetLastError();
-        }
-        if (needUninit) CoUninitialize();
-    }
-
-    if (!launched) {
-        if (launchErr == ERROR_CANCELLED) {
-            LOG_INFO("UpdateChecker: update installation cancelled by user at UAC prompt");
-            outError = "cancelled";
-        } else {
-            LOG_WARN("UpdateChecker: failed to launch installer, err={}", launchErr);
-            outError = "launch_failed";
-        }
+    if (!launchPortableInPlaceUpdater(canonical, WinUtils::getExeDirectory(), GetCurrentProcessId(),
+                                      outError, true, nullptr, expectedSha256)) {
+        LOG_WARN("UpdateChecker: portable in-place updater launch failed (err={})", outError);
         return false;
     }
-
-    // 安装器已成功启动：保持 m_launchingInstaller 锁死防重复点击，并触发当前旧实例延迟优雅退场，
-    // 让安装器 0 锁无阻完成升级并自动拉起新版。
     guard.release = false;
-    LOG_INFO("UpdateChecker: launched verified update installer");
-    if (exitCallback) {
-        exitCallback();
-    }
+    if (exitCallback) exitCallback();
     return true;
 }
 
@@ -3004,312 +2633,48 @@ void UpdateChecker::workerMain(std::stop_token stopToken, bool autoDownloadIfAva
     next.isPortable = isRunningPortableMode();
     next.error = "network";
 
-    HINTERNET session = nullptr;
-    (void)session;
-    bool primaryResolved = false;
-    DWORD primaryStatusCode = 0;
-
-    auto applyReleaseJsonResponse = [&](const std::string& body) -> bool {
-        try {
-            const auto response = json::parse(body);
-            const std::string tagName = response.value("tag_name", "");
-            const std::string releaseName = response.value("name", "");
-            std::string releaseUrl = response.value("html_url", "");
-            if (releaseUrl.empty()) {
-                releaseUrl = "https://github.com/yuan278501381/Tools3000/releases";
-            }
-
-            std::string latestVersion = extractVersionString(tagName);
-            if (latestVersion.empty()) {
-                latestVersion = extractVersionString(releaseName);
-            }
-            if (latestVersion.empty()) {
-                latestVersion = currentVersion();
-            }
-
-            const bool available = UpdateChecker::isNewerVersion(latestVersion, currentVersion());
-            next.status = available ? "available" : "upToDate";
-            next.hasUpdate = available;
-            next.latestVersion = "v" + latestVersion;
-            next.releaseUrl = releaseUrl;
+    // Only this repository may supply metadata. Never switch to another feed on errors or rate limits.
+    const auto response = fetchHttpsJsonGet(ApiHost, LatestReleasePath, RequestHeaders, RequestTimeoutMs,
+                                            stopToken, m_requestMutex, m_activeRequest);
+    if (stopToken.stop_requested()) return;
+    if (!response.error.empty()) {
+        next.error = response.error;
+    } else if (response.statusCode == 200) {
+        PortableRelease release;
+        if (!parsePortableRelease(response.body, release)) {
+            next.error = "invalidResponse";
+        } else if (!next.isPortable) {
+            next.status = "unavailable";
+            next.error = "portableOnly";
+        } else {
+            next.latestVersion = release.tag;
+            next.releaseUrl = release.releaseUrl;
+            next.releaseNotes = release.notes;
+            next.hasUpdate = isNewerVersion(release.tag, next.currentVersion);
+            next.status = next.hasUpdate ? "available" : "upToDate";
             next.error.clear();
-
-            next.releaseNotes = formatReleaseNotesSummary(response.value("body", ""), 600);
-
-            if (available) {
-                const auto picked = pickBestAsset(response, next.isPortable);
-                next.assetName = picked.assetName;
-                next.downloadUrl = picked.downloadUrl;
-                next.checksumUrl = picked.checksumUrl;
-                next.assetSize = picked.sizeBytes;
-
-                // 若本地 updates 缓存已存在同版安装包，直接验证并标记 readyToInstall 免重复下载
-                if (!next.assetName.empty()) {
-                    const auto cachedPath = getUpdatesDirectory() / WinUtils::utf8ToWstring(next.assetName);
-                    std::error_code ec;
-                    if (std::filesystem::exists(cachedPath, ec) &&
-                        (next.assetSize == 0 || std::filesystem::file_size(cachedPath, ec) == next.assetSize)) {
-                        bool hashOk = true;
-                        if (!next.checksumUrl.empty()) {
-                            std::string sumsBody;
-                            if (fetchSmallHttpsText(next.checksumUrl, stopToken, m_requestMutex, m_activeRequest, sumsBody)) {
-                                const std::string expected = extractExpectedSha256ForAsset(sumsBody, next.assetName);
-                                if (!expected.empty()) {
-                                    std::string actual;
-                                    hashOk = computeFileSha256Hex(cachedPath, actual) && (actual == expected);
-                                }
-                            }
-                        }
-                        if (hashOk) {
-                            next.status = "readyToInstall";
-                            next.downloadedBytes = std::filesystem::file_size(cachedPath, ec);
-                            next.progress = 100;
-                            next.downloadedFilePath = WinUtils::wstringToUtf8(cachedPath.wstring());
-                        }
-                    }
+            if (next.hasUpdate) {
+                next.assetName = release.assetName;
+                next.downloadUrl = release.downloadUrl;
+                next.expectedSha256 = release.sha256;
+                next.assetSize = release.size;
+                const auto cached = getUpdatesDirectory() / WinUtils::utf8ToWstring(next.assetName);
+                if (verifyPortablePackage(cached, release.size, release.sha256)) {
+                    next.status = "readyToInstall";
+                    next.downloadedBytes = release.size;
+                    next.progress = 100;
+                    next.downloadedFilePath = WinUtils::wstringToUtf8(cached.wstring());
                 }
             }
             ConfigManager::instance().set("/update/lastSuccessUnix", unixNow());
-            return true;
-        } catch (const std::exception& e) {
-            LOG_WARN("更新响应解析失败: {}", e.what());
-            next.status = "error";
-            next.error = "invalidResponse";
-            return false;
         }
-    };
-
-    // Pre-release / Beta 测试通道：仅在用户显式启用 /general/receiveBetaUpdates 或当前运行预发布版本时启用，
-    // 查询 /releases 列表并按 SemVer 2.0 选取最高发行版（涵盖 Pre-release 与未来正式版无缝毕业），绝不污染正式版用户。
-    const bool wantPreReleaseChannel =
-        ConfigManager::instance().get<bool>(ReceiveBetaUpdatesConfigKey, false) ||
-        isPreReleaseVersion(currentVersion());
-
-    if (wantPreReleaseChannel && !stopToken.stop_requested()) {
-        const auto ghListRes = fetchHttpsJsonGet(
-            ApiHost,
-            AllReleasesPath,
-            RequestHeaders,
-            RequestTimeoutMs,
-            stopToken,
-            m_requestMutex,
-            m_activeRequest);
-        primaryStatusCode = ghListRes.statusCode;
-        if (ghListRes.statusCode == 200 && ghListRes.error.empty() && !stopToken.stop_requested()) {
-            const std::string pickedReleaseJson = selectBestReleaseJsonFromList(ghListRes.body, true);
-            if (!pickedReleaseJson.empty()) {
-                primaryResolved = applyReleaseJsonResponse(pickedReleaseJson);
-                if (primaryResolved) {
-                    LOG_INFO("UpdateChecker: resolved release via Beta/Pre-release channel ({})", next.latestVersion);
-                }
-            }
-        } else if (!stopToken.stop_requested()) {
-            LOG_INFO("UpdateChecker: Beta/Pre-release channel unavailable (http={}, err={}), falling back to stable channels",
-                     ghListRes.statusCode, ghListRes.error);
-        }
-    }
-
-    // 第 1 级通道：api.tools3000.org 边缘缓存网关（消除 GitHub 403 限流，并在用户开启开关时附带零隐私本地去重计数）
-    if (!primaryResolved && !stopToken.stop_requested()) {
-        auto& cfg = ConfigManager::instance();
-        const bool allowPing = isProductionPingBuild() &&
-                               !isAutomatedTestEnvironment() &&
-                               cfg.get<bool>(AnonymousUpdatePingConfigKey, true);
-        const auto todayBuckets = computeUtcCalendarBuckets(unixNow());
-        const std::string lastDay = cfg.get<std::string>(LastPingDayConfigKey, "");
-        const std::string lastDayVer = cfg.get<std::string>(LastPingDayVersionConfigKey, "");
-        const std::string lastWeek = cfg.get<std::string>(LastPingWeekConfigKey, "");
-        const std::string lastMonth = cfg.get<std::string>(LastPingMonthConfigKey, "");
-#if defined(_M_ARM64) || defined(__aarch64__)
-        constexpr const char* kArchTag = "arm64";
-#else
-        constexpr const char* kArchTag = "x64";
-#endif
-        const std::string osClass = detectWindowsOsClass();
-        const std::string langTag = normalizeGatewayLangCode(UiI18n::getEffectiveLanguageTag());
-        const std::string osPrimaryLang = UiI18n::detectSystemOsPrimaryLangBucket();
-        const std::string pkgChannel = detectDistributionChannel(WinUtils::getExeDirectory(), next.isPortable);
-        const auto pingSpec = buildGatewayLatestRequest(
-            currentVersion(), kArchTag, osClass, langTag, pkgChannel,
-            allowPing, todayBuckets, lastDay, lastWeek, lastMonth, lastDayVer, osPrimaryLang);
-
-        const auto gwRes = fetchHttpsJsonGet(
-            GatewayHost,
-            WinUtils::utf8ToWstring(pingSpec.queryPath),
-            GatewayRequestHeaders,
-            GatewayTimeoutMs,
-            stopToken,
-            m_requestMutex,
-            m_activeRequest);
-
-        if (gwRes.statusCode == 200 && gwRes.error.empty() && !stopToken.stop_requested()) {
-            if (isTrustedGatewayReleasePayload(gwRes.body) && applyReleaseJsonResponse(gwRes.body)) {
-                // 若网关宣称存在新版本但未包含官方 GitHub 白名单安装包链接，拒绝网关响应并回退官方源
-                if (!next.hasUpdate || !next.downloadUrl.empty()) {
-                    primaryResolved = true;
-                    // 优先以服务端权威 UTC 桶落盘去重日期并立即同步刷盘，杜绝本机时钟漂移或异常退出双计
-                    const auto& commitBuckets = gwRes.hasServerBuckets ? gwRes.serverBuckets : todayBuckets;
-                    bool mutatedDedup = false;
-                    if (pingSpec.countDay && !commitBuckets.day.empty()) {
-                        cfg.set(LastPingDayConfigKey, commitBuckets.day);
-                        mutatedDedup = true;
-                    }
-                    if (pingSpec.countDay || pingSpec.countVersionUpgrade) {
-                        const std::string cleanVer = parseStrictSemVerString(currentVersion());
-                        if (!cleanVer.empty()) {
-                            cfg.set(LastPingDayVersionConfigKey, cleanVer);
-                            mutatedDedup = true;
-                        }
-                    }
-                    if (pingSpec.countWeek && !commitBuckets.week.empty()) {
-                        cfg.set(LastPingWeekConfigKey, commitBuckets.week);
-                        mutatedDedup = true;
-                    }
-                    if (pingSpec.countMonth && !commitBuckets.month.empty()) {
-                        cfg.set(LastPingMonthConfigKey, commitBuckets.month);
-                        mutatedDedup = true;
-                    }
-                    if (mutatedDedup) {
-                        (void)cfg.flush();
-                    }
-                    LOG_INFO("UpdateChecker: resolved latest release via api.tools3000.org gateway");
-                } else {
-                    LOG_WARN("UpdateChecker: gateway response lacked trusted GitHub assets, falling back to GitHub API");
-                    next = UpdateStateSnapshot{};
-                    next.status = "error";
-                    next.currentVersion = currentVersion();
-                    next.isPortable = isRunningPortableMode();
-                    next.error = "network";
-                }
-            } else {
-                LOG_WARN("UpdateChecker: gateway response failed trust validation (e.g. parked/expired domain), falling back to GitHub API");
-                next = UpdateStateSnapshot{};
-                next.status = "error";
-                next.currentVersion = currentVersion();
-                next.isPortable = isRunningPortableMode();
-                next.error = "network";
-            }
-        } else if (!stopToken.stop_requested()) {
-            LOG_INFO("UpdateChecker: gateway api.tools3000.org unavailable (http={}, err={}), falling back to GitHub API",
-                     gwRes.statusCode, gwRes.error);
-        }
-    }
-
-    // 第 2 级通道：直连 GitHub Releases API（当边缘网关暂不可达时无感回退）
-    if (!primaryResolved && !stopToken.stop_requested()) {
-        const auto ghRes = fetchHttpsJsonGet(
-            ApiHost,
-            LatestReleasePath,
-            RequestHeaders,
-            RequestTimeoutMs,
-            stopToken,
-            m_requestMutex,
-            m_activeRequest);
-        primaryStatusCode = ghRes.statusCode;
-
-        if (!ghRes.error.empty()) {
-            next.status = "error";
-            next.error = ghRes.error;
-        } else if (ghRes.statusCode == 200 && !stopToken.stop_requested()) {
-            primaryResolved = applyReleaseJsonResponse(ghRes.body);
-        } else if (ghRes.statusCode == 404) {
-            next.status = "unavailable";
-            next.error = "noPublishedRelease";
-        } else if (ghRes.statusCode == 403 || ghRes.statusCode == 429) {
-            next.status = "error";
-            next.error = "rateLimited";
-        } else {
-            next.status = "error";
-            next.error = "http" + std::to_string(ghRes.statusCode);
-        }
-    }
-
-    const bool shouldTryFallback =
-        !primaryResolved &&
-        !stopToken.stop_requested() &&
-        (next.error == "rateLimited" ||
-         next.error == "network" ||
-         (primaryStatusCode >= 500 && primaryStatusCode < 600));
-
-    if (shouldTryFallback) {
-        LOG_WARN("UpdateChecker: primary API channel failed ({}), trying zero-rate-limit fallback channels", next.error);
-        std::string fallbackVersion = resolveLatestVersionFromWebRedirect(
-            stopToken, m_requestMutex, m_activeRequest);
-        if (fallbackVersion.empty() && !stopToken.stop_requested()) {
-            fallbackVersion = resolveLatestVersionFromScoopManifest(
-                stopToken, m_requestMutex, m_activeRequest);
-        }
-        if (!fallbackVersion.empty() && !stopToken.stop_requested()) {
-            const bool available = UpdateChecker::isNewerVersion(fallbackVersion, currentVersion());
-            next.status = available ? "available" : "upToDate";
-            next.hasUpdate = available;
-            next.latestVersion = "v" + fallbackVersion;
-            next.releaseUrl =
-                "https://github.com/yuan278501381/Tools3000/releases/tag/v" + fallbackVersion;
-            next.releaseNotes.clear();
-            next.assetName.clear();
-            next.downloadUrl.clear();
-            next.checksumUrl.clear();
-            next.assetSize = 0;
-            next.downloadedBytes = 0;
-            next.progress = 0;
-            next.downloadedFilePath.clear();
-            next.error.clear();
-
-            if (available) {
-#if defined(_M_ARM64) || defined(__aarch64__)
-                constexpr bool kWantArm64 = true;
-#else
-                constexpr bool kWantArm64 = false;
-#endif
-                const std::string candidateAsset =
-                    buildStandardReleaseAssetName(fallbackVersion, next.isPortable, kWantArm64);
-                const std::string checksumUrl =
-                    "https://github.com/yuan278501381/Tools3000/releases/download/v" +
-                    fallbackVersion + "/SHA256SUMS.txt";
-                if (!candidateAsset.empty() && isSafeAssetFileName(candidateAsset)) {
-                    std::string sumsBody;
-                    if (fetchSmallHttpsText(checksumUrl, stopToken, m_requestMutex,
-                                            m_activeRequest, sumsBody)) {
-                        const std::string expectedHash =
-                            extractExpectedSha256ForAsset(sumsBody, candidateAsset);
-                        const std::string candidateDownloadUrl =
-                            "https://github.com/yuan278501381/Tools3000/releases/download/v" +
-                            fallbackVersion + "/" + candidateAsset;
-                        if (!expectedHash.empty() &&
-                            isTrustedReleaseDownloadUrl(candidateDownloadUrl)) {
-                            next.assetName = candidateAsset;
-                            next.downloadUrl = candidateDownloadUrl;
-                            next.checksumUrl = checksumUrl;
-
-                            // 若本地 updates/ 缓存已存在同版安装包并通过官方 SHA-256 校验，直接标记就绪
-                            const auto cachedPath =
-                                getUpdatesDirectory() / WinUtils::utf8ToWstring(next.assetName);
-                            std::error_code ec;
-                            if (std::filesystem::exists(cachedPath, ec)) {
-                                const uint64_t cachedSize = std::filesystem::file_size(cachedPath, ec);
-                                std::string actualHash;
-                                if (!ec && cachedSize > 0 &&
-                                    computeFileSha256Hex(cachedPath, actualHash) &&
-                                    actualHash == expectedHash) {
-                                    next.status = "readyToInstall";
-                                    next.assetSize = cachedSize;
-                                    next.downloadedBytes = cachedSize;
-                                    next.progress = 100;
-                                    next.downloadedFilePath =
-                                        WinUtils::wstringToUtf8(cachedPath.wstring());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (!stopToken.stop_requested()) {
-                ConfigManager::instance().set("/update/lastSuccessUnix", unixNow());
-                LOG_INFO("UpdateChecker: fallback channel resolved latest version v{}", fallbackVersion);
-            }
-        }
+    } else if (response.statusCode == 404) {
+        next.status = "unavailable";
+        next.error = "noPublishedRelease";
+    } else if (response.statusCode == 403 || response.statusCode == 429) {
+        next.error = "rateLimited";
+    } else {
+        next.error = "http" + std::to_string(response.statusCode);
     }
 
     bool shouldAutoDownload = false;
@@ -3343,9 +2708,6 @@ void UpdateChecker::workerMain(std::stop_token stopToken, bool autoDownloadIfAva
         }
     }
 
-    if (!stopToken.stop_requested()) {
-        sendDecoupledMonthlyInsights(stopToken, computeUtcCalendarBuckets(unixNow()));
-    }
     m_busy = false;
 
     if (shouldAutoDownload && !stopToken.stop_requested()) {
@@ -3360,14 +2722,14 @@ void UpdateChecker::downloadWorkerMain(std::stop_token stopToken, bool isAutoTri
     } dlBusyGuard{m_downloading};
 
     std::string downloadUrl;
-    std::string checksumUrl;
+    std::string expectedSha256;
     std::string assetName;
     std::string targetVersion;
     uint64_t expectedSize = 0;
     {
         std::lock_guard stLock(m_stateMutex);
         downloadUrl = m_state.downloadUrl;
-        checksumUrl = m_state.checksumUrl;
+        expectedSha256 = m_state.expectedSha256;
         assetName = m_state.assetName;
         targetVersion = m_state.latestVersion;
         expectedSize = m_state.assetSize;
@@ -3484,8 +2846,7 @@ void UpdateChecker::downloadWorkerMain(std::stop_token stopToken, bool isAutoTri
                                 uint64_t crStart = 0, crEnd = 0, crTotal = 0;
                                 const std::string crUtf8 = WinUtils::wstringToUtf8(std::wstring(crBuf));
                                 if (parseContentRangeHeader(crUtf8, crStart, crEnd, crTotal) &&
-                                    crStart == resumeOffset && crTotal <= MaxInstallerBytes) {
-                                    expectedSize = crTotal;
+                                    crStart == resumeOffset && crTotal == expectedSize) {
                                     appendMode = true;
                                     statusAcceptable = true;
                                 }
@@ -3497,20 +2858,11 @@ void UpdateChecker::downloadWorkerMain(std::stop_token stopToken, bool isAutoTri
                                 resumeOffset = 0;
                             }
                         } else if (statusCode == 200) {
-                            wchar_t clBuf[64] = {};
-                            DWORD clSize = sizeof(clBuf);
-                            if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
-                                                    clBuf, &clSize, WINHTTP_NO_HEADER_INDEX)) {
-                                try {
-                                    const uint64_t headerLen = std::stoull(std::wstring(clBuf));
-                                    if (headerLen > 0) expectedSize = headerLen;
-                                } catch (...) {
-                                }
-                            }
+                            // The release size is authoritative, including when a server ignores Range.
                             resumeOffset = 0;
                             written = 0;
                             appendMode = false;
-                            statusAcceptable = (expectedSize == 0 || expectedSize <= MaxInstallerBytes);
+                            statusAcceptable = true;
                         } else if (statusCode == 416) {
                             // Range not satisfiable: clear corrupted partial cache and allow immediate clean retry
                             std::error_code rmEc;
@@ -3545,7 +2897,7 @@ void UpdateChecker::downloadWorkerMain(std::stop_token stopToken, bool isAutoTri
                                         break;
                                     }
                                     if (got == 0) break;
-                                    if (written + got > MaxInstallerBytes) {
+                                    if (written + got > expectedSize) {
                                         writeOk = false;
                                         preservePartForResume = false;
                                         errCode = "fileTooLarge";
@@ -3618,23 +2970,12 @@ void UpdateChecker::downloadWorkerMain(std::stop_token stopToken, bool isAutoTri
         }
     }
 
-    if (ok && !stopToken.stop_requested()) {
-        // 若 Release 提供 SHA256SUMS.txt，强制执行字节级 SHA-256 哈希强校验
-        if (!checksumUrl.empty()) {
-            std::string sumsBody;
-            if (fetchSmallHttpsText(checksumUrl, stopToken, m_requestMutex, m_activeDownloadRequest, sumsBody)) {
-                const std::string expectedHex = extractExpectedSha256ForAsset(sumsBody, assetName);
-                if (!expectedHex.empty()) {
-                    std::string actualHex;
-                    if (!computeFileSha256Hex(partPath, actualHex) || actualHex != expectedHex) {
-                        LOG_WARN("UpdateChecker: SHA-256 mismatch for downloaded asset {}", assetName);
-                        ok = false;
-                        preservePartForResume = false;
-                        errCode = "checksumMismatch";
-                    }
-                }
-            }
-        }
+    // GitHub's digest is bound to the exact asset in the authenticated HTTPS metadata.
+    if (ok && !stopToken.stop_requested() && !verifyPortablePackage(partPath, expectedSize, expectedSha256)) {
+        LOG_WARN("UpdateChecker: invalid size or SHA-256 for {}", assetName);
+        ok = false;
+        preservePartForResume = false;
+        errCode = "checksumMismatch";
     }
 
     std::error_code ec;
@@ -3782,7 +3123,9 @@ void UpdateChecker::initializeStartupChangelogState() {
 }
 
 const char* UpdateChecker::currentVersion() noexcept {
-    return tools3000::version::string();
+    // Keep the upstream VERSION file mergeable. Bump CustomRevision for each fork release.
+    static const std::string version = std::string(tools3000::version::string()).append(CustomRevision);
+    return version.c_str();
 }
 
 std::string UpdateChecker::getChangelogStateJsonString() const {
@@ -4009,39 +3352,6 @@ GatewayPingSpec UpdateChecker::buildGatewayLatestRequest(
         spec.queryPath += "&vu=1&pv=" + spec.previousDayVersion;
     }
     return spec;
-}
-
-bool UpdateChecker::isTrustedGatewayReleasePayload(std::string_view jsonBody) {
-    if (jsonBody.empty() || jsonBody.size() > MaxResponseBytes) {
-        return false;
-    }
-    try {
-        const auto doc = json::parse(jsonBody);
-        if (!doc.is_object()) return false;
-        if (doc.value("gateway", "") != "tools3000-api") return false;
-
-        const std::string tagName = doc.value("tag_name", "");
-        if (parseStrictSemVerString(tagName).empty()) return false;
-
-        const std::string htmlUrl = toLowerAscii(trimAscii(doc.value("html_url", "")));
-        if (!htmlUrl.starts_with("https://github.com/yuan278501381/tools3000/releases")) {
-            return false;
-        }
-
-        if (doc.contains("assets")) {
-            if (!doc["assets"].is_array()) return false;
-            for (const auto& asset : doc["assets"]) {
-                if (!asset.is_object()) return false;
-                const std::string dlUrl = asset.value("browser_download_url", "");
-                if (!dlUrl.empty() && !isTrustedReleaseDownloadUrl(dlUrl)) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    } catch (...) {
-        return false;
-    }
 }
 
 std::string UpdateChecker::classifyWindowsOsClass(
@@ -4284,197 +3594,21 @@ std::string UpdateChecker::buildGatewayModRequest(
     return req;
 }
 
-void UpdateChecker::sendDecoupledMonthlyInsights(
-    std::stop_token stopToken,
-    const UtcCalendarBuckets& todayBuckets) {
-    if (stopToken.stop_requested() || !isProductionPingBuild() ||
-        isAutomatedTestEnvironment() || todayBuckets.month.empty()) {
-        return;
-    }
-    auto& cfg = ConfigManager::instance();
-    if (!cfg.get<bool>(AnonymousUpdatePingConfigKey, true)) {
-        return;
-    }
-    ensureFirstSeenTimestampInitialized();
-
-    const std::string lastEnvMonth = cfg.get<std::string>(LastEnvPingMonthConfigKey, "");
-    const bool needEnv = (lastEnvMonth != todayBuckets.month);
-
-    const int64_t now = unixNow();
-    const int64_t firstSeen = cfg.get<int64_t>(FirstSeenUnixConfigKey, 0);
-    const std::string lastModMonth = cfg.get<std::string>(LastModPingMonthConfigKey, "");
-    const int lastModCatalogRev = cfg.get<int>(LastModPingCatalogRevConfigKey, 0);
-    const bool steadyReached = isSteadyStateReached(now, firstSeen);
-    const bool needFullMod = steadyReached && (lastModMonth != todayBuckets.month);
-    const bool needCatalogUpgradeMod = steadyReached && !needFullMod &&
-        (lastModMonth == todayBuckets.month) &&
-        (lastModCatalogRev < BuiltinModuleCatalogRev) &&
-        (BuiltinModuleCatalogRev >= 2);
-    const bool needMod = needFullMod || needCatalogUpgradeMod;
-
-    if (!needEnv && !needMod) {
-        return;
-    }
-
-    if (needEnv) {
-        if (!sleepInterruptibleMs(EnvSlotStaggerDelayMs, stopToken)) return;
-        const auto envSnap = collectLocalEnvSnapshot();
-        const std::string envPath = buildGatewayEnvRequest(envSnap, /*allowAnonymousPing=*/true);
-        if (!envPath.empty() && !stopToken.stop_requested()) {
-            const auto res = fetchHttpsJsonGet(
-                GatewayHost,
-                WinUtils::utf8ToWstring(envPath),
-                GatewayRequestHeaders,
-                GatewayTimeoutMs,
-                stopToken,
-                m_requestMutex,
-                m_activeRequest,
-                GatewayInsightsUserAgent);
-            if (res.statusCode == 200 && res.error.empty() && !stopToken.stop_requested()) {
-                const std::string commitMonth = (res.hasServerBuckets && !res.serverBuckets.month.empty())
-                    ? res.serverBuckets.month
-                    : todayBuckets.month;
-                cfg.set(LastEnvPingMonthConfigKey, commitMonth);
-                (void)cfg.flush();
-                LOG_INFO("UpdateChecker: sent decoupled monthly env bucket to gateway");
-            }
-        }
-    }
-
-    if (needMod && !stopToken.stop_requested()) {
-        if (!sleepInterruptibleMs(ModSlotStaggerDelayMs, stopToken)) return;
-        const auto modSnap = collectLocalModSnapshot();
-        const std::string modPath = buildGatewayModRequest(
-            modSnap, /*allowAnonymousPing=*/true, /*catalogUpgradeOnly=*/needCatalogUpgradeMod);
-        if (!modPath.empty() && !stopToken.stop_requested()) {
-            const auto res = fetchHttpsJsonGet(
-                GatewayHost,
-                WinUtils::utf8ToWstring(modPath),
-                GatewayRequestHeaders,
-                GatewayTimeoutMs,
-                stopToken,
-                m_requestMutex,
-                m_activeRequest,
-                GatewayInsightsUserAgent);
-            if (res.statusCode == 200 && res.error.empty() && !stopToken.stop_requested()) {
-                const std::string commitMonth = (res.hasServerBuckets && !res.serverBuckets.month.empty())
-                    ? res.serverBuckets.month
-                    : todayBuckets.month;
-                cfg.set(LastModPingMonthConfigKey, commitMonth);
-                cfg.set(LastModPingCatalogRevConfigKey, BuiltinModuleCatalogRev);
-                (void)cfg.flush();
-                LOG_INFO("UpdateChecker: sent decoupled monthly steady-state module bucket to gateway (catalogUpgradeOnly={})",
-                         needCatalogUpgradeMod);
-            }
-        }
-    }
-}
-
 std::string UpdateChecker::getPrivacyPingPreviewJsonString() const {
-    const auto& cfg = ConfigManager::instance();
-    const bool checkUpdatesEnabled = updatesEnabledForBuild && cfg.get<bool>("/general/checkUpdates", true);
-    const bool anonymousPingEnabled = cfg.get<bool>(AnonymousUpdatePingConfigKey, true);
-    const int64_t now = unixNow();
-    const auto todayBuckets = computeUtcCalendarBuckets(now);
-
-    const std::string lastDay = cfg.get<std::string>(LastPingDayConfigKey, "");
-    const std::string lastDayVer = cfg.get<std::string>(LastPingDayVersionConfigKey, "");
-    const std::string lastWeek = cfg.get<std::string>(LastPingWeekConfigKey, "");
-    const std::string lastMonth = cfg.get<std::string>(LastPingMonthConfigKey, "");
-    const std::string lastEnvMonth = cfg.get<std::string>(LastEnvPingMonthConfigKey, "");
-    const std::string lastModMonth = cfg.get<std::string>(LastModPingMonthConfigKey, "");
-    const int lastModCatalogRev = cfg.get<int>(LastModPingCatalogRevConfigKey, 0);
-    const int64_t firstSeen = cfg.get<int64_t>(FirstSeenUnixConfigKey, 0);
-    const int64_t effectiveFirstSeen = (firstSeen > 0)
-        ? firstSeen
-        : resolveInitialFirstSeenUnix(now, readFileCreationUnixSeconds(cfg.configFilePath()));
-    const bool effectiveSteadyReady = isSteadyStateReached(now, effectiveFirstSeen);
-    const int64_t remainingSec = effectiveSteadyReady
-        ? 0
-        : steadyStateRemainingSeconds(now, effectiveFirstSeen);
-    const int64_t remainingHours = (remainingSec + 3599) / 3600;
-
-#if defined(_M_ARM64) || defined(__aarch64__)
-    constexpr const char* kArchTag = "arm64";
-#else
-    constexpr const char* kArchTag = "x64";
-#endif
-    const bool isPortable = isRunningPortableMode();
-    const std::string osClass = detectWindowsOsClass();
-    const std::string langTag = normalizeGatewayLangCode(UiI18n::getEffectiveLanguageTag());
-    const std::string osPrimaryLang = UiI18n::detectSystemOsPrimaryLangBucket();
-    const std::string pkgChannel = detectDistributionChannel(WinUtils::getExeDirectory(), isPortable);
-
-    const auto latestSpec = buildGatewayLatestRequest(
-        currentVersion(), kArchTag, osClass, langTag, pkgChannel,
-        anonymousPingEnabled, todayBuckets, lastDay, lastWeek, lastMonth, lastDayVer, osPrimaryLang);
-    const std::string latestUrl = checkUpdatesEnabled
-        ? (std::string(GatewayOrigin) + latestSpec.queryPath)
-        : std::string{};
-
-    const auto envSnap = collectLocalEnvSnapshot();
-    const std::string envPath = buildGatewayEnvRequest(envSnap, checkUpdatesEnabled && anonymousPingEnabled);
-    const std::string envUrl = envPath.empty() ? std::string{} : (std::string(GatewayOrigin) + envPath);
-
-    const bool modCatalogUpgradePending =
-        effectiveSteadyReady &&
-        !todayBuckets.month.empty() &&
-        lastModMonth == todayBuckets.month &&
-        lastModCatalogRev < BuiltinModuleCatalogRev &&
-        BuiltinModuleCatalogRev >= 2;
-    const auto modSnap = collectLocalModSnapshot();
-    const std::string modPath = buildGatewayModRequest(
-        modSnap, checkUpdatesEnabled && anonymousPingEnabled, modCatalogUpgradePending);
-    const std::string modUrl = modPath.empty() ? std::string{} : (std::string(GatewayOrigin) + modPath);
-
-    const json payload = {
-        {"checkUpdatesEnabled", checkUpdatesEnabled},
-        {"anonymousPingEnabled", anonymousPingEnabled},
-        {"currentMonth", todayBuckets.month},
-        {"steadyStateMinHours", static_cast<int>(SteadyStateMinAgeSeconds / 3600)},
-        {"steadyStateReady", effectiveSteadyReady},
-        {"steadyStateRemainingHours", remainingHours},
+    const bool enabled = updatesEnabledForBuild && ConfigManager::instance().get<bool>("/general/checkUpdates", true);
+    const auto path = WinUtils::wstringToUtf8(LatestReleasePath);
+    const json disabled = {{"active", false}, {"url", ""}};
+    return json{
+        {"checkUpdatesEnabled", enabled},
+        {"anonymousPingEnabled", false},
         {"slots", {
             {"latest", {
-                {"active", checkUpdatesEnabled},
-                {"endpoint", "/v1/latest"},
-                {"url", latestUrl},
-                {"parameterFree", !anonymousPingEnabled},
-                {"osPrimaryLang", osPrimaryLang},
-                {"sentDay", !todayBuckets.day.empty() && lastDay == todayBuckets.day},
-                {"sentWeek", !todayBuckets.week.empty() && lastWeek == todayBuckets.week},
-                {"sentMonth", !todayBuckets.month.empty() && lastMonth == todayBuckets.month},
+                {"active", enabled}, {"endpoint", path}, {"parameterFree", true},
+                {"url", enabled ? "https://api.github.com" + path : std::string{}}
             }},
-            {"env", {
-                {"active", checkUpdatesEnabled && anonymousPingEnabled},
-                {"endpoint", "/v1/env"},
-                {"url", envUrl},
-                {"sentThisMonth", !todayBuckets.month.empty() && lastEnvMonth == todayBuckets.month},
-                {"fields", {
-                    {"s", envSnap.diskTopology},
-                    {"m", envSnap.monitorBucket},
-                    {"dpi", envSnap.dpiBucket},
-                    {"ram", envSnap.ramBucket},
-                    {"th", envSnap.theme},
-                    {"adm", envSnap.elevated ? "1" : "0"},
-                }},
-            }},
-            {"mod", {
-                {"active", checkUpdatesEnabled && anonymousPingEnabled},
-                {"endpoint", "/v1/mod"},
-                {"url", modUrl},
-                {"sentThisMonth", !todayBuckets.month.empty() && lastModMonth == todayBuckets.month},
-                {"waitingSteadyState", !effectiveSteadyReady},
-                {"remainingHours", remainingHours},
-                {"fields", {
-                    {"f", modSnap.enabledModuleCodes},
-                    {"ocr", modSnap.ocrBackend},
-                    {"idx", modSnap.indexScale},
-                }},
-            }},
-        }},
-    };
-    return payload.dump(-1, ' ', false, json::error_handler_t::replace);
+            {"env", disabled}, {"mod", disabled}
+        }}
+    }.dump();
 }
 
 }  // namespace tools3000::core

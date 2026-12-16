@@ -944,23 +944,73 @@ TEST(PerformanceMonitorTest, RejectsUnboundedDiagnosticCardinality) {
 // -----------------------------------------------------------------------------
 // 13. 版本升级比较测试套件
 // -----------------------------------------------------------------------------
-TEST(UpdateCheckerTest, CustomBuildBlocksOfficialUpdatePaths) {
+TEST(UpdateCheckerTest, CustomPortableReleaseOnly) {
     using tools3000::core::UpdateChecker;
-    ASSERT_FALSE(UpdateChecker::updatesEnabledForBuild);
-    auto& checker = UpdateChecker::instance();
-    EXPECT_FALSE(checker.checkAsync(false));
-    EXPECT_FALSE(checker.checkAsync(true));
-    checker.onSettingsChanged(true, true);
-    checker.onPeriodicTick(true);
-    EXPECT_FALSE(checker.downloadUpdateAsync());
-    std::string error;
-    EXPECT_FALSE(checker.installDownloadedUpdate(error));
-    EXPECT_EQ(error, "updatesDisabledForBuild");
-    const auto state = nlohmann::json::parse(checker.getStateJsonString());
-    EXPECT_EQ(state.at("status"), "unavailable");
-    EXPECT_FALSE(state.at("updatesEnabledForBuild").get<bool>());
-    EXPECT_FALSE(state.at("readyToInstall").get<bool>());
-    EXPECT_FALSE(state.at("autoDownloadUpdates").get<bool>());
+    ASSERT_TRUE(UpdateChecker::updatesEnabledForBuild);
+    const auto state = nlohmann::json::parse(UpdateChecker::instance().getStateJsonString());
+    EXPECT_TRUE(state.at("updatesEnabledForBuild").get<bool>());
+    EXPECT_FALSE(state.at("receiveBetaUpdates").get<bool>());
+    EXPECT_EQ(state.at("currentVersion"), UpdateChecker::currentVersion());
+    EXPECT_TRUE(UpdateChecker::isNewerVersion("v1.6.45-custom.10", "1.6.45-custom.9"));
+    EXPECT_FALSE(UpdateChecker::isNewerVersion("v1.6.45-custom.2", "1.6.45-custom.2"));
+    EXPECT_FALSE(UpdateChecker::isNewerVersion("v1.6.45-custom.1", "1.6.45-custom.2"));
+    EXPECT_TRUE(UpdateChecker::isNewerVersion("v1.6.46-custom.1", "1.6.45-custom.99"));
+    EXPECT_FALSE(UpdateChecker::isPreReleaseVersion("1.6.45-custom.1"));
+
+    const std::string base = "https://github.com/wy122804912/Tools3000/releases/";
+    const std::string tag = "v1.6.45-custom.1";
+#if defined(_M_ARM64) || defined(__aarch64__)
+    const std::string name = "Tools3000-v1.6.45-custom.1-win-arm64-portable.zip";
+#else
+    const std::string name = "Tools3000-v1.6.45-custom.1-win-x64-portable.zip";
+#endif
+    const std::string url = base + "download/" + tag + "/" + name;
+    const std::string sha = "425acb8f1027b8cb09eaa23c16946564dd7d065de674e2fb3b2f88223d869763";
+    const nlohmann::json asset = {
+        {"name", name}, {"state", "uploaded"}, {"size", 65142352},
+        {"digest", "sha256:" + sha}, {"browser_download_url", url}
+    };
+    const nlohmann::json valid = {
+        {"tag_name", tag}, {"html_url", base + "tag/" + tag}, {"draft", false}, {"prerelease", false},
+        {"assets", nlohmann::json::array({{{"name", "SHA256SUMS.txt"}}, asset})}
+    };
+    UpdateChecker::PortableRelease release;
+    ASSERT_TRUE(UpdateChecker::parsePortableRelease(valid.dump(), release));
+    EXPECT_EQ(release.sha256, sha);
+    EXPECT_EQ(release.assetName, name);
+    EXPECT_EQ(release.size, 65142352u);
+    EXPECT_EQ(release.downloadUrl, url);
+    EXPECT_TRUE(UpdateChecker::isTrustedReleaseDownloadUrl(url));
+    EXPECT_FALSE(UpdateChecker::isTrustedReleaseDownloadUrl(
+        "https://github.com/yuan278501381/Tools3000/releases/download/" + tag + "/" + name));
+    EXPECT_FALSE(UpdateChecker::isTrustedReleaseDownloadUrl("https://release-assets.githubusercontent.com/" + name));
+    EXPECT_FALSE(UpdateChecker::isTrustedReleaseDownloadUrl(url + "?other"));
+    EXPECT_FALSE(UpdateChecker::isTrustedReleaseDownloadUrl(base + "download/" + tag + "/../" + name));
+    EXPECT_FALSE(UpdateChecker::isTrustedReleaseDownloadUrl(base + "download/" + tag + "/Tools3000-Setup.exe"));
+    EXPECT_FALSE(UpdateChecker::isTrustedReleaseDownloadUrl(base + "download/v1.6.45-custom.2/" + name));
+    for (const auto& key : {"draft", "prerelease"}) {
+        auto bad = valid;
+        bad[key] = true;
+        EXPECT_FALSE(UpdateChecker::parsePortableRelease(bad.dump(), release));
+    }
+    for (const auto& key : {"size", "digest", "state", "browser_download_url", "name"}) {
+        auto bad = valid;
+        bad["assets"][1].erase(key);
+        EXPECT_FALSE(UpdateChecker::parsePortableRelease(bad.dump(), release));
+    }
+    auto bad = valid;
+    bad["assets"][1]["digest"] = "sha256:xyz";
+    EXPECT_FALSE(UpdateChecker::parsePortableRelease(bad.dump(), release));
+    bad = valid;
+    bad["html_url"] = "https://github.com/yuan278501381/Tools3000/releases/tag/" + tag;
+    EXPECT_FALSE(UpdateChecker::parsePortableRelease(bad.dump(), release));
+    for (const std::string invalid : {"v1.6.45", "v1.6.45-custom.0", "v1.6.45-custom.01",
+                                      "v1.6.45-custom.1-beta", "v1.6.45-custom.999999999999", "nightly"}) {
+        EXPECT_FALSE(UpdateChecker::isTrustedReleaseDownloadUrl(base + "download/" + invalid +
+                     "/Tools3000-" + invalid + "-win-x64-portable.zip"));
+    }
+    EXPECT_FALSE(UpdateChecker::parsePortableRelease("<html>unexpected</html>", release));
+    EXPECT_TRUE(release.downloadUrl.empty());
 }
 
 TEST(UpdateCheckerTest, SemVerComparison) {
@@ -1199,34 +1249,6 @@ TEST(UpdateCheckerTest, ZeroPiiGatewayPingAndDomainExpiryResilience) {
         UpdateChecker::buildGatewayModRequest(modRev1, true, true),
         "/v1/mod?f=cap,wm,wm_sz&ocr=winml_gpu&idx=lt500k&c=1");
 
-    // 4. 防域名到期停放 / 被第三方抢注伪造响应强校验（不通过即自动回退官方 GitHub）
-    const std::string validGatewayJson = R"({
-        "gateway": "tools3000-api",
-        "tag_name": "v1.5.9",
-        "html_url": "https://github.com/yuan278501381/Tools3000/releases/tag/v1.5.9",
-        "assets": [
-            {
-                "name": "Tools3000-v1.5.9-Setup.exe",
-                "size": 16800000,
-                "browser_download_url": "https://github.com/yuan278501381/Tools3000/releases/download/v1.5.9/Tools3000-v1.5.9-Setup.exe"
-            }
-        ]
-    })";
-    EXPECT_TRUE(UpdateChecker::isTrustedGatewayReleasePayload(validGatewayJson));
-
-    // 域名到期停放 HTML 必须拒绝
-    EXPECT_FALSE(UpdateChecker::isTrustedGatewayReleasePayload("<html><body>Domain for sale</body></html>"));
-    // 缺少 gateway 签名必须拒绝
-    EXPECT_FALSE(UpdateChecker::isTrustedGatewayReleasePayload(R"({"tag_name":"v1.5.9","html_url":"https://github.com/yuan278501381/Tools3000/releases/tag/v1.5.9"})"));
-    // 抢注后篡改 html_url 到恶意域必须拒绝
-    EXPECT_FALSE(UpdateChecker::isTrustedGatewayReleasePayload(R"({"gateway":"tools3000-api","tag_name":"v1.5.9","html_url":"https://evil.example/releases"})"));
-    // 抢注后夹带非官方下载链接必须拒绝
-    EXPECT_FALSE(UpdateChecker::isTrustedGatewayReleasePayload(R"({
-        "gateway": "tools3000-api",
-        "tag_name": "v9.9.9",
-        "html_url": "https://github.com/yuan278501381/Tools3000/releases/tag/v9.9.9",
-        "assets": [{"name": "Setup.exe", "browser_download_url": "https://evil.example/Setup.exe"}]
-    })"));
 }
 
 TEST(UpdateCheckerTest, DecoupledLowEntropyInsightsAndPreviewContracts) {
@@ -1375,51 +1397,21 @@ TEST(UpdateCheckerTest, DecoupledLowEntropyInsightsAndPreviewContracts) {
 
     const auto enabledPreview = nlohmann::json::parse(
         UpdateChecker::instance().getPrivacyPingPreviewJsonString());
-    EXPECT_TRUE(enabledPreview.value("anonymousPingEnabled", false));
-    EXPECT_FALSE(enabledPreview.value("steadyStateReady", true));
-    EXPECT_GE(enabledPreview.value("steadyStateRemainingHours", 0), 71);
+    // Even old opt-in settings must never re-enable upstream telemetry or change the fork URL.
+    EXPECT_FALSE(enabledPreview.value("anonymousPingEnabled", true));
     EXPECT_TRUE(enabledPreview["slots"]["latest"].value("active", false));
-    EXPECT_FALSE(enabledPreview["slots"]["latest"].value("parameterFree", true));
-    EXPECT_TRUE(enabledPreview["slots"]["env"].value("active", false));
-    EXPECT_TRUE(enabledPreview["slots"]["mod"].value("active", false));
-    EXPECT_TRUE(enabledPreview["slots"]["mod"].value("waitingSteadyState", false));
-    EXPECT_NE(enabledPreview["slots"]["env"].value("url", "").find("https://api.tools3000.org/v1/env?"), std::string::npos);
-    EXPECT_NE(enabledPreview["slots"]["mod"].value("url", "").find("https://api.tools3000.org/v1/mod?"), std::string::npos);
-    EXPECT_NE(
-        enabledPreview["slots"]["mod"].value("url", "").find(
-            "&c=" + std::to_string(UpdateChecker::BuiltinModuleCatalogRev)),
-        std::string::npos);
-
-    // 4.5 窗口管理 8 大子模块门控继承实证：总开关关闭时即便历史配置为 true 也绝不误报；总开关开启后精确透出全部已启子模块
-    cfg.set<bool>("/plugins/window_manager/enabled", false);
-    cfg.set<bool>("/windowManager/settings/features/snapZones", true);
-    cfg.set<bool>("/windowManager/settings/features/workspaces", true);
-    cfg.set<bool>("/windowManager/settings/features/quickSwitch", true);
-    cfg.set<bool>("/windowManager/settings/features/altDrag", true);
-    ASSERT_TRUE(cfg.flush());
-    const auto wmOffPreview = nlohmann::json::parse(
-        UpdateChecker::instance().getPrivacyPingPreviewJsonString());
-    const std::string wmOffModUrl = wmOffPreview["slots"]["mod"].value("url", "");
-    EXPECT_EQ(wmOffModUrl.find("wm_sz"), std::string::npos);
-    EXPECT_EQ(wmOffModUrl.find("wm_ws"), std::string::npos);
-    EXPECT_EQ(wmOffModUrl.find("wm_qs"), std::string::npos);
-    EXPECT_EQ(wmOffModUrl.find("wm_drag"), std::string::npos);
-
-    cfg.set<bool>("/plugins/window_manager/enabled", true);
-    ASSERT_TRUE(cfg.flush());
-    const auto wmOnPreview = nlohmann::json::parse(
-        UpdateChecker::instance().getPrivacyPingPreviewJsonString());
-    const std::string wmOnModUrl = wmOnPreview["slots"]["mod"].value("url", "");
-    EXPECT_NE(wmOnModUrl.find("wm,wm_drag,wm_qs,wm_sz,wm_ws"), std::string::npos);
-    EXPECT_EQ(wmOnModUrl.find("wm_fb"), std::string::npos);
-    EXPECT_EQ(wmOnModUrl.find("wm_op"), std::string::npos);
+    EXPECT_TRUE(enabledPreview["slots"]["latest"].value("parameterFree", false));
+    EXPECT_EQ(enabledPreview["slots"]["latest"].value("url", ""),
+              "https://api.github.com/repos/wy122804912/Tools3000/releases/latest");
+    EXPECT_FALSE(enabledPreview["slots"]["env"].value("active", true));
+    EXPECT_FALSE(enabledPreview["slots"]["mod"].value("active", true));
 
     cfg.set<bool>("/general/anonymousUpdatePing", false);
     ASSERT_TRUE(cfg.flush());
     const auto optOutPreview = nlohmann::json::parse(
         UpdateChecker::instance().getPrivacyPingPreviewJsonString());
     EXPECT_FALSE(optOutPreview.value("anonymousPingEnabled", true));
-    EXPECT_EQ(optOutPreview["slots"]["latest"].value("url", ""), "https://api.tools3000.org/v1/latest");
+    EXPECT_EQ(optOutPreview["slots"]["latest"].value("url", ""), "https://api.github.com/repos/wy122804912/Tools3000/releases/latest");
     EXPECT_TRUE(optOutPreview["slots"]["latest"].value("parameterFree", false));
     EXPECT_FALSE(optOutPreview["slots"]["env"].value("active", true));
     EXPECT_EQ(optOutPreview["slots"]["env"].value("url", ""), "");
@@ -1440,20 +1432,16 @@ TEST(UpdateCheckerTest, FallbackRedirectScoopAndAssetNamingContracts) {
     // 1. GitHub /releases/latest 302 Location 解析（绝对路径、相对路径、尾部斜杠、查询参数与锚点）
     EXPECT_EQ(
         UpdateChecker::parseReleaseTagFromRedirectLocation(
-            "https://github.com/yuan278501381/Tools3000/releases/tag/v1.5.6"),
-        "1.5.6");
+            "https://github.com/wy122804912/Tools3000/releases/tag/v1.6.45-custom.2"),
+        "1.6.45-custom.2");
     EXPECT_EQ(
         UpdateChecker::parseReleaseTagFromRedirectLocation(
-            "/yuan278501381/Tools3000/releases/tag/v1.5.6"),
-        "1.5.6");
-    EXPECT_EQ(
-        UpdateChecker::parseReleaseTagFromRedirectLocation(
-            "  HTTPS://GITHUB.COM/yuan278501381/tools3000/releases/tag/V2.0.1/?ref=latest#notes  "),
-        "2.0.1");
-    EXPECT_EQ(
-        UpdateChecker::parseReleaseTagFromRedirectLocation(
-            "/yuan278501381/Tools3000/releases/tag/1.6.0/"),
-        "1.6.0");
+            "/wy122804912/Tools3000/releases/tag/v1.6.45-custom.2/?ref=latest#notes"),
+        "1.6.45-custom.2");
+    EXPECT_TRUE(UpdateChecker::parseReleaseTagFromRedirectLocation(
+        "https://github.com/yuan278501381/Tools3000/releases/tag/v1.6.45-custom.2").empty());
+    EXPECT_TRUE(UpdateChecker::parseReleaseTagFromRedirectLocation(
+        "https://github.com/wy122804912/Tools3000/releases/tag/v1.6.45").empty());
 
     // 1b. 非法跳转、跨域名/降级协议/他仓路径/非版本号 tag 均必须拒绝
     EXPECT_TRUE(UpdateChecker::parseReleaseTagFromRedirectLocation("").empty());
@@ -1561,7 +1549,7 @@ TEST(UpdateCheckerTest, EvaluateChangelogOnStartupContracts) {
                                       verStr[coreExpected.size()] == '-');
         EXPECT_TRUE(exactMatch || preReleaseMatch)
             << "Unexpected version string: " << verStr << " (core=" << coreExpected << ")";
-        EXPECT_STREQ(UpdateChecker::currentVersion(), tools3000::version::string());
+        EXPECT_TRUE(std::string(UpdateChecker::currentVersion()).starts_with(verStr + "-custom."));
         EXPECT_GT(std::strlen(tools3000::version::buildDate()), 0u);
 
         // 防回退：PluginManifest 必须完整支持 SemVer 预发布宿主版本号比较，严禁在 beta/rc 版拒载全部插件
@@ -8363,11 +8351,16 @@ TEST(UpdateCheckerTest, PortableDetectionAndRealInPlaceHotUpdateE2E) {
 
     // 3. 真进程等待 + 真 ZIP 解压 + 真原地热替换端到端实测（含中文目录路径 + 用户数据目录保护）
     const auto portableDir = root / L"用户便携目录";
-    const auto newPayloadDir = root / L"new_payload";
+    const auto newPayloadDir = root / L"new_payload" / L"Tools3000";
     const auto updatesDir = root / L"updates";
     std::filesystem::create_directories(portableDir / L"plugins", ec);
     std::filesystem::create_directories(portableDir / L".tools3000" / L"config", ec);
     std::filesystem::create_directories(portableDir / L"portable_data", ec);
+    std::filesystem::create_directories(portableDir / L"data", ec);
+    { std::ofstream(portableDir / L"data" / L"keep.txt") << "LOCAL"; }
+    { std::ofstream(portableDir / L"start.cmd") << "MY_SCRIPT"; }
+    { std::ofstream(portableDir / L"portable.flag") << "MY_FLAG"; }
+    { std::ofstream(portableDir / L"plugins" / L"local.txt") << "MY_PLUGIN"; }
     std::filesystem::create_directories(newPayloadDir / L"plugins", ec);
     std::filesystem::create_directories(newPayloadDir / L"data", ec);
     std::filesystem::create_directories(updatesDir, ec);
@@ -8377,6 +8370,8 @@ TEST(UpdateCheckerTest, PortableDetectionAndRealInPlaceHotUpdateE2E) {
     { std::ofstream(portableDir / L".tools3000" / L"config" / L"config.json", std::ios::binary) << "{\"keep\":true}"; }
     { std::ofstream(portableDir / L"portable_data" / L"notes.txt", std::ios::binary) << "USER_PRIVATE_DATA"; }
 
+    { std::ofstream(newPayloadDir / L"Tools3000Core.dll", std::ios::binary) << "NEW_CORE"; }
+    { std::ofstream(newPayloadDir / L"data" / L"keep.txt") << "UNWANTED"; }
     { std::ofstream(newPayloadDir / L"Tools3000.exe", std::ios::binary) << "NEW_EXE_1.4.6"; }
     { std::ofstream(newPayloadDir / L"plugins" / L"Plugin_Capture.dll", std::ios::binary) << "NEW_DLL_1.4.6"; }
     { std::ofstream(newPayloadDir / L"data" / L"should_be_skipped.txt", std::ios::binary) << "SKIP_ME"; }
@@ -8386,9 +8381,9 @@ TEST(UpdateCheckerTest, PortableDetectionAndRealInPlaceHotUpdateE2E) {
     std::wstring packCmd =
         L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
         L"Add-Type -AssemblyName System.IO.Compression.FileSystem; "
-        L"[System.IO.Compression.ZipFile]::CreateFromDirectory('" + newPayloadDir.wstring() + L"', '" + zipPath.wstring() + L"'); "
+        L"[System.IO.Compression.ZipFile]::CreateFromDirectory('" + newPayloadDir.parent_path().wstring() + L"', '" + zipPath.wstring() + L"'); "
         L"$z=[System.IO.Compression.ZipFile]::Open('" + zipPath.wstring() + L"','Update'); "
-        L"$e=$z.CreateEntry('portable.flag'); $w=New-Object System.IO.StreamWriter($e.Open()); $w.Write('Tools3000 Portable'); $w.Dispose(); $z.Dispose()\"";
+        L"$e=$z.CreateEntry('Tools3000/portable.flag'); $w=New-Object System.IO.StreamWriter($e.Open()); $w.Write('Tools3000 Portable'); $w.Dispose(); $z.Dispose()\"";
     STARTUPINFOW packSi{};
     packSi.cb = sizeof(packSi);
     packSi.dwFlags = STARTF_USESHOWWINDOW;
@@ -8412,9 +8407,16 @@ TEST(UpdateCheckerTest, PortableDetectionAndRealInPlaceHotUpdateE2E) {
     CloseHandle(dummyPi.hThread);
     CloseHandle(dummyPi.hProcess);
 
+    std::ifstream zipStream(zipPath, std::ios::binary);
+    const std::string archive((std::istreambuf_iterator<char>(zipStream)), std::istreambuf_iterator<char>());
+    zipStream.close();
+    const auto hash = tools3000::core::backup::BackupCrypto::sha256Hex(archive);
+    ASSERT_TRUE(UpdateChecker::verifyPortablePackage(zipPath, archive.size(), hash));
+    EXPECT_FALSE(UpdateChecker::verifyPortablePackage(zipPath, archive.size(), std::string(64, '0')));
+    EXPECT_FALSE(UpdateChecker::verifyPortablePackage(zipPath, archive.size() + 1, hash));
     std::string launchErr;
     ASSERT_TRUE(UpdateChecker::launchPortableInPlaceUpdater(
-        zipPath, portableDir, dummyPid, launchErr, /*relaunchAfterUpdate=*/false)) << launchErr;
+        zipPath, portableDir, dummyPid, launchErr, /*relaunchAfterUpdate=*/false, nullptr, hash)) << launchErr;
 
     // 轮询等待真实原地热替换完成（最多 20 秒）
     auto readAll = [](const std::filesystem::path& p) -> std::string {
@@ -8423,15 +8425,23 @@ TEST(UpdateCheckerTest, PortableDetectionAndRealInPlaceHotUpdateE2E) {
     };
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     while (std::chrono::steady_clock::now() < deadline) {
-        if (readAll(portableDir / L"Tools3000.exe") == "NEW_EXE_1.4.6") {
+        if (readAll(portableDir / L"Tools3000.exe") == "NEW_EXE_1.4.6" &&
+            readAll(portableDir / L"plugins" / L"Plugin_Capture.dll") == "NEW_DLL_1.4.6" &&
+            readAll(updatesDir / L"portable-update.log").find("update committed") != std::string::npos) {
             break;
         }
         Sleep(150);
     }
 
+    EXPECT_NE(readAll(updatesDir / L"portable-update.log").find("update committed"), std::string::npos)
+        << readAll(updatesDir / L"portable-update.log");
     EXPECT_EQ(readAll(portableDir / L"Tools3000.exe"), "NEW_EXE_1.4.6");
     EXPECT_EQ(readAll(portableDir / L"plugins" / L"Plugin_Capture.dll"), "NEW_DLL_1.4.6");
-    EXPECT_TRUE(std::filesystem::exists(portableDir / L"portable.flag", ec));
+    EXPECT_EQ(readAll(portableDir / L"portable.flag"), "MY_FLAG");
+    EXPECT_EQ(readAll(portableDir / L"Tools3000Core.dll"), "NEW_CORE");
+    EXPECT_EQ(readAll(portableDir / L"data" / L"keep.txt"), "LOCAL");
+    EXPECT_EQ(readAll(portableDir / L"start.cmd"), "MY_SCRIPT");
+    EXPECT_EQ(readAll(portableDir / L"plugins" / L"local.txt"), "MY_PLUGIN");
     // 严格保护全部用户数据目录：未覆盖、未删除、白名单跳过 ZIP 中 data/
     EXPECT_EQ(readAll(portableDir / L".tools3000" / L"config" / L"config.json"), "{\"keep\":true}");
     EXPECT_EQ(readAll(portableDir / L"portable_data" / L"notes.txt"), "USER_PRIVATE_DATA");
