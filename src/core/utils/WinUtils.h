@@ -225,8 +225,21 @@ public:
     /// 获取全部多显示器合并后的真实物理边界
     static RECT getVirtualScreenPhysicalBounds();
 
-    /// 获取指定窗口的 DPI 缩放比例 (例如 125% DPI 时返回 1.25)
+    /// 获取指定窗口的物理 DPI 缩放比例 (例如 125% DPI 时返回 1.25；截图 1:1 坐标映射始终使用本函数)
     static float getDpiScale(HWND hwnd = nullptr);
+
+    /// 设置/查询全局界面视觉缩放偏好（SSOT：`/general/uiScale`，"auto" 或 "85".."150"）
+    static void setUiScalePreference(const std::string& pref);
+    static std::string getUiScalePreference();
+
+    /// 解析指定窗口/显示器上的用户界面缩放乘数（"auto" 时依高分屏分辨率与系统 DPI 自适应，范围 [0.85, 1.50]）
+    static float getUserUiScaleMultiplier(HWND hwnd = nullptr);
+    static float getUserUiScaleMultiplierForMonitor(HMONITOR monitor);
+
+    /// 获取全栈统一视觉 UI 缩放倍率（= 物理 DPI 缩放 * 用户界面缩放乘数，供全部原生 D2D 工具栏/菜单/HUD 消费）
+    static float getUiScale(HWND hwnd = nullptr);
+    static float getUiScaleForMonitor(HMONITOR monitor);
+    static float getUiScaleAtPoint(POINT screenPt);
 
     /// 零隐私防截策略 (Zero WDA_EXCLUDEFROMCAPTURE)：
     /// 保证 Tools3000 所有 UI 均支持被截图抓取，显式设置 WDA_NONE
@@ -590,6 +603,13 @@ public:
 
     /// 应急输入状态自愈与清理：强制释放鼠标捕获、解除光标裁剪并使用 VK_F24 中立脉冲安全释放被卡住的修饰键
     static void emergencyFlushInputState() noexcept;
+
+    /// 构造零剪贴板污染的 Unicode SendInput 键入序列（UTF-16 逐码元 KEYEVENTF_UNICODE，
+    /// 统一归一化 CRLF/CR/LF 换行为 VK_RETURN 或 Shift+Enter，全量打标内部输入标签防自回环）
+    static std::vector<INPUT> buildUnicodeTypeInputs(std::wstring_view wtext, bool shiftEnterForNewline = false);
+
+    /// 通过 Win32 SendInput + KEYEVENTF_UNICODE 直接向当前焦点窗口键入 UTF-8 文本（零剪贴板污染）
+    static bool typeUnicodeText(std::string_view utf8Text, bool shiftEnterForNewline = false);
 
     /// 清理任意 UTF-8 字节串中的孤立续字节与非法多字节序列（替换为 U+FFFD），确保可安全传入 nlohmann::json::dump()
     static std::string sanitizeUtf8(std::string_view input);

@@ -1,6 +1,6 @@
 #include "ui/PasswordDialog.h"
 #include "clipboard/ClipboardManager.h"
-#include "clipboard/PasswordVault.h"
+#include "common/WipeString.h"
 #include "core/i18n/UiI18n.h"
 #include "core/events/EventBus.h"
 #include "core/hotkey/KeyboardHook.h"
@@ -16,6 +16,7 @@
 namespace tools3000::ui {
 namespace {
 using namespace tools3000::clipboard;
+using common::WipeString;
 using password_auth::State;
 using core::WinUtils;
 
@@ -25,10 +26,9 @@ enum class Action { None, Save, Copy, Delete };
 
 struct PasswordDialog {
     ClipboardManager& manager = ClipboardManager::instance();
-    PasswordVault vault{manager.getDataDir()};
+    ClipboardManager::PasswordSession session{manager};
     const nlohmann::json& labels;
     uint64_t sourceId, updatedAt;
-    uint64_t generation = passwordAccess().generation();
     HWND window = nullptr;
     bool editing = false, wasUnlocked = false, polling = false, closing = false;
     Action pending = Action::None;
@@ -60,10 +60,10 @@ struct PasswordDialog {
         SendDlgItemMessageW(window, IDC_PW_SECRET, EM_EMPTYUNDOBUFFER, 0, 0);
     }
     bool live() const {
-        return !closing && manager.isEnabled() && generation == passwordAccess().generation();
+        return !closing && session.live();
     }
     bool unlocked() const {
-        return live() && passwordAccess().active(GetTickCount64());
+        return !closing && session.active();
     }
     void status() {
         wasUnlocked = unlocked();
@@ -84,8 +84,8 @@ struct PasswordDialog {
         HWND list = child(IDC_PW_LIST);
         SendMessageW(list, WM_SETREDRAW, FALSE, 0);
         SendMessageW(list, LB_RESETCONTENT, 0, 0);
-        for (size_t i = 0; i < vault.size(); ++i) {
-            auto name = WinUtils::utf8ToWstring(vault.description(i));
+        for (size_t i = 0; i < session.size(); ++i) {
+            auto name = WinUtils::utf8ToWstring(session.description(i));
             if (!query.empty() && FindNLSStringEx(LOCALE_NAME_USER_DEFAULT, FIND_FROMSTART | NORM_IGNORECASE,
                     name.c_str(), -1, query.c_str(), -1, nullptr, nullptr, nullptr, 0) < 0) continue;
             auto idx = SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
@@ -154,7 +154,7 @@ struct PasswordDialog {
         label(IDC_PW_EMPTY, "pwEmpty");
         label(IDC_PW_NAME_LABEL, "pwName");
         label(IDC_PW_SECRET_LABEL, "pwSecret");
-        if (!vault.load() || !SetTimer(window, kPoll, 250, nullptr)) {
+        if (!session.load() || !SetTimer(window, kPoll, 250, nullptr)) {
             warn("pwError");
             EndDialog(window, IDCANCEL);
             return;
@@ -173,8 +173,8 @@ struct PasswordDialog {
                 !item.contains("text") || !item["text"].is_string()) { warn("pwError"); return; }
             auto& original = item["text"].get_ref<std::string&>();
             WipeString<char> wipe{original};
-            if (!PasswordVault::valid(name, original)) { style.feedback(tr("pwInvalid"), true); return; }
-            if (!vault.add(name, original)) { warn("pwError"); return; }
+            if (!ClipboardManager::PasswordSession::valid(name, original)) { style.feedback(tr("pwInvalid"), true); return; }
+            if (!session.add(name, original)) { warn("pwError"); return; }
             // Keep the encrypted copy even if the ordinary record changed or the disk write failed.
             const int removed = manager.removeProtectedSource(sourceId, original);
             sourceId = 0;
@@ -184,8 +184,8 @@ struct PasswordDialog {
             WipeString<wchar_t> wipeWide{typed};
             auto value = WinUtils::wstringToUtf8(typed);
             WipeString<char> wipe{value};
-            if (!PasswordVault::valid(name, value)) { style.feedback(tr("pwInvalid"), true); return; }
-            if (!vault.add(name, value)) { warn("pwError"); return; }
+            if (!ClipboardManager::PasswordSession::valid(name, value)) { style.feedback(tr("pwInvalid"), true); return; }
+            if (!session.add(name, value)) { warn("pwError"); return; }
         }
         manager.refreshPasswordProtection();
         SetDlgItemTextW(window, IDC_PW_SEARCH, L"");
@@ -226,9 +226,7 @@ struct PasswordDialog {
             save();
             break;
         case Action::Copy:
-            if (!vault.use(row, [this](std::string_view value) {
-                    return unlocked() && manager.copyPassword(value);
-                })) {
+            if (closing || !session.copy(row)) {
                 warn("pwError");
                 return;
             }
@@ -238,7 +236,7 @@ struct PasswordDialog {
         case Action::Delete:
             if (MessageBoxW(window, tr("pwDeleteConfirm").c_str(), tr("filterPassword").c_str(),
                             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES && unlocked()) {
-                if (!vault.remove(row)) warn("pwError");
+                if (!session.remove(row)) warn("pwError");
                 else {
                     manager.refreshPasswordProtection();
                     refresh();
@@ -256,7 +254,7 @@ struct PasswordDialog {
             const auto selection = SendMessageW(child(IDC_PW_LIST), LB_GETCURSEL, 0, 0);
             if (selection == LB_ERR) return;
             row = static_cast<size_t>(SendMessageW(child(IDC_PW_LIST), LB_GETITEMDATA, selection, 0));
-            if (row >= vault.size()) return;
+            if (row >= session.size()) return;
         }
         if (action == Action::Save) {
             const auto description = read(IDC_PW_NAME);
@@ -296,7 +294,7 @@ struct PasswordDialog {
             result = verification.verifyAccount(window, tr("pwRdpAuth"));
         }
         if (!live()) return;
-        if (result == State::Verified && !passwordAccess().verified(generation, GetTickCount64())) return;
+        if (result == State::Verified && !session.acceptVerification()) return;
         complete(result);
     }
 
@@ -312,8 +310,7 @@ struct PasswordDialog {
         if (id == IDC_PW_LIST && code == LBN_SELCHANGE) buttons();
         if (id == IDC_PW_NEW && !editing) mode(true);
         if (id == IDC_PW_LOCK) {
-            manager.lockPasswords();
-            generation = passwordAccess().generation();
+            session.lock();
             status();
             buttons();
         }

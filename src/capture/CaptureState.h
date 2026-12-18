@@ -9,7 +9,9 @@
 
 #include <windows.h>
 #include <d2d1.h>
+#include <array>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <atomic>
 #include <functional>
@@ -99,6 +101,7 @@ enum class ToolbarCommand {
     SideResetSelection,      // 侧边重置选区直角
     SideCycleAspectRatio,    // 侧边快速锁定/切换选区固定比例 (自由/16:9/4:3/1:1/黄金比例)
     ScanQrCode,              // 主动识别选区内二维码（Ctrl+Q 可自定义，弹出多码微晶结果浮窗）
+    ToggleEffectBrushMode,   // 切换马赛克/模糊/智能消除绘制形态（0=矩形框, 1=自由涂抹画笔）
 };
 
 enum class AspectRatioPreset {
@@ -186,6 +189,7 @@ inline MarkupToolFamily resolveMarkupToolFamily(MarkupTool tool) noexcept {
         case MarkupTool::Mosaic:
         case MarkupTool::Blur:
         case MarkupTool::Inpaint:
+        case MarkupTool::Eraser:
             return MarkupToolFamily::PrivacyBrush;
         case MarkupTool::Text:
             return MarkupToolFamily::Text;
@@ -236,8 +240,10 @@ enum class StylePopoverType {
     ShapeFill,     // 矩形/椭圆 填充微面板（开关 + 颜色 + 不透明度）
     TextColor,     // 文字 字色微面板（常开 + 颜色 + 不透明度）
     TextOutline,   // 文字 描边微面板（开关 + Auto/颜色 + 粗细）
-    TextBoxBorder, // 文字 外框/曲线底线微面板（开关 + 颜色 + 线型 + 粗细/圆角 或 端点圆点）
-    TextBoxFill,   // 文字 背景填充微面板（开关 + 颜色 + 不透明度）
+    TextBoxBorder,   // 文字 外框/曲线底线微面板（开关 + 颜色 + 线型 + 粗细/圆角 或 端点圆点）
+    TextBoxFill,     // 文字 背景填充微面板（开关 + 颜色 + 不透明度）
+    EffectBrushStyle,// 马赛克 / 模糊 / 智能消除专属样式微面板（矩形框 | 自由涂抹 + 笔刷粗细滑块 8..64px）
+    EraserStyle,     // 画笔局部橡皮擦半径微面板（半径滑块 8..60px）
 };
 
 enum class StylePopoverHitKind {
@@ -251,6 +257,8 @@ enum class StylePopoverHitKind {
     OpacityOption,
     RadiusOption,
     CurvedDotsToggle,
+    EffectModeOption, // 矩形框 (0) / 自由涂抹 (1) 分段芯片
+    SliderTrack,      // 微面板内置连续可拖拽滑轨（笔刷粗细 8..64px / 橡皮擦半径 8..60px）
 };
 
 struct StylePopoverHitItem {
@@ -277,6 +285,11 @@ struct StylePopoverState {
     int hoveredHitIndex = -1;
     bool openedByHover = false;
     DWORD openedTick = 0;
+    D2D1_RECT_F sliderTrackRect{};
+    int sliderMin = 8;
+    int sliderMax = 64;
+    int sliderValue = 18;
+    bool isDraggingSlider = false;
 };
 
 /// 多项二级菜单「悬停即显 / 移出即隐 + 安全走廊」统一控制状态
@@ -315,6 +328,8 @@ struct CaptureCompletion {
     CaptureCompletionAction action = CaptureCompletionAction::Default;
     std::string filePath;
     ImageFormat format = ImageFormat::PNG;
+    std::string sourceApp;
+    std::string windowTitle;
 };
 
 /// 截图完成交付决策单一事实源（供 ScreenCapture 与防回退单测复用）
@@ -356,7 +371,62 @@ inline CaptureDeliveryDecision resolveCaptureDeliveryDecision(
         d.shouldCopyToClipboard = options.copyToClipboard;
     }
 
-    d.shouldRecordHistory = options.recordHistory;
+    // 规则 A（方案 B2）：若用户同时关闭「自动复制」与「自动保存」且未做任何显式复制/保存动作，
+    // 常规确认仅静默关闭，绝不偷偷记入历史或落盘内部缓存；显式复制/保存或开启任一输出开关时正常记录历史。
+    const bool hasOutputDelivery =
+        d.shouldCopyToClipboard ||
+        d.shouldSaveExplicitly ||
+        d.shouldSaveAutomatically;
+    d.shouldRecordHistory = options.recordHistory && hasOutputDelivery;
+    return d;
+}
+
+/// 滚动长截图完成交付意图（纯策略枚举，避免 CaptureState.h 与 ScrollCapture.h 产生反向循环依赖）
+enum class ScrollDeliveryIntent {
+    Confirm,    // 默认确认完成（严格遵循 copyToClipboard / saveToFile，双关不记历史）
+    Copy,       // 显式强制复制（Ctrl+C）
+    QuickSave,  // 显式一键直存默认目录（Ctrl+Shift+S）
+    Pin,        // 贴图到屏幕（对齐常规贴图：按 copyToClipboard 决定是否复制、不自动另存、双关不记历史）
+    SaveAs,     // 显式另存为对话框（先按 copyToClipboard 决定是否复制；待用户确认落盘成功后再记入历史）
+};
+
+/// 滚动长截图完成交付决策单一事实源（与常规截图 100% 同构对齐，供 ScreenCapture 与回归单测复用）
+inline CaptureDeliveryDecision resolveScrollCaptureDeliveryDecision(
+    const CaptureOptions& options,
+    ScrollDeliveryIntent intent) noexcept {
+    CaptureDeliveryDecision d;
+    switch (intent) {
+        case ScrollDeliveryIntent::Copy:
+            d.shouldCopyToClipboard = true;
+            d.shouldSaveAutomatically = options.saveToFile;
+            d.shouldRecordHistory = options.recordHistory;
+            break;
+        case ScrollDeliveryIntent::QuickSave:
+            d.shouldCopyToClipboard = options.copyToClipboard;
+            d.shouldSaveAutomatically = true;
+            d.shouldRecordHistory = options.recordHistory;
+            break;
+        case ScrollDeliveryIntent::Pin:
+            d.shouldCopyToClipboard = options.copyToClipboard;
+            d.shouldSaveAutomatically = false;
+            d.shouldRecordHistory =
+                options.recordHistory && (options.copyToClipboard || options.saveToFile);
+            break;
+        case ScrollDeliveryIntent::SaveAs:
+            d.shouldCopyToClipboard = options.copyToClipboard;
+            d.shouldSaveAutomatically = false;
+            d.shouldSaveExplicitly = true;
+            // 若已同步复制则当即记入历史；否则待 SaveAs 对话框确认落盘成功后再记入，取消对话框零残留
+            d.shouldRecordHistory = options.recordHistory && d.shouldCopyToClipboard;
+            break;
+        case ScrollDeliveryIntent::Confirm:
+        default:
+            d.shouldCopyToClipboard = options.copyToClipboard;
+            d.shouldSaveAutomatically = options.saveToFile;
+            d.shouldRecordHistory =
+                options.recordHistory && (d.shouldCopyToClipboard || d.shouldSaveAutomatically);
+            break;
+    }
     return d;
 }
 
@@ -391,6 +461,200 @@ struct ToolbarButton {
     bool isSeparatorBefore = false;
     std::wstring tooltipHint;
 };
+
+/// 通用按钮 Press-then-Release 命中容差判定（纯逻辑，供全仓窗口与防回退单测共用）
+[[nodiscard]] inline bool isPointInRectWithSlop(
+    float x, float y, const D2D1_RECT_F& rect, float slopPx) noexcept {
+    if (rect.right <= rect.left || rect.bottom <= rect.top) {
+        return false;
+    }
+    const float slop = (std::max)(0.0f, slopPx);
+    return x >= rect.left - slop && x <= rect.right + slop &&
+           y >= rect.top - slop && y <= rect.bottom + slop;
+}
+
+/// 截图工具栏 / 子菜单按钮 Press-then-Release 状态机（SSOT，零 Win32 副作用，支持离线单测）
+struct CaptureToolbarPressState {
+    static constexpr float kDefaultReleaseSlopLogicalPx = 4.0f;
+
+    struct Snapshot {
+        bool active = false;
+        bool isSubmenu = false;
+        bool openShapeModeDropdown = false;
+        bool acquiredCapture = false;
+        int buttonIndex = -1;
+        ToolbarButton button{};
+    };
+
+    bool active = false;
+    bool isSubmenu = false;
+    bool openShapeModeDropdown = false;
+    bool acquiredCapture = false;
+    int buttonIndex = -1;
+    ToolbarButton button{};
+
+    void beginPress(const ToolbarButton& btn,
+                    int idx = -1,
+                    bool submenu = false,
+                    bool shapeDropdown = false,
+                    bool acquiredCap = false) noexcept {
+        active = true;
+        isSubmenu = submenu;
+        openShapeModeDropdown = shapeDropdown;
+        acquiredCapture = acquiredCap;
+        buttonIndex = idx;
+        button = btn;
+    }
+
+    /// 先原子快照再立即复位（必须严格先于 ReleaseCapture() 调用，防止同步 WM_CAPTURECHANGED 误清状态）
+    [[nodiscard]] Snapshot takeAndReset() noexcept {
+        Snapshot snap{active, isSubmenu, openShapeModeDropdown, acquiredCapture, buttonIndex, button};
+        reset();
+        return snap;
+    }
+
+    bool cancel() noexcept {
+        const bool wasActive = active;
+        reset();
+        return wasActive;
+    }
+
+    void reset() noexcept {
+        active = false;
+        isSubmenu = false;
+        openShapeModeDropdown = false;
+        acquiredCapture = false;
+        buttonIndex = -1;
+        button = {};
+    }
+
+    /// 高回报率鼠标 WM_MOUSEMOVE 队列合并守卫：涂鸦笔迹与工具栏按压态均禁合并，确保事件严格保序。
+    [[nodiscard]] static bool canCoalesceMouseMove(bool isFreehandPenMarking, bool hasPressedToolbarBtn) noexcept {
+        return !isFreehandPenMarking && !hasPressedToolbarBtn;
+    }
+
+    /// 仅当下一条同窗鼠标消息为 WM_MOUSEMOVE 时才允许吸收，严禁越过 WM_LBUTTONUP 等按键消息偷读后续坐标/按键态。
+    [[nodiscard]] static bool shouldAbsorbNextMouseMessage(UINT nextMouseMsg) noexcept {
+        return nextMouseMsg == WM_MOUSEMOVE;
+    }
+
+    /// WM_MOUSEMOVE 观察到左键位为 0 时，若队列中已有待派发的 WM_LBUTTONUP，绝不提前取消按压态。
+    [[nodiscard]] static bool shouldCancelPressOnMoveWithoutLeftButton(
+        bool pressActive,
+        bool leftButtonDownFlag,
+        bool hasQueuedLeftButtonUp) noexcept {
+        return pressActive && !leftButtonDownFlag && !hasQueuedLeftButtonUp;
+    }
+
+    [[nodiscard]] static bool isSameButton(const ToolbarButton& a, const ToolbarButton& b) noexcept {
+        return a.command == b.command &&
+               a.tool == b.tool &&
+               a.isSecondary == b.isSecondary &&
+               a.intParam == b.intParam &&
+               a.lineStyleParam == b.lineStyleParam &&
+               a.arrowStyleParam == b.arrowStyleParam &&
+               a.boolParam == b.boolParam &&
+               a.hasDropdown == b.hasDropdown &&
+               a.color.r == b.color.r &&
+               a.color.g == b.color.g &&
+               a.color.b == b.color.b &&
+               a.color.a == b.color.a;
+    }
+
+    /// 判断编辑文字态下点击某工具栏命令前是否需要先退出文字编辑
+    [[nodiscard]] static bool requiresTextEditExit(ToolbarCommand cmd) noexcept {
+        return cmd != ToolbarCommand::SelectColor &&
+               cmd != ToolbarCommand::ChooseCustomColor &&
+               cmd != ToolbarCommand::ToggleFill &&
+               cmd != ToolbarCommand::CycleStrokeWidth &&
+               cmd != ToolbarCommand::ToggleTextOutline &&
+               cmd != ToolbarCommand::SelectTextOutlineColor &&
+               cmd != ToolbarCommand::ToggleCurvedTextMode &&
+               cmd != ToolbarCommand::ToggleTextFontDropdown &&
+               cmd != ToolbarCommand::ToggleTextStyleDropdown &&
+               cmd != ToolbarCommand::SelectTextColorTarget;
+    }
+
+    [[nodiscard]] static bool shouldTriggerOnRelease(
+        const Snapshot& snap,
+        POINT releasePt,
+        float dpiScale,
+        const ToolbarButton* strictHitBtn = nullptr) noexcept {
+        if (!snap.active) {
+            return false;
+        }
+        if (strictHitBtn != nullptr) {
+            return isSameButton(snap.button, *strictHitBtn);
+        }
+        const float scale = (dpiScale > 0.0f) ? dpiScale : 1.0f;
+        return isPointInRectWithSlop(
+            static_cast<float>(releasePt.x),
+            static_cast<float>(releasePt.y),
+            snap.button.rect,
+            kDefaultReleaseSlopLogicalPx * scale);
+    }
+};
+
+/// 将主工具栏按钮映射回 CaptureToolbarConfig.h 中的 20 项可定制工具 ID（cancel/confirm 及二级按钮返回空串）
+inline std::string_view resolveCaptureToolbarCustomId(const ToolbarButton& btn) noexcept {
+    if (btn.isSecondary) {
+        return {};
+    }
+    switch (btn.command) {
+        case ToolbarCommand::SelectTool:
+            switch (btn.tool) {
+                case MarkupTool::Rectangle:
+                case MarkupTool::Ellipse:
+                case MarkupTool::Line:
+                case MarkupTool::Spotlight:
+                    return btn.hasDropdown ? std::string_view{"shape"} : std::string_view{};
+                case MarkupTool::Pen:
+                case MarkupTool::Highlight:
+                    return "pen";
+                case MarkupTool::Arrow:
+                    return "arrow";
+                case MarkupTool::Text:
+                    return "text";
+                case MarkupTool::Number:
+                    return "number";
+                case MarkupTool::Magnifier:
+                    return "magnifier";
+                case MarkupTool::Mosaic:
+                case MarkupTool::Blur:
+                    return "mosaic";
+                case MarkupTool::Inpaint:
+                    return "inpaint";
+                case MarkupTool::Eraser:
+                    return "eraser";
+                default:
+                    return {};
+            }
+        case ToolbarCommand::Undo:
+            return "undo";
+        case ToolbarCommand::Redo:
+            return "redo";
+        case ToolbarCommand::ExtractText:
+            return "ocr";
+        case ToolbarCommand::Translate:
+            return "translate";
+        case ToolbarCommand::ScanQrCode:
+            return "qrcode";
+        case ToolbarCommand::PinWindow:
+            return "pin";
+        case ToolbarCommand::ScrollCapture:
+            return "scroll";
+        case ToolbarCommand::StartRecord:
+            return "record";
+        case ToolbarCommand::ToggleBeautyShell:
+            return "beauty";
+        case ToolbarCommand::Copy:
+            return "copy";
+        case ToolbarCommand::QuickSave:
+            return "save";
+        default:
+            return {};
+    }
+}
 
 /// 录屏录制范围模式单一事实源（选区域 / 选独立窗口 / 选全屏）
 enum class RecordScopeMode {
@@ -499,7 +763,20 @@ public:
     float currentElementCornerRadius = 0.0f;
     ArrowStyle currentArrowStyle = ArrowStyle::Tech; // 默认燕尾箭头 (Stealth Arrow)
     int currentMosaicType = 0; // 0: 像素马赛克, 1: 高斯模糊
+    bool effectFreehandMode = false; // 马赛克 / 高斯模糊 / 智能消除共用自由涂抹形态开关
+    int effectBrushWidth = 24;       // 自由涂抹态笔刷粗细 (8..64px)
+    int eraserRadius = 18;           // 画笔局部橡皮擦半径 (8..60px)
+    bool isErasingStroke = false;    // 是否正按住左键执行橡皮擦局部擦除
+    MarkupEngine::MarkupSnapshot eraserStartSnapshot{};
+    bool hasEraserSnapshot = false;
+    bool eraserMutated = false;
+    cv::Point2f lastEraserMarkupPt{0.0f, 0.0f};
+    bool hasLastEraserPt = false;
     TextMarkupMode currentTextMarkupMode = TextMarkupMode::Highlight; // 默认智能文字荧光笔
+
+    // 截图来源前台窗口元数据（冻屏前自动采集，供模板命名与历史记录使用）
+    std::string sourceApp;
+    std::string sourceWindowTitle;
 
     // 选区内智能文字批注 OCR 异步缓存与流式划选预览状态
     struct SelectionOcrBlock {
@@ -582,6 +859,9 @@ public:
     SubmenuType openSubmenu = SubmenuType::None;
     D2D1_RECT_F openSubmenuRect{};
     std::vector<ToolbarButton> submenuButtons;
+    CaptureToolbarPressState pressedToolbarButton{};
+    DWORD lastTerminalToolbarTriggerTick = 0;
+    ToolbarCommand lastTerminalToolbarCommand = ToolbarCommand::Confirm;
     SliderPopupState sliderPopup{};
     D2D1_RECT_F primaryToolbarRect{};
     D2D1_RECT_F secondaryToolbarRect{};
@@ -707,14 +987,52 @@ public:
     D2D1_RECT_F hierarchyBadgeRect{};
     int lastSizeHudEdge = -1; ///< 用于 HUD 自动躲避防抖动迟滞跟踪的上一次布局边缘
 
+    /// 顶部尺寸胶囊原地行内精确尺寸输入状态 (支持 1200x800 / 1200*800 / 1200 800 或 Tab 切换宽/高)
+    struct SizeInlineEditState {
+        bool active = false;
+        bool editingHeight = false;
+        std::wstring widthBuf;
+        std::wstring heightBuf;
+        bool replaceOnFirstDigit = true;
+        DWORD lastInputTick = 0;
+        D2D1_RECT_F widthBoxRect{};
+        D2D1_RECT_F heightBoxRect{};
+
+        void reset() noexcept {
+            active = false;
+            editingHeight = false;
+            widthBuf.clear();
+            heightBuf.clear();
+            replaceOnFirstDigit = true;
+            lastInputTick = 0;
+            widthBoxRect = {};
+            heightBoxRect = {};
+        }
+    };
+    SizeInlineEditState sizeInlineEdit{};
+
     // 多态微晶下拉菜单状态
     DropdownMenuState dropdownMenu{};
 
     // 方案二：独立属性色卡微面板状态（边框 / 填充 / 字色 / 描边 / 外框 / 背景）
     StylePopoverState stylePopover{};
 
-    // 多项二级菜单悬停自动展开与安全走廊自动收起控制器状态
+    /// 多项二级菜单悬停自动展开与安全走廊自动收起控制器状态
     HoverMenuControllerState hoverMenu{};
+
+    /// 判断点是否被任意展开的悬浮弹出层遮挡（避免底层工具栏误收穿透点击）
+    [[nodiscard]] bool isPointBlockedByCapturePopup(POINT pt) const noexcept {
+        const auto inRect = [&](const D2D1_RECT_F& rc) noexcept {
+            return rc.right > rc.left && rc.bottom > rc.top &&
+                   static_cast<float>(pt.x) >= rc.left && static_cast<float>(pt.x) <= rc.right &&
+                   static_cast<float>(pt.y) >= rc.top && static_cast<float>(pt.y) <= rc.bottom;
+        };
+        return (stylePopover.type != StylePopoverType::None && inRect(stylePopover.popupRect)) ||
+               (dropdownMenu.type != DropdownType::None &&
+                (inRect(dropdownMenu.menuRect) || inRect(dropdownMenu.childMenuRect))) ||
+               (sliderPopup.type != SliderPopupType::None && inRect(sliderPopup.popupRect)) ||
+               (openSubmenu != SubmenuType::None && inRect(openSubmenuRect));
+    }
 
     /// 获取当前生效的有效圆角半径（美化外壳模式下返回外壳圆角，否则返回选区圆角）
     float effectiveCornerRadius() const {
@@ -971,13 +1289,21 @@ public:
     }
 
     void saveCurrentToToolFamily(MarkupTool tool) noexcept {
+        if (tool == MarkupTool::Eraser) {
+            eraserRadius = std::clamp(eraserRadius, 8, 60);
+            return;
+        }
         const auto fam = resolveMarkupToolFamily(tool);
         auto& prof = toolFamilyProfile(fam);
         if (fam == MarkupToolFamily::Magnifier) {
             prof.color = currentMagnifierColor;
             prof.strokeWidth = std::clamp(currentStrokeWidth, 1, 12);
         } else if (fam == MarkupToolFamily::PrivacyBrush) {
-            prof.strokeWidth = std::clamp(currentStrokeWidth, 2, 40);
+            if (effectFreehandMode) {
+                effectBrushWidth = std::clamp(currentStrokeWidth, 8, 64);
+            } else {
+                prof.strokeWidth = std::clamp(currentStrokeWidth, 2, 40);
+            }
         } else if (fam == MarkupToolFamily::Text) {
             prof.color = currentColor;
             if (currentStrokeWidth >= 10 && currentStrokeWidth <= 144) {
@@ -990,13 +1316,21 @@ public:
     }
 
     void loadFromToolFamily(MarkupTool tool) noexcept {
+        if (tool == MarkupTool::Eraser) {
+            eraserRadius = std::clamp(eraserRadius, 8, 60);
+            return;
+        }
         const auto fam = resolveMarkupToolFamily(tool);
         const auto& prof = toolFamilyProfile(fam);
         if (fam == MarkupToolFamily::Magnifier) {
             currentMagnifierColor = prof.color;
             currentStrokeWidth = std::clamp(prof.strokeWidth, 1, 12);
         } else if (fam == MarkupToolFamily::PrivacyBrush) {
-            currentStrokeWidth = std::clamp(prof.strokeWidth, 2, 40);
+            if (effectFreehandMode) {
+                currentStrokeWidth = std::clamp(effectBrushWidth, 8, 64);
+            } else {
+                currentStrokeWidth = std::clamp(prof.strokeWidth, 2, 40);
+            }
         } else if (fam == MarkupToolFamily::Text) {
             currentColor = prof.color;
             currentStrokeWidth = std::clamp(prof.strokeWidth, 10, 144);
@@ -1007,6 +1341,11 @@ public:
     }
 
     void switchToolFamily(MarkupTool fromTool, MarkupTool toTool) noexcept {
+        if (fromTool == MarkupTool::Eraser || toTool == MarkupTool::Eraser) {
+            saveCurrentToToolFamily(fromTool);
+            loadFromToolFamily(toTool);
+            return;
+        }
         if (resolveMarkupToolFamily(fromTool) == resolveMarkupToolFamily(toTool)) {
             return;
         }
@@ -1125,6 +1464,105 @@ public:
         return false;
     }
 };
+
+/// 截图选区精确尺寸校验与固定像素预设单一事实源 (纯头文件函数，可直接单测)
+namespace CaptureSelectionGeometry {
+
+struct SizePreset {
+    int width = 0;
+    int height = 0;
+    const wchar_t* label = L"";
+};
+
+inline constexpr std::array<SizePreset, 5> kCommonSizePresets = {{
+    {1920, 1080, L"1920\u00D71080"},
+    {1280,  720, L"1280\u00D7720"},
+    {1080, 1080, L"1080\u00D71080"},
+    { 800,  600, L"800\u00D7600"},
+    { 640,  480, L"640\u00D7480"},
+}};
+
+/// 以当前选区左上角（无效时以画布中心）为锚点精确调整选区像素尺寸，并自动夹紧在 canvasBounds 内。
+/// 若目标尺寸超出画布可用范围则缩减至画布最大宽高；若从左上角溢出右/底边则自动回移保住精确宽高。
+[[nodiscard]] inline RECT applyExactSelectionSize(
+    RECT currentSel,
+    int targetW,
+    int targetH,
+    RECT canvasBounds) noexcept {
+    const LONG boundL = (std::min)(canvasBounds.left, canvasBounds.right);
+    const LONG boundT = (std::min)(canvasBounds.top, canvasBounds.bottom);
+    const LONG boundR = (std::max)(canvasBounds.left, canvasBounds.right);
+    const LONG boundB = (std::max)(canvasBounds.top, canvasBounds.bottom);
+    const LONG maxW = (std::max)(1L, boundR - boundL);
+    const LONG maxH = (std::max)(1L, boundB - boundT);
+
+    const LONG clampedW = std::clamp<LONG>(static_cast<LONG>(targetW), 1L, maxW);
+    const LONG clampedH = std::clamp<LONG>(static_cast<LONG>(targetH), 1L, maxH);
+
+    const LONG curL = (std::min)(currentSel.left, currentSel.right);
+    const LONG curT = (std::min)(currentSel.top, currentSel.bottom);
+    const LONG curR = (std::max)(currentSel.left, currentSel.right);
+    const LONG curB = (std::max)(currentSel.top, currentSel.bottom);
+    const bool hasValidCurrent = (curR > curL && curB > curT);
+
+    LONG left = hasValidCurrent ? curL : (boundL + (maxW - clampedW) / 2);
+    LONG top  = hasValidCurrent ? curT : (boundT + (maxH - clampedH) / 2);
+
+    if (left + clampedW > boundR) {
+        left = boundR - clampedW;
+    }
+    if (top + clampedH > boundB) {
+        top = boundB - clampedH;
+    }
+    if (left < boundL) left = boundL;
+    if (top < boundT)  top = boundT;
+
+    return RECT{left, top, left + clampedW, top + clampedH};
+}
+
+/// 解析精确尺寸输入表达式（支持 "1200x800" / "1200X800" / "1200*800" / "1200×800" / "1200 800" / "1200,800"）
+[[nodiscard]] inline bool parseExactSizeExpression(std::wstring_view raw, int& outW, int& outH) noexcept {
+    auto isDigit = [](wchar_t ch) noexcept { return ch >= L'0' && ch <= L'9'; };
+    auto isSep = [](wchar_t ch) noexcept {
+        return ch == L'x' || ch == L'X' || ch == L'*' || ch == L'\u00D7' ||
+               ch == L' ' || ch == L',' || ch == L'\t';
+    };
+
+    size_t i = 0;
+    const size_t n = raw.size();
+    while (i < n && (raw[i] == L' ' || raw[i] == L'\t')) ++i;
+    if (i >= n || !isDigit(raw[i])) return false;
+
+    int64_t wVal = 0;
+    while (i < n && isDigit(raw[i])) {
+        wVal = wVal * 10 + (raw[i] - L'0');
+        if (wVal > 65536) wVal = 65536;
+        ++i;
+    }
+
+    size_t sepCount = 0;
+    while (i < n && isSep(raw[i])) {
+        ++sepCount;
+        ++i;
+    }
+    if (sepCount == 0 || i >= n || !isDigit(raw[i])) return false;
+
+    int64_t hVal = 0;
+    while (i < n && isDigit(raw[i])) {
+        hVal = hVal * 10 + (raw[i] - L'0');
+        if (hVal > 65536) hVal = 65536;
+        ++i;
+    }
+
+    while (i < n && (raw[i] == L' ' || raw[i] == L'\t')) ++i;
+    if (i != n || wVal <= 0 || hVal <= 0) return false;
+
+    outW = static_cast<int>(wVal);
+    outH = static_cast<int>(hVal);
+    return true;
+}
+
+}  // namespace CaptureSelectionGeometry
 
 } // namespace tools3000::capture
 #endif // TOOLS3000_CAPTURE_CAPTURE_STATE_H

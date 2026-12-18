@@ -16,6 +16,7 @@
 #include "capture/ShortcutHintOverlay.h"
 #include "capture/CornerRadiusHelper.h"
 #include "capture/CaptureToolbarLayout.h"
+#include "capture/CaptureToolbarConfig.h"
 #include "capture/CaptureToolbarAccessibility.h"
 #include "capture/CaptureDetectionMotion.h"
 #include "capture/CaptureSelectionGeometry.h"
@@ -349,6 +350,7 @@ void CaptureInput::initialize(HWND hwnd, CaptureState& state, CaptureRenderer& r
     m_state = &state;
     m_renderer = &renderer;
     m_lastDpiMonitor = nullptr;
+    m_state->pressedToolbarButton.reset();
     m_cancelCb = std::move(cancelCb);
     m_confirmCb = std::move(confirmCb);
 }
@@ -479,8 +481,26 @@ void CaptureInput::updateHoverCursor(POINT point) {
                     const auto inR = [&](const D2D1_RECT_F& r) {
                         return px >= r.left && px <= r.right && py >= r.top && py <= r.bottom;
                     };
-                    const bool overInteractive = inR(lay.segmentTrackRect) || inR(lay.positionRowRect) || inR(lay.unitRowRect);
+                    bool overInteractive = inR(lay.segmentTrackRect) || inR(lay.positionRowRect) ||
+                                           inR(lay.unitRowRect) || inR(lay.customSizeRowRect);
+                    for (const auto& chipRc : lay.presetChipRects) {
+                        if (inR(chipRc)) {
+                            overInteractive = true;
+                            break;
+                        }
+                    }
                     cur = LoadCursor(nullptr, overInteractive ? IDC_HAND : IDC_ARROW);
+                }
+            } else if (m_state->sizeInlineEdit.active) {
+                const float px = static_cast<float>(point.x);
+                const float py = static_cast<float>(point.y);
+                const auto inR = [&](const D2D1_RECT_F& r) {
+                    return r.right > r.left && px >= r.left && px <= r.right && py >= r.top && py <= r.bottom;
+                };
+                if (inR(m_state->sizeInlineEdit.widthBoxRect) || inR(m_state->sizeInlineEdit.heightBoxRect)) {
+                    cur = LoadCursor(nullptr, IDC_IBEAM);
+                } else if (inR(m_state->sizeHudRect)) {
+                    cur = LoadCursor(nullptr, IDC_ARROW);
                 }
             } else if (m_state->qrResultPopup.visible &&
                        m_state->qrResultPopup.panelRect.right > m_state->qrResultPopup.panelRect.left &&
@@ -537,7 +557,9 @@ void CaptureInput::updateHoverCursor(POINT point) {
         }
 
         // ========== Level 4: 画布上已选中的激活元素或悬停元素 ==========
-        if (!cur && !m_state->isDrawingMultiPointLine) {
+        const bool eraserToolActive =
+            m_state->isMarkupToolActive && m_state->currentTool == MarkupTool::Eraser;
+        if (!cur && !m_state->isDrawingMultiPointLine && !eraserToolActive) {
             if (m_state->activeElement && m_state->activeElement->isActive) {
                 HitArea elemHit = m_state->activeElement->hitTestEx(activeTestLocal, 5, markupHandleScale);
                 // 选区外部仅放行激活元素伸出选区边缘的旋转柄与 8 方向缩放柄
@@ -948,6 +970,117 @@ void CaptureInput::rebuildToolbarButtons(const D2D1_RECT_F& selectionRect) {
                           m_renderer->getRenderTarget()->GetSize());
 }
 
+void CaptureInput::beginToolbarButtonPress(HWND hwnd, const ToolbarButton& button, int buttonIndex,
+                                           bool isSubmenu, bool openShapeModeDropdown) {
+    if (!m_state) return;
+    const bool alreadyCaptured = (hwnd && GetCapture() == hwnd);
+    m_state->pressedToolbarButton.beginPress(button, buttonIndex, isSubmenu, openShapeModeDropdown, !alreadyCaptured);
+    if (!alreadyCaptured && hwnd && IsWindow(hwnd)) SetCapture(hwnd);
+    if (m_renderer) m_renderer->invalidate();
+}
+
+void CaptureInput::completeToolbarButtonPress(HWND hwnd, POINT releasePt) {
+    if (!m_state) return;
+    // 必须先快照并复位按压态，且仅释放本次临时申请的捕获，严禁破坏 CaptureOverlay 常驻窗口级鼠标捕获
+    const auto snap = m_state->pressedToolbarButton.takeAndReset();
+    if (snap.acquiredCapture && hwnd && GetCapture() == hwnd) ReleaseCapture();
+    if (!snap.active) return;
+
+    const ToolbarButton* strictHit = nullptr;
+    if (snap.isSubmenu) {
+        if (m_state->openSubmenu == SubmenuType::None) {
+            if (m_renderer) m_renderer->invalidate();
+            return;
+        }
+        for (const auto& sbtn : m_state->submenuButtons) {
+            if (isPointInsideRectF(releasePt, sbtn.rect)) { strictHit = &sbtn; break; }
+        }
+    } else {
+        strictHit = hitTestToolbar(releasePt);
+    }
+
+    const float hitScale = (m_state->toolbarLayoutScale > 0.1f) ? m_state->toolbarLayoutScale : m_state->dpiScale;
+    if (CaptureToolbarPressState::shouldTriggerOnRelease(snap, releasePt, hitScale, strictHit)) {
+        if (snap.openShapeModeDropdown) {
+            openDropdownMenu(DropdownType::ShapeMode, snap.button.rect);
+            if (m_renderer) m_renderer->invalidate();
+        } else {
+            if (m_state->activeElement && m_state->activeElement->tool == MarkupTool::Text &&
+                m_state->activeElement->isEditing &&
+                CaptureToolbarPressState::requiresTextEditExit(snap.button.command)) {
+                m_state->activeElement->isEditing = false;
+                m_state->isSelectingText = false;
+                if (m_state->activeElement->text.empty()) {
+                    m_state->markup.removeElement(m_state->activeElement->id);
+                    m_state->activeElement = nullptr;
+                }
+                if (m_renderer) m_renderer->markMarkupDirty();
+                syncShortcutHintContext();
+            }
+            if (isTerminalToolbarCommand(snap.button.command)) {
+                m_state->lastTerminalToolbarTriggerTick = GetTickCount();
+                m_state->lastTerminalToolbarCommand = snap.button.command;
+            }
+            executeToolbarCommand(snap.button);
+            if (snap.isSubmenu && m_renderer) m_renderer->invalidate();
+        }
+    } else if (m_renderer) {
+        m_renderer->invalidate();
+    }
+    if (m_state->state.load() != OverlayState::Idle) {
+        m_state->currentCursor = releasePt;
+        updateHoverCursor(releasePt);
+    }
+}
+
+void CaptureInput::cancelToolbarButtonPress() {
+    if (m_state && m_state->pressedToolbarButton.cancel() && m_renderer) {
+        m_renderer->invalidate();
+    }
+}
+
+bool CaptureInput::applyToolbarInPlaceToggle(bool restoreAll, std::string_view hideCustomId) {
+    nlohmann::json nextHidden = nlohmann::json::array();
+    if (restoreAll) {
+        if (loadCaptureToolbarHiddenFromConfig().empty()) return false;
+    } else {
+        if (!isCustomizableCaptureToolbarToolId(hideCustomId)) return false;
+        auto hidden = loadCaptureToolbarHiddenFromConfig();
+        if (std::find(hidden.begin(), hidden.end(), hideCustomId) != hidden.end()) return false;
+        hidden.emplace_back(hideCustomId);
+        nextHidden = nlohmann::json(normalizeCaptureToolbarHidden(hidden));
+    }
+    if (!tools3000::core::ConfigManager::instance().set(kCaptureToolbarHiddenConfigKey, nextHidden)) return false;
+    tools3000::core::MessageBridge::instance().pushEvent("capture:toolbarConfigChanged", {
+        {"toolbarOrder", loadCaptureToolbarOrderFromConfig()},
+        {"toolbarHidden", nextHidden}
+    });
+    closeAllCapturePopups(*m_state, false);
+    m_state->toolbarLayoutValid = false;
+    m_state->hasLockedToolbarAnchor = false;
+    rebuildToolbarButtons(currentSelectionRect());
+    if (m_renderer) m_renderer->invalidate();
+    const bool isZh = tools3000::core::isUiLanguageChinese();
+    tools3000::core::EventBus::instance().publish(tools3000::core::ShowToastEvent{
+        restoreAll
+            ? tools3000::core::trWCstrFor(isZh, L"已恢复全部截图工具栏按钮", L"All screenshot toolbar buttons restored")
+            : tools3000::core::trWCstrFor(isZh,
+                L"已隐藏该工具栏按钮（中键点击拖拽柄可恢复，右键工具栏打开定制）",
+                L"Toolbar button hidden (middle-click grip to restore, right-click toolbar to customize)")});
+    return true;
+}
+
+void CaptureInput::handleToolbarMiddleClick(POINT mpt) {
+    rebuildToolbarButtons(currentSelectionRect());
+    for (const auto& btn : m_state->toolbarButtons) {
+        if (!isPointInsideRectF(mpt, btn.rect)) continue;
+        const std::string_view customId = resolveCaptureToolbarCustomId(btn);
+        if (!customId.empty() && applyToolbarInPlaceToggle(false, customId)) return;
+        break;
+    }
+    (void)applyToolbarInPlaceToggle(true);
+}
+
 bool CaptureInput::invokeToolbarButton(std::size_t index) {
     if (!m_state || !m_renderer ||
         (m_state->state != OverlayState::Selected && m_state->state != OverlayState::Marking)) {
@@ -1348,7 +1481,11 @@ void CaptureInput::beginMarkup(POINT point) {
     m_state->penPoints.clear();
     m_state->isTextMarkupStreaming = false;
     m_state->liveTextMarkupPreviewSpans.clear();
-    if (m_state->currentTool == MarkupTool::Pen) {
+    const bool isFreehandEffect = m_state->effectFreehandMode &&
+        (m_state->currentTool == MarkupTool::Mosaic ||
+         m_state->currentTool == MarkupTool::Blur ||
+         m_state->currentTool == MarkupTool::Inpaint);
+    if (m_state->currentTool == MarkupTool::Pen || isFreehandEffect) {
         m_state->penPoints.push_back(local);
     } else if (m_state->currentTool == MarkupTool::Highlight &&
                m_state->currentTextMarkupMode != TextMarkupMode::RectRegion) {
@@ -1388,10 +1525,21 @@ void CaptureInput::updateMarkup(POINT point) {
     if (!m_state->isMarking) return;
 
     m_state->markupEnd = m_state->screenToDocPoint(point);
-    if (m_state->currentTool == MarkupTool::Pen) {
+    const bool isFreehandEffect = m_state->effectFreehandMode &&
+        (m_state->currentTool == MarkupTool::Mosaic ||
+         m_state->currentTool == MarkupTool::Blur ||
+         m_state->currentTool == MarkupTool::Inpaint);
+    if (m_state->currentTool == MarkupTool::Pen || isFreehandEffect) {
         cv::Point local = toMarkupPoint(point);
-        if (m_state->penPoints.empty() || m_state->penPoints.back() != local) {
+        if (m_state->penPoints.empty()) {
             m_state->penPoints.push_back(local);
+        } else {
+            const int ddx = local.x - m_state->penPoints.back().x;
+            const int ddy = local.y - m_state->penPoints.back().y;
+            const int minStepSq = isFreehandEffect ? 4 : 1;
+            if (ddx * ddx + ddy * ddy >= minStepSq) {
+                m_state->penPoints.push_back(local);
+            }
         }
     } else if (m_state->isTextMarkupStreaming &&
                m_state->currentTool == MarkupTool::Highlight &&
@@ -1465,6 +1613,172 @@ void CaptureInput::finalizeMultiPointLine(bool commit) {
     syncShortcutHintContext();
 }
 
+void CaptureInput::applyEraserStrokeStep(POINT screenPt) {
+    if (!m_state || !m_state->markupBaseReady) return;
+    // 先释放 activeElement 指针，防止 eraseAtPoint 重建向量时产生悬空指针
+    if (m_state->activeElement) {
+        m_state->activeElement->isActive = false;
+        m_state->activeElement->isEditing = false;
+        m_state->activeElement = nullptr;
+    }
+
+    const cv::Point local = toMarkupPoint(screenPt);
+    const cv::Point2f curPt(static_cast<float>(local.x), static_cast<float>(local.y));
+    const float radius = static_cast<float>(std::clamp(m_state->eraserRadius, 8, 60));
+
+    bool changed = false;
+    if (!m_state->hasLastEraserPt) {
+        changed = m_state->markup.eraseAtPoint(curPt, radius, /*recordUndo=*/false);
+        m_state->hasLastEraserPt = true;
+        m_state->lastEraserMarkupPt = curPt;
+    } else {
+        const float dx = curPt.x - m_state->lastEraserMarkupPt.x;
+        const float dy = curPt.y - m_state->lastEraserMarkupPt.y;
+        const float dist = std::hypot(dx, dy);
+        const float step = (std::max)(2.0f, radius * 0.4f);
+        const int steps = (std::max)(1, static_cast<int>(std::ceil(dist / step)));
+        for (int i = 1; i <= steps; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(steps);
+            const cv::Point2f interp(
+                m_state->lastEraserMarkupPt.x + dx * t,
+                m_state->lastEraserMarkupPt.y + dy * t);
+            if (m_state->markup.eraseAtPoint(interp, radius, /*recordUndo=*/false)) {
+                changed = true;
+            }
+        }
+        m_state->lastEraserMarkupPt = curPt;
+    }
+
+    if (changed) {
+        m_state->eraserMutated = true;
+        if (m_renderer) {
+            m_renderer->markMarkupDirty();
+        }
+    }
+    if (m_renderer) {
+        m_renderer->invalidate();
+    }
+}
+
+void CaptureInput::applyExactSelectionDimensions(HWND hwnd, int targetW, int targetH) {
+    if (!m_state || targetW <= 0 || targetH <= 0) return;
+    if (m_state->state.load() != OverlayState::Selected &&
+        m_state->state.load() != OverlayState::Marking) {
+        return;
+    }
+
+    RECT canvasBounds{0, 0, 0, 0};
+    if (m_state->isLongImageMode()) {
+        canvasBounds.right = m_state->longCanvas.docWidth;
+        canvasBounds.bottom = m_state->longCanvas.docHeight;
+    } else if (!m_state->frozenScreen.empty()) {
+        canvasBounds.right = m_state->frozenScreen.cols;
+        canvasBounds.bottom = m_state->frozenScreen.rows;
+    } else {
+        canvasBounds.right = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        canvasBounds.bottom = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    }
+    if (canvasBounds.right <= canvasBounds.left || canvasBounds.bottom <= canvasBounds.top) {
+        return;
+    }
+
+    const RECT curSel{
+        (std::min)(m_state->dragStart.x, m_state->dragEnd.x),
+        (std::min)(m_state->dragStart.y, m_state->dragEnd.y),
+        (std::max)(m_state->dragStart.x, m_state->dragEnd.x),
+        (std::max)(m_state->dragStart.y, m_state->dragEnd.y)
+    };
+    const RECT nextSel = CaptureSelectionGeometry::applyExactSelectionSize(
+        curSel, targetW, targetH, canvasBounds);
+
+    m_state->dragStart = {nextSel.left, nextSel.top};
+    m_state->dragEnd = {nextSel.right, nextSel.bottom};
+    m_state->aspectRatio = AspectRatioPreset::Free;
+    m_state->hasLockedToolbarAnchor = false;
+    m_state->toolbarLayoutValid = false;
+    m_state->isSizeMenuOpen = false;
+    m_state->sizeInlineEdit.reset();
+
+    rebuildMarkupBase();
+    scheduleSelectionQrScan();
+
+    const int finalW = static_cast<int>(nextSel.right - nextSel.left);
+    const int finalH = static_cast<int>(nextSel.bottom - nextSel.top);
+    const std::wstring wStr = std::to_wstring(finalW);
+    const std::wstring hStr = std::to_wstring(finalH);
+    m_state->loupeToastUntil = GetTickCount() + 1500;
+    m_state->loupeToastMessage = tools3000::core::trFmtW(
+        L"选区尺寸: {0} \u00D7 {1} px",
+        L"Selection size: {0} x {1} px",
+        {wStr, hStr});
+    if (hwnd) {
+        SetTimer(hwnd, RENDER_TIMER_ID, 16, nullptr);
+    }
+    if (m_renderer) {
+        m_renderer->markMarkupDirty();
+        m_renderer->invalidate();
+    }
+}
+
+void CaptureInput::beginSizeInlineEdit(HWND hwnd) {
+    if (!m_state) return;
+    if (m_state->state.load() != OverlayState::Selected &&
+        m_state->state.load() != OverlayState::Marking) {
+        return;
+    }
+    if (m_state->activeElement && m_state->activeElement->isEditing) {
+        m_state->activeElement->isEditing = false;
+    }
+    closeAllCapturePopups(*m_state, false);
+
+    const int curW = (std::max)(1, static_cast<int>(std::abs(m_state->dragEnd.x - m_state->dragStart.x)));
+    const int curH = (std::max)(1, static_cast<int>(std::abs(m_state->dragEnd.y - m_state->dragStart.y)));
+    auto& edit = m_state->sizeInlineEdit;
+    edit.active = true;
+    edit.editingHeight = false;
+    edit.replaceOnFirstDigit = true;
+    edit.widthBuf = std::to_wstring(curW);
+    edit.heightBuf = std::to_wstring(curH);
+    edit.lastInputTick = GetTickCount();
+
+    if (hwnd) {
+        syncImeState(hwnd, true);
+        SetTimer(hwnd, RENDER_TIMER_ID, 16, nullptr);
+    }
+    if (m_renderer) {
+        m_renderer->invalidate();
+    }
+}
+
+void CaptureInput::commitSizeInlineEdit(HWND hwnd) {
+    if (!m_state || !m_state->sizeInlineEdit.active) return;
+    const std::wstring wStr = m_state->sizeInlineEdit.widthBuf;
+    const std::wstring hStr = m_state->sizeInlineEdit.heightBuf;
+    int parsedW = 0;
+    int parsedH = 0;
+    const std::wstring expr = wStr + L"x" + hStr;
+    if (CaptureSelectionGeometry::parseExactSizeExpression(expr, parsedW, parsedH)) {
+        applyExactSelectionDimensions(hwnd, parsedW, parsedH);
+    } else {
+        m_state->sizeInlineEdit.reset();
+        const bool zh = tools3000::core::isUiLanguageChinese();
+        m_state->loupeToastUntil = GetTickCount() + 1400;
+        m_state->loupeToastMessage = tools3000::core::trWCstrFor(
+            zh, L"请输入有效的宽与高像素值", L"Please enter valid width and height");
+        if (m_renderer) {
+            m_renderer->invalidate();
+        }
+    }
+}
+
+void CaptureInput::cancelSizeInlineEdit() {
+    if (!m_state || !m_state->sizeInlineEdit.active) return;
+    m_state->sizeInlineEdit.reset();
+    if (m_renderer) {
+        m_renderer->invalidate();
+    }
+}
+
 void CaptureInput::finishMarkup(POINT point) {
     if (m_state->isDrawingMultiPointLine) {
         finalizeMultiPointLine(true);
@@ -1516,7 +1830,12 @@ void CaptureInput::finishMarkup(POINT point) {
         return;
     }
 
+    const bool isFreehandEffect = m_state->effectFreehandMode &&
+        (m_state->currentTool == MarkupTool::Mosaic ||
+         m_state->currentTool == MarkupTool::Blur ||
+         m_state->currentTool == MarkupTool::Inpaint);
     if (m_state->currentTool != MarkupTool::Pen &&
+        !isFreehandEffect &&
         m_state->currentTool != MarkupTool::Number &&
         m_state->currentTool != MarkupTool::Magnifier &&
         m_state->currentTool != MarkupTool::Text &&
@@ -1599,6 +1918,9 @@ void CaptureInput::finishMarkup(POINT point) {
                         cv::Point(static_cast<int>(std::lround(cpts[2].x)), static_cast<int>(std::lround(cpts[2].y))),
                         end
                     };
+                } else if (elem->arrowStyle == ArrowStyle::HollowTapered) {
+                    elem->smoothCurve = false;
+                    elem->penPoints.clear();
                 }
                 elem->hasCustomCaps = true;
                 elem->startCap = m_state->currentStartCap;
@@ -1758,7 +2080,16 @@ void CaptureInput::finishMarkup(POINT point) {
 
         case MarkupTool::Mosaic: {
             MarkupElement* elem = nullptr;
-            if (m_state->currentMosaicType == 1) {
+            const float freeBrushW = static_cast<float>(std::clamp(m_state->effectBrushWidth, 8, 64));
+            if (m_state->effectFreehandMode && !m_state->penPoints.empty()) {
+                if (m_state->currentMosaicType == 1) {
+                    int ksize = (std::max)(5, m_state->currentStrokeWidth * 3);
+                    elem = m_state->markup.applyFreehandBlur(m_state->penPoints, freeBrushW, ksize);
+                } else {
+                    int bs = (std::max)(4, m_state->currentStrokeWidth * 2);
+                    elem = m_state->markup.applyFreehandMosaic(m_state->penPoints, freeBrushW, bs);
+                }
+            } else if (m_state->currentMosaicType == 1) {
                 int ksize = (std::max)(5, m_state->currentStrokeWidth * 3);
                 elem = m_state->markup.applyBlur(start, end, ksize);
             } else {
@@ -1767,7 +2098,9 @@ void CaptureInput::finishMarkup(POINT point) {
             }
             if (elem) {
                 elem->dpiScale = currentDpiScale;
-                elem->thickness = static_cast<float>(m_state->currentStrokeWidth);
+                if (!elem->isFreehandMask) {
+                    elem->thickness = static_cast<float>(m_state->currentStrokeWidth);
+                }
                 m_state->activeElement = elem;
                 elem->isActive = true;
             }
@@ -1776,10 +2109,15 @@ void CaptureInput::finishMarkup(POINT point) {
 
         case MarkupTool::Blur: {
             int ksize = (std::max)(5, m_state->currentStrokeWidth * 3);
-            auto* elem = m_state->markup.applyBlur(start, end, ksize);
+            const float freeBrushW = static_cast<float>(std::clamp(m_state->effectBrushWidth, 8, 64));
+            MarkupElement* elem = (m_state->effectFreehandMode && !m_state->penPoints.empty())
+                ? m_state->markup.applyFreehandBlur(m_state->penPoints, freeBrushW, ksize)
+                : m_state->markup.applyBlur(start, end, ksize);
             if (elem) {
                 elem->dpiScale = currentDpiScale;
-                elem->thickness = static_cast<float>(m_state->currentStrokeWidth);
+                if (!elem->isFreehandMask) {
+                    elem->thickness = static_cast<float>(m_state->currentStrokeWidth);
+                }
                 m_state->activeElement = elem;
                 elem->isActive = true;
             }
@@ -1788,10 +2126,15 @@ void CaptureInput::finishMarkup(POINT point) {
 
         case MarkupTool::Inpaint: {
             int radius = std::clamp(m_state->currentStrokeWidth, 2, 16);
-            auto* elem = m_state->markup.applyInpaint(start, end, radius);
+            const float freeBrushW = static_cast<float>(std::clamp(m_state->effectBrushWidth, 8, 64));
+            MarkupElement* elem = (m_state->effectFreehandMode && !m_state->penPoints.empty())
+                ? m_state->markup.applyFreehandInpaint(m_state->penPoints, freeBrushW, radius)
+                : m_state->markup.applyInpaint(start, end, radius);
             if (elem) {
                 elem->dpiScale = currentDpiScale;
-                elem->thickness = static_cast<float>(m_state->currentStrokeWidth);
+                if (!elem->isFreehandMask) {
+                    elem->thickness = static_cast<float>(m_state->currentStrokeWidth);
+                }
                 m_state->activeElement = elem;
                 elem->isActive = true;
             }
@@ -2697,15 +3040,42 @@ LRESULT CaptureInput::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         case WM_CAPTURE_ELEMENT_REFINED:
             handleAsyncElementRefined(hwnd);
             return 0;
+        case WM_CAPTURECHANGED:
+        case WM_CANCELMODE:
+            cancelToolbarButtonPress();
+            if (msg == WM_CANCELMODE && GetCapture() == hwnd) ReleaseCapture();
+            return 0;
         case WM_SETCURSOR:
         case WM_MBUTTONDOWN:
         case WM_MBUTTONUP:
         case WM_LBUTTONDOWN:
-        case WM_MOUSEMOVE:
         case WM_LBUTTONUP:
         case WM_LBUTTONDBLCLK:
         case WM_RBUTTONUP:
             return handleMouseMessage(hwnd, msg, wParam, lParam);
+        case WM_MOUSEMOVE: {
+            const LRESULT moveRes = handleMouseMessage(hwnd, msg, wParam, lParam);
+            const auto stNow = m_state->state.load();
+            if (m_state->isMarkupToolActive &&
+                m_state->currentTool == MarkupTool::Eraser &&
+                (stNow == OverlayState::Selected || stNow == OverlayState::Marking)) {
+                m_renderer->invalidate();
+            }
+            return moveRes;
+        }
+        case WM_RBUTTONDOWN: {
+            const auto stNow = m_state->state.load();
+            if (m_state->mode == OverlayMode::Screenshot &&
+                (stNow == OverlayState::Selected || stNow == OverlayState::Marking)) {
+                const POINT rpt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                if (isPointInsideRectF(rpt, m_state->primaryToolbarRect) ||
+                    isPointInsideRectF(rpt, m_state->toolbarGripRect) ||
+                    isPointInsideRectF(rpt, m_state->secondaryToolbarRect)) {
+                    return 0;
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
         case WM_IME_STARTCOMPOSITION:
         case WM_IME_COMPOSITION:
         case WM_IME_CHAR:

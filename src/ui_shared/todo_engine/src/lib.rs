@@ -32,12 +32,17 @@ mod tests {
     use super::*;
     use chrono::NaiveDate;
     use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
     fn temp_test_dir(tag: &str) -> std::path::PathBuf {
+        let seq = NEXT_TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "tools3000_todo_test_{tag}_{}_{}",
+            "tools3000_todo_test_{tag}_{}_{}_{}",
             std::process::id(),
-            model::now_unix_ms()
+            model::now_unix_ms(),
+            seq
         ));
         let _ = fs::remove_dir_all(&dir);
         dir
@@ -468,6 +473,38 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_same_millisecond_sqlite_imports_never_collide_on_snapshot_dir() {
+        // 防回退回归：多线程同毫秒并发调用 import_from_microsoft_todo_sqlite 必须各自独立快照目录，绝不互相覆盖
+        let base = temp_test_dir("sqlite_concurrent");
+        fs::create_dir_all(&base).expect("mkdir");
+        let shared_db = base.join("todosqlite.db");
+        import_export::create_mock_microsoft_todo_sqlite(&shared_db).expect("create mock db");
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for idx in 0..4 {
+            let b = barrier.clone();
+            let db = shared_db.clone();
+            let store_dir = base.join(format!("store_{idx}"));
+            handles.push(std::thread::spawn(move || {
+                let mut store = TodoStore::open(&store_dir).expect("open store");
+                b.wait();
+                let first = import_from_microsoft_todo_sqlite(&mut store, &db).expect("first import");
+                assert_eq!(first.tasks_imported, 2);
+                assert_eq!(first.skipped_duplicates, 0);
+                let second = import_from_microsoft_todo_sqlite(&mut store, &db).expect("reimport");
+                assert_eq!(second.tasks_imported, 0);
+                assert_eq!(second.skipped_duplicates, 2);
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn lone_cr_and_unicode_line_separators_normalize_to_lf_on_open_and_edit() {
         let dir = temp_test_dir("lone_cr_norm");
@@ -527,5 +564,53 @@ mod tests {
         assert_eq!(urg_done_this_year, DueUrgency::Archived);
         assert_eq!(lbl_done_this_year, "5月31日");
         assert!(!lbl_done_this_year.contains("逾期"));
+    }
+
+    #[test]
+    fn backup_snapshot_export_restore_and_disk_reload_roundtrip_work() {
+        let dir_src = temp_test_dir("backup_snap_src");
+        let dir_dst = temp_test_dir("backup_snap_dst");
+
+        let exported_json = {
+            let mut store = TodoStore::open(&dir_src).expect("open src");
+            let grp = store.create_group("项目分组").expect("group");
+            let lst = store.create_list("Q4 交付", "blue", "list").expect("list");
+            store.assign_list_to_group(&lst.id, &grp.id).expect("assign");
+            store
+                .add_task(QuickAddParams {
+                    title: "验证 t3kpack v2 待办快照".into(),
+                    list_id: lst.id.clone(),
+                    important: true,
+                    note: "包含未压实 WAL".into(),
+                    ..Default::default()
+                })
+                .expect("add task");
+            store.export_snapshot_json().expect("export json")
+        };
+
+        {
+            let mut dst = TodoStore::open(&dir_dst).expect("open dst");
+            let restored = dst
+                .restore_from_snapshot_json(&exported_json)
+                .expect("restore json");
+            assert_eq!(restored, 1);
+            assert_eq!(dst.database().groups.len(), 1);
+            assert_eq!(dst.database().lists.len(), 1);
+            assert_eq!(dst.database().tasks.len(), 1);
+            assert_eq!(dst.database().tasks[0].title, "验证 t3kpack v2 待办快照");
+
+            // 模拟外部进程原子替换了 todo.db.json 并清空 WAL，验证 reload_from_disk 无缝刷新内存态
+            let mut external_db = dst.database().clone();
+            external_db.tasks[0].title = "外部备份恢复后的最新标题".to_string();
+            let raw = serde_json::to_string_pretty(&external_db).unwrap();
+            fs::write(dir_dst.join("todo.db.json"), raw).unwrap();
+            fs::write(dir_dst.join("todo.wal.jsonl"), b"").unwrap();
+
+            dst.reload_from_disk().expect("reload from disk");
+            assert_eq!(dst.database().tasks[0].title, "外部备份恢复后的最新标题");
+        }
+
+        let _ = fs::remove_dir_all(&dir_src);
+        let _ = fs::remove_dir_all(&dir_dst);
     }
 }

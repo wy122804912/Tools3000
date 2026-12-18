@@ -387,6 +387,7 @@ add_custom_target(tools3000_kbd_remap_rs_target DEPENDS "${RUST_KBD_REMAP_LIB}")
 set(UI_OBJECT_SOURCES
     src/keyboard_remapper/KeyboardRemapper.cpp
     src/clipboard/ClipboardManager.cpp
+    src/clipboard/ClipboardBackup.cpp
     src/clipboard/PasswordVault.cpp
     src/clipboard/PasswordClipboard.cpp
     src/clipboard/ClipboardNativeDrag.cpp
@@ -401,6 +402,7 @@ set(UI_OBJECT_SOURCES
     src/ui/SpotlightOverlay.cpp
     src/ui/SpotlightOverlayInputController.cpp
     src/ui/SpotlightOverlayRenderer.cpp
+    src/ui/ScreenAnnotatorOverlay.cpp
     src/ui/QuickLookPreviewHost.cpp
     src/ui/TodoReminderService.cpp
     src/tray/TrayIcon.cpp
@@ -580,10 +582,12 @@ set_target_properties(Plugin_DialogEnhancer PROPERTIES RUNTIME_OUTPUT_DIRECTORY 
 # ── 4. Tools3000 Host (可执行文件) ─────────────────────────────────────────────
 set(HOST_OTHER_SOURCES
     src/main.cpp
+    src/ui/DevToolboxHost.cpp
     src/ui/SlintClipboardWindow.cpp
     src/ui/PasswordDialog.cpp
     src/ui/PasswordDialogStyle.cpp
     src/ui/PasswordVerification.cpp
+    src/ui/ClipboardHoverPreviewWindow.cpp
     src/ui/FileLocksmithWindow.cpp
     src/ui/QuickLookWindow.cpp
     src/ui/ToastOverlay.cpp
@@ -815,7 +819,7 @@ if(BUILD_TESTING)
             ole32 oleaut32 wbemuuid shcore advapi32 shlwapi d2d1 dwrite winmm winhttp
             windowsapp dbghelp version propsys uiautomationcore ${TOOLS3000_RUST_STD_WIN_LIBS}
         OWNED_DIRS src/core src/common src/clipboard src/keyboard_remapper src/text_expander
-        TEST_SOURCES tests/unit/test_core.inc tests/unit/test_dev_toolbox.cpp tests/unit/test_password_vault.cpp tests/unit/test_industry_preview.inc
+        TEST_SOURCES tests/unit/test_core.inc tests/unit/test_backup_v2.inc tests/unit/test_dev_toolbox.cpp tests/unit/test_password_vault.cpp tests/unit/test_industry_preview.inc
         FALLBACK_DIRS src/core src/common src/ui src/clipboard src/keyboard_remapper src/gesture src/service
     )
 
@@ -895,6 +899,7 @@ if(BUILD_TESTING)
         OWNED_DIRS src/ui src/tray src/keycast src/text_expander src/core/remote
         TEST_SOURCES
             tests/unit/test_ui_lifecycle.inc
+            tests/unit/test_screen_annotator.inc
             tests/unit/test_remote.inc
             tests/unit/test_keycast_translator.inc
             tests/unit/test_text_expander.inc

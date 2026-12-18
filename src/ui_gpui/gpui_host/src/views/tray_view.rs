@@ -48,8 +48,8 @@ use crate::window_shell::{
 };
 
 pub const TRAY_WINDOW_TITLE: &str = "Tools3000 托盘菜单";
-pub const TRAY_DEFAULT_WIDTH_DIP: f32 = 332.0;
-pub const TRAY_DEFAULT_HEIGHT_DIP: f32 = 564.0;
+pub const TRAY_DEFAULT_WIDTH_DIP: f32 = 356.0;
+pub const TRAY_DEFAULT_HEIGHT_DIP: f32 = 684.0;
 const WATCHDOG_INTERVAL_MS: u64 = 80;
 const AUTO_DISMISS_GRACE_MS: u64 = 300;
 
@@ -208,15 +208,37 @@ const TRAY_MODULES: &[TrayModuleSpec] = &[
     },
 ];
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct TrayShortcuts {
     todo: String,
     screenshot: String,
+    delayed_capture: String,
     recording: String,
+    screen_annotator: String,
     pin_paste: String,
+    pin_undo_close: String,
+    translator: String,
     search: String,
     clipboard: String,
     emergency_flush: String,
+}
+
+impl Default for TrayShortcuts {
+    fn default() -> Self {
+        Self {
+            todo: String::new(),
+            screenshot: String::new(),
+            delayed_capture: String::new(),
+            recording: String::new(),
+            screen_annotator: "Ctrl+Alt+D".to_string(),
+            pin_paste: String::new(),
+            pin_undo_close: "Shift+F3".to_string(),
+            translator: "Alt+Shift+T".to_string(),
+            search: String::new(),
+            clipboard: String::new(),
+            emergency_flush: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -417,6 +439,9 @@ enum TrayAsyncPatch {
     RemoteSettings {
         enabled: bool,
         emergency_shortcut: Option<String>,
+    },
+    ScreenAnnotatorState {
+        enabled: bool,
     },
     GeneralSettings {
         elevated: bool,
@@ -760,6 +785,11 @@ fn parse_remote_settings_patch(val: &Value) -> Option<TrayAsyncPatch> {
     })
 }
 
+fn parse_screen_annotator_state_patch(val: &Value) -> Option<TrayAsyncPatch> {
+    let enabled = val.get("enabled").and_then(Value::as_bool)?;
+    Some(TrayAsyncPatch::ScreenAnnotatorState { enabled })
+}
+
 fn parse_general_settings_patch(val: &Value) -> Option<TrayAsyncPatch> {
     if !val.is_object() {
         return None;
@@ -843,6 +873,12 @@ fn parse_tray_snapshot_patches(val: &Value) -> Option<Vec<TrayAsyncPatch>> {
     if let Some(pg) = obj.get("pinGroups").filter(|v| v.is_object()) {
         patches.push(TrayAsyncPatch::PinGroups(parse_pin_group_state(pg)));
     }
+    if let Some(sa) = obj
+        .get("screenAnnotator")
+        .and_then(parse_screen_annotator_state_patch)
+    {
+        patches.push(sa);
+    }
     if patches.is_empty() {
         None
     } else {
@@ -863,6 +899,7 @@ pub struct TrayMenuView {
     gesture_enabled: bool,
     gesture_paused: bool,
     remote_boost_enabled: bool,
+    screen_annotator_enabled: bool,
     elevated: bool,
     elevating: bool,
     pending_restart: bool,
@@ -879,6 +916,7 @@ pub struct TrayMenuView {
     pin_skip_blur_commit: bool,
     pending_pin_confirm: Option<PendingPinConfirm>,
     last_synced_height_dip: f32,
+    last_synced_scale_bits: u32,
     last_locale_code: String,
 
     pending_patches: TrayPatchQueue,
@@ -1013,6 +1051,7 @@ impl TrayMenuView {
             gesture_enabled: true,
             gesture_paused: false,
             remote_boost_enabled: true,
+            screen_annotator_enabled: true,
             elevated: false,
             elevating: false,
             pending_restart: false,
@@ -1029,6 +1068,7 @@ impl TrayMenuView {
             pin_skip_blur_commit: false,
             pending_pin_confirm: None,
             last_synced_height_dip: TRAY_DEFAULT_HEIGHT_DIP,
+            last_synced_scale_bits: crate::typography::current_ui_scale_factor().to_bits(),
             last_locale_code: i18n::locale_code(),
             pending_patches,
             _subscriptions: subs,
@@ -1044,7 +1084,11 @@ impl TrayMenuView {
         let clipboard_active = self.active_plugins.contains("clipboard");
         let todo_active = self.active_plugins.contains("todo");
 
-        let mut h = 20.0; // 外壳 padding (9*2) + border (2)
+        let mut h = if probe_backdrop_capabilities().supports_win11_backdrop {
+            18.0
+        } else {
+            20.0
+        }; // 外壳 padding (9*2) + 非 Win11 软件边框 (2)
         h += 30.0; // 顶栏
         if self.update_banner.badge_visible
             || (self.update_banner.has_update && self.update_banner.ready_to_install)
@@ -1064,7 +1108,10 @@ impl TrayMenuView {
             action_rows += 1;
         }
         if capture_active {
-            action_rows += 3;
+            action_rows += 6;
+        }
+        if self.screen_annotator_enabled {
+            action_rows += 1;
         }
         if search_active {
             action_rows += 1;
@@ -1117,17 +1164,21 @@ impl TrayMenuView {
             }
         }
 
-        // 底栏（权限 + 退出）+ 安全余量
-        h += 43.0 + 4.0;
+        // 底栏（权限 + 退出）+ 抗舍入防滚动条余量
+        h += 43.0 + 2.0;
         h.ceil()
     }
 
     fn maybe_sync_tray_height(&mut self, cx: &mut Context<Self>) {
         let target_h = self.desired_height_dip();
-        if (target_h - self.last_synced_height_dip).abs() < 2.0 {
+        let cur_scale_bits = crate::typography::current_ui_scale_factor().to_bits();
+        if (target_h - self.last_synced_height_dip).abs() < 2.0
+            && cur_scale_bits == self.last_synced_scale_bits
+        {
             return;
         }
         self.last_synced_height_dip = target_h;
+        self.last_synced_scale_bits = cur_scale_bits;
         // 延后至下一事件循环执行贴底向上调高，严禁在 render/on_click 借用内同步触发 WM_SIZE 重入
         cx.spawn(async move |_, _| {
             resize_popup_keeping_bottom_anchor_dip(
@@ -1227,6 +1278,7 @@ impl TrayMenuView {
         self.dark = dark;
         self.accent = accent;
         self.surface_material = material;
+        let _ = sync_own_popup_backdrop_by_title(TRAY_WINDOW_TITLE, dark, material);
         cx.notify();
     }
 
@@ -1275,6 +1327,12 @@ impl TrayMenuView {
                         self.active_plugins.remove("remote_boost");
                         self.active_plugins.remove("remote");
                     }
+                    cx.notify();
+                }
+            }
+            "screenAnnotator:stateChanged" => {
+                if let Some(en) = payload.get("enabled").and_then(Value::as_bool) {
+                    self.screen_annotator_enabled = en;
                     cx.notify();
                 }
             }
@@ -1400,6 +1458,9 @@ impl TrayMenuView {
                         self.shortcuts.emergency_flush = sc;
                     }
                 }
+                TrayAsyncPatch::ScreenAnnotatorState { enabled } => {
+                    self.screen_annotator_enabled = enabled;
+                }
                 TrayAsyncPatch::GeneralSettings {
                     elevated,
                     theme,
@@ -1408,12 +1469,14 @@ impl TrayMenuView {
                 } => {
                     self.elevated = elevated;
                     self.elevating = false;
+                    let mut need_backdrop_sync = false;
                     if let Some(th) = theme {
                         self.dark = match th.as_str() {
                             "dark" => true,
                             "light" => false,
                             _ => detect_system_dark_mode(),
                         };
+                        need_backdrop_sync = true;
                     }
                     if let Some(ac) = accent_color {
                         if !ac.trim().is_empty() {
@@ -1424,7 +1487,14 @@ impl TrayMenuView {
                         let parsed = SurfaceMaterial::from_id(&mat);
                         self.surface_material = parsed;
                         set_current_surface_material(parsed);
-                        let _ = sync_own_popup_backdrop_by_title(TRAY_WINDOW_TITLE, self.dark, parsed);
+                        need_backdrop_sync = true;
+                    }
+                    if need_backdrop_sync {
+                        let _ = sync_own_popup_backdrop_by_title(
+                            TRAY_WINDOW_TITLE,
+                            self.dark,
+                            self.surface_material,
+                        );
                     }
                 }
                 TrayAsyncPatch::UpdateState(banner) => {
@@ -1437,11 +1507,23 @@ impl TrayMenuView {
                     if let Some(s) = map.get("Screenshot") {
                         self.shortcuts.screenshot = s.clone();
                     }
+                    if let Some(s) = map.get("Delayed Capture") {
+                        self.shortcuts.delayed_capture = s.clone();
+                    }
                     if let Some(s) = map.get("Record") {
                         self.shortcuts.recording = s.clone();
                     }
+                    if let Some(s) = map.get("Toggle Screen Annotator") {
+                        self.shortcuts.screen_annotator = s.clone();
+                    }
                     if let Some(s) = map.get("Pin Paste") {
                         self.shortcuts.pin_paste = s.clone();
+                    }
+                    if let Some(s) = map.get("Pin Undo Close") {
+                        self.shortcuts.pin_undo_close = s.clone();
+                    }
+                    if let Some(s) = map.get("Open Translator") {
+                        self.shortcuts.translator = s.clone();
                     }
                     if let Some(s) = map.get("Toggle Search") {
                         self.shortcuts.search = s.clone();
@@ -1557,6 +1639,13 @@ impl TrayMenuView {
         call_rpc("tray", "capture.pinGroupControl", json!({}), move |val| {
             if val.is_object() {
                 Self::push_patch(&q7, TrayAsyncPatch::PinGroups(parse_pin_group_state(&val)));
+            }
+        });
+
+        let q8 = q.clone();
+        call_rpc("tray", "screenAnnotator.getSettings", json!({}), move |val| {
+            if let Some(patch) = parse_screen_annotator_state_patch(&val) {
+                Self::push_patch(&q8, patch);
             }
         });
     }
@@ -1830,6 +1919,40 @@ impl TrayMenuView {
         cx.notify();
     }
 
+    fn run_delayed_capture(&mut self, delay_seconds: i64, cx: &mut Context<Self>) {
+        hide_own_window_by_title(TRAY_WINDOW_TITLE);
+        if is_ipc_connected() {
+            call_rpc(
+                "tray",
+                "capture.triggerDelayed",
+                json!({ "delaySeconds": delay_seconds }),
+                |_| {},
+            );
+        }
+        cx.notify();
+    }
+
+    fn run_undo_close_pin(&mut self, cx: &mut Context<Self>) {
+        hide_own_window_by_title(TRAY_WINDOW_TITLE);
+        if is_ipc_connected() {
+            call_rpc("tray", "capture.undoClosePin", json!({}), |_| {});
+        }
+        cx.notify();
+    }
+
+    fn run_open_translator(&mut self, cx: &mut Context<Self>) {
+        hide_own_window_by_title(TRAY_WINDOW_TITLE);
+        if is_ipc_connected() {
+            call_rpc("tray", "translate.openWindow", json!({}), |_| {});
+        } else {
+            push_host_command(HostUiCommand::ShowTranslator {
+                initial_text: None,
+                auto_translate: false,
+            });
+        }
+        cx.notify();
+    }
+
     fn send_pin_group_control(&mut self, payload: Value, cx: &mut Context<Self>) {
         if !is_ipc_connected() {
             return;
@@ -1896,9 +2019,9 @@ impl TrayMenuView {
 
         v_flex()
             .w_full()
-            .mb(px(6.0))
-            .p(px(8.0))
-            .rounded(px(R_CARD))
+            .mb(crate::typography::spx(6.0))
+            .p(crate::typography::spx(8.0))
+            .rounded(crate::typography::spx(R_CARD))
             .bg(pal.surface_elevated)
             .border_1()
             .border_color(if ready {
@@ -1906,20 +2029,20 @@ impl TrayMenuView {
             } else {
                 pal.border_subtle
             })
-            .gap(px(6.0))
+            .gap(crate::typography::spx(6.0))
             .child(
                 h_dir()
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(crate::typography::spx(8.0))
                     .child(
                         h_dir()
                             .id("tray-update-open-about")
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
-                            .gap(px(7.0))
+                            .gap(crate::typography::spx(7.0))
                             .items_center()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1928,11 +2051,11 @@ impl TrayMenuView {
                             .child(div().flex_shrink_0().child(if downloading {
                                 Spinner::new().color(pal.accent).into_any_element()
                             } else if ready {
-                                lucide_svg("check", 14.0)
+                                lucide_svg("check", crate::typography::scale_dim(14.0))
                                     .text_color(pal.success)
                                     .into_any_element()
                             } else {
-                                lucide_svg("download", 14.0)
+                                lucide_svg("download", crate::typography::scale_dim(14.0))
                                     .text_color(pal.accent_text)
                                     .into_any_element()
                             }))
@@ -1960,7 +2083,7 @@ impl TrayMenuView {
                                             .min_w_0()
                                             .truncate()
                                             .text_start_dir()
-                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                             .text_color(pal.text_muted)
                                             .child(i18n::tr_zh("点击查看更新日志")),
                                     ),
@@ -1971,8 +2094,10 @@ impl TrayMenuView {
                             Button::new("tray-update-action")
                                 .when(ready, |b| b.primary())
                                 .when(!ready, |b| b.outline())
-                                .h(px(BTN_H_COMPACT))
-                                .px(px(10.0))
+                                .h(crate::typography::spx(BTN_H_COMPACT))
+                                .px(crate::typography::spx(10.0))
+                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                .font_weight(FontWeight::MEDIUM)
                                 .label(btn_label)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if downloading {
@@ -2008,27 +2133,27 @@ impl TrayMenuView {
         h_dir()
             .w_full()
             .flex_wrap()
-            .mb(px(6.0))
-            .px(px(9.0))
-            .py(px(6.0))
-            .rounded(px(R_CARD))
+            .mb(crate::typography::spx(6.0))
+            .px(crate::typography::spx(9.0))
+            .py(crate::typography::spx(6.0))
+            .rounded(crate::typography::spx(R_CARD))
             .bg(pal.surface_elevated)
             .border_1()
             .border_color(hex_alpha(0xD97706, if pal.dark { 0x55 } else { 0x3D }))
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(crate::typography::spx(8.0))
             .child(
                 h_dir()
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .gap(px(6.0))
+                    .gap(crate::typography::spx(6.0))
                     .items_center()
                     .child(
                         div()
                             .flex_shrink_0()
-                            .child(lucide_svg("refresh-cw", 13.5).text_color(pal.warning)),
+                            .child(lucide_svg("refresh-cw", crate::typography::scale_dim(13.5)).text_color(pal.warning)),
                     )
                     .child(
                         truncated_text_with_tooltip(
@@ -2047,8 +2172,10 @@ impl TrayMenuView {
                 div().flex_shrink_0().child(
                     Button::new("tray-restart-now")
                         .outline()
-                        .h(px(BTN_H_COMPACT))
-                        .px(px(9.0))
+                        .h(crate::typography::spx(BTN_H_COMPACT))
+                        .px(crate::typography::spx(9.0))
+                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                        .font_weight(FontWeight::MEDIUM)
                         .label(i18n::t("tray.restartNow"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.pending_restart = false;
@@ -2121,17 +2248,17 @@ impl TrayMenuView {
         let knob_left = if active ^ is_rtl() { 14.0 } else { 2.0 };
         div()
             .relative()
-            .w(px(28.0))
-            .h(px(16.0))
+            .w(crate::typography::spx(28.0))
+            .h(crate::typography::spx(16.0))
             .rounded(px(99.0))
             .flex_shrink_0()
             .bg(track_bg)
             .child(
                 div()
                     .absolute()
-                    .top(px(2.0))
-                    .left(px(knob_left))
-                    .size(px(12.0))
+                    .top(crate::typography::spx(2.0))
+                    .left(crate::typography::spx(knob_left))
+                    .size(crate::typography::spx(12.0))
                     .rounded(px(99.0))
                     .bg(Hsla::from(rgb(0xFFFFFF)))
                     .shadow(pill_shadows(pal.dark)),
@@ -2149,21 +2276,8 @@ impl TrayMenuView {
         let wide_items: Vec<TrayModuleSpec> =
             TRAY_MODULES.iter().copied().filter(|m| m.wide).collect();
 
-        // 精致下凹 Bento 托盘槽 + 随 5 档材质呼吸的微晶瓷片胶囊（半透态柔化底槽释放 DWM 玻璃层次，实体/暖纸态温润利落）
-        let well_bg = if pal.translucent_active {
-            if pal.dark {
-                hsla(0.0, 0.0, 0.0, 0.22)
-            } else {
-                hex_alpha(0x18181B, 0x07)
-            }
-        } else if pal.dark {
-            hsla(0.0, 0.0, 0.0, 0.34)
-        } else {
-            match pal.material {
-                SurfaceMaterial::Warm => hex_alpha(0x292524, 0x0C),
-                _ => hex_alpha(0x18181B, 0x0A),
-            }
-        };
+        // 精致下凹 Bento 托盘槽 + 随材质呼吸的微晶瓷片胶囊（直接消费 GpuiPalette 语义令牌，零材质枚举硬编码）
+        let well_bg = pal.tray_well_bg;
         let well_border = if pal.dark {
             hsla(0.0, 0.0, 1.0, 0.065)
         } else {
@@ -2179,15 +2293,15 @@ impl TrayMenuView {
         // 1. 3 列 × 4 行精致横向白瓷胶囊（强调色图标 + 清透单行标签 + 强调色微光小圆点）
         let mut well = v_flex()
             .w_full()
-            .p(px(4.5))
-            .rounded(px(10.0))
+            .p(crate::typography::spx(4.5))
+            .rounded(crate::typography::spx(10.0))
             .bg(well_bg)
             .border_1()
             .border_color(well_border)
-            .gap(px(4.0));
+            .gap(crate::typography::spx(4.0));
 
         for row_chunk in grid_items.chunks(3) {
-            let mut row = h_dir().gap(px(4.0)).w_full();
+            let mut row = h_dir().gap(crate::typography::spx(4.0)).w_full();
             for spec in row_chunk {
                 let spec_copy = *spec;
                 let active = self.is_module_active(spec);
@@ -2225,12 +2339,12 @@ impl TrayMenuView {
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .h(px(29.0))
-                    .px(px(7.0))
-                    .rounded(px(7.0))
+                    .h(crate::typography::spx(29.0))
+                    .px(crate::typography::spx(6.0))
+                    .rounded(crate::typography::spx(7.0))
                     .items_center()
                     .justify_between()
-                    .gap(px(4.0))
+                    .gap(crate::typography::spx(3.5))
                     .cursor_pointer()
                     .tooltip(move |w, cx| Tooltip::new(tile_tip.clone()).build(w, cx))
                     .when(active || paused, |el| {
@@ -2247,13 +2361,7 @@ impl TrayMenuView {
                         el.bg(gpui_kit::transparent_black())
                             .border_1()
                             .border_color(gpui_kit::transparent_black())
-                            .hover(move |s| {
-                                s.bg(if pal.dark {
-                                    hsla(0.0, 0.0, 1.0, 0.05)
-                                } else {
-                                    hex_alpha(0xFFFFFF, 0xA6)
-                                })
-                            })
+                            .hover(move |s| s.bg(pal.tray_row_hover_bg))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_module(spec_copy, cx);
@@ -2264,8 +2372,8 @@ impl TrayMenuView {
                             .min_w_0()
                             .overflow_hidden()
                             .items_center()
-                            .gap(px(5.5))
-                            .child(div().flex_shrink_0().child(lucide_svg(spec.icon, 13.5).text_color(if paused {
+                            .gap(crate::typography::spx(4.5))
+                            .child(div().flex_shrink_0().child(lucide_svg(spec.icon, crate::typography::scale_dim(13.5)).text_color(if paused {
                                 pal.warning
                             } else if active {
                                 pal.accent_text
@@ -2279,7 +2387,7 @@ impl TrayMenuView {
                                     .overflow_hidden()
                                     .truncate()
                                     .text_start_dir()
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if paused {
                                         pal.warning
@@ -2293,14 +2401,14 @@ impl TrayMenuView {
                     )
                     .child(
                         div()
-                            .size(px(9.5))
+                            .size(crate::typography::spx(9.5))
                             .flex_shrink_0()
                             .rounded(px(99.0))
                             .bg(dot_halo)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(div().size(px(5.0)).rounded(px(99.0)).bg(dot_color)),
+                            .child(div().size(crate::typography::spx(5.0)).rounded(px(99.0)).bg(dot_color)),
                     );
 
                 row = row.child(tile);
@@ -2313,7 +2421,7 @@ impl TrayMenuView {
 
         // 2. 同一 Bento 槽底部的双列并行开关行（待办清单 | 远控增强 + 28×16 微晶拨杆开关）
         if !wide_items.is_empty() {
-            let mut wide_row = h_dir().gap(px(4.0)).w_full();
+            let mut wide_row = h_dir().gap(crate::typography::spx(4.0)).w_full();
             for spec in wide_items {
                 let spec_copy = spec;
                 let active = self.is_module_active(&spec);
@@ -2329,12 +2437,12 @@ impl TrayMenuView {
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
-                        .h(px(30.0))
-                        .px(px(7.5))
-                        .rounded(px(7.0))
+                        .h(crate::typography::spx(30.0))
+                        .px(crate::typography::spx(7.5))
+                        .rounded(crate::typography::spx(7.0))
                         .items_center()
                         .justify_between()
-                        .gap(px(5.0))
+                        .gap(crate::typography::spx(5.0))
                         .cursor_pointer()
                         .tooltip(move |w, cx| Tooltip::new(tip_text.clone()).build(w, cx))
                         .when(active, |el| {
@@ -2347,13 +2455,7 @@ impl TrayMenuView {
                             el.bg(gpui_kit::transparent_black())
                                 .border_1()
                                 .border_color(gpui_kit::transparent_black())
-                                .hover(move |s| {
-                                    s.bg(if pal.dark {
-                                        hsla(0.0, 0.0, 1.0, 0.05)
-                                    } else {
-                                        hex_alpha(0xFFFFFF, 0xA6)
-                                    })
-                                })
+                                .hover(move |s| s.bg(pal.tray_row_hover_bg))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if spec_copy.id == "remote_boost" {
@@ -2367,9 +2469,9 @@ impl TrayMenuView {
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .gap(px(5.5))
+                                .gap(crate::typography::spx(5.5))
                                 .items_center()
-                                .child(div().flex_shrink_0().child(lucide_svg(spec.icon, 13.5).text_color(if active {
+                                .child(div().flex_shrink_0().child(lucide_svg(spec.icon, crate::typography::scale_dim(13.5)).text_color(if active {
                                     pal.accent_text
                                 } else {
                                     pal.text_muted
@@ -2381,7 +2483,7 @@ impl TrayMenuView {
                                         .overflow_hidden()
                                         .truncate()
                                         .text_start_dir()
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if active {
                                             pal.text_primary
@@ -2397,7 +2499,7 @@ impl TrayMenuView {
             well = well.child(wide_row);
         }
 
-        div().w_full().pb(px(6.0)).child(well)
+        div().w_full().pb(crate::typography::spx(6.0)).child(well)
     }
 
     fn render_action_row(
@@ -2415,12 +2517,12 @@ impl TrayMenuView {
         h_dir()
             .id(SharedString::from(format!("tray-act-{id}")))
             .w_full()
-            .h(px(28.5))
-            .px(px(8.0))
-            .rounded(px(7.0))
+            .h(crate::typography::spx(28.5))
+            .px(crate::typography::spx(8.0))
+            .rounded(crate::typography::spx(7.0))
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(crate::typography::spx(8.0))
             .cursor_pointer()
             .hover(|s| s.bg(pal.wash))
             .on_click(cx.listener(on_click))
@@ -2429,12 +2531,12 @@ impl TrayMenuView {
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .gap(px(9.0))
+                    .gap(crate::typography::spx(9.0))
                     .items_center()
                     .child(
                         div()
                             .flex_shrink_0()
-                            .child(lucide_svg(icon, 14.0).text_color(pal.text_secondary)),
+                            .child(lucide_svg(icon, crate::typography::scale_dim(14.0)).text_color(pal.text_secondary)),
                     )
                     .child(
                         truncated_text_with_tooltip(
@@ -2495,30 +2597,13 @@ impl TrayMenuView {
             editable_catalog.iter().take(4).map(|g| g.color_hex).collect()
         };
 
-        let well_bg = if pal.dark {
-            hsla(0.0, 0.0, 0.0, 0.34)
-        } else {
-            match pal.material {
-                SurfaceMaterial::Warm => hex_alpha(0x292524, 0x0C),
-                _ => hex_alpha(0x18181B, 0x0A),
-            }
-        };
+        let well_bg = pal.tray_pill_bg;
         let well_bd = if pal.dark {
             hsla(0.0, 0.0, 1.0, 0.065)
         } else {
             hex_alpha(0x18181B, 0x10)
         };
-        let tile_bg = if pal.dark {
-            match pal.material {
-                SurfaceMaterial::Warm => Hsla::from(rgb(0x282420)),
-                _ => Hsla::from(rgb(0x1E222D)),
-            }
-        } else {
-            match pal.material {
-                SurfaceMaterial::Warm => Hsla::from(rgb(0xFFFDF9)),
-                _ => Hsla::from(rgb(0xFFFFFF)),
-            }
-        };
+        let tile_bg = pal.tray_pill_surface;
         let tile_bd = if pal.dark {
             hsla(0.0, 0.0, 1.0, 0.095)
         } else {
@@ -2554,11 +2639,11 @@ impl TrayMenuView {
         };
         let pin_groups_title = i18n::t("tray.pinGroups");
 
-        div().w_full().py(px(2.0)).child(
+        div().w_full().py(crate::typography::spx(2.0)).child(
             v_flex()
                 .w_full()
-                .p(px(3.5))
-                .rounded(px(10.0))
+                .p(crate::typography::spx(3.5))
+                .rounded(crate::typography::spx(10.0))
                 .bg(well_bg)
                 .border_1()
                 .border_color(if self.pin_expanded { tile_bd } else { well_bd })
@@ -2567,9 +2652,9 @@ impl TrayMenuView {
                     h_dir()
                         .id("tray-pin-toggle-expand")
                         .w_full()
-                        .h(px(30.0))
-                        .px(px(7.5))
-                        .rounded(px(7.0))
+                        .h(crate::typography::spx(30.0))
+                        .px(crate::typography::spx(7.5))
+                        .rounded(crate::typography::spx(7.0))
                         .bg(tile_bg)
                         .border_1()
                         .border_color(if self.pin_expanded {
@@ -2580,7 +2665,7 @@ impl TrayMenuView {
                         .shadow(pill_shadows(pal.dark))
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
+                        .gap(crate::typography::spx(6.0))
                         .cursor_pointer()
                         .hover(move |s| {
                             s.border_color(hex_alpha(
@@ -2600,12 +2685,12 @@ impl TrayMenuView {
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .gap(px(7.5))
+                                .gap(crate::typography::spx(7.5))
                                 .items_center()
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .child(lucide_svg("layers", 13.5).text_color(pal.accent_text)),
+                                        .child(lucide_svg("layers", crate::typography::scale_dim(13.5)).text_color(pal.accent_text)),
                                 )
                                 .child(
                                     truncated_text_with_tooltip(
@@ -2623,34 +2708,34 @@ impl TrayMenuView {
                         .child(
                             h_dir()
                                 .flex_shrink_0()
-                                .gap(px(5.0))
+                                .gap(crate::typography::spx(5.0))
                                 .items_center()
                                 .child(if let Some(summary) = summary_badge {
                                     div()
-                                        .px(px(6.5))
-                                        .py(px(1.5))
+                                        .px(crate::typography::spx(6.5))
+                                        .py(crate::typography::spx(1.5))
                                         .rounded(px(99.0))
                                         .bg(pill_bg)
                                         .border_1()
                                         .border_color(chip_bd)
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(pal.text_secondary)
                                         .child(summary)
                                         .into_any_element()
                                 } else {
                                     h_dir()
-                                        .px(px(6.0))
-                                        .py(px(3.5))
+                                        .px(crate::typography::spx(6.0))
+                                        .py(crate::typography::spx(3.5))
                                         .rounded(px(99.0))
                                         .bg(pill_bg)
                                         .border_1()
                                         .border_color(chip_bd)
-                                        .gap(px(3.0))
+                                        .gap(crate::typography::spx(3.0))
                                         .items_center()
                                         .children(preview_dots.into_iter().map(|hex| {
                                             div()
-                                                .size(px(5.5))
+                                                .size(crate::typography::spx(5.5))
                                                 .rounded(px(99.0))
                                                 .bg(Hsla::from(rgb(hex)))
                                         }))
@@ -2685,13 +2770,13 @@ impl TrayMenuView {
                     col.child(
                         v_flex()
                             .w_full()
-                            .mt(px(4.0))
-                            .pt(px(6.0))
-                            .px(px(5.0))
-                            .pb(px(4.0))
+                            .mt(crate::typography::spx(4.0))
+                            .pt(crate::typography::spx(6.0))
+                            .px(crate::typography::spx(5.0))
+                            .pb(crate::typography::spx(4.0))
                             .border_t_1()
                             .border_color(pal.divider)
-                            .gap(px(6.0))
+                            .gap(crate::typography::spx(6.0))
                             // 2.1 顶部紧凑工具条：状态提示 + 「样式」 + 「+ 新建分组」 + 条件「自动归组」
                             .child(
                                 h_dir()
@@ -2699,7 +2784,7 @@ impl TrayMenuView {
                                     .flex_wrap()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(5.0))
+                                    .gap(crate::typography::spx(5.0))
                                     .child(
                                         truncated_text_with_tooltip(
                                             "tray-pin-hint",
@@ -2709,22 +2794,22 @@ impl TrayMenuView {
                                             pal.text_muted,
                                         )
                                         .flex_1()
-                                        .min_w(px(72.0))
+                                        .min_w(crate::typography::spx(72.0))
                                         .text_start_dir(),
                                     )
                                     .child(
                                         h_dir()
                                             .flex_wrap()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(crate::typography::spx(4.0))
                                             // 「样式」自定义分组名称与颜色开关
                                             .child(
                                                 h_dir()
                                                     .id("tray-pin-style-toggle")
-                                                    .h(px(23.0))
-                                                    .px(px(7.0))
-                                                    .rounded(px(6.0))
-                                                    .gap(px(3.5))
+                                                    .h(crate::typography::spx(23.0))
+                                                    .px(crate::typography::spx(7.0))
+                                                    .rounded(crate::typography::spx(6.0))
+                                                    .gap(crate::typography::spx(3.5))
                                                     .items_center()
                                                     .cursor_pointer()
                                                     .bg(tile_bg)
@@ -2746,7 +2831,7 @@ impl TrayMenuView {
                                                     }))
                                                     .child(
                                                         div().flex_shrink_0().child(
-                                                            lucide_svg("palette", 11.5).text_color(
+                                                            lucide_svg("palette", crate::typography::scale_dim(11.5)).text_color(
                                                                 if style_active {
                                                                     pal.accent_text
                                                                 } else {
@@ -2757,7 +2842,7 @@ impl TrayMenuView {
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(if style_active {
                                                                 pal.accent_text
@@ -2771,10 +2856,10 @@ impl TrayMenuView {
                                             .child(
                                                 h_dir()
                                                     .id("tray-pin-new-group")
-                                                    .h(px(23.0))
-                                                    .px(px(7.5))
-                                                    .rounded(px(6.0))
-                                                    .gap(px(3.0))
+                                                    .h(crate::typography::spx(23.0))
+                                                    .px(crate::typography::spx(7.5))
+                                                    .rounded(crate::typography::spx(6.0))
+                                                    .gap(crate::typography::spx(3.0))
                                                     .items_center()
                                                     .when(can_create_more, |el| el.cursor_pointer())
                                                     .when(!can_create_more, |el| el.opacity(0.48))
@@ -2802,13 +2887,13 @@ impl TrayMenuView {
                                                     }))
                                                     .child(
                                                         div().flex_shrink_0().child(
-                                                            lucide_svg("plus", 11.5)
+                                                            lucide_svg("plus", crate::typography::scale_dim(11.5))
                                                                 .text_color(pal.accent_text),
                                                         ),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(pal.accent_text)
                                                             .child(btn_new_group),
@@ -2819,10 +2904,10 @@ impl TrayMenuView {
                                                 btns.child(
                                                     h_dir()
                                                         .id("tray-pin-auto-group")
-                                                        .h(px(23.0))
-                                                        .px(px(7.0))
-                                                        .rounded(px(6.0))
-                                                        .gap(px(3.5))
+                                                        .h(crate::typography::spx(23.0))
+                                                        .px(crate::typography::spx(7.0))
+                                                        .rounded(crate::typography::spx(6.0))
+                                                        .gap(crate::typography::spx(3.5))
                                                         .items_center()
                                                         .cursor_pointer()
                                                         .bg(tile_bg)
@@ -2837,13 +2922,13 @@ impl TrayMenuView {
                                                         }))
                                                         .child(
                                                             div().flex_shrink_0().child(
-                                                                lucide_svg("folder-plus", 11.5)
+                                                                lucide_svg("folder-plus", crate::typography::scale_dim(11.5))
                                                                     .text_color(pal.text_secondary),
                                                             ),
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_size(px(crate::typography::TYPE_CAPTION))
+                                                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                                 .font_weight(FontWeight::MEDIUM)
                                                                 .text_color(pal.text_secondary)
                                                                 .child(btn_auto_group),
@@ -2859,13 +2944,13 @@ impl TrayMenuView {
                                 inner.child(
                                     h_dir()
                                         .w_full()
-                                        .gap(px(4.5))
+                                        .gap(crate::typography::spx(4.5))
                                         .flex_wrap()
                                         .child(
                                             div()
                                                 .id("tray-pin-filter-all")
-                                                .h(px(23.0))
-                                                .px(px(8.0))
+                                                .h(crate::typography::spx(23.0))
+                                                .px(crate::typography::spx(8.0))
                                                 .rounded(px(99.0))
                                                 .flex()
                                                 .items_center()
@@ -2881,7 +2966,7 @@ impl TrayMenuView {
                                                     el.shadow(pill_shadows(pal.dark))
                                                 })
                                                 .hover(|s| s.bg(pal.wash_strong))
-                                                .text_size(px(crate::typography::TYPE_CAPTION))
+                                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                 .font_weight(if all_active {
                                                     FontWeight::SEMIBOLD
                                                 } else {
@@ -2913,10 +2998,10 @@ impl TrayMenuView {
                                                 .id(SharedString::from(format!(
                                                     "tray-pin-grp-{gid}"
                                                 )))
-                                                .h(px(23.0))
-                                                .px(px(8.0))
+                                                .h(crate::typography::spx(23.0))
+                                                .px(crate::typography::spx(8.0))
                                                 .rounded(px(99.0))
-                                                .gap(px(4.5))
+                                                .gap(crate::typography::spx(4.5))
                                                 .items_center()
                                                 .cursor_pointer()
                                                 .bg(if active { tile_bg } else { chip_idle_bg })
@@ -2944,13 +3029,13 @@ impl TrayMenuView {
                                                 }))
                                                 .child(
                                                     div()
-                                                        .size(px(6.5))
+                                                        .size(crate::typography::spx(6.5))
                                                         .rounded(px(99.0))
                                                         .bg(dot),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                         .font_weight(if active {
                                                             FontWeight::SEMIBOLD
                                                         } else {
@@ -2965,7 +3050,7 @@ impl TrayMenuView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                         .font_weight(if active {
                                                             FontWeight::SEMIBOLD
                                                         } else {
@@ -2983,8 +3068,8 @@ impl TrayMenuView {
                                             row.child(
                                                 div()
                                                     .id("tray-pin-filter-ungrouped")
-                                                    .h(px(23.0))
-                                                    .px(px(8.0))
+                                                    .h(crate::typography::spx(23.0))
+                                                    .px(crate::typography::spx(8.0))
                                                     .rounded(px(99.0))
                                                     .flex()
                                                     .items_center()
@@ -3004,7 +3089,7 @@ impl TrayMenuView {
                                                         el.shadow(pill_shadows(pal.dark))
                                                     })
                                                     .hover(|s| s.bg(pal.wash_strong))
-                                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                     .font_weight(if ungrouped_active {
                                                         FontWeight::SEMIBOLD
                                                     } else {
@@ -3040,16 +3125,16 @@ impl TrayMenuView {
                                 inner.child(
                                     v_flex()
                                         .w_full()
-                                        .pt(px(6.0))
+                                        .pt(crate::typography::spx(6.0))
                                         .border_t_1()
                                         .border_color(pal.divider)
-                                        .gap(px(6.0))
+                                        .gap(crate::typography::spx(6.0))
                                         // 未选定单一分组时，展示可切换的目标组目录药丸 (#1..#6 + 已建组)
                                         .when(!is_group_selected, |ed| {
                                             ed.child(
                                                 h_dir()
                                                     .w_full()
-                                                    .gap(px(4.0))
+                                                    .gap(crate::typography::spx(4.0))
                                                     .flex_wrap()
                                                     .children(editable_catalog.iter().map(|grp| {
                                                         let gid = grp.id;
@@ -3059,10 +3144,10 @@ impl TrayMenuView {
                                                             .id(SharedString::from(format!(
                                                                 "tray-pin-target-{gid}"
                                                             )))
-                                                            .h(px(21.0))
-                                                            .px(px(6.5))
+                                                            .h(crate::typography::spx(21.0))
+                                                            .px(crate::typography::spx(6.5))
                                                             .rounded(px(99.0))
-                                                            .gap(px(4.0))
+                                                            .gap(crate::typography::spx(4.0))
                                                             .items_center()
                                                             .cursor_pointer()
                                                             .bg(if selected {
@@ -3085,13 +3170,13 @@ impl TrayMenuView {
                                                             ))
                                                             .child(
                                                                 div()
-                                                                    .size(px(6.0))
+                                                                    .size(crate::typography::spx(6.0))
                                                                     .rounded(px(99.0))
                                                                     .bg(dot),
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                                     .font_weight(if selected {
                                                                         FontWeight::SEMIBOLD
                                                                     } else {
@@ -3112,20 +3197,20 @@ impl TrayMenuView {
                                             h_dir()
                                                 .w_full()
                                                 .items_center()
-                                                .gap(px(4.5))
+                                                .gap(crate::typography::spx(4.5))
                                                 .child(
                                                     div()
                                                         .flex_shrink_0()
-                                                        .h(px(24.0))
-                                                        .px(px(5.5))
-                                                        .rounded(px(5.0))
+                                                        .h(crate::typography::spx(24.0))
+                                                        .px(crate::typography::spx(5.5))
+                                                        .rounded(crate::typography::spx(5.0))
                                                         .bg(pill_bg)
                                                         .border_1()
                                                         .border_color(target_color)
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(target_color)
                                                         .child(ltr_isolate(&format!("#{target_id}"))),
@@ -3134,9 +3219,9 @@ impl TrayMenuView {
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .h(px(24.0))
-                                                        .px(px(6.0))
-                                                        .rounded(px(6.0))
+                                                        .h(crate::typography::spx(24.0))
+                                                        .px(crate::typography::spx(6.0))
+                                                        .rounded(crate::typography::spx(6.0))
                                                         .bg(tile_bg)
                                                         .border_1()
                                                         .border_color(chip_bd)
@@ -3151,9 +3236,9 @@ impl TrayMenuView {
                                                 .child(
                                                     div()
                                                         .id("tray-pin-save-name")
-                                                        .size(px(24.0))
+                                                        .size(crate::typography::spx(24.0))
                                                         .flex_shrink_0()
-                                                        .rounded(px(6.0))
+                                                        .rounded(crate::typography::spx(6.0))
                                                         .bg(if name_dirty {
                                                             pal.accent_soft
                                                         } else {
@@ -3183,7 +3268,7 @@ impl TrayMenuView {
                                                                 }
                                                             },
                                                         ))
-                                                        .child(lucide_svg("check", 12.0).text_color(
+                                                        .child(lucide_svg("check", crate::typography::scale_dim(12.0)).text_color(
                                                             if name_dirty {
                                                                 pal.accent_text
                                                             } else {
@@ -3195,9 +3280,9 @@ impl TrayMenuView {
                                                     row.child(
                                                         div()
                                                             .id("tray-pin-reset-meta")
-                                                            .size(px(24.0))
+                                                            .size(crate::typography::spx(24.0))
                                                             .flex_shrink_0()
-                                                            .rounded(px(6.0))
+                                                            .rounded(crate::typography::spx(6.0))
                                                             .bg(chip_idle_bg)
                                                             .border_1()
                                                             .border_color(chip_bd)
@@ -3220,7 +3305,7 @@ impl TrayMenuView {
                                                                 },
                                                             ))
                                                             .child(
-                                                                lucide_svg("rotate-ccw", 11.5)
+                                                                lucide_svg("rotate-ccw", crate::typography::scale_dim(11.5))
                                                                     .text_color(pal.text_secondary),
                                                             ),
                                                     )
@@ -3252,7 +3337,7 @@ impl TrayMenuView {
                                                                 "tray-pin-swatch-{}",
                                                                 preset.slot
                                                             )))
-                                                            .size(px(18.0))
+                                                            .size(crate::typography::spx(18.0))
                                                             .rounded(px(99.0))
                                                             .flex()
                                                             .items_center()
@@ -3284,7 +3369,7 @@ impl TrayMenuView {
                                                             ))
                                                             .child(
                                                                 div()
-                                                                    .size(px(13.0))
+                                                                    .size(crate::typography::spx(13.0))
                                                                     .rounded(px(99.0))
                                                                     .bg(Hsla::from(rgb(preset.hex)))
                                                                     .border_1()
@@ -3311,20 +3396,20 @@ impl TrayMenuView {
                                 inner.child(
                                     h_dir()
                                         .w_full()
-                                        .pt(px(5.0))
+                                        .pt(crate::typography::spx(5.0))
                                         .border_t_1()
                                         .border_color(pal.divider)
-                                        .gap(px(4.0))
+                                        .gap(crate::typography::spx(4.0))
                                         .child(
                                             h_dir()
                                                 .id("tray-pin-arrange-grp")
                                                 .flex_1()
                                                 .min_w_0()
                                                 .overflow_hidden()
-                                                .h(px(25.0))
-                                                .px(px(4.0))
-                                                .rounded(px(6.0))
-                                                .gap(px(4.0))
+                                                .h(crate::typography::spx(25.0))
+                                                .px(crate::typography::spx(4.0))
+                                                .rounded(crate::typography::spx(6.0))
+                                                .gap(crate::typography::spx(4.0))
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor_pointer()
@@ -3345,7 +3430,7 @@ impl TrayMenuView {
                                                 }))
                                                 .child(
                                                     div().flex_shrink_0().child(
-                                                        lucide_svg("layout-grid", 11.5)
+                                                        lucide_svg("layout-grid", crate::typography::scale_dim(11.5))
                                                             .text_color(pal.text_secondary),
                                                     ),
                                                 )
@@ -3353,7 +3438,7 @@ impl TrayMenuView {
                                                     div()
                                                         .min_w_0()
                                                         .truncate()
-                                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(pal.text_secondary)
                                                         .child(lbl_arrange_grp),
@@ -3365,10 +3450,10 @@ impl TrayMenuView {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .overflow_hidden()
-                                                .h(px(25.0))
-                                                .px(px(4.0))
-                                                .rounded(px(6.0))
-                                                .gap(px(4.0))
+                                                .h(crate::typography::spx(25.0))
+                                                .px(crate::typography::spx(4.0))
+                                                .rounded(crate::typography::spx(6.0))
+                                                .gap(crate::typography::spx(4.0))
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor_pointer()
@@ -3390,7 +3475,7 @@ impl TrayMenuView {
                                                 }))
                                                 .child(
                                                     div().flex_shrink_0().child(
-                                                        lucide_svg("unlink", 11.5)
+                                                        lucide_svg("unlink", crate::typography::scale_dim(11.5))
                                                             .text_color(pal.text_secondary),
                                                     ),
                                                 )
@@ -3398,7 +3483,7 @@ impl TrayMenuView {
                                                     div()
                                                         .min_w_0()
                                                         .truncate()
-                                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(pal.text_secondary)
                                                         .child(lbl_dissolve_grp),
@@ -3410,10 +3495,10 @@ impl TrayMenuView {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .overflow_hidden()
-                                                .h(px(25.0))
-                                                .px(px(4.0))
-                                                .rounded(px(6.0))
-                                                .gap(px(4.0))
+                                                .h(crate::typography::spx(25.0))
+                                                .px(crate::typography::spx(4.0))
+                                                .rounded(crate::typography::spx(6.0))
+                                                .gap(crate::typography::spx(4.0))
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor_pointer()
@@ -3436,7 +3521,7 @@ impl TrayMenuView {
                                                 }))
                                                 .child(
                                                     div().flex_shrink_0().child(
-                                                        lucide_svg("trash-2", 11.5)
+                                                        lucide_svg("trash-2", crate::typography::scale_dim(11.5))
                                                             .text_color(pal.danger),
                                                     ),
                                                 )
@@ -3444,7 +3529,7 @@ impl TrayMenuView {
                                                     div()
                                                         .min_w_0()
                                                         .truncate()
-                                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(pal.danger)
                                                         .child(lbl_close_grp),
@@ -3468,20 +3553,20 @@ impl TrayMenuView {
                                 inner.child(
                                     h_dir()
                                         .w_full()
-                                        .pt(px(5.0))
+                                        .pt(crate::typography::spx(5.0))
                                         .border_t_1()
                                         .border_color(pal.divider)
-                                        .gap(px(4.0))
+                                        .gap(crate::typography::spx(4.0))
                                         .child(
                                             h_dir()
                                                 .id("tray-pin-arrange-all")
                                                 .flex_1()
                                                 .min_w_0()
                                                 .overflow_hidden()
-                                                .h(px(25.0))
-                                                .px(px(4.0))
-                                                .rounded(px(6.0))
-                                                .gap(px(4.0))
+                                                .h(crate::typography::spx(25.0))
+                                                .px(crate::typography::spx(4.0))
+                                                .rounded(crate::typography::spx(6.0))
+                                                .gap(crate::typography::spx(4.0))
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor_pointer()
@@ -3502,7 +3587,7 @@ impl TrayMenuView {
                                                 }))
                                                 .child(
                                                     div().flex_shrink_0().child(
-                                                        lucide_svg("layout-grid", 11.5)
+                                                        lucide_svg("layout-grid", crate::typography::scale_dim(11.5))
                                                             .text_color(pal.text_secondary),
                                                     ),
                                                 )
@@ -3510,7 +3595,7 @@ impl TrayMenuView {
                                                     div()
                                                         .min_w_0()
                                                         .truncate()
-                                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(pal.text_secondary)
                                                         .child(lbl_arrange_all),
@@ -3522,10 +3607,10 @@ impl TrayMenuView {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .overflow_hidden()
-                                                .h(px(25.0))
-                                                .px(px(4.0))
-                                                .rounded(px(6.0))
-                                                .gap(px(4.0))
+                                                .h(crate::typography::spx(25.0))
+                                                .px(crate::typography::spx(4.0))
+                                                .rounded(crate::typography::spx(6.0))
+                                                .gap(crate::typography::spx(4.0))
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor_pointer()
@@ -3546,7 +3631,7 @@ impl TrayMenuView {
                                                 }))
                                                 .child(
                                                     div().flex_shrink_0().child(
-                                                        lucide_svg(hide_icon, 11.5)
+                                                        lucide_svg(hide_icon, crate::typography::scale_dim(11.5))
                                                             .text_color(pal.text_secondary),
                                                     ),
                                                 )
@@ -3554,7 +3639,7 @@ impl TrayMenuView {
                                                     div()
                                                         .min_w_0()
                                                         .truncate()
-                                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(pal.text_secondary)
                                                         .child(hide_label),
@@ -3566,10 +3651,10 @@ impl TrayMenuView {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .overflow_hidden()
-                                                .h(px(25.0))
-                                                .px(px(4.0))
-                                                .rounded(px(6.0))
-                                                .gap(px(4.0))
+                                                .h(crate::typography::spx(25.0))
+                                                .px(crate::typography::spx(4.0))
+                                                .rounded(crate::typography::spx(6.0))
+                                                .gap(crate::typography::spx(4.0))
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor_pointer()
@@ -3590,7 +3675,7 @@ impl TrayMenuView {
                                                 }))
                                                 .child(
                                                     div().flex_shrink_0().child(
-                                                        lucide_svg("trash-2", 11.5)
+                                                        lucide_svg("trash-2", crate::typography::scale_dim(11.5))
                                                             .text_color(pal.danger),
                                                     ),
                                                 )
@@ -3598,7 +3683,7 @@ impl TrayMenuView {
                                                     div()
                                                         .min_w_0()
                                                         .truncate()
-                                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(pal.danger)
                                                         .child(lbl_close_all),
@@ -3625,9 +3710,9 @@ impl TrayMenuView {
                                     h_dir()
                                         .w_full()
                                         .flex_wrap()
-                                        .px(px(8.0))
-                                        .py(px(5.0))
-                                        .rounded(px(6.0))
+                                        .px(crate::typography::spx(8.0))
+                                        .py(crate::typography::spx(5.0))
+                                        .rounded(crate::typography::spx(6.0))
                                         .bg(hex_alpha(0xE11D48, if pal.dark { 0x20 } else { 0x11 }))
                                         .border_1()
                                         .border_color(hex_alpha(
@@ -3636,7 +3721,7 @@ impl TrayMenuView {
                                         ))
                                         .items_center()
                                         .justify_between()
-                                        .gap(px(6.0))
+                                        .gap(crate::typography::spx(6.0))
                                         .child(
                                             truncated_text_with_tooltip(
                                                 "tray-pin-confirm-prompt",
@@ -3646,21 +3731,21 @@ impl TrayMenuView {
                                                 pal.text_primary,
                                             )
                                             .flex_1()
-                                            .min_w(px(120.0))
+                                            .min_w(crate::typography::spx(120.0))
                                             .text_start_dir(),
                                         )
                                         .child(
                                             h_dir()
                                                 .flex_shrink_0()
-                                                .gap(px(4.0))
+                                                .gap(crate::typography::spx(4.0))
                                                 .child(
                                                     div()
                                                         .id("tray-pin-confirm-ok")
-                                                        .px(px(8.0))
-                                                        .py(px(2.5))
-                                                        .rounded(px(5.0))
+                                                        .px(crate::typography::spx(8.0))
+                                                        .py(crate::typography::spx(2.5))
+                                                        .rounded(crate::typography::spx(5.0))
                                                         .bg(pal.danger)
-                                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(Hsla::from(rgb(0xFFFFFF)))
                                                         .cursor_pointer()
@@ -3678,13 +3763,13 @@ impl TrayMenuView {
                                                 .child(
                                                     div()
                                                         .id("tray-pin-confirm-cancel")
-                                                        .px(px(7.0))
-                                                        .py(px(2.5))
-                                                        .rounded(px(5.0))
+                                                        .px(crate::typography::spx(7.0))
+                                                        .py(crate::typography::spx(2.5))
+                                                        .rounded(crate::typography::spx(5.0))
                                                         .bg(chip_idle_bg)
                                                         .border_1()
                                                         .border_color(chip_bd)
-                                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(pal.text_secondary)
                                                         .cursor_pointer()
@@ -3706,6 +3791,7 @@ impl TrayMenuView {
 
 impl Render for TrayMenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::theme_bridge::sync_window_rem_size(window);
         let _ = self.drain_patches();
         self.sync_pin_name_input(window, cx);
         self.maybe_sync_tray_height(cx);
@@ -3732,10 +3818,10 @@ impl Render for TrayMenuView {
         let exit_label = i18n::t("tray.exit");
         let exit_tip = exit_label.clone();
 
-        // 全站统一 5 档材质：半透态仅涂唯一一层 pal.window_bg 释放真 Win11 DWM 云母/深层云母/磨砂亚克力；
+        // 全站统一 5 档材质：半透态使用 pal.floating_glass_bg 释放真 Win11 DWM 云母/深层云母/Fluent 2 乳白磨砂亚克力；
         // 实体态（纯净瓷纸 / 护眼暖纸）100% 实底覆盖零透底。
         let win11_hw_chrome = probe_backdrop_capabilities().supports_win11_backdrop;
-        let tray_bg = pal.window_bg;
+        let tray_bg = pal.floating_glass_bg;
         let footer_well_bg = if pal.translucent_active {
             pal.surface_bg
         } else if pal.dark {
@@ -3759,8 +3845,8 @@ impl Render for TrayMenuView {
             .id("tray-menu-shell")
             .relative()
             .size_full()
-            .p(px(9.0))
-            .rounded(px(if win11_hw_chrome { 8.0 } else { R_OVERLAY }))
+            .p(crate::typography::spx(9.0))
+            .rounded(crate::typography::spx(if win11_hw_chrome { 8.0 } else { R_OVERLAY }))
             .bg(tray_bg)
             .when(!win11_hw_chrome, |el| {
                 el.border_1()
@@ -3779,19 +3865,19 @@ impl Render for TrayMenuView {
                     .child(
                         h_dir()
                             .w_full()
-                            .h(px(30.0))
-                            .px(px(3.0))
-                            .pb(px(4.0))
+                            .h(crate::typography::spx(30.0))
+                            .px(crate::typography::spx(3.0))
+                            .pb(crate::typography::spx(4.0))
                             .items_center()
                             .justify_between()
                             .child(
                                 h_dir()
-                                    .gap(px(6.5))
+                                    .gap(crate::typography::spx(6.5))
                                     .items_center()
                                     .child(tools3000_brand_logo(17.0))
                                     .child(
                                         div()
-                                            .text_size(px(crate::typography::TYPE_BODY))
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(pal.text_primary)
                                             .child(i18n::t("tray.brandName")),
@@ -3799,17 +3885,17 @@ impl Render for TrayMenuView {
                             )
                             .child(
                                 h_dir()
-                                    .gap(px(5.0))
+                                    .gap(crate::typography::spx(5.0))
                                     .items_center()
                                     .child(
                                         div()
-                                            .px(px(7.0))
-                                            .py(px(1.5))
-                                            .rounded(px(6.0))
+                                            .px(crate::typography::spx(7.0))
+                                            .py(crate::typography::spx(1.5))
+                                            .rounded(crate::typography::spx(6.0))
                                             .bg(footer_well_bg)
                                             .border_1()
                                             .border_color(footer_well_bd)
-                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.text_secondary)
                                             .child(ltr_isolate(&format!("{active_cnt}/{total_cnt}"))),
@@ -3817,8 +3903,8 @@ impl Render for TrayMenuView {
                                     .child(
                                         div()
                                             .id("tray-header-settings")
-                                            .size(px(24.0))
-                                            .rounded(px(R_CONTROL))
+                                            .size(crate::typography::spx(24.0))
+                                            .rounded(crate::typography::spx(R_CONTROL))
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -3831,7 +3917,7 @@ impl Render for TrayMenuView {
                                                 this.run_tray_action("openSettings", cx);
                                             }))
                                             .child(
-                                                lucide_svg("settings", 13.5)
+                                                lucide_svg("settings", crate::typography::scale_dim(13.5))
                                                     .text_color(pal.text_secondary),
                                             ),
                                     ),
@@ -3859,8 +3945,8 @@ impl Render for TrayMenuView {
                     .child(
                         v_flex()
                             .w_full()
-                            .py(px(2.0))
-                            .gap(px(1.5))
+                            .py(crate::typography::spx(2.0))
+                            .gap(crate::typography::spx(1.5))
                             .child(self.render_action_row(
                                 "settings",
                                 "settings",
@@ -3881,6 +3967,15 @@ impl Render for TrayMenuView {
                                     cx,
                                 ))
                                 .child(self.render_action_row(
+                                    "delayed-capture",
+                                    "alarm-clock",
+                                    i18n::t_or("", "延时截图 (3秒)", "Delayed Capture (3s)"),
+                                    &self.shortcuts.delayed_capture,
+                                    pal,
+                                    |this, _, _, cx| this.run_delayed_capture(3, cx),
+                                    cx,
+                                ))
+                                .child(self.render_action_row(
                                     "recording",
                                     "video",
                                     i18n::t("tray.recording"),
@@ -3896,6 +3991,35 @@ impl Render for TrayMenuView {
                                     &self.shortcuts.pin_paste,
                                     pal,
                                     |this, _, _, cx| this.run_pin_paste(cx),
+                                    cx,
+                                ))
+                                .child(self.render_action_row(
+                                    "pin-undo-close",
+                                    "undo-2",
+                                    i18n::t_or("", "恢复误关贴图", "Restore Closed Pin"),
+                                    &self.shortcuts.pin_undo_close,
+                                    pal,
+                                    |this, _, _, cx| this.run_undo_close_pin(cx),
+                                    cx,
+                                ))
+                                .child(self.render_action_row(
+                                    "open-translator",
+                                    "globe",
+                                    i18n::t_or("", "独立翻译窗", "Translator Window"),
+                                    &self.shortcuts.translator,
+                                    pal,
+                                    |this, _, _, cx| this.run_open_translator(cx),
+                                    cx,
+                                ))
+                            })
+                            .when(self.screen_annotator_enabled, |col| {
+                                col.child(self.render_action_row(
+                                    "screen-annotator",
+                                    "pencil",
+                                    i18n::t("tray.screenAnnotator"),
+                                    &self.shortcuts.screen_annotator,
+                                    pal,
+                                    |this, _, _, cx| this.run_tray_action("screenAnnotator", cx),
                                     cx,
                                 ))
                             })
@@ -3946,7 +4070,7 @@ impl Render for TrayMenuView {
                     )
                     // 贴图与分组管理专区（极细隔线 + 扁平折叠行）
                     .when(capture_active, |col| {
-                        col.child(div().my(px(2.0)).child(flat_divider(pal)))
+                        col.child(div().my(crate::typography::spx(2.0)).child(flat_divider(pal)))
                             .child(self.render_pin_group_section(pal, cx))
                     })
                     .overflow_y_scrollbar(),
@@ -3956,14 +4080,14 @@ impl Render for TrayMenuView {
                 v_flex()
                     .w_full()
                     .flex_shrink_0()
-                    .pt(px(5.0))
-                    .gap(px(6.0))
+                    .pt(crate::typography::spx(5.0))
+                    .gap(crate::typography::spx(6.0))
                     .child(flat_divider(pal))
                     .child(
                         h_dir()
                             .w_full()
-                            .min_h(px(31.0))
-                            .gap(px(6.0))
+                            .min_h(crate::typography::spx(31.0))
+                            .gap(crate::typography::spx(6.0))
                             .items_center()
                             .child(
                                 h_dir()
@@ -3971,13 +4095,13 @@ impl Render for TrayMenuView {
                                     .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .h(px(31.0))
-                                    .px(px(10.0))
-                                    .rounded(px(7.0))
+                                    .h(crate::typography::spx(31.0))
+                                    .px(crate::typography::spx(10.0))
+                                    .rounded(crate::typography::spx(7.0))
                                     .bg(footer_well_bg)
                                     .border_1()
                                     .border_color(footer_well_bd)
-                                    .gap(px(6.0))
+                                    .gap(crate::typography::spx(6.0))
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
@@ -4009,7 +4133,7 @@ impl Render for TrayMenuView {
                                         div()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(pal.text_secondary)
                                             .child(elevate_label),
@@ -4018,16 +4142,16 @@ impl Render for TrayMenuView {
                             .child(
                                 h_dir()
                                     .id("tray-quit-btn")
-                                    .min_w(px(74.0))
-                                    .max_w(px(124.0))
+                                    .min_w(crate::typography::spx(74.0))
+                                    .max_w(crate::typography::spx(124.0))
                                     .flex_shrink_0()
-                                    .h(px(31.0))
-                                    .px(px(10.0))
-                                    .rounded(px(7.0))
+                                    .h(crate::typography::spx(31.0))
+                                    .px(crate::typography::spx(10.0))
+                                    .rounded(crate::typography::spx(7.0))
                                     .bg(exit_tint_bg)
                                     .border_1()
                                     .border_color(exit_tint_bd)
-                                    .gap(px(5.0))
+                                    .gap(crate::typography::spx(5.0))
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
@@ -4047,13 +4171,13 @@ impl Render for TrayMenuView {
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .child(lucide_svg("log-out", 13.0).text_color(pal.danger)),
+                                            .child(lucide_svg("log-out", crate::typography::scale_dim(13.0)).text_color(pal.danger)),
                                     )
                                     .child(
                                         div()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(pal.danger)
                                             .child(exit_label),
@@ -4169,5 +4293,42 @@ mod tests {
         assert!(parse_tray_snapshot_patches(&json!({ "error": "unknown method" })).is_none());
         assert!(parse_tray_snapshot_patches(&json!({ "success": false })).is_none());
         assert!(parse_tray_snapshot_patches(&json!({})).is_none());
+    }
+
+    #[test]
+    fn tray_shortcuts_default_and_hotkey_patch_cover_delayed_capture_and_pin_undo() {
+        let dft = TrayShortcuts::default();
+        assert_eq!(dft.pin_undo_close, "Shift+F3");
+        assert_eq!(dft.translator, "Alt+Shift+T");
+        assert_eq!(dft.screen_annotator, "Ctrl+Alt+D");
+        assert!(dft.delayed_capture.is_empty());
+
+        let patch = parse_hotkeys_patch(&json!([
+            { "name": "Delayed Capture", "shortcut": "Ctrl+Shift+F1" },
+            { "name": "Pin Undo Close", "shortcut": "Shift+F3" },
+            { "name": "Open Translator", "shortcut": "Alt+Shift+T" },
+            { "name": "Toggle Screen Annotator", "shortcut": "Ctrl+Alt+D" }
+        ]))
+        .expect("hotkeys patch parsed");
+        match patch {
+            TrayAsyncPatch::Hotkeys(map) => {
+                assert_eq!(map.get("Delayed Capture").map(String::as_str), Some("Ctrl+Shift+F1"));
+                assert_eq!(map.get("Pin Undo Close").map(String::as_str), Some("Shift+F3"));
+                assert_eq!(map.get("Open Translator").map(String::as_str), Some("Alt+Shift+T"));
+                assert_eq!(
+                    map.get("Toggle Screen Annotator").map(String::as_str),
+                    Some("Ctrl+Alt+D")
+                );
+            }
+            _ => panic!("expected Hotkeys patch"),
+        }
+        let sa_patch = parse_screen_annotator_state_patch(&json!({ "enabled": false }))
+            .expect("screenAnnotator patch parsed");
+        assert!(matches!(
+            sa_patch,
+            TrayAsyncPatch::ScreenAnnotatorState { enabled: false }
+        ));
+        // 核验默认托盘高度已为「独立翻译窗 + 屏幕画图」行留足空间（绝不溢出截断）
+        assert!(TRAY_DEFAULT_HEIGHT_DIP >= 684.0);
     }
 }

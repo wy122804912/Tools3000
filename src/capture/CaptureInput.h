@@ -48,6 +48,13 @@ private:
     
     ToolbarButton* hitTestToolbar(POINT point);
     void rebuildToolbarButtons(const D2D1_RECT_F& selectionRect);
+    void beginToolbarButtonPress(HWND hwnd, const ToolbarButton& button, int buttonIndex,
+                                 bool isSubmenu, bool openShapeModeDropdown);
+    void completeToolbarButtonPress(HWND hwnd, POINT releasePt);
+    void cancelToolbarButtonPress();
+    bool applyToolbarInPlaceToggle(bool restoreAll, std::string_view hideCustomId = {});
+    void handleToolbarMiddleClick(POINT mpt);
+    void handleToolbarRightClick(HWND hwnd, POINT rpt);
     void pickCustomColor();
     
     void setCurrentTool(MarkupTool tool);
@@ -61,6 +68,11 @@ private:
     void beginMarkup(POINT point);
     void updateMarkup(POINT point);
     void finishMarkup(POINT point);
+    void applyEraserStrokeStep(POINT screenPt);
+    void applyExactSelectionDimensions(HWND hwnd, int targetW, int targetH);
+    void beginSizeInlineEdit(HWND hwnd);
+    void commitSizeInlineEdit(HWND hwnd);
+    void cancelSizeInlineEdit();
     void finalizeMultiPointLine(bool commit);
     void commitPendingMarkupForDelivery();
     void triggerQuickSave();

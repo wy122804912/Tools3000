@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -52,7 +53,15 @@ public:
         SwapLang = 6,
         TargetLang = 7,
         ProviderBadge = 8,
+        Speak = 9,
+        ToggleVocab = 10,
+        OpenFullWindow = 11,
     };
+
+    using OpenTranslatorWindowCallback = std::function<void(
+        const std::string& sourceTextUtf8,
+        const std::string& sourceLang,
+        const std::string& targetLang)>;
 
     struct LanguagePair {
         std::string sourceLang;  // "auto" 或规范语种代码
@@ -78,6 +87,9 @@ public:
 
     /// 显式切换深浅主题/强调色时同步刷新可见浮窗
     void reloadTheme();
+
+    /// 注册「展开至独立多引擎翻译窗」回调（DIP 解耦，把当前原文带入 GPUI 独立翻译窗口）
+    void setOpenTranslatorWindowCallback(OpenTranslatorWindowCallback cb);
 
     /// 立即隐藏浮窗并释放 D2D 设备资源
     void hide();
@@ -121,6 +133,11 @@ public:
     /// 兼容旧契约：按序轮换快捷目标语种（"" 自动 -> "zh-CN" -> "en" -> "ja" -> ""）
     static std::string nextQuickTargetLanguage(std::string_view currentOverride) noexcept;
 
+    /// 判断命中标识是否为可交互点击按钮（排除空白与仅悬浮提示的引擎署名区）
+    static constexpr bool isActionableButton(HitButton btn) noexcept {
+        return btn != HitButton::None && btn != HitButton::ProviderBadge;
+    }
+
 private:
     QuickTranslatePopupWindow() = default;
     ~QuickTranslatePopupWindow();
@@ -154,6 +171,14 @@ private:
         uint64_t requestId,
         const std::string& errorMessage,
         const std::string& providerLabel);
+    void presentDictPreviewOnUiThread(
+        uint64_t requestId,
+        const std::string& phoneticLine,
+        const std::string& summaryLine);
+    void startAsyncWordLookup(
+        uint64_t requestId,
+        const std::string& cleanedWord,
+        std::shared_ptr<std::atomic<bool>> cancelFlag);
 
     void cancelActiveWorkerLocked();
     void ensureWindowCreated();
@@ -164,8 +189,14 @@ private:
     void render();
     float measureBadgeTextWidth(const std::wstring& text) const;
     HitButton hitTestButton(POINT clientPt) const noexcept;
+    D2D1_RECT_F buttonRectFor(HitButton btn) const noexcept;
+    bool isButtonHitWithSlop(HitButton btn, POINT clientPt, float slopDip = 4.0f) const noexcept;
+    void executeButtonAction(HitButton btn);
     void copyTranslationToClipboard();
     void triggerRetry();
+    void triggerSpeak();
+    void toggleSaveToVocab();
+    void openInFullTranslatorWindow();
     void loadQuickLanguagePrefs(std::string& outSource, std::string& outTarget) const;
     void saveQuickLanguagePrefs(std::string_view sourcePref, std::string_view targetPref) const;
     void showSourceLanguageMenu();
@@ -193,6 +224,8 @@ private:
     std::string m_errorTextUtf8;
     std::string m_providerLabelUtf8;
     std::string m_providerDetailUtf8;
+    std::string m_dictPhoneticUtf8;
+    std::string m_dictSummaryUtf8;
     std::string m_sourceLangPref = "auto";
     std::string m_targetLangPref = "auto";
     std::string m_detectedSourceLang;
@@ -202,6 +235,7 @@ private:
     bool m_pinned = false;
     bool m_menuOpen = false;
     bool m_copiedFeedbackActive = false;
+    bool m_isSavedInVocab = false;
     int m_loadingFrame = 0;
     POINT m_anchorPt{0, 0};
     float m_dpiScale = 1.0f;
@@ -210,6 +244,7 @@ private:
     float m_scrollY = 0.0f;
     float m_maxScrollY = 0.0f;
     HitButton m_hoveredButton = HitButton::None;
+    HitButton m_pressedButton = HitButton::None;
     bool m_trackingMouseLeave = false;
     bool m_draggingWindowMove = false;
 
@@ -223,8 +258,16 @@ private:
     D2D1_RECT_F m_closeBtnRect{};
     D2D1_RECT_F m_copyBtnRect{};
     D2D1_RECT_F m_retryBtnRect{};
+    D2D1_RECT_F m_speakBtnRect{};
+    D2D1_RECT_F m_vocabBtnRect{};
+    D2D1_RECT_F m_expandBtnRect{};
+    D2D1_RECT_F m_dictPreviewRect{};
     D2D1_RECT_F m_bodyViewportRect{};
     float m_bodyContentHeight = 0.0f;
+
+    // 独立翻译窗口 DIP 回调
+    std::mutex m_callbackMutex;
+    OpenTranslatorWindowCallback m_openTranslatorCb;
 
     // Direct2D / DirectWrite 资源
     Microsoft::WRL::ComPtr<ID2D1Factory> m_d2dFactory;
@@ -236,6 +279,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_btnFormat;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> m_sourceLayout;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> m_bodyLayout;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> m_dictLayout;
 };
 
 }  // namespace tools3000::ui

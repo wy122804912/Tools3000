@@ -5,6 +5,7 @@
 #include "core/i18n/UiI18n.h"
 #include "core/ipc/MessageBridge.h"
 #include "core/logger/Logger.h"
+#include "core/stats/StatsManager.h"
 #include "core/utils/FileLocksmithEngine.h"
 #include "core/utils/WinUtils.h"
 
@@ -1108,6 +1109,22 @@ constexpr std::array<WindowManagerSubmoduleInsightSpec, 8> kWindowManagerSubmodu
     {"workspaces", "wm_ws"},
 }};
 
+struct FeatureUsageInsightSpec {
+    const char* shortcode;
+};
+
+// 单一事实源：细粒度子功能真实月活短码白名单（catalogRev >= 4；与 StatsManager 白名单和 Worker MODULE_CATALOG 强一致）
+constexpr std::array<FeatureUsageInsightSpec, 8> kFeatureUsageInsightSpecs = {{
+    {"use_cap"},
+    {"use_draw"},
+    {"use_fm_3p"},
+    {"use_ocr"},
+    {"use_pq"},
+    {"use_rec"},
+    {"use_tr"},
+    {"use_wf"},
+}};
+
 bool isWindowManagerSubmoduleEnabled(const ConfigManager& cfg, std::string_view featureKey) {
     // 总开关关闭时严格视为全部子模块未启用，避免历史开启记录在停用窗口管理后继续污染启用率
     if (!isBuiltinModuleEnabled(cfg, "wm")) {
@@ -1185,6 +1202,17 @@ std::vector<std::string> collectEnabledBuiltinModuleCodes(const ConfigManager& c
     const auto& cfg = ConfigManager::instance();
     ModInsightSnapshot snap{};
     snap.enabledModuleCodes = collectEnabledBuiltinModuleCodes(cfg);
+    // 合入当月真实触发过的细粒度子功能白名单短码（零路径/零内容/零时间戳，仅含白名单布尔月活）
+    const std::string curMonth = UpdateChecker::computeUtcCalendarBuckets(unixNow()).month;
+    const auto usedFeatures = StatsManager::instance().getMonthlyUsedFeatures(curMonth);
+    if (!usedFeatures.empty()) {
+        snap.enabledModuleCodes.insert(
+            snap.enabledModuleCodes.end(), usedFeatures.begin(), usedFeatures.end());
+        std::sort(snap.enabledModuleCodes.begin(), snap.enabledModuleCodes.end());
+        snap.enabledModuleCodes.erase(
+            std::unique(snap.enabledModuleCodes.begin(), snap.enabledModuleCodes.end()),
+            snap.enabledModuleCodes.end());
+    }
     snap.catalogRev = UpdateChecker::BuiltinModuleCatalogRev;
     const std::string storedOcr = UpdateChecker::normalizeOcrBackendBucket(
         cfg.get<std::string>(OcrLastActiveBackendConfigKey, "none"));
@@ -1202,6 +1230,9 @@ bool isWhitelistedModuleShortcode(std::string_view code) noexcept {
     }
     for (const auto& sub : kWindowManagerSubmoduleSpecs) {
         if (code == sub.shortcode) return true;
+    }
+    for (const auto& feat : kFeatureUsageInsightSpecs) {
+        if (code == feat.shortcode) return true;
     }
     return false;
 }

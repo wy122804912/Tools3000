@@ -4,6 +4,8 @@
 
 #include "clipboard/PasteQueueEngine.h"
 
+#include "core/stats/StatsManager.h"
+
 #include <algorithm>
 #include <cctype>
 #include <utility>
@@ -229,6 +231,7 @@ size_t PasteQueueEngine::enqueueItems(std::vector<PasteQueueItem> items, bool ap
     }
 
     if (added > 0) {
+        tools3000::core::StatsManager::instance().recordFeatureUsage("use_pq");
         notifyObserver(snap);
     }
     return added;
@@ -275,6 +278,7 @@ bool PasteQueueEngine::startRecording(bool clearExisting) {
         syncFastFlagsLocked();
         snap = buildSnapshotLocked();
     }
+    tools3000::core::StatsManager::instance().recordFeatureUsage("use_pq");
     notifyObserver(snap);
     return true;
 }
@@ -318,6 +322,9 @@ bool PasteQueueEngine::toggleRecording() {
         syncFastFlagsLocked();
         snap = buildSnapshotLocked();
     }
+    if (nowRecording) {
+        tools3000::core::StatsManager::instance().recordFeatureUsage("use_pq");
+    }
     notifyObserver(snap);
     return nowRecording;
 }
@@ -359,6 +366,9 @@ std::optional<PasteQueueItem> PasteQueueEngine::consumeNext(bool* outCompletedQu
         snap = buildSnapshotLocked();
     }
 
+    if (popped.has_value()) {
+        tools3000::core::StatsManager::instance().recordFeatureUsage("use_pq");
+    }
     notifyObserver(snap);
     return popped;
 }

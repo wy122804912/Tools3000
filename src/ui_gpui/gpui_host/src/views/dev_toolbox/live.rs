@@ -1,5 +1,5 @@
 use super::*;
-use crate::typography::{TYPE_DISPLAY, TYPE_SUBHEAD, WEIGHT_STRONG};
+use crate::typography::{fpx, TYPE_DISPLAY, TYPE_SUBHEAD, WEIGHT_STRONG};
 use gpui_kit::{
     component::input::{Input, Textarea},
     prelude::FluentBuilder as _,
@@ -57,7 +57,7 @@ impl Toolbox {
             "文本统计"
         };
         let heading = div()
-            .text_size(px(TYPE_DISPLAY))
+            .text_size(fpx(TYPE_DISPLAY))
             .font_weight(WEIGHT_STRONG)
             .child(tr(title));
         let caption = if math {
@@ -103,14 +103,14 @@ impl Toolbox {
                     div()
                         .w_full()
                         .h(px(32.))
-                        .text_size(px(TYPE_DISPLAY))
+                        .text_size(fpx(TYPE_DISPLAY))
                         .font_weight(WEIGHT_STRONG)
                         .child(self.result_view(doc, p, cx)),
                 );
             } else {
                 result = result.child(
                     div()
-                        .text_size(px(TYPE_DISPLAY))
+                        .text_size(fpx(TYPE_DISPLAY))
                         .text_color(p.text_muted)
                         .child("—"),
                 );
@@ -127,7 +127,7 @@ impl Toolbox {
                         .child(div().text_color(p.text_secondary).child(label))
                         .child(
                             div()
-                                .text_size(px(TYPE_DISPLAY))
+                                .text_size(fpx(TYPE_DISPLAY))
                                 .font_weight(WEIGHT_STRONG)
                                 .child(value),
                         ),
@@ -187,7 +187,7 @@ impl Toolbox {
                     .child(heading)
                     .child(
                         div()
-                            .text_size(px(TYPE_SUBHEAD))
+                            .text_size(fpx(TYPE_SUBHEAD))
                             .text_color(p.text_secondary)
                             .child(caption),
                     )

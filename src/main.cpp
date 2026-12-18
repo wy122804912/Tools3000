@@ -35,6 +35,7 @@
 #include <shellapi.h>
 #include <shldisp.h>
 #include <shobjidl.h>
+#include <winsvc.h>
 #include <wtsapi32.h>
 
 #include <algorithm>
@@ -48,6 +49,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -60,10 +62,8 @@
 #include "core/utils/WinUtils.h"
 #include "core/utils/QuickLookSelectionProvider.h"
 #include "core/utils/QuickLookCompatPipeServer.h"
-#include "core/utils/ThemeUtils.h"
 #include "core/utils/ElevationPolicy.h"
 #include "core/config/ConfigManager.h"
-#include "core/config/DevToolboxSettings.h"
 #include "core/hotkey/ContextualShortcutPolicy.h"
 #include "core/hotkey/HotkeyManager.h"
 #include "core/hotkey/KeyboardHook.h"
@@ -96,6 +96,7 @@
 #include "ui/QuickTranslatePopupWindow.h"
 #include "ui/InPlaceTextReplacer.h"
 #include "ui/NativeSuperPanelHost.h"
+#include "ui/DevToolboxHost.h"
 #include "ui/NativeUiHostClient.h"
 #include "ui/UiEnginePolicy.h"
 #include "clipboard/ClipboardManager.h"
@@ -108,6 +109,10 @@
 #include "ui/PasteQueueOverlay.h"
 #include "ui/CinemaZoomEngine.h"
 #include "ui/SpotlightOverlay.h"
+#include "ui/ScreenAnnotatorOverlay.h"
+#include "ui/SelectionTranslateTrigger.h"
+#include "core/translate/TranslationService.h"
+#include "core/translate/TranslateDictionaryAndTts.h"
 #include "core/remote/RemoteMasterEngine.h"
 #include "core/utils/OutOfProcessFileDialog.h"
 #include "core/utils/ActiveFolderDetector.h"
@@ -138,6 +143,7 @@ HWND createMessageWindow(HINSTANCE hInstance);
 void initializeSubsystems(HWND hwnd);
 void shutdownSubsystems();
 void showSettingsWindow(const std::string& initialPage = "", const std::string& subTab = "");
+void showTranslatorWindow(const std::string& initialText = "", bool autoTranslate = false);
 void showSearchWindowForActiveEngine(const std::string& initialQuery = "", bool allowToggleMinimize = false);
 bool openTodoWindowForView(const std::string& view = "", const std::string& taskId = "", std::string* outError = nullptr);
 
@@ -153,7 +159,6 @@ static UINT g_wmWindowKitAlwaysOnTopResult = 0;
 static UINT g_wmLaunchWorkspaceRequest = 0;
 static UINT g_wmPinImageRequest = 0;
 static UINT g_wmOpenSettingsPageRequest = 0;
-static UINT g_wmDevToolboxSettings = 0;
 static UINT g_wmOpenTodoListRequest = 0;
 static constexpr wchar_t kLaunchWorkspaceBroadcastName[] = L"Tools3000_LaunchWorkspace_Request";
 static constexpr wchar_t kPinImageBroadcastName[] = L"Tools3000_PinImage_Request";
@@ -167,6 +172,8 @@ static HPOWERNOTIFY g_powerNotify = nullptr;
 static HWINEVENTHOOK g_fullscreenWinEventHook = nullptr;
 static HWINEVENTHOOK g_fullscreenMoveSizeHook = nullptr;
 static tools3000::core::SubscriptionId g_hostThemeSubId = 0;
+static tools3000::core::SubscriptionId g_openTranslatorSubId = 0;
+static tools3000::core::SubscriptionId g_translateSettingsSubId = 0;
 static std::atomic<ULONGLONG> g_lastQuietIdleTrimTick{0};
 static uint32_t g_fullscreenGuardTickCounter = 0;
 static std::atomic<bool> g_quickLookEnabled{false};
@@ -236,16 +243,28 @@ void syncForegroundFullscreenState(bool forceRefresh = false) {
     }
 
     auto& hotkeyMgr = tools3000::core::HotkeyManager::instance();
+    const bool captureBypassFullscreen = tools3000::core::ConfigManager::instance().get<bool>("/capture/autoBypassFullscreen", true);
+    static bool s_captureExemptSynced = false, s_lastCaptureBypass = true;
+    if (forceRefresh || !s_captureExemptSynced || s_lastCaptureBypass != captureBypassFullscreen) {
+        s_captureExemptSynced = true;
+        s_lastCaptureBypass = captureBypassFullscreen;
+        const auto& names = tools3000::core::HotkeyManager::captureFamilyHotkeyNames();
+        hotkeyMgr.setFullscreenExemptHotkeys(captureBypassFullscreen ? std::unordered_set<std::string>{} : std::unordered_set<std::string>(names.begin(), names.end()));
+    }
     const std::string fgProcName = fg ? tools3000::core::WinUtils::getProcessNameFromWindow(fg) : std::string{};
     const auto globalExcluded = hotkeyMgr.getGlobalExcludedApps();
-    const bool fgExcludedGlobally =
-        fg && !fgProcName.empty() &&
-        tools3000::core::HotkeyManager::isProcessExcluded(fgProcName, globalExcluded, {});
-
-    const bool gestureBypassEnabled =
-        tools3000::core::ConfigManager::instance().get<bool>("/gesture/autoBypassFullscreen", true);
-    const bool suspendHotkeysByFullscreen =
-        fg && tools3000::core::WinUtils::shouldSuspendHotkeysForWindow(fg);
+    const bool fgExcludedGlobally = fg && !fgProcName.empty() && tools3000::core::HotkeyManager::isProcessExcluded(fgProcName, globalExcluded, {});
+    const bool gestureBypassEnabled = tools3000::core::ConfigManager::instance().get<bool>("/gesture/autoBypassFullscreen", true);
+    const auto policyMode = tools3000::core::WinUtils::getFullscreenPolicyMode();
+    auto desiredFullscreenScope = tools3000::core::FullscreenSuspendScope::None;
+    if (fg && tools3000::core::WinUtils::shouldSuspendHotkeysForWindow(fg, policyMode)) {
+        desiredFullscreenScope = (policyMode == tools3000::core::FullscreenPolicyMode::StrictAll)
+            ? tools3000::core::FullscreenSuspendScope::StrictAll
+            : (tools3000::core::WinUtils::isWindowFullscreen(fg)
+                   ? tools3000::core::FullscreenSuspendScope::SmartFullscreen
+                   : tools3000::core::FullscreenSuspendScope::BareSingleKeysOnly);
+    }
+    const bool suspendHotkeysByFullscreen = (desiredFullscreenScope != tools3000::core::FullscreenSuspendScope::None);
     const bool suspendWindowKit =
         fg && (fgExcludedGlobally || tools3000::core::WinUtils::shouldSuspendWindowKitForWindow(fg));
     const bool suspendGestures =
@@ -255,24 +274,25 @@ void syncForegroundFullscreenState(bool forceRefresh = false) {
     tools3000::keyboard_remapper::KeyboardRemapper::instance().updateForegroundProcess(fgProcName);
     const bool prevGloballyExcluded =
         g_foregroundGloballyExcluded.exchange(fgExcludedGlobally, std::memory_order_acq_rel);
-    const bool wasFullscreenSuspended = hotkeyMgr.isFullscreenSuspended();
+    const auto prevFullscreenScope = hotkeyMgr.fullscreenSuspendScope();
+    const bool wasFullscreenSuspended = (prevFullscreenScope != tools3000::core::FullscreenSuspendScope::None);
     // 严格顺序保证 HotkeyManager 的 suspendedByFullscreen 与 suspendedByApp 双向无死锁、切出必恢复：
     // - 退出全屏挂起时先解除全屏挂起再刷新前台进程（确保 app 排除切出后立即可重挂 OS 热键）；
     // - 同时进入全屏与全局排除进程时先置全屏挂起再置 app 排除（确保两者标记同态）。
     if (!suspendHotkeysByFullscreen) {
         if (wasFullscreenSuspended) {
-            hotkeyMgr.setFullscreenSuspended(false);
+            hotkeyMgr.setFullscreenSuspendScope(tools3000::core::FullscreenSuspendScope::None);
         }
         hotkeyMgr.updateForegroundProcess(fgProcName);
     } else if (fgExcludedGlobally) {
-        if (!wasFullscreenSuspended) {
-            hotkeyMgr.setFullscreenSuspended(true);
+        if (prevFullscreenScope != desiredFullscreenScope) {
+            hotkeyMgr.setFullscreenSuspendScope(desiredFullscreenScope);
         }
         hotkeyMgr.updateForegroundProcess(fgProcName);
     } else {
         hotkeyMgr.updateForegroundProcess(fgProcName);
-        if (!wasFullscreenSuspended) {
-            hotkeyMgr.setFullscreenSuspended(true);
+        if (prevFullscreenScope != desiredFullscreenScope) {
+            hotkeyMgr.setFullscreenSuspendScope(desiredFullscreenScope);
         }
     }
     if ((suspendHotkeysByFullscreen && !wasFullscreenSuspended) ||
@@ -316,6 +336,89 @@ bool jsonBoolOr(const nlohmann::json& obj, const char* key, bool fallback = fals
     const auto it = obj.find(key);
     if (it == obj.end() || !it->is_boolean()) return fallback;
     return it->get<bool>();
+}
+
+std::string trimAsciiWhitespace(std::string_view s) {
+    size_t start = 0;
+    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) {
+        --end;
+    }
+    return std::string(s.substr(start, end - start));
+}
+
+bool isTranslateInPlacePresetId(std::string_view id) noexcept {
+    return id == "preset.translate_replace" || id == "preset.translate_inplace";
+}
+
+constexpr const char* kWorkflowHotkeyPrefix = "Workflow: ";
+
+void syncWorkflowHotkeys() {
+    auto& hm = tools3000::core::HotkeyManager::instance();
+    const auto workflows = tools3000::core::ActionPipelineEngine::instance().listAllWorkflows();
+
+    std::unordered_map<std::string, std::pair<std::string, tools3000::core::HotkeyDef>> desired;
+    for (const auto& wf : workflows) {
+        if (isTranslateInPlacePresetId(wf.id)) {
+            continue;
+        }
+        if (!wf.enabled || wf.hotkey.empty()) {
+            continue;
+        }
+        const auto parsed = tools3000::core::HotkeyDef::fromString(wf.hotkey);
+        if (!parsed || parsed->isEmpty()) {
+            continue;
+        }
+        if (tools3000::core::HotkeyManager::classifySafety(*parsed) ==
+            tools3000::core::HotkeySafetyLevel::HardBlocked) {
+            continue;
+        }
+        desired.emplace(std::string(kWorkflowHotkeyPrefix) + wf.id, std::make_pair(wf.id, *parsed));
+    }
+
+    // Remove stale workflow hotkeys (disabled, cleared, or deleted workflows) with zero residue.
+    for (const auto& entry : hm.getAllHotkeys()) {
+        if (entry.name.rfind(kWorkflowHotkeyPrefix, 0) == 0 && desired.find(entry.name) == desired.end()) {
+            hm.unregisterHotkey(entry.name);
+        }
+    }
+
+    // Register or rebind active workflow hotkeys.
+    for (const auto& [hkName, wfSpec] : desired) {
+        const std::string& wfId = wfSpec.first;
+        const tools3000::core::HotkeyDef& def = wfSpec.second;
+        const auto existing = hm.getHotkeyDef(hkName);
+        if (existing.has_value()) {
+            if (!(*existing == def)) {
+                (void)hm.rebindHotkey(hkName, def);
+            }
+            continue;
+        }
+        (void)hm.registerHotkey(hkName, def, [wfId]() {
+            HWND fg = GetForegroundWindow();
+            if (fg && (tools3000::core::WinUtils::shouldSuspendHotkeysForWindow(fg) ||
+                       tools3000::core::WinUtils::isWindowGloballyExcluded(fg))) {
+                return;
+            }
+            POINT cursorPt{};
+            GetCursorPos(&cursorPt);
+            std::thread([wfId, cursorPt, fg]() {
+                tools3000::core::WorkflowDefinition wf;
+                if (!tools3000::core::ActionPipelineEngine::instance().findWorkflowById(wfId, wf) || !wf.enabled) {
+                    return;
+                }
+                const bool needSelectionCopy =
+                    (wf.inputSource == "selected_text" || wf.inputSource == "smart_auto") &&
+                    wf.outputAction != "replace_inplace";
+                const auto snap = tools3000::ui::NativeSuperPanelHost::captureContextSnapshot(
+                    cursorPt, fg, needSelectionCopy);
+                (void)tools3000::core::ActionPipelineEngine::instance().dispatchWorkflow(wfId, snap);
+            }).detach();
+        });
+    }
 }
 
 void releaseHostHotkeysAndMessageWindow(HWND& msgHwnd) {
@@ -617,6 +720,211 @@ bool launchUnelevatedSuccessor(bool includeWindowPos) {
     return SUCCEEDED(launchResult);
 }
 
+// ── 短命隔离子进程多图选择器 (--worker=multi-image-dialog)，彻底杜绝主进程加载 Shell 扩展 / CLR ──
+int runMultiImageDialogWorkerFromJobFile(const std::filesystem::path& jobFilePath) {
+    std::ifstream ifs(jobFilePath, std::ios::binary);
+    if (!ifs) return 1;
+    const std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    ifs.close();
+
+    const nlohmann::json req = nlohmann::json::parse(raw, nullptr, false);
+    if (!req.is_object()) return 1;
+
+    const std::filesystem::path resultPath =
+        tools3000::core::WinUtils::utf8ToPath(req.value("resultPath", std::string{}));
+    if (resultPath.empty()) return 1;
+
+    const std::wstring title =
+        tools3000::core::WinUtils::utf8ToWstring(req.value("title", std::string{}));
+    const std::wstring filterLabel =
+        tools3000::core::WinUtils::utf8ToWstring(req.value("filterLabel", std::string{"Images (*.png;*.jpg;*.jpeg;*.webp)"}));
+    const std::wstring filterPattern =
+        tools3000::core::WinUtils::utf8ToWstring(req.value("filterPattern", std::string{"*.png;*.jpg;*.jpeg;*.webp"}));
+    const size_t maxCount = std::clamp<size_t>(req.value("maxCount", static_cast<size_t>(5)), 1u, 10u);
+
+    nlohmann::json out = {
+        {"accepted", false},
+        {"cancelled", false},
+        {"paths", nlohmann::json::array()}
+    };
+
+    // 隐形锚点窗定位在当前光标所在显示器中心，保证对话框前置不藏背
+    POINT cursorPt{};
+    GetCursorPos(&cursorPt);
+    int anchorX = CW_USEDEFAULT;
+    int anchorY = CW_USEDEFAULT;
+    if (HMONITOR hMon = MonitorFromPoint(cursorPt, MONITOR_DEFAULTTONEAREST)) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(hMon, &mi)) {
+            anchorX = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left) / 2;
+            anchorY = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top) / 2;
+        }
+    }
+    AllowSetForegroundWindow(GetCurrentProcessId());
+    HWND anchorHwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP,
+        anchorX, anchorY, 1, 1,
+        nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+
+    IFileOpenDialog* dialog = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))) && dialog) {
+        DWORD fos = 0;
+        if (SUCCEEDED(dialog->GetOptions(&fos))) {
+            fos |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT |
+                   FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT;
+            dialog->SetOptions(fos);
+        }
+        if (!title.empty()) {
+            dialog->SetTitle(title.c_str());
+        }
+        const COMDLG_FILTERSPEC filters[] = {
+            {filterLabel.c_str(), filterPattern.c_str()},
+        };
+        dialog->SetFileTypes(1u, filters);
+        dialog->SetFileTypeIndex(1u);
+
+        const HRESULT showHr = dialog->Show(anchorHwnd);
+        if (showHr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+            out["cancelled"] = true;
+        } else if (SUCCEEDED(showHr)) {
+            IShellItemArray* items = nullptr;
+            if (SUCCEEDED(dialog->GetResults(&items)) && items) {
+                DWORD count = 0;
+                if (SUCCEEDED(items->GetCount(&count))) {
+                    const DWORD limit = (std::min)(count, static_cast<DWORD>(maxCount));
+                    for (DWORD i = 0; i < limit; ++i) {
+                        IShellItem* item = nullptr;
+                        if (SUCCEEDED(items->GetItemAt(i, &item)) && item) {
+                            PWSTR rawPath = nullptr;
+                            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &rawPath)) && rawPath) {
+                                out["paths"].push_back(tools3000::core::WinUtils::wstringToUtf8(rawPath));
+                                CoTaskMemFree(rawPath);
+                            }
+                            item->Release();
+                        }
+                    }
+                }
+                items->Release();
+            }
+            out["accepted"] = !out["paths"].empty();
+        }
+        dialog->Release();
+    }
+
+    if (anchorHwnd && IsWindow(anchorHwnd)) {
+        DestroyWindow(anchorHwnd);
+    }
+
+    (void)tools3000::core::WinUtils::atomicWriteFileWithFlush(
+        resultPath.wstring(),
+        out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+    return 0;
+}
+
+struct MultiImagePickOutcome {
+    bool accepted = false;
+    bool cancelled = false;
+    std::vector<std::filesystem::path> paths;
+};
+
+MultiImagePickOutcome pickFeedbackImageFilesOutOfProcess(size_t maxCount) {
+    MultiImagePickOutcome outcome{};
+    const bool isZh = tools3000::core::isUiLanguageChinese();
+    const std::wstring title = isZh
+        ? L"选择要附加的截图文件（最多 5 张）"
+        : L"Select Screenshot Images (Up to 5)";
+    const std::wstring filterLabel = isZh
+        ? L"图片文件 (*.png;*.jpg;*.jpeg;*.webp)"
+        : L"Image Files (*.png;*.jpg;*.jpeg;*.webp)";
+
+    const std::filesystem::path exePath = tools3000::core::WinUtils::getExePath();
+    const std::wstring exeNameLower = tools3000::core::WinUtils::toLower(exePath.filename().wstring());
+    if (exeNameLower == L"tools3000.exe") {
+        static std::atomic<uint64_t> s_multiImgJobSeq{1};
+        std::error_code ec;
+        const std::filesystem::path tempDir = tools3000::core::WinUtils::getAppDataDirectory() / L"temp";
+        std::filesystem::create_directories(tempDir, ec);
+        const std::wstring stem = L"t3k_multi_img_" + std::to_wstring(GetCurrentProcessId()) +
+                                  L"_" + std::to_wstring(s_multiImgJobSeq.fetch_add(1, std::memory_order_relaxed));
+        const std::filesystem::path jobPath = tempDir / (stem + L".job.json");
+        const std::filesystem::path resPath = tempDir / (stem + L".res.json");
+
+        struct TempFileCleanup {
+            std::filesystem::path p1;
+            std::filesystem::path p2;
+            ~TempFileCleanup() noexcept {
+                std::error_code e;
+                std::filesystem::remove(p1, e);
+                std::filesystem::remove(p2, e);
+            }
+        } cleanup{jobPath, resPath};
+
+        const nlohmann::json jobJson = {
+            {"title", tools3000::core::WinUtils::wstringToUtf8(title)},
+            {"filterLabel", tools3000::core::WinUtils::wstringToUtf8(filterLabel)},
+            {"filterPattern", "*.png;*.jpg;*.jpeg;*.webp"},
+            {"maxCount", maxCount},
+            {"resultPath", tools3000::core::WinUtils::pathToUtf8(resPath)}
+        };
+        if (tools3000::core::WinUtils::atomicWriteFileWithFlush(
+                jobPath.wstring(),
+                jobJson.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace))) {
+            std::wstring cmdLine = L"\"" + exePath.wstring() +
+                                   L"\" --worker=multi-image-dialog --job=\"" + jobPath.wstring() + L"\"";
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+            cmdBuf.push_back(L'\0');
+            if (CreateProcessW(exePath.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
+                               0, nullptr, nullptr, &si, &pi)) {
+                (void)tools3000::core::WinUtils::assignProcessToCurrentJob(pi.hProcess);
+                AllowSetForegroundWindow(pi.dwProcessId);
+                constexpr DWORD kDialogTimeoutMs = 10u * 60u * 1000u;
+                const DWORD waitRes = WaitForSingleObject(pi.hProcess, kDialogTimeoutMs);
+                if (waitRes == WAIT_TIMEOUT) {
+                    TerminateProcess(pi.hProcess, ERROR_TIMEOUT);
+                }
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+
+                std::ifstream rfs(resPath, std::ios::binary);
+                if (rfs) {
+                    const std::string resRaw((std::istreambuf_iterator<char>(rfs)), std::istreambuf_iterator<char>());
+                    const nlohmann::json parsed = nlohmann::json::parse(resRaw, nullptr, false);
+                    if (parsed.is_object()) {
+                        outcome.accepted = parsed.value("accepted", false);
+                        outcome.cancelled = parsed.value("cancelled", false);
+                        if (parsed.contains("paths") && parsed["paths"].is_array()) {
+                            for (const auto& el : parsed["paths"]) {
+                                if (el.is_string() && !el.get_ref<const std::string&>().empty()) {
+                                    outcome.paths.push_back(
+                                        tools3000::core::WinUtils::utf8ToPath(el.get<std::string>()));
+                                }
+                            }
+                        }
+                        return outcome;
+                    }
+                }
+            }
+        }
+    }
+
+    // 极端兜底：仍严格走 OutOfProcessFileDialog 单选隔离通道，绝不在常驻主进程触发 CLR 污染
+    tools3000::core::FileDialogRequest fallbackReq{};
+    fallbackReq.mode = tools3000::core::FileDialogMode::OpenFile;
+    fallbackReq.title = title;
+    fallbackReq.filters = {{filterLabel, L"*.png;*.jpg;*.jpeg;*.webp"}};
+    const auto fallbackRes = tools3000::core::OutOfProcessFileDialog::show(fallbackReq);
+    outcome.accepted = fallbackRes.accepted && !fallbackRes.selectedPath.empty();
+    outcome.cancelled = fallbackRes.cancelled || !outcome.accepted;
+    if (outcome.accepted) {
+        outcome.paths.push_back(fallbackRes.selectedPath);
+    }
+    return outcome;
+}
+
 }  // namespace
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -638,6 +946,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/,
             int dlgExitCode = 1;
             if (const auto jobPath = commandLinePathValue(L"--job="); jobPath.has_value()) {
                 dlgExitCode = tools3000::core::OutOfProcessFileDialog::runWorkerFromJobFile(*jobPath);
+            }
+            if (SUCCEEDED(staHr)) {
+                CoUninitialize();
+            }
+            return dlgExitCode;
+        }
+
+        if (*workerMode == L"multi-image-dialog") {
+            // 反馈多图文件多选短命隔离 STA 子进程，退出即 100% 清理 Shell 外壳扩展与 CLR
+            const HRESULT staHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            int dlgExitCode = 1;
+            if (const auto jobPath = commandLinePathValue(L"--job="); jobPath.has_value()) {
+                dlgExitCode = runMultiImageDialogWorkerFromJobFile(*jobPath);
             }
             if (SUCCEEDED(staHr)) {
                 CoUninitialize();
@@ -1018,11 +1339,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/,
     // ── 7. 初始化其他子系统 ──────────────────────────────────────────────
     const auto cliLaunchWorkspace = extractLaunchWorkspaceArg();
     const auto cliPinImage = extractCliNamedArg(L"--pin-image");
+    const auto cliOcrImage = extractCliNamedArg(L"--ocr-image");
     const auto cliOpenSettings = extractCliNamedArg(L"--open-settings");
     const bool silentStart = hasCommandLineFlag(L"--silent") ||
                              hasCommandLineFlag(L"--autostart") ||
                              cliLaunchWorkspace.has_value() ||
-                             cliPinImage.has_value();
+                             cliPinImage.has_value() ||
+                             cliOcrImage.has_value();
     initializeSubsystems(hwndMessage);
     if (cliLaunchWorkspace.has_value() && !cliLaunchWorkspace->empty()) {
         const std::string wsIdUtf8 = tools3000::core::WinUtils::wstringToUtf8(*cliLaunchWorkspace);
@@ -1034,7 +1357,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/,
         const std::string imgPathUtf8 = tools3000::core::WinUtils::wstringToUtf8(*cliPinImage);
         tools3000::core::MainThreadDispatcher::instance().post([imgPathUtf8]() {
             tools3000::core::EventBus::instance().publish(
-                tools3000::core::ActionPinImageFileEvent{imgPathUtf8, false, false});
+                tools3000::core::ActionPinImageFileEvent{imgPathUtf8, false, false, false});
+        });
+    }
+    if (cliOcrImage.has_value() && !cliOcrImage->empty()) {
+        const std::string imgPathUtf8 = tools3000::core::WinUtils::wstringToUtf8(*cliOcrImage);
+        tools3000::core::MainThreadDispatcher::instance().post([imgPathUtf8]() {
+            tools3000::core::EventBus::instance().publish(
+                tools3000::core::ActionPinImageFileEvent{imgPathUtf8, false, false, true});
         });
     }
     if (cliOpenSettings.has_value() && !cliOpenSettings->empty()) {
@@ -1240,14 +1570,20 @@ bool checkSingleInstance() {
         return false;
     }
 
-    // 若携带 --pin-image "<path>" 参数，通过受控文件信号 + 注册消息通知已有实例直接贴图（不唤醒设置窗口）
-    if (const auto pinArg = extractCliNamedArg(L"--pin-image"); pinArg.has_value() && !pinArg->empty()) {
+    // 若携带 --pin-image "<path>" 或 --ocr-image "<path>" 参数，通过受控文件信号 + 注册消息通知已有实例直接贴图或进 OCR 工作台
+    const auto cliPinForward = extractCliNamedArg(L"--pin-image");
+    const auto cliOcrForward = extractCliNamedArg(L"--ocr-image");
+    if ((cliPinForward.has_value() && !cliPinForward->empty()) ||
+        (cliOcrForward.has_value() && !cliOcrForward->empty())) {
+        const bool isOcrMode = cliOcrForward.has_value() && !cliOcrForward->empty();
+        const std::wstring& targetImgPath = isOcrMode ? *cliOcrForward : *cliPinForward;
         const auto cfgDir = tools3000::core::WinUtils::getConfigDirectory();
         std::error_code ec;
         std::filesystem::create_directories(cfgDir, ec);
         const auto reqPath = cfgDir / L"cli_pin_image.json";
         const nlohmann::json payload = {
-            {"path", tools3000::core::WinUtils::wstringToUtf8(*pinArg)}
+            {"path", tools3000::core::WinUtils::wstringToUtf8(targetImgPath)},
+            {"openOcrWorkbench", isOcrMode}
         };
         tools3000::core::WinUtils::atomicWriteFileWithFlush(reqPath.wstring(), payload.dump());
         const UINT msgPin = RegisterWindowMessageW(kPinImageBroadcastName);
@@ -1460,12 +1796,7 @@ HWND createMessageWindow(HINSTANCE hInstance) {
         if (g_wmOpenSettingsPageRequest != 0) {
             ChangeWindowMessageFilterEx(hwnd, g_wmOpenSettingsPageRequest, MSGFLT_ALLOW, nullptr);
         }
-        // 只放行当前实例的固定设置页请求，不接受路径、参数或其他指令。
-        const auto toolboxMessage = L"Tools3000_DevToolbox_Settings_" + std::to_wstring(GetCurrentProcessId());
-        g_wmDevToolboxSettings = RegisterWindowMessageW(toolboxMessage.c_str());
-        if (g_wmDevToolboxSettings != 0) {
-            ChangeWindowMessageFilterEx(hwnd, g_wmDevToolboxSettings, MSGFLT_ALLOW, nullptr);
-        }
+        tools3000::ui::dev_toolbox_host::allowSettingsRequest(hwnd);
         g_wmOpenTodoListRequest = RegisterWindowMessageW(kOpenTodoListBroadcastName);
         if (g_wmOpenTodoListRequest != 0) {
             ChangeWindowMessageFilterEx(hwnd, g_wmOpenTodoListRequest, MSGFLT_ALLOW, nullptr);
@@ -1725,6 +2056,9 @@ void initializeSubsystems(HWND hwnd) {
                 }
             }
         });
+        cmdBus.registerHandler(BuiltinCommand::ToggleScreenAnnotator, []() {
+            tools3000::ui::ScreenAnnotatorOverlay::instance().toggle();
+        });
     }
 
     // 3. 发现插件。这里只读取元数据与启停配置；实际初始化要等核心服务就绪。
@@ -1733,7 +2067,10 @@ void initializeSubsystems(HWND hwnd) {
         tools3000::core::WinUtils::getExeDirectory() / L"plugins";
     pm.loadPlugins(pluginDir);
 
-    // 4. 全局快捷键注册与全屏智能免打扰策略初始化
+    // 4. 全局快捷键注册、全局 UI 缩放偏好与全屏智能免打扰策略初始化
+    tools3000::core::WinUtils::setUiScalePreference(
+        tools3000::core::ConfigManager::instance().get<std::string>(
+            "/general/uiScale", "auto"));
     tools3000::core::WinUtils::setFullscreenPolicyMode(
         tools3000::core::WinUtils::parseFullscreenPolicyMode(
             tools3000::core::ConfigManager::instance().get<std::string>(
@@ -1925,7 +2262,10 @@ void initializeSubsystems(HWND hwnd) {
                             {"globalExcludedApps", tools3000::core::HotkeyManager::instance().getGlobalExcludedApps()}
                         });
                     });
-                } else if (e.key == "/general/fullscreenMode" || e.key == "/gesture/autoBypassFullscreen") {
+                } else if (e.key == "/general/fullscreenMode" ||
+                           e.key == "/gesture/autoBypassFullscreen" ||
+                           e.key == "/capture" ||
+                           e.key == "/capture/autoBypassFullscreen") {
                     tools3000::core::MainThreadDispatcher::instance().postDeferred([]() {
                         syncForegroundFullscreenState(true);
                     });
@@ -2147,6 +2487,7 @@ void initializeSubsystems(HWND hwnd) {
             "Mute System Audio",
             "Mute Microphone",
             "Translate Selection",
+            "Open Translator",
         }, captureEnabledAtLaunch);
         hm.setHotkeyFeatureEnabled("Pause Gestures", pm.isEnabledAtLaunch("gesture"));
     }
@@ -2187,6 +2528,64 @@ void initializeSubsystems(HWND hwnd) {
         tools3000::ui::InPlaceTextReplacer::instance().triggerSilentTranslateReplace(cursorPt, fg);
     });
 
+    // 独立翻译窗口全局热键（默认 Alt+Shift+T）+ 划词浮窗展开回调 + 划词小图标/三连空格按需监听
+    const tools3000::core::HotkeyDef openTranslatorFallback{
+        tools3000::core::ModKey::Alt | tools3000::core::ModKey::Shift, 'T'};
+    const auto openTranslatorText = tools3000::core::ConfigManager::instance().get<std::string>(
+        "/hotkeys/Open Translator", openTranslatorFallback.toString());
+    const auto openTranslatorHotkey = openTranslatorText.empty() ? tools3000::core::HotkeyDef{}
+        : tools3000::core::HotkeyDef::fromString(openTranslatorText).value_or(openTranslatorFallback);
+    tools3000::core::HotkeyManager::instance().registerHotkey("Open Translator", openTranslatorHotkey, []() {
+        HWND fg = GetForegroundWindow();
+        if (fg && (tools3000::core::WinUtils::shouldSuspendHotkeysForWindow(fg) ||
+                   tools3000::core::WinUtils::isWindowGloballyExcluded(fg))) {
+            return;
+        }
+        tools3000::core::MainThreadDispatcher::instance().post([]() {
+            showTranslatorWindow("", false);
+        });
+    });
+
+    tools3000::ui::QuickTranslatePopupWindow::instance().setOpenTranslatorWindowCallback(
+        [](const std::string& sourceTextUtf8, const std::string& /*sourceLang*/, const std::string& /*targetLang*/) {
+            tools3000::core::MainThreadDispatcher::instance().post([text = sourceTextUtf8]() {
+                showTranslatorWindow(text, !text.empty());
+            });
+        });
+
+    g_openTranslatorSubId = tools3000::core::EventBus::instance().subscribe<tools3000::core::ActionOpenTranslatorEvent>(
+        [](const tools3000::core::ActionOpenTranslatorEvent& ev) {
+            tools3000::core::MainThreadDispatcher::instance().post([text = ev.text, autoTr = ev.autoTranslate]() {
+                showTranslatorWindow(text, autoTr);
+            });
+        });
+
+    {
+        auto& selTrigger = tools3000::ui::SelectionTranslateTrigger::instance();
+        selTrigger.setOnSelectionIconClicked([](POINT anchorPt, HWND sourceHwnd) {
+            const std::string configuredKey = tools3000::core::ConfigManager::instance().get<std::string>(
+                "/hotkeys/Translate Selection", "Alt+X");
+            tools3000::ui::QuickTranslatePopupWindow::instance().triggerQuickTranslate(
+                anchorPt, sourceHwnd, configuredKey.empty() ? "Alt+X" : configuredKey);
+        });
+        selTrigger.setOnTripleSpaceTriggered([](POINT anchorPt, HWND sourceHwnd) {
+            tools3000::ui::InPlaceTextReplacer::instance().triggerTripleSpaceLineTranslate(anchorPt, sourceHwnd);
+        });
+        const auto trInit = tools3000::core::translate::TranslationService::instance().loadSettings();
+        selTrigger.configure(
+            trInit.selectionIconEnabled,
+            trInit.selectionIconBlacklist,
+            trInit.tripleSpaceTranslateEnabled);
+    }
+
+    g_translateSettingsSubId = tools3000::core::EventBus::instance().subscribe<tools3000::core::TranslateSettingsChangedEvent>(
+        [](const tools3000::core::TranslateSettingsChangedEvent& ev) {
+            tools3000::ui::SelectionTranslateTrigger::instance().configure(
+                ev.selectionIconEnabled,
+                ev.selectionIconBlacklist,
+                ev.tripleSpaceTranslateEnabled);
+        });
+
     // 上下文感知原生超级面板全局热键（默认 Alt+Shift+Space，与粘贴队列 Alt+Q 零冲突）
     const tools3000::core::HotkeyDef superPanelFallback{
         tools3000::core::ModKey::Alt | tools3000::core::ModKey::Shift, VK_SPACE};
@@ -2219,39 +2618,37 @@ void initializeSubsystems(HWND hwnd) {
         tools3000::core::BuiltinCommandBus::instance().execute(tools3000::core::BuiltinCommand::OpenTodo);
     });
 
-    // 注册核心基础 IPC 处理器
+    // 待办快速添加全局热键（默认空键零冲突，用户绑定后立刻生效，直接呼出待办并聚焦快速添加）
+    const auto quickAddTodoText = tools3000::core::ConfigManager::instance().get<std::string>(
+        "/hotkeys/Quick Add Todo", "");
+    const auto quickAddTodoHotkey = quickAddTodoText.empty()
+        ? tools3000::core::HotkeyDef{}
+        : tools3000::core::HotkeyDef::fromString(quickAddTodoText).value_or(tools3000::core::HotkeyDef{});
+    tools3000::core::HotkeyManager::instance().registerHotkey("Quick Add Todo", quickAddTodoHotkey, []() {
+        if (!tools3000::core::ConfigManager::instance().get<bool>("/plugins/todo/enabled", true)) {
+            return;
+        }
+        tools3000::core::MainThreadDispatcher::instance().post([]() {
+            if (tools3000::ui::NativeUiHostClient::isGpuiHostAvailable()) {
+                auto& gpui = tools3000::ui::NativeUiHostClient::gpuiInstance();
+                if (gpui.ensureConnected(4000)) {
+                    gpui.grantForegroundToHost();
+                    (void)gpui.sendCommand("todo", "show", nlohmann::json{
+                        {"view", "my_day"},
+                        {"focusQuickAdd", true}
+                    });
+                    return;
+                }
+            }
+            tools3000::core::BuiltinCommandBus::instance().execute(tools3000::core::BuiltinCommand::OpenTodo);
+        });
+    });
+
+    // 同步所有启用且已绑定热键的动作流独立全局快捷键（与 Translate In-Place 单源解耦零打架）
+    syncWorkflowHotkeys();
+
     tools3000::core::MessageBridge::instance().registerBuiltinHandlers();
-
-    // 开发工具箱按需独立启动。管理员宿主经 Explorer 启动，保留从桌面拖入文件的能力。
-    {
-        using namespace tools3000::core;
-        MessageBridge::instance().registerAsyncHostHandler("devToolbox.open", [](const nlohmann::json&) -> nlohmann::json {
-            if (!dev_toolbox::isEnabled()) {
-                return {{"success", false}, {"error", "developer toolbox is disabled"}};
-            }
-            const auto exe = tools3000::ui::NativeUiHostClient::resolveHostExePath();
-            const auto root = WinUtils::getAppDataDirectory();
-            auto& cfg = ConfigManager::instance();
-            if (exe.empty() || !root.is_absolute() || !cfg.flush()) {
-                return {{"success", false}, {"error", "developer toolbox host or settings unavailable"}};
-            }
-            const auto args = tools3000::ui::NativeUiHostClient::devToolboxArguments(
-                root, GetCurrentProcessId(), WinUtils::utf8ToWstring(UiI18n::getEffectiveLanguageTag()),
-                WinUtils::utf8ToWstring(cfg.get<std::string>("/general/accentColor", "blue")),
-                NativeThemePalette::isEffectiveDarkMode());
-            if (!WinUtils::openProgramAsDesktopUser(exe, args)) {
-                return {{"success", false}, {"error", "failed to start developer toolbox as desktop user"}};
-            }
-            return {{"success", true}};
-        });
-
-        auto& hotkeys = HotkeyManager::instance();
-        hotkeys.setHotkeyFeatureEnabled(dev_toolbox::kHotkeyName, dev_toolbox::isEnabled());
-        hotkeys.registerHotkey(dev_toolbox::kHotkeyName, dev_toolbox::configuredHotkey(), []() {
-            MessageBridge::instance().handleMessageAsync(
-                R"({"id":0,"method":"devToolbox.open","params":{}})", [](std::string) {});
-        });
-    }
+    tools3000::ui::dev_toolbox_host::registerHandlers();
 
     // 注册统一多模态动作流、超级面板与待办联动 IPC 处理器
     tools3000::core::MessageBridge::instance().registerHostHandler("workflow.getAll", [](const nlohmann::json&) -> nlohmann::json {
@@ -2261,12 +2658,188 @@ void initializeSubsystems(HWND hwnd) {
         auto wf = tools3000::core::ActionPipelineEngine::workflowFromJson(params);
         std::string err;
         const bool ok = tools3000::core::ActionPipelineEngine::instance().saveUserWorkflow(wf, err);
+        if (ok) {
+            syncWorkflowHotkeys();
+            tools3000::core::MessageBridge::instance().pushEvent("hotkeys:changed", {{"source", "workflows"}});
+        }
         return {{"success", ok}, {"error", err}, {"id", wf.id}};
     });
     tools3000::core::MessageBridge::instance().registerHostHandler("workflow.delete", [](const nlohmann::json& params) -> nlohmann::json {
         const std::string id = jsonStringOr(params, "id");
         const bool ok = tools3000::core::ActionPipelineEngine::instance().deleteUserWorkflow(id);
+        if (ok) {
+            syncWorkflowHotkeys();
+            tools3000::core::MessageBridge::instance().pushEvent("hotkeys:changed", {{"source", "workflows"}});
+        }
         return {{"success", ok}};
+    });
+    tools3000::core::MessageBridge::instance().registerHostHandler("workflow.setHotkey", [](const nlohmann::json& params) -> nlohmann::json {
+        const std::string id = trimAsciiWhitespace(jsonStringOr(params, "id"));
+        const std::string rawHotkey = trimAsciiWhitespace(jsonStringOr(params, "hotkey"));
+        const bool allowDangerousCommon = jsonBoolOr(params, "allowDangerousCommon", false);
+        if (id.empty()) {
+            return {{"success", false}, {"error", "workflow_id_empty"}, {"hotkey", ""}};
+        }
+
+        auto& hm = tools3000::core::HotkeyManager::instance();
+        if (isTranslateInPlacePresetId(id)) {
+            constexpr const char* kTranslateHotkeyName = "Translate In-Place";
+            const auto prevDef = hm.getHotkeyDef(kTranslateHotkeyName);
+            const std::string prevStr = prevDef ? prevDef->toString() : "";
+            if (rawHotkey.empty()) {
+                if (!hm.clearHotkey(kTranslateHotkeyName)) {
+                    return {{"success", false}, {"error", "could not disable hotkey"}, {"hotkey", prevStr}};
+                }
+                if (!tools3000::core::ConfigManager::instance().set("/hotkeys/Translate In-Place", "")) {
+                    if (prevDef && !prevDef->isEmpty()) {
+                        (void)hm.rebindHotkey(kTranslateHotkeyName, *prevDef);
+                    }
+                    return {{"success", false}, {"error", "failed to persist hotkey"}, {"hotkey", prevStr}};
+                }
+                std::string syncErr;
+                (void)tools3000::core::ActionPipelineEngine::instance().setWorkflowHotkey(id, "", syncErr);
+                tools3000::core::MessageBridge::instance().pushEvent(
+                    "hotkeys:changed", {{"name", kTranslateHotkeyName}, {"shortcut", ""}});
+                return {{"success", true}, {"error", ""}, {"hotkey", ""}};
+            }
+
+            const auto parsed = tools3000::core::HotkeyDef::fromString(rawHotkey);
+            if (!parsed || parsed->isEmpty()) {
+                return {{"success", false}, {"error", "invalid hotkey"}, {"hotkey", prevStr}};
+            }
+            const auto safety = tools3000::core::HotkeyManager::classifySafety(*parsed);
+            if (safety == tools3000::core::HotkeySafetyLevel::HardBlocked) {
+                return {
+                    {"success", false},
+                    {"error", "system_reserved_hotkey"},
+                    {"safetyLevel", "hard_blocked"},
+                    {"hotkey", prevStr},
+                };
+            }
+            if (safety == tools3000::core::HotkeySafetyLevel::DangerousCommon && !allowDangerousCommon) {
+                return {
+                    {"success", false},
+                    {"error", "dangerous_common_hotkey"},
+                    {"safetyLevel", "dangerous_common"},
+                    {"hotkey", prevStr},
+                };
+            }
+            const auto conflict = hm.checkConflict(*parsed, kTranslateHotkeyName);
+            if (conflict.hasConflict) {
+                return {
+                    {"success", false},
+                    {"error", conflict.conflictWith},
+                    {"conflictType", conflict.conflictType},
+                    {"conflictWith", conflict.conflictWith},
+                    {"hotkey", prevStr},
+                };
+            }
+            if (!hm.rebindHotkey(kTranslateHotkeyName, *parsed)) {
+                const auto postConflict = hm.checkConflict(*parsed, kTranslateHotkeyName);
+                const std::string errMsg = postConflict.hasConflict && !postConflict.conflictWith.empty()
+                    ? postConflict.conflictWith
+                    : "hotkey_conflict";
+                return {
+                    {"success", false},
+                    {"error", errMsg},
+                    {"conflictType", postConflict.conflictType},
+                    {"conflictWith", postConflict.conflictWith},
+                    {"hotkey", prevStr},
+                };
+            }
+            const std::string normalized = parsed->toString();
+            if (!tools3000::core::ConfigManager::instance().set("/hotkeys/Translate In-Place", normalized)) {
+                if (prevDef && !prevDef->isEmpty()) {
+                    (void)hm.rebindHotkey(kTranslateHotkeyName, *prevDef);
+                } else {
+                    (void)hm.clearHotkey(kTranslateHotkeyName);
+                }
+                return {{"success", false}, {"error", "failed to persist hotkey"}, {"hotkey", prevStr}};
+            }
+            std::string syncErr;
+            (void)tools3000::core::ActionPipelineEngine::instance().setWorkflowHotkey(id, normalized, syncErr);
+            tools3000::core::MessageBridge::instance().pushEvent(
+                "hotkeys:changed", {{"name", kTranslateHotkeyName}, {"shortcut", normalized}});
+            return {{"success", true}, {"error", ""}, {"hotkey", normalized}};
+        }
+
+        tools3000::core::WorkflowDefinition wf;
+        if (!tools3000::core::ActionPipelineEngine::instance().findWorkflowById(id, wf)) {
+            return {{"success", false}, {"error", "workflow_not_found"}, {"hotkey", ""}};
+        }
+
+        std::string normalized;
+        if (!rawHotkey.empty()) {
+            const auto parsed = tools3000::core::HotkeyDef::fromString(rawHotkey);
+            if (!parsed || parsed->isEmpty()) {
+                return {{"success", false}, {"error", "invalid hotkey"}, {"hotkey", wf.hotkey}};
+            }
+            const auto safety = tools3000::core::HotkeyManager::classifySafety(*parsed);
+            if (safety == tools3000::core::HotkeySafetyLevel::HardBlocked) {
+                return {
+                    {"success", false},
+                    {"error", "system_reserved_hotkey"},
+                    {"safetyLevel", "hard_blocked"},
+                    {"hotkey", wf.hotkey},
+                };
+            }
+            if (safety == tools3000::core::HotkeySafetyLevel::DangerousCommon && !allowDangerousCommon) {
+                return {
+                    {"success", false},
+                    {"error", "dangerous_common_hotkey"},
+                    {"safetyLevel", "dangerous_common"},
+                    {"hotkey", wf.hotkey},
+                };
+            }
+            const std::string hkName = std::string(kWorkflowHotkeyPrefix) + wf.id;
+            const auto conflict = hm.checkConflict(*parsed, hkName);
+            if (conflict.hasConflict) {
+                return {
+                    {"success", false},
+                    {"error", conflict.conflictWith},
+                    {"conflictType", conflict.conflictType},
+                    {"conflictWith", conflict.conflictWith},
+                    {"hotkey", wf.hotkey},
+                };
+            }
+            normalized = parsed->toString();
+        }
+
+        std::string err;
+        const bool ok = tools3000::core::ActionPipelineEngine::instance().setWorkflowHotkey(wf.id, normalized, err);
+        if (ok) {
+            syncWorkflowHotkeys();
+            tools3000::core::MessageBridge::instance().pushEvent(
+                "hotkeys:changed",
+                {{"name", std::string(kWorkflowHotkeyPrefix) + wf.id}, {"shortcut", normalized}, {"source", "workflows"}});
+        }
+        return {{"success", ok}, {"error", err}, {"hotkey", ok ? normalized : wf.hotkey}};
+    });
+    tools3000::core::MessageBridge::instance().registerAsyncHostHandler("workflow.dryRun", [](const nlohmann::json& params) -> nlohmann::json {
+        const std::string id = trimAsciiWhitespace(jsonStringOr(params, "id"));
+        const std::string sampleText = jsonStringOr(params, "sampleText");
+        tools3000::core::WorkflowDefinition wf;
+        if (!tools3000::core::ActionPipelineEngine::instance().findWorkflowById(id, wf)) {
+            return {
+                {"success", false},
+                {"id", id},
+                {"input", sampleText},
+                {"output", ""},
+                {"outputAction", ""},
+                {"providerUsed", ""},
+                {"error", "workflow_not_found"},
+            };
+        }
+        const auto res = tools3000::core::ActionPipelineEngine::instance().runTextSteps(wf, sampleText);
+        return {
+            {"success", res.success},
+            {"id", wf.id},
+            {"input", sampleText},
+            {"output", res.output},
+            {"outputAction", wf.outputAction},
+            {"providerUsed", res.providerUsed},
+            {"error", res.error},
+        };
     });
     tools3000::core::MessageBridge::instance().registerHostHandler("workflow.execute", [](const nlohmann::json& params) -> nlohmann::json {
         const std::string id = jsonStringOr(params, "id");
@@ -2706,7 +3279,6 @@ void initializeSubsystems(HWND hwnd) {
         auto& cfg = tools3000::core::ConfigManager::instance();
         cfg.set<bool>("/general/shellMenuLocksmithEnabled", enabled);
         cfg.set<bool>("/general/shellMenuShiftOnly", shiftOnly);
-        cfg.set<bool>("/plugins/file_locksmith/enabled", enabled);
         const std::wstring verbLabel = tools3000::core::trW(
             L"使用 Tools3000 查看文件占用/解锁",
             L"Inspect File Locks with Tools3000");
@@ -2716,10 +3288,6 @@ void initializeSubsystems(HWND hwnd) {
             tools3000::core::MessageBridge::instance().pushEvent("fileLocksmith:stateChanged", {
                 {"enabled", enabled},
                 {"shiftOnly", shiftOnly}
-            });
-            tools3000::core::MessageBridge::instance().pushEvent("plugins:changed", {
-                {"id", "file_locksmith"},
-                {"enabled", enabled}
             });
         }
         return {{"success", ok}, {"enabled", enabled}, {"shiftOnly", shiftOnly}};
@@ -2741,8 +3309,31 @@ void initializeSubsystems(HWND hwnd) {
     });
 
     // 方案 C 双轨应用内问题反馈与 10 维隐私脱敏诊断通道（全异步执行，绝不阻塞 UI 消息泵）
+    auto populateFeedbackScreenshots = [](const nlohmann::json& params,
+                                          tools3000::core::FeedbackSubmissionInput& in) {
+        if (!params.is_object() || !params.contains("screenshots") || !params["screenshots"].is_array()) {
+            return;
+        }
+        for (const auto& item : params["screenshots"]) {
+            if (in.screenshots.size() >= tools3000::core::FeedbackDiagnosticService::kMaxScreenshotAttachments) {
+                break;
+            }
+            if (!item.is_object()) continue;
+            tools3000::core::FeedbackScreenshotAttachment att{};
+            att.name = jsonStringOr(item, "name");
+            if (att.name.empty()) att.name = jsonStringOr(item, "fileName");
+            att.dataUri = jsonStringOr(item, "dataUri");
+            if (item.contains("size") && item["size"].is_number_unsigned()) {
+                att.byteSize = item["size"].get<size_t>();
+            }
+            if (!att.dataUri.empty()) {
+                in.screenshots.push_back(std::move(att));
+            }
+        }
+    };
+
     tools3000::core::MessageBridge::instance().markMethodAsync("feedback.preview");
-    tools3000::core::MessageBridge::instance().registerHostHandler("feedback.preview", [](const nlohmann::json& params) -> nlohmann::json {
+    tools3000::core::MessageBridge::instance().registerHostHandler("feedback.preview", [populateFeedbackScreenshots](const nlohmann::json& params) -> nlohmann::json {
         tools3000::core::FeedbackSubmissionInput in;
         in.feedbackType = jsonStringOr(params, "feedbackType", "bug");
         in.title = jsonStringOr(params, "title");
@@ -2750,8 +3341,10 @@ void initializeSubsystems(HWND hwnd) {
         in.stepsToReproduce = jsonStringOr(params, "stepsToReproduce");
         in.contact = jsonStringOr(params, "contact");
         in.includeLogs = params.value("includeLogs", true);
+        in.submitChannel = jsonStringOr(params, "submitChannel", "github");
         in.screenshotPath = jsonStringOr(params, "screenshotPath");
         in.screenshotDataUri = jsonStringOr(params, "screenshotDataUri");
+        populateFeedbackScreenshots(params, in);
         const auto preview = tools3000::core::FeedbackDiagnosticService::buildDiagnosticPreview(
             in, tools3000::core::FeedbackDiagnosticService::kDefaultLogLines);
         return {
@@ -2764,7 +3357,9 @@ void initializeSubsystems(HWND hwnd) {
             {"markdownReport", preview.markdownReport},
             {"githubIssueUrl", preview.githubIssueUrl},
             {"totalRedactions", preview.totalRedactions},
-            {"relayConfigured", preview.relayConfigured}
+            {"relayConfigured", preview.relayConfigured},
+            {"relayEndpoint", preview.relayEndpoint},
+            {"bundleRequired", preview.bundleRequired}
         };
     });
     tools3000::core::MessageBridge::instance().markMethodAsync("feedback.readClipboardImage");
@@ -2778,8 +3373,49 @@ void initializeSubsystems(HWND hwnd) {
             {"byteSize", att.byteSize}
         };
     });
+    tools3000::core::MessageBridge::instance().markMethodAsync("feedback.pickImageFiles");
+    tools3000::core::MessageBridge::instance().registerHostHandler("feedback.pickImageFiles", [](const nlohmann::json& params) -> nlohmann::json {
+        const size_t maxCount = std::clamp<size_t>(
+            params.is_object() ? params.value("maxCount", tools3000::core::FeedbackDiagnosticService::kMaxScreenshotAttachments)
+                               : tools3000::core::FeedbackDiagnosticService::kMaxScreenshotAttachments,
+            1u,
+            tools3000::core::FeedbackDiagnosticService::kMaxScreenshotAttachments);
+        const auto pickRes = pickFeedbackImageFilesOutOfProcess(maxCount);
+        if (!pickRes.accepted || pickRes.paths.empty()) {
+            return {
+                {"ok", true},
+                {"cancelled", true},
+                {"files", nlohmann::json::array()},
+                {"skippedOversized", 0},
+                {"skippedUnsupported", 0}
+            };
+        }
+        size_t skippedOversized = 0;
+        size_t skippedUnsupported = 0;
+        const auto attachments = tools3000::core::FeedbackDiagnosticService::loadImageFilesAsAttachments(
+            pickRes.paths,
+            maxCount,
+            tools3000::core::FeedbackDiagnosticService::kMaxScreenshotAttachmentBytes,
+            &skippedOversized,
+            &skippedUnsupported);
+        nlohmann::json filesArr = nlohmann::json::array();
+        for (const auto& att : attachments) {
+            filesArr.push_back({
+                {"name", att.name},
+                {"size", att.byteSize},
+                {"dataUri", att.dataUri}
+            });
+        }
+        return {
+            {"ok", true},
+            {"cancelled", false},
+            {"files", std::move(filesArr)},
+            {"skippedOversized", skippedOversized},
+            {"skippedUnsupported", skippedUnsupported}
+        };
+    });
     tools3000::core::MessageBridge::instance().markMethodAsync("feedback.submit");
-    tools3000::core::MessageBridge::instance().registerHostHandler("feedback.submit", [](const nlohmann::json& params) -> nlohmann::json {
+    tools3000::core::MessageBridge::instance().registerHostHandler("feedback.submit", [populateFeedbackScreenshots](const nlohmann::json& params) -> nlohmann::json {
         if (tools3000::core::Logger::instance()) {
             tools3000::core::Logger::instance()->flush();
         }
@@ -2790,16 +3426,22 @@ void initializeSubsystems(HWND hwnd) {
         in.stepsToReproduce = jsonStringOr(params, "stepsToReproduce");
         in.contact = jsonStringOr(params, "contact");
         in.includeLogs = params.value("includeLogs", true);
+        in.submitChannel = jsonStringOr(params, "submitChannel", "github");
         in.screenshotPath = jsonStringOr(params, "screenshotPath");
         in.screenshotDataUri = jsonStringOr(params, "screenshotDataUri");
+        populateFeedbackScreenshots(params, in);
         const auto res = tools3000::core::FeedbackDiagnosticService::submitFeedback(in);
         return {
             {"ok", res.ok},
             {"mode", res.mode},
+            {"requestedChannel", res.requestedChannel},
+            {"relayFallbackReason", res.relayFallbackReason},
+            {"bundleRequired", res.bundleRequired},
             {"trackingId", res.trackingId},
             {"issueUrl", res.issueUrl},
             {"exportedBundlePath", res.exportedBundlePath},
             {"exportedScreenshotPath", res.exportedScreenshotPath},
+            {"exportedScreenshotPaths", res.exportedScreenshotPaths},
             {"copiedToClipboard", res.copiedToClipboard},
             {"markdownReport", res.markdownReport},
             {"errorMessage", res.errorMessage},
@@ -3125,6 +3767,8 @@ void initializeSubsystems(HWND hwnd) {
             tools3000::core::EventBus::instance().publish(tools3000::core::ActionTriggerScreenshotEvent{});
         } else if (action == "recording") {
             tools3000::core::EventBus::instance().publish(tools3000::core::ActionToggleRecordingEvent{});
+        } else if (action == "screenAnnotator") {
+            tools3000::ui::ScreenAnnotatorOverlay::instance().toggle();
         } else if (action == "pauseGesture") {
             tools3000::core::EventBus::instance().publish(tools3000::core::ActionToggleGesturePauseEvent{});
         } else if (action == "emergencyFlush") {
@@ -3459,6 +4103,73 @@ void initializeSubsystems(HWND hwnd) {
         return {{"success", true}, {"triggerHotkey", s.triggerHotkey}};
     });
 
+    // 5.2. 屏幕实时画图 / 标注子系统 (ScreenAnnotatorOverlay) 初始化、全局热键与 IPC 注册
+    {
+        auto& annot = tools3000::ui::ScreenAnnotatorOverlay::instance();
+        annot.initialize(GetModuleHandleW(nullptr));
+        const auto annotSettings = annot.getSettings();
+        auto& hm = tools3000::core::HotkeyManager::instance();
+        auto& cfg = tools3000::core::ConfigManager::instance();
+        const std::string hkCfgPath = std::string("/hotkeys/") + tools3000::ui::kScreenAnnotatorHotkeyName;
+        tools3000::core::HotkeyDef initialDef{};
+        if (cfg.has(hkCfgPath)) {
+            const std::string saved = cfg.get<std::string>(hkCfgPath, "");
+            if (!saved.empty()) {
+                if (auto parsed = tools3000::core::HotkeyDef::fromString(saved)) {
+                    initialDef = *parsed;
+                }
+            }
+        } else if (auto parsed = tools3000::core::HotkeyDef::fromString(tools3000::ui::kDefaultScreenAnnotatorHotkey)) {
+            const auto conflict = hm.checkConflict(*parsed, tools3000::ui::kScreenAnnotatorHotkeyName);
+            if (!conflict.hasConflict || conflict.conflictType != "internal") {
+                initialDef = *parsed;
+            } else {
+                LOG_WARN("[ScreenAnnotator] Default hotkey '{}' conflicts with '{}'; leaving unbound",
+                         parsed->toString(), conflict.conflictWith);
+            }
+        }
+        hm.setHotkeyFeatureEnabled(tools3000::ui::kScreenAnnotatorHotkeyName, annotSettings.enabled);
+        hm.registerHotkey(tools3000::ui::kScreenAnnotatorHotkeyName, initialDef, []() {
+            if (!tools3000::ui::ScreenAnnotatorOverlay::instance().getSettings().enabled) return;
+            tools3000::ui::ScreenAnnotatorOverlay::instance().toggle();
+        });
+        hm.setHotkeyScope(tools3000::ui::kScreenAnnotatorHotkeyName, "global");
+        hm.setHotkeyArmed(tools3000::ui::kScreenAnnotatorHotkeyName, annotSettings.enabled && !initialDef.isEmpty());
+    }
+    tools3000::core::MessageBridge::instance().registerHostHandler("screenAnnotator.toggle", [](const nlohmann::json&) -> nlohmann::json {
+        auto& annot = tools3000::ui::ScreenAnnotatorOverlay::instance();
+        annot.toggle();
+        nlohmann::json res = annot.getStateJson();
+        res["success"] = true;
+        return res;
+    });
+    tools3000::core::MessageBridge::instance().registerHostHandler("screenAnnotator.clear", [](const nlohmann::json&) -> nlohmann::json {
+        tools3000::ui::ScreenAnnotatorOverlay::instance().clearAll();
+        return {{"success", true}};
+    });
+    tools3000::core::MessageBridge::instance().registerHostHandler("screenAnnotator.getSettings", [](const nlohmann::json&) -> nlohmann::json {
+        return tools3000::ui::ScreenAnnotatorOverlay::instance().getStateJson();
+    });
+    tools3000::core::MessageBridge::instance().registerHostHandler("screenAnnotator.updateSettings", [](const nlohmann::json& params) -> nlohmann::json {
+        auto& annot = tools3000::ui::ScreenAnnotatorOverlay::instance();
+        annot.updateSettingsFromJson(params);
+        const auto cur = annot.getSettings();
+        auto& hm = tools3000::core::HotkeyManager::instance();
+        const auto hkDef = hm.getHotkeyDef(tools3000::ui::kScreenAnnotatorHotkeyName);
+        const bool armed = cur.enabled && hkDef.has_value() && !hkDef->isEmpty();
+        hm.setHotkeyFeatureEnabled(tools3000::ui::kScreenAnnotatorHotkeyName, cur.enabled);
+        hm.setHotkeyArmed(tools3000::ui::kScreenAnnotatorHotkeyName, armed);
+        if (params.contains("enabled")) {
+            tools3000::core::MessageBridge::instance().pushEvent("hotkeys:changed", {
+                {"name", tools3000::ui::kScreenAnnotatorHotkeyName},
+                {"armed", armed},
+            });
+        }
+        nlohmann::json res = annot.getStateJson();
+        res["success"] = true;
+        return res;
+    });
+
     // 5.5. 远程协助主控单边增强引擎 (沉浸热键直通、修饰键急救冲刷、输入法智能脱敏)
     try {
         tools3000::core::RemoteMasterEngine::instance().initialize();
@@ -3491,7 +4202,56 @@ void initializeSubsystems(HWND hwnd) {
     });
 
     tools3000::core::MessageBridge::instance().registerHostHandler("remote.updateSettings", [](const nlohmann::json& params) -> nlohmann::json {
+        if (!params.is_object()) {
+            return {{"success", false}, {"error", "invalid payload"}};
+        }
         auto s = tools3000::core::RemoteMasterEngine::instance().getSettings();
+        if (params.contains("emergencyShortcut")) {
+            if (!params["emergencyShortcut"].is_string()) {
+                return {{"success", false}, {"error", "invalid_emergency_shortcut"}};
+            }
+            const std::string rawEmergency = params["emergencyShortcut"].get<std::string>();
+            if (!rawEmergency.empty()) {
+                const auto parsedEm = tools3000::core::RemoteMasterEngine::parseEmergencyShortcut(rawEmergency);
+                if (!parsedEm.valid) {
+                    return {
+                        {"success", false},
+                        {"error", "invalid_emergency_shortcut"},
+                        {"conflictType", "unsafe"},
+                        {"hotkey", rawEmergency}
+                    };
+                }
+                tools3000::core::ModKey mods = tools3000::core::ModKey::None;
+                if (parsedEm.ctrl)  mods = mods | tools3000::core::ModKey::Ctrl;
+                if (parsedEm.alt)   mods = mods | tools3000::core::ModKey::Alt;
+                if (parsedEm.shift) mods = mods | tools3000::core::ModKey::Shift;
+                if (parsedEm.win)   mods = mods | tools3000::core::ModKey::Win;
+                const tools3000::core::HotkeyDef emDef{mods, parsedEm.vk, false};
+                if (tools3000::core::HotkeyManager::classifySafety(emDef) ==
+                    tools3000::core::HotkeySafetyLevel::HardBlocked) {
+                    return {
+                        {"success", false},
+                        {"error", "system_reserved_hotkey"},
+                        {"safetyLevel", "hard_blocked"},
+                        {"conflictType", "unsafe"},
+                        {"hotkey", rawEmergency}
+                    };
+                }
+                const auto conflict = tools3000::core::HotkeyManager::instance().checkConflict(emDef, "");
+                if (conflict.hasConflict) {
+                    return {
+                        {"success", false},
+                        {"error", conflict.conflictWith.empty() ? std::string("hotkey conflict") : conflict.conflictWith},
+                        {"conflictType", conflict.conflictType},
+                        {"conflictWith", conflict.conflictWith},
+                        {"hotkey", emDef.toString()}
+                    };
+                }
+                s.emergencyShortcut = emDef.toString();
+            } else {
+                s.emergencyShortcut.clear();
+            }
+        }
         if (params.contains("enabled") && params["enabled"].is_boolean()) {
             s.enabled = params["enabled"].get<bool>();
         }
@@ -3499,7 +4259,6 @@ void initializeSubsystems(HWND hwnd) {
         if (params.contains("emergencyFlushEnabled") && params["emergencyFlushEnabled"].is_boolean()) s.emergencyFlushEnabled = params["emergencyFlushEnabled"].get<bool>();
         if (params.contains("doubleRightCtrlTrigger") && params["doubleRightCtrlTrigger"].is_boolean()) s.doubleRightCtrlTrigger = params["doubleRightCtrlTrigger"].get<bool>();
         if (params.contains("imeSanitizerEnabled") && params["imeSanitizerEnabled"].is_boolean()) s.imeSanitizerEnabled = params["imeSanitizerEnabled"].get<bool>();
-        if (params.contains("emergencyShortcut") && params["emergencyShortcut"].is_string()) s.emergencyShortcut = params["emergencyShortcut"].get<std::string>();
         if (params.contains("targetProcesses") && params["targetProcesses"].is_array()) {
             s.targetProcesses.clear();
             for (const auto& item : params["targetProcesses"]) {
@@ -3699,8 +4458,11 @@ void initializeSubsystems(HWND hwnd) {
                 {"listDensity", s.listDensity},
                 {"showPreviewPane", s.showPreviewPane},
                 {"minimalMode", s.minimalMode},
+                {"hoverPreviewMode", s.hoverPreviewMode},
                 {"windowPositionMode", s.windowPositionMode},
                 {"windowWidthDip", s.windowWidthDip},
+                {"singlePaneWidthDip", s.singlePaneWidthDip},
+                {"splitPaneWidthDip", s.splitPaneWidthDip},
                 {"windowHeightDip", s.windowHeightDip},
                 {"hasFixedAnchor", s.hasFixedAnchor},
                 {"fixedX", s.fixedX},
@@ -3755,19 +4517,38 @@ void initializeSubsystems(HWND hwnd) {
                 s.listDensity = tools3000::clipboard::ClipboardManager::normalizeListDensity(
                     params["listDensity"].get<std::string>());
             }
+            bool placementChanged = false;
             if (params.contains("showPreviewPane") && params["showPreviewPane"].is_boolean()) {
                 s.showPreviewPane = params["showPreviewPane"].get<bool>();
+                placementChanged = true;
             }
             if (params.contains("minimalMode") && params["minimalMode"].is_boolean()) {
                 s.minimalMode = params["minimalMode"].get<bool>();
+                placementChanged = true;
             }
-            bool placementChanged = false;
+            if (params.contains("hoverPreviewMode") && params["hoverPreviewMode"].is_string()) {
+                s.hoverPreviewMode = tools3000::clipboard::ClipboardManager::normalizeHoverPreviewMode(
+                    params["hoverPreviewMode"].get<std::string>());
+            }
             if (params.contains("windowPositionMode") && params["windowPositionMode"].is_string()) {
                 s.windowPositionMode = params["windowPositionMode"].get<std::string>();
                 placementChanged = true;
             }
             if (params.contains("windowWidthDip") && params["windowWidthDip"].is_number_integer()) {
                 s.windowWidthDip = params["windowWidthDip"].get<int>();
+                if (!s.showPreviewPane || s.minimalMode) {
+                    s.singlePaneWidthDip = s.windowWidthDip;
+                } else {
+                    s.splitPaneWidthDip = s.windowWidthDip;
+                }
+                placementChanged = true;
+            }
+            if (params.contains("singlePaneWidthDip") && params["singlePaneWidthDip"].is_number_integer()) {
+                s.singlePaneWidthDip = params["singlePaneWidthDip"].get<int>();
+                placementChanged = true;
+            }
+            if (params.contains("splitPaneWidthDip") && params["splitPaneWidthDip"].is_number_integer()) {
+                s.splitPaneWidthDip = params["splitPaneWidthDip"].get<int>();
                 placementChanged = true;
             }
             if (params.contains("windowHeightDip") && params["windowHeightDip"].is_number_integer()) {
@@ -3807,29 +4588,98 @@ void initializeSubsystems(HWND hwnd) {
                 pasteQueueConfigChanged = true;
             }
 
+            struct ClipboardHotkeyFieldSpec {
+                const char* jsonKey;
+                const char* regName;
+                std::string* targetField;
+                bool affectsPasteQueue;
+            };
+            const std::array<ClipboardHotkeyFieldSpec, 4> hkSpecs{{
+                {"hotkey", "Toggle Clipboard", &s.hotkey, false},
+                {"pasteQueuePasteHotkey", "Paste Queue Next", &s.pasteQueuePasteHotkey, true},
+                {"pasteQueueRecordHotkey", "Toggle Paste Queue Recording", &s.pasteQueueRecordHotkey, true},
+                {"pasteQueueAutoFillHotkey", "Paste Queue Auto-Fill Tab", &s.pasteQueueAutoFillHotkey, true},
+            }};
+
+            // 前置校验所有提交的剪贴板/粘贴队列热键字段（合法性、安全分级、批内互撞与全局冲突），失败绝不落盘
+            auto& hm = tools3000::core::HotkeyManager::instance();
+            std::array<std::optional<std::string>, 4> validatedValues{};
+            std::unordered_map<std::string, std::string> effectiveBatchKeys;
+            for (size_t i = 0; i < hkSpecs.size(); ++i) {
+                const auto& spec = hkSpecs[i];
+                if (!params.contains(spec.jsonKey)) {
+                    if (!spec.targetField->empty()) {
+                        if (const auto curDef = tools3000::core::HotkeyDef::fromString(*spec.targetField)) {
+                            effectiveBatchKeys.emplace(curDef->toString(), spec.regName);
+                        }
+                    }
+                    continue;
+                }
+                if (!params[spec.jsonKey].is_string()) {
+                    return {{"success", false}, {"error", "invalid hotkey"}, {"field", spec.jsonKey}};
+                }
+                const std::string raw = params[spec.jsonKey].get<std::string>();
+                if (raw.empty()) {
+                    validatedValues[i] = std::string{};
+                    continue;
+                }
+                const auto parsed = tools3000::core::HotkeyDef::fromString(raw);
+                if (!parsed || !parsed->isSafe()) {
+                    return {
+                        {"success", false},
+                        {"error", "invalid hotkey"},
+                        {"conflictType", "unsafe"},
+                        {"field", spec.jsonKey},
+                        {"hotkey", raw}
+                    };
+                }
+                if (tools3000::core::HotkeyManager::classifySafety(*parsed) ==
+                    tools3000::core::HotkeySafetyLevel::HardBlocked) {
+                    return {
+                        {"success", false},
+                        {"error", "system_reserved_hotkey"},
+                        {"safetyLevel", "hard_blocked"},
+                        {"conflictType", "unsafe"},
+                        {"field", spec.jsonKey},
+                        {"hotkey", raw}
+                    };
+                }
+                const std::string canonical = parsed->toString();
+                if (const auto dupIt = effectiveBatchKeys.find(canonical); dupIt != effectiveBatchKeys.end()) {
+                    return {
+                        {"success", false},
+                        {"error", tools3000::core::UiI18n::trFmtUtf8("与 [{0}] 冲突", "Conflicts with [{0}]", {dupIt->second})},
+                        {"conflictType", "internal"},
+                        {"conflictWith", dupIt->second},
+                        {"field", spec.jsonKey},
+                        {"hotkey", canonical}
+                    };
+                }
+                const auto conflict = hm.checkConflict(*parsed, spec.regName);
+                if (conflict.hasConflict) {
+                    return {
+                        {"success", false},
+                        {"error", conflict.conflictWith.empty() ? std::string("hotkey conflict") : conflict.conflictWith},
+                        {"conflictType", conflict.conflictType},
+                        {"conflictWith", conflict.conflictWith},
+                        {"field", spec.jsonKey},
+                        {"hotkey", canonical}
+                    };
+                }
+                effectiveBatchKeys.emplace(canonical, spec.regName);
+                validatedValues[i] = canonical;
+            }
+
             bool hotkeyChanged = false;
-            if (params.contains("hotkey") && params["hotkey"].is_string()) {
-                s.hotkey = params["hotkey"].get<std::string>();
-                tools3000::core::ConfigManager::instance().set<std::string>("/hotkeys/Toggle Clipboard", s.hotkey);
+            for (size_t i = 0; i < hkSpecs.size(); ++i) {
+                if (!validatedValues[i].has_value()) continue;
+                *hkSpecs[i].targetField = *validatedValues[i];
+                tools3000::core::ConfigManager::instance().set<std::string>(
+                    std::string("/hotkeys/") + hkSpecs[i].regName, *validatedValues[i]);
                 hotkeyChanged = true;
-            }
-            if (params.contains("pasteQueuePasteHotkey") && params["pasteQueuePasteHotkey"].is_string()) {
-                s.pasteQueuePasteHotkey = params["pasteQueuePasteHotkey"].get<std::string>();
-                tools3000::core::ConfigManager::instance().set<std::string>("/hotkeys/Paste Queue Next", s.pasteQueuePasteHotkey);
-                hotkeyChanged = true;
-                pasteQueueConfigChanged = true;
-            }
-            if (params.contains("pasteQueueRecordHotkey") && params["pasteQueueRecordHotkey"].is_string()) {
-                s.pasteQueueRecordHotkey = params["pasteQueueRecordHotkey"].get<std::string>();
-                tools3000::core::ConfigManager::instance().set<std::string>("/hotkeys/Toggle Paste Queue Recording", s.pasteQueueRecordHotkey);
-                hotkeyChanged = true;
-                pasteQueueConfigChanged = true;
-            }
-            if (params.contains("pasteQueueAutoFillHotkey") && params["pasteQueueAutoFillHotkey"].is_string()) {
-                s.pasteQueueAutoFillHotkey = params["pasteQueueAutoFillHotkey"].get<std::string>();
-                tools3000::core::ConfigManager::instance().set<std::string>("/hotkeys/Paste Queue Auto-Fill Tab", s.pasteQueueAutoFillHotkey);
-                hotkeyChanged = true;
-                pasteQueueConfigChanged = true;
+                if (hkSpecs[i].affectsPasteQueue) {
+                    pasteQueueConfigChanged = true;
+                }
             }
 
             const bool saved = tools3000::clipboard::ClipboardManager::instance().updateSettings(s);
@@ -4298,6 +5148,33 @@ void initializeSubsystems(HWND hwnd) {
             if (ctrlDown || altDown || shiftDown || winDown) {
                 return false;
             }
+            // 屏幕实时画图无死锁逃生通道：
+            // - 绘画态：若前台即画布则放行给画布自身处理（取消当前笔或退出）；若意外失焦直接兜底强制退出；
+            // - 穿透态：单按 Esc 100% 放行给底层应用，450ms 内快速双击 Esc 立即清空并强制退出画板。
+            auto& annot = tools3000::ui::ScreenAnnotatorOverlay::instance();
+            if (annot.isActive()) {
+                static std::atomic<uint64_t> s_lastAnnotPassthroughEscTickMs{0};
+                if (!annot.isPassthrough()) {
+                    s_lastAnnotPassthroughEscTickMs.store(0, std::memory_order_relaxed);
+                    const HWND canvasHwnd = annot.canvasHwndForTesting();
+                    if (canvasHwnd && GetForegroundWindow() == canvasHwnd) {
+                        return false;
+                    }
+                    tools3000::core::MainThreadDispatcher::instance().postDeferred([]() {
+                        tools3000::ui::ScreenAnnotatorOverlay::instance().exitAndClear();
+                    });
+                    return true;
+                }
+                const uint64_t nowMs = GetTickCount64();
+                const uint64_t prevMs = s_lastAnnotPassthroughEscTickMs.exchange(nowMs, std::memory_order_acq_rel);
+                if (tools3000::ui::shouldExitPassthroughOnDoubleEscape(prevMs, nowMs)) {
+                    s_lastAnnotPassthroughEscTickMs.store(0, std::memory_order_relaxed);
+                    tools3000::core::MainThreadDispatcher::instance().postDeferred([]() {
+                        tools3000::ui::ScreenAnnotatorOverlay::instance().exitAndClear();
+                    });
+                    return true;
+                }
+            }
             auto& clipWnd = tools3000::ui::activeClipboardPopupHost();
             if (clipWnd.isVisible() && !clipWnd.isForegroundActive()) {
                 tools3000::core::MainThreadDispatcher::instance().postDeferred([]() {
@@ -4532,6 +5409,74 @@ void initializeSubsystems(HWND hwnd) {
         });
     });
 
+    // 注册 .t3kpack v2 备份恢复 To Do 热重载回调 (DIP)：
+    // 仅当 GPUI 宿主当前已连接时推送 ("todo", "reload") 实现无感刷新，未连接时严格零拉起。
+    tools3000::core::backup::TodoReloadCallback todoReloadCb{};
+    todoReloadCb.onTodoRestored = []() {
+        auto& gpui = tools3000::ui::NativeUiHostClient::gpuiInstance();
+        if (gpui.isConnected()) {
+            const bool sent = gpui.sendCommand("todo", "reload", nlohmann::json::object());
+            LOG_INFO("Main: dispatched GPUI todo reload command after backup restore (sent={})", sent);
+        }
+    };
+    tools3000::core::backup::ConfigBackupService::instance().setTodoReloadCallback(std::move(todoReloadCb));
+
+    // 注册配置恢复/导入/重置后置热重载回调 (DIP)：
+    // 无需重启即可立刻同步超级面板热键、全部动作流热键以及文本扩展器短语库与钩子状态。
+    tools3000::core::backup::PostConfigSyncCallback postConfigSyncCb{};
+    postConfigSyncCb.onPostConfigSync = [](const char* source) {
+        const std::string srcTag = (source && source[0] != '\0') ? std::string(source) : std::string("config_sync");
+
+        // 1. 同步超级面板热键（兼容配置缺省回退默认 Alt+Shift+Space 与显式清空解绑），并在可见时收起刷新
+        const tools3000::core::HotkeyDef superPanelFallback{
+            tools3000::core::ModKey::Alt | tools3000::core::ModKey::Shift, VK_SPACE};
+        const std::string superPanelText = tools3000::core::ConfigManager::instance().get<std::string>(
+            "/hotkeys/Super Panel", superPanelFallback.toString());
+        auto& hm = tools3000::core::HotkeyManager::instance();
+        if (superPanelText.empty()) {
+            (void)hm.clearHotkey("Super Panel");
+        } else {
+            const auto targetDef =
+                tools3000::core::HotkeyDef::fromString(superPanelText).value_or(superPanelFallback);
+            const auto currentDef = hm.getHotkeyDef("Super Panel");
+            if (!currentDef.has_value() || !(*currentDef == targetDef)) {
+                (void)hm.rebindHotkey("Super Panel", targetDef);
+            }
+        }
+        if (tools3000::ui::NativeSuperPanelHost::instance().isVisible()) {
+            tools3000::ui::NativeSuperPanelHost::instance().hide();
+        }
+
+        // 2. 同步全部用户动作流与预设热键（新增注册 / 修改重绑 / 删除清理）
+        syncWorkflowHotkeys();
+
+        // 3. 热重载文本扩展器配置与磁盘短语库 (config/text_expander_rules.json) 并按启用态同步钩子
+        tools3000::text_expander::TextExpanderManager::instance().reloadFromConfigAndDisk();
+
+        // 4. 热重载屏幕实时画图配置与全局热键状态
+        tools3000::ui::ScreenAnnotatorOverlay::instance().reloadFromConfig();
+        const auto annotCur = tools3000::ui::ScreenAnnotatorOverlay::instance().getSettings();
+        const std::string annotHkPath = std::string("/hotkeys/") + tools3000::ui::kScreenAnnotatorHotkeyName;
+        const std::string annotHkText = tools3000::core::ConfigManager::instance().get<std::string>(
+            annotHkPath, tools3000::ui::kDefaultScreenAnnotatorHotkey);
+        bool annotHasKey = false;
+        if (annotHkText.empty()) {
+            (void)hm.clearHotkey(tools3000::ui::kScreenAnnotatorHotkeyName);
+        } else if (const auto targetAnnot = tools3000::core::HotkeyDef::fromString(annotHkText)) {
+            const auto curAnnot = hm.getHotkeyDef(tools3000::ui::kScreenAnnotatorHotkeyName);
+            if (!curAnnot.has_value() || !(*curAnnot == *targetAnnot)) {
+                (void)hm.rebindHotkey(tools3000::ui::kScreenAnnotatorHotkeyName, *targetAnnot);
+            }
+            annotHasKey = true;
+        }
+        hm.setHotkeyFeatureEnabled(tools3000::ui::kScreenAnnotatorHotkeyName, annotCur.enabled);
+        hm.setHotkeyArmed(tools3000::ui::kScreenAnnotatorHotkeyName, annotCur.enabled && annotHasKey);
+
+        tools3000::core::MessageBridge::instance().pushEvent("hotkeys:changed", {{"source", srcTag}});
+        LOG_INFO("Main: post-config-sync reloaded super panel, workflows, and text expander (source={})", srcTag);
+    };
+    tools3000::core::backup::ConfigBackupService::instance().setPostConfigSyncCallback(std::move(postConfigSyncCb));
+
     // 9. 更新检查与升级后离线更新日志（What's New）状态初始化：
     //    全新安装静默锚定当前版本绝不弹窗，仅真实跨版升级后按偏好准备展示。
     tools3000::core::UpdateChecker::instance().initializeStartupChangelogState();
@@ -4570,12 +5515,87 @@ void initializeSubsystems(HWND hwnd) {
     tools3000::core::WinUtils::scheduleQuietIdleTrim(5500);
 }
 
+/// 仅当用户显式开启 /search/stopServiceOnExit 时，在主程序退出收尾阶段平滑停止正在运行的
+/// Tools3000_SearchService Windows 服务（有限短超时防卡死退出；未开启或服务未运行时严格 0 唤醒、0 触碰）。
+void stopSearchServiceOnExitIfConfigured() {
+    if (!tools3000::core::ConfigManager::instance().get<bool>("/search/stopServiceOnExit", false)) {
+        return;
+    }
+
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) {
+        return;
+    }
+    struct ScmCloser {
+        SC_HANDLE h = nullptr;
+        ~ScmCloser() {
+            if (h) CloseServiceHandle(h);
+        }
+    } scmGuard{scm};
+
+    SC_HANDLE svc = OpenServiceW(scm, L"Tools3000_SearchService", SERVICE_QUERY_STATUS | SERVICE_STOP);
+    if (!svc) {
+        return;
+    }
+    ScmCloser svcGuard{svc};
+
+    SERVICE_STATUS_PROCESS ssp{};
+    DWORD bytesNeeded = 0;
+    if (!QueryServiceStatusEx(
+            svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &bytesNeeded)) {
+        return;
+    }
+    if (ssp.dwCurrentState != SERVICE_RUNNING && ssp.dwCurrentState != SERVICE_START_PENDING) {
+        return;
+    }
+
+    SERVICE_STATUS stopStatus{};
+    if (!ControlService(svc, SERVICE_CONTROL_STOP, &stopStatus)) {
+        const DWORD err = GetLastError();
+        if (err != ERROR_SERVICE_NOT_ACTIVE) {
+            LOG_WARN("Main: failed to request stop for Tools3000_SearchService on exit (err={})", err);
+        }
+        return;
+    }
+
+    constexpr DWORD kMaxWaitMs = 1500;
+    constexpr DWORD kPollStepMs = 75;
+    bool stopped = (stopStatus.dwCurrentState == SERVICE_STOPPED);
+    for (DWORD waited = 0; !stopped && waited < kMaxWaitMs; waited += kPollStepMs) {
+        Sleep(kPollStepMs);
+        SERVICE_STATUS_PROCESS pollSsp{};
+        DWORD pollBytes = 0;
+        if (!QueryServiceStatusEx(
+                svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&pollSsp), sizeof(pollSsp), &pollBytes)) {
+            break;
+        }
+        if (pollSsp.dwCurrentState == SERVICE_STOPPED) {
+            stopped = true;
+            break;
+        }
+    }
+    if (stopped) {
+        LOG_INFO("Main: Tools3000_SearchService stopped gracefully on app exit");
+    } else {
+        LOG_WARN("Main: timed out waiting for Tools3000_SearchService to stop on exit, proceeding with shutdown");
+    }
+}
+
 void shutdownSubsystems() {
     tools3000::core::WinUtils::setQuietIdleTrimTrigger(nullptr);
     if (g_hostThemeSubId != 0) {
         tools3000::core::EventBus::instance().unsubscribeAndWait(g_hostThemeSubId);
         g_hostThemeSubId = 0;
     }
+    if (g_openTranslatorSubId != 0) {
+        tools3000::core::EventBus::instance().unsubscribeAndWait(g_openTranslatorSubId);
+        g_openTranslatorSubId = 0;
+    }
+    if (g_translateSettingsSubId != 0) {
+        tools3000::core::EventBus::instance().unsubscribeAndWait(g_translateSettingsSubId);
+        g_translateSettingsSubId = 0;
+    }
+    tools3000::ui::SelectionTranslateTrigger::instance().shutdown();
     if (g_fullscreenWinEventHook) {
         UnhookWinEvent(g_fullscreenWinEventHook);
         g_fullscreenWinEventHook = nullptr;
@@ -4590,6 +5610,8 @@ void shutdownSubsystems() {
     // plugin teardown. Even if a third-party worker is slow, Explorer cannot
     // retain a clickable-looking icon for an instance already shutting down.
     tools3000::tray::TrayIcon::instance().destroy();
+    tools3000::core::backup::ConfigBackupService::instance().setTodoReloadCallback({});
+    tools3000::core::backup::ConfigBackupService::instance().setPostConfigSyncCallback({});
     tools3000::ui::TodoReminderService::instance().shutdown();
     tools3000::core::UpdateChecker::instance().shutdown();
     // 先关闭原生 UI 宿主与浮层入口并卸下全局输入钩子，阻止新的 IPC 请求或高频输入回调进入即将卸载的插件 DLL。
@@ -4609,6 +5631,7 @@ void shutdownSubsystems() {
     tools3000::ui::CinemaZoomEngine::instance().shutdown();
     tools3000::core::LuaEngine::instance().shutdown();
     tools3000::core::PluginManager::instance().shutdownPlugins();
+    stopSearchServiceOnExitIfConfigured();
     tools3000::core::HotkeyManager::instance().shutdown();
     tools3000::core::BuiltinCommandBus::instance().clearHandlers();
     tools3000::core::MonitorBrightnessController::instance().shutdown();
@@ -4617,9 +5640,11 @@ void shutdownSubsystems() {
     tools3000::core::ShellContextMenuService::instance().shutdown();
     tools3000::ui::QuickTranslatePopupWindow::instance().shutdown();
     tools3000::ui::InPlaceTextReplacer::instance().shutdown();
+    tools3000::core::translate::TtsPlayer::instance().shutdown();
     tools3000::ui::PasteQueueOverlay::instance().shutdown();
     tools3000::ui::ToastOverlay::instance().shutdown();
     tools3000::ui::SpotlightOverlay::instance().shutdown();
+    tools3000::ui::ScreenAnnotatorOverlay::instance().shutdown();
     tools3000::core::RemoteMasterEngine::instance().shutdown();
     tools3000::core::WinUtils::emergencyFlushInputState();
     tools3000::core::StatsManager::instance().shutdown();
@@ -4673,6 +5698,23 @@ void showSettingsWindow(const std::string& initialPage, const std::string& subTa
     }
 }
 
+void showTranslatorWindow(const std::string& initialText, bool autoTranslate) {
+    tools3000::tray::TrayIcon::instance().ensureCreated();
+    if (!tools3000::ui::NativeUiHostClient::isGpuiHostAvailable()) {
+        return;
+    }
+    auto& gpui = tools3000::ui::NativeUiHostClient::gpuiInstance();
+    if (gpui.ensureConnected(4000)) {
+        gpui.grantForegroundToHost();
+        nlohmann::json payload = nlohmann::json::object();
+        if (!initialText.empty()) {
+            payload["text"] = initialText;
+        }
+        payload["autoTranslate"] = autoTranslate;
+        gpui.sendCommand("translator", "show", payload);
+    }
+}
+
 void showSearchWindowForActiveEngine(const std::string& initialQuery, bool allowToggleMinimize) {
     if (!tools3000::ui::NativeUiHostClient::isGpuiHostAvailable()) {
         return;
@@ -4705,6 +5747,7 @@ static bool isAnyHostSurfaceActive() noexcept {
     return tools3000::core::KeyboardHook::instance().isAnyCaptureOverlayVisible() ||
            tools3000::core::KeyboardHook::instance().isRecordingMode() ||
            tools3000::ui::SpotlightOverlay::instance().isActive() ||
+           tools3000::ui::ScreenAnnotatorOverlay::instance().isActive() ||
            gpuiSettingsVisible ||
            tools3000::ui::QuickLookWindow::instance().isGpuiSearchVisible() ||
            tools3000::ui::isAnyClipboardPopupVisible() ||
@@ -4728,7 +5771,8 @@ static void cleanupQuietIdleWorkingSet(HWND hwnd) {
     const bool overlayBusy =
         tools3000::core::KeyboardHook::instance().isAnyCaptureOverlayVisible() ||
         tools3000::core::KeyboardHook::instance().isRecordingMode() ||
-        tools3000::ui::SpotlightOverlay::instance().isActive();
+        tools3000::ui::SpotlightOverlay::instance().isActive() ||
+        tools3000::ui::ScreenAnnotatorOverlay::instance().isActive();
     if (mousePressed || overlayBusy) {
         if (hwnd && IsWindow(hwnd)) {
             SetTimer(hwnd, TIMER_ID_QUIET_IDLE_CLEANUP, 3000, nullptr);
@@ -5009,23 +6053,17 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             const auto parsed = nlohmann::json::parse(raw, nullptr, false);
             if (parsed.is_object()) {
                 const std::string imgPath = parsed.value("path", std::string{});
+                const bool openOcrWorkbench = parsed.value("openOcrWorkbench", false);
                 if (!imgPath.empty()) {
                     tools3000::core::EventBus::instance().publish(
-                        tools3000::core::ActionPinImageFileEvent{imgPath, false, false});
+                        tools3000::core::ActionPinImageFileEvent{imgPath, false, false, openOcrWorkbench});
                 }
             }
         }
         return 0;
     }
 
-    if (g_wmDevToolboxSettings != 0 && msg == g_wmDevToolboxSettings) {
-        if (wParam == 0 && lParam == 0 && tools3000::core::dev_toolbox::isEnabled()) {
-            showSettingsWindow("dev_toolbox");
-            tools3000::core::MessageBridge::instance().pushEvent("settings:navigate", {{"page", "dev_toolbox"}});
-        }
-        return 0;
-    }
-
+    if (tools3000::ui::dev_toolbox_host::handleSettingsRequest(msg, wParam, lParam, showSettingsWindow)) return 0;
     if (g_wmOpenSettingsPageRequest != 0 && msg == g_wmOpenSettingsPageRequest) {
         const auto reqPath = tools3000::core::WinUtils::getConfigDirectory() / L"cli_open_settings.json";
         std::ifstream ifs(reqPath, std::ios::binary);
@@ -5102,6 +6140,7 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             tools3000::keyboard_remapper::KeyboardRemapper::instance().resetRuntimeState();
             tools3000::ui::CinemaZoomEngine::instance().handleSystemInterruption("session_lock_or_logoff");
             tools3000::ui::SpotlightOverlay::instance().dismiss();
+            tools3000::ui::ScreenAnnotatorOverlay::instance().exitAndClear();
             tools3000::core::WinUtils::trimWorkingSet();
         } else if (wParam == WTS_SESSION_UNLOCK) {
             LOG_INFO("检测到 Windows 系统会话解锁，恢复正常工作状态");
@@ -5121,6 +6160,7 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             tools3000::keyboard_remapper::KeyboardRemapper::instance().resetRuntimeState();
             tools3000::ui::CinemaZoomEngine::instance().handleSystemInterruption("power_suspend");
             tools3000::ui::SpotlightOverlay::instance().dismiss();
+            tools3000::ui::ScreenAnnotatorOverlay::instance().exitAndClear();
             tools3000::core::WinUtils::trimWorkingSet();
         } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
             LOG_INFO("检测到系统从休眠或睡眠中唤醒 (0x{:X})，防御性重置输入拦截状态", wParam);

@@ -15,6 +15,7 @@
 #include "core/ipc/MessageBridge.h"
 #include "core/logger/Logger.h"
 #include "common/PrivateClipboard.h"
+#include "core/stats/StatsManager.h"
 #include "core/utils/FileLocksmithEngine.h"
 #include "core/utils/QuickLookSelectionProvider.h"
 #include "core/utils/ThemeUtils.h"
@@ -382,6 +383,7 @@ void NativeSuperPanelHost::toggleAtCursor(POINT cursorPt, HWND preferredHwnd) {
 
             if (client.sendCommand("superpanel", "show", payload)) {
                 m_visible.store(true, std::memory_order_release);
+                tools3000::core::StatsManager::instance().recordFeatureUsage("use_wf");
             }
         } catch (const std::exception& ex) {
             LOG_ERROR("NativeSuperPanelHost: failed to show super panel: {}", ex.what());

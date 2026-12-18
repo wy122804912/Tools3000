@@ -22,7 +22,7 @@
 
 ## 2. Transparent Update Cache Gateway & Three Physically Decoupled Low-Entropy Slots
 
-**Local custom build.** This build disables automatic and manual release checks, installer downloads and in-app installation. Existing update preferences are retained. The following gateway behavior describes upstream builds with the updater enabled.
+**Local custom build.** The portable fork checks only the public [wy122804912/Tools3000 release feed](https://api.github.com/repos/wy122804912/Tools3000/releases/latest). It downloads matching portable ZIPs from that repository and verifies the size and SHA-256 digest. It sends no update telemetry and does not use the upstream gateway or mirror. The following gateway description applies to upstream builds.
 
 To prevent anonymous GitHub API rate limiting (`403` at 60 requests/hour on shared/NAT networks), automatic update checks query our open-source Cloudflare Worker cache gateway ([`infra/update-worker/`](../infra/update-worker/)) by default, falling back to official GitHub Releases if unreachable.
 
@@ -75,19 +75,19 @@ Physically decoupled from Slot 1 and Slot 2 — strips app version and all hardw
 
 ```http
 # Regular monthly steady-state report (72h+ install)
-GET https://api.tools3000.org/v1/mod?f=cap,clp,dlg,gst,kc,sch,sp,te,wm,wm_qs,wm_sz&ocr=winml_gpu&idx=500k_2m&c=2
+GET https://api.tools3000.org/v1/mod?f=cap,clp,dlg,gst,kc,sch,sp,td,te,use_cap,use_ocr,wm,wm_qs,wm_sz&ocr=winml_gpu&idx=500k_2m&c=4
 
-# Optional same-month catalog-revision delta (only when upgrading to c>=2 after reporting an older catalog earlier this month)
-GET https://api.tools3000.org/v1/mod?f=wm_qs,wm_sz&ocr=winml_gpu&idx=500k_2m&c=2&cu=1
+# Optional same-month catalog-revision delta (only when upgrading to a newer catalog rev after reporting an older catalog earlier this month)
+GET https://api.tools3000.org/v1/mod?f=use_cap,use_ocr&ocr=winml_gpu&idx=500k_2m&c=4&cu=1
 ```
 
 | Parameter | Meaning | Strict Allowlist |
 | :--- | :--- | :--- |
-| `f` | Sorted, deduplicated shortcodes of currently enabled built-in modules (and Window Manager sub-feature toggles when Window Manager is enabled) | Core 16: `cap`, `sch`, `clp`, `gst`, `dlg`, `kc`, `sp`, `rb`, `te`, `pv`, `wm`, `cl`, `fl`, `ql`, `td` (c>=3), `dt` (c>=4)<br>Window Manager 8 (`c>=2`, master-gated): `wm_sz` (SnapZones), `wm_ws` (Workspaces), `wm_qs` (Alt+Tab Quick Switch), `wm_top` (Always on Top), `wm_op` (Opacity), `wm_drag` (Alt-Drag), `wm_fb` (Focus Border), `wm_mm` (Multi-Monitor) |
+| `f` | Sorted, deduplicated shortcodes of currently enabled built-in modules, master-gated Window Manager sub-modules, and boolean monthly-used built-in sub-features (zero counts, zero paths, zero timestamps, zero content) | Core 15: `cap`, `sch`, `clp`, `gst`, `dlg`, `kc`, `sp`, `rb`, `te`, `pv`, `wm`, `cl`, `fl`, `ql`, `td` (`c>=3`)<br>Window Manager 8 (`c>=2`, master-gated): `wm_sz` (SnapZones), `wm_ws` (Workspaces), `wm_qs` (Alt+Tab Quick Switch), `wm_top` (Always on Top), `wm_op` (Opacity), `wm_drag` (Alt-Drag), `wm_fb` (Focus Border), `wm_mm` (Multi-Monitor)<br>Sub-Feature Monthly Activity 8 (`c>=4`, boolean monthly trigger only): `use_cap` (Screenshot & Pin), `use_rec` (Screen Recording), `use_ocr` (OCR), `use_tr` (In-Place & Capture Translate), `use_pq` (Paste Queue), `use_fm_3p` (3rd-Party File Manager Integration), `use_draw` (Screen Drawing & Annotation), `use_wf` (Workflows & Super Panel) |
 | `ocr` | Last active offline OCR backend (read from local config; never loads ONNX models) | `none`, `winml_gpu`, `winml_cpu`, `opencv` |
 | `idx` | Coarse search index record bucket (read-only header peek on `Tools3000.db`; never starts `Tools3000_Service.exe`) | `off`, `lt500k`, `500k_2m`, `gt2m` |
-| `c` | Built-in module catalog schema revision (so newly added modules/sub-modules compute adoption rates strictly over installs whose catalog includes them, with zero cross-version dilution) | Integer `1`..`99` (currently `4`) |
-| `cu` | Optional same-month catalog-revision upgrade delta flag (when set to `1` with `c >= 2`, increments **only** `mod_cat` and newly added `since == c` sub-modules without re-incrementing `mod_sample`, `ocr`, `idx`, or existing core modules) | `1` or `0` (requires `c >= 2` when `1`; omitted on regular monthly reports) |
+| `c` | Built-in module catalog schema revision (so newly added modules/sub-modules/sub-features compute adoption rates strictly over installs whose catalog includes them, with zero cross-version dilution) | Integer `1`..`99` (currently `4`; not an app version) |
+| `cu` | Optional same-month catalog-revision upgrade delta flag (when set to `1` with `c >= 2`, increments **only** `mod_cat` and newly added `since == c` entries without re-incrementing `mod_sample`, `ocr`, `idx`, or existing core modules) | `1` or `0` (requires `c >= 2` when `1`; omitted on regular monthly reports) |
 
 ### Server-Side Decomposition & How to Disable Completely
 
@@ -98,7 +98,7 @@ GET https://api.tools3000.org/v1/mod?f=wm_qs,wm_sz&ocr=winml_gpu&idx=500k_2m&c=2
   GET https://api.tools3000.org/v1/latest
   ```
 - **100% Zero Outbound Traffic**: Turn off automatic update checks in **`Settings -> System -> General`**, and Tools3000 makes **zero background network connections** unless you explicitly invoke an online feature below.
-- **Download Integrity Guard**: Even when update metadata comes from the cache gateway, the client strictly rejects any installer/portable download URL that does not begin with `https://github.com/yuan278501381/Tools3000/releases/download/`.
+- **Download Integrity Guard (Zero-Trust Dual Verification)**: Even when update metadata comes from the cache gateway, the client strictly allows downloads only from official GitHub Releases (`https://github.com/yuan278501381/Tools3000/...` / GitHub Release asset CDNs) or the official Cloudflare R2 acceleration mirror (`https://dl.tools3000.org/releases/<tag>/<asset>`, configurable via `/general/updateMirrorEnabled`). Regardless of which mirror delivers the bytes, `SHA256SUMS.txt` is always anchored to official GitHub Releases, every package is verified by SHA-256 hash, and every `.exe` installer is additionally verified by Windows Authenticode signature; any mirror error or verification mismatch immediately purges the partial file and falls back seamlessly to official GitHub Releases.
 
 ---
 

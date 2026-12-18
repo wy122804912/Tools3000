@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/WipeString.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -10,6 +12,8 @@
 #include <vector>
 
 namespace tools3000::clipboard {
+
+using common::WipeString;
 
 // Only successful Windows verification starts a lease. Reading the lease never renews it.
 class PasswordAccess final {
@@ -54,15 +58,6 @@ private:
     std::filesystem::path path_;
     std::vector<Entry> entries_;
     bool loaded_ = false;
-};
-
-template<typename Char>
-struct WipeString {
-    std::basic_string<Char>& data;
-    ~WipeString() {
-        volatile Char* p = data.data();
-        for (size_t i = 0; i < data.size(); ++i) p[i] = 0;
-    }
 };
 
 }  // namespace tools3000::clipboard

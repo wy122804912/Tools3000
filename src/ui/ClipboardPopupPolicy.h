@@ -32,8 +32,86 @@ namespace tools3000::ui {
 struct ClipboardPopupPolicy {
     static constexpr int MIN_WINDOW_WIDTH_DIP = 380;
     static constexpr int MIN_WINDOW_HEIGHT_DIP = 360;
+    static constexpr int DEFAULT_SINGLE_PANE_WIDTH_DIP = 420;
+    static constexpr int MAX_SINGLE_PANE_WIDTH_DIP = 1200;
+    static constexpr int MIN_SPLIT_PANE_WIDTH_DIP = 560;
+    static constexpr int DEFAULT_SPLIT_PANE_WIDTH_DIP = 760;
     static constexpr uint64_t NATIVE_DRAG_HIDE_GRACE_MS = 1200;
     static constexpr uint64_t PASTE_KEEP_OPEN_GRACE_MS = 1200;
+
+    /// 判断当前配置是否处于单栏（无右侧详情栏）形态（#159）
+    static constexpr bool isEffectiveSinglePaneMode(bool showPreviewPane, bool minimalMode) noexcept {
+        return !showPreviewPane || minimalMode;
+    }
+
+    /// 按单/双栏形态解析生效逻辑宽度 (DIP)（#159）
+    static constexpr int effectiveWidthDipForMode(
+        bool showPreviewPane,
+        bool minimalMode,
+        int singlePaneWidthDip,
+        int splitPaneWidthDip) noexcept {
+        if (isEffectiveSinglePaneMode(showPreviewPane, minimalMode)) {
+            return std::clamp(singlePaneWidthDip, MIN_WINDOW_WIDTH_DIP, MAX_SINGLE_PANE_WIDTH_DIP);
+        }
+        return std::clamp(splitPaneWidthDip, MIN_SPLIT_PANE_WIDTH_DIP, 2400);
+    }
+
+    /// 切换单栏/双栏时的窗口宽度平滑伸缩求解器（#159）：
+    /// - 保持顶边 Y 与物理高度不变；
+    /// - 优先固定左边缘向右伸展/收缩；若展开后右缘超出当前显示器工作区，则优雅向左回退贴齐右缘绝不掉出屏幕。
+    static inline RECT computeModeResizeRect(
+        const RECT& currentRect,
+        const RECT& monitorWorkArea,
+        unsigned dpi,
+        int targetWidthDip) noexcept {
+        const unsigned safeDpi = (dpi >= 72u) ? dpi : 96u;
+        const float scale = tools3000::core::dpi::scaleForDpi(safeDpi);
+        const int minW = tools3000::core::dpi::scaleMetric(MIN_WINDOW_WIDTH_DIP, scale);
+        const int workW = (std::max)(minW, static_cast<int>(monitorWorkArea.right - monitorWorkArea.left));
+        const int desiredDipW = std::clamp(targetWidthDip, MIN_WINDOW_WIDTH_DIP, 2400);
+        const int nextW = std::clamp(tools3000::core::dpi::scaleMetric(desiredDipW, scale), minW, workW);
+        const int curH = (std::max)(
+            tools3000::core::dpi::scaleMetric(MIN_WINDOW_HEIGHT_DIP, scale),
+            static_cast<int>(currentRect.bottom - currentRect.top));
+
+        int nextLeft = currentRect.left;
+        if (nextLeft + nextW > monitorWorkArea.right) {
+            nextLeft = monitorWorkArea.right - nextW;
+        }
+        if (nextLeft < monitorWorkArea.left) {
+            nextLeft = monitorWorkArea.left;
+        }
+        int nextTop = currentRect.top;
+        if (nextTop + curH > monitorWorkArea.bottom) {
+            nextTop = monitorWorkArea.bottom - curH;
+        }
+        if (nextTop < monitorWorkArea.top) {
+            nextTop = monitorWorkArea.top;
+        }
+        return RECT{nextLeft, nextTop, nextLeft + nextW, nextTop + curH};
+    }
+
+    /// 判定在当前模式下是否应启用卡片悬停窗外放大预览 (#160)
+    static inline bool shouldShowHoverPreview(
+        std::string_view hoverPreviewMode,
+        bool showPreviewPane,
+        bool minimalMode) noexcept {
+        if (hoverPreviewMode == "off") {
+            return false;
+        }
+        if (hoverPreviewMode == "always") {
+            return true;
+        }
+        return isEffectiveSinglePaneMode(showPreviewPane, minimalMode);
+    }
+
+    /// 判定双击/打开剪贴板图片时是否应启动内置 Picasa 看图器 (#160)：
+    /// 必须同时满足用户启用了 picasa_viewer 插件且可执行文件存在；未启用时严格交由系统默认看图器打开。
+    static constexpr bool shouldUseBuiltinPicasaViewer(
+        bool picasaPluginEnabled,
+        bool viewerExeExists) noexcept {
+        return picasaPluginEnabled && viewerExeExists;
+    }
 
     /// 纯数学多屏定位描述与求解输入（支持 100% 无 HWND 确定性多屏混合 DPI 单元测试）
     struct MonitorLayoutTarget {
@@ -54,6 +132,38 @@ struct ClipboardPopupPolicy {
         double anchorRelY = 0.38;
         std::string anchorMonitorDevice;
     };
+
+    static int scaleDipByUiMultiplier(int baseDip, float mult) noexcept {
+        return (std::max)(1, static_cast<int>(std::lround(baseDip * mult)));
+    }
+
+    static PlacementInput buildScaledPlacementInput(
+        const tools3000::clipboard::ClipboardSettings& cfg, float uiScale) {
+        PlacementInput pin{};
+        pin.mode = cfg.windowPositionMode;
+        pin.widthDip = scaleDipByUiMultiplier(
+            effectiveWidthDipForMode(
+                cfg.showPreviewPane, cfg.minimalMode, cfg.singlePaneWidthDip, cfg.splitPaneWidthDip),
+            uiScale);
+        pin.heightDip = scaleDipByUiMultiplier(cfg.windowHeightDip, uiScale);
+        pin.hasAnchor = cfg.hasFixedAnchor;
+        pin.anchorX = cfg.fixedX;
+        pin.anchorY = cfg.fixedY;
+        pin.anchorRelX = cfg.fixedRelX;
+        pin.anchorRelY = cfg.fixedRelY;
+        pin.anchorMonitorDevice = cfg.fixedMonitorDevice;
+        return pin;
+    }
+
+    static void persistModeWidthDip(tools3000::clipboard::ClipboardSettings& s, int dipW) noexcept {
+        s.windowWidthDip = dipW;
+        if (isEffectiveSinglePaneMode(s.showPreviewPane, s.minimalMode)) {
+            s.singlePaneWidthDip = std::clamp(
+                dipW, MIN_WINDOW_WIDTH_DIP, MAX_SINGLE_PANE_WIDTH_DIP);
+        } else {
+            s.splitPaneWidthDip = std::clamp(dipW, MIN_SPLIT_PANE_WIDTH_DIP, 2400);
+        }
+    }
 
     struct ResolvedPlacement {
         RECT rect{};
@@ -239,6 +349,53 @@ struct ClipboardPopupPolicy {
     /// 判定异步 windowDeactivated / hideWindow 事件的 showEpoch 是否仍然有效（防止旧关闭态反杀刚重开的新窗口）
     static constexpr bool isPopupActionEpochFresh(uint64_t requestEpoch, uint64_t currentEpoch) noexcept {
         return requestEpoch == 0 || requestEpoch >= currentEpoch;
+    }
+
+    /// 判定底层物理滚轮事件 (WM_MOUSEWHEEL / WM_MOUSEHWHEEL) 是否应由无焦点剪贴板浮窗接管转发：
+    /// - 仅在浮窗可见、有效、未处拖移缩放或原生 OLE 拖拽期间触发；
+    /// - 若浮窗自身已是 Win32 前台活动窗口，直接返回 false 交由系统原生路由（零多事）；
+    /// - 若按下 Ctrl/Alt/Win（如电影放大、WindowKit 调透明度）或按住右/中/侧键（摇杆手势），优先让位；
+    /// - 仅当物理光标落在浮窗矩形内且无更高 Z 序非穿透窗口遮挡时返回 true，彻底绕开系统 MouseWheelRouting=0 限制。
+    static constexpr bool shouldForwardHoverWheelToPopup(
+        bool visible,
+        bool hasValidHwnd,
+        bool inSizeMove,
+        bool inNativeDrag,
+        bool foregroundMatchesSelf,
+        bool pointUnoccludedOnPopup,
+        bool blockedModifierDown,
+        bool mouseGestureButtonDown) noexcept {
+        if (!visible || !hasValidHwnd || inSizeMove || inNativeDrag) {
+            return false;
+        }
+        if (foregroundMatchesSelf) {
+            return false;
+        }
+        if (blockedModifierDown || mouseGestureButtonDown) {
+            return false;
+        }
+        return pointUnoccludedOnPopup;
+    }
+
+    /// 按 Win32 WM_MOUSEWHEEL / WM_MOUSEHWHEEL 契约合成转发 WPARAM：
+    /// 高 16 位原样保留 MSLLHOOKSTRUCT.mouseData 原始滚轮增量（完整兼容高精度触控板与无极滚轮），
+    /// 低 16 位精确填充 Shift / 左键状态（支持 Shift+滚轮横向滚动）。
+    static constexpr WPARAM buildWheelForwardWParam(
+        DWORD mouseData,
+        bool shiftDown,
+        bool leftButtonDown) noexcept {
+        const uint16_t wheelDeltaBits = static_cast<uint16_t>((mouseData >> 16) & 0xFFFFu);
+        uint16_t keyFlags = 0;
+        if (shiftDown) keyFlags |= static_cast<uint16_t>(MK_SHIFT);
+        if (leftButtonDown) keyFlags |= static_cast<uint16_t>(MK_LBUTTON);
+        return static_cast<WPARAM>((static_cast<uint32_t>(wheelDeltaBits) << 16) | static_cast<uint32_t>(keyFlags));
+    }
+
+    /// 按 Win32 WM_MOUSEWHEEL / WM_MOUSEHWHEEL 契约将屏幕物理坐标打包为有符号 16 位 LPARAM（副屏负坐标安全）
+    static constexpr LPARAM buildWheelForwardLParam(POINT screenPt) noexcept {
+        const uint32_t lo = static_cast<uint16_t>(static_cast<int16_t>(screenPt.x));
+        const uint32_t hi = static_cast<uint16_t>(static_cast<int16_t>(screenPt.y));
+        return static_cast<LPARAM>(lo | (hi << 16));
     }
 };
 

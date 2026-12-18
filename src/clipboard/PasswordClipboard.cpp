@@ -51,6 +51,53 @@ bool clearMatchingOriginal(HWND owner, const std::string& original) {
 }
 }  // namespace
 
+ClipboardManager::PasswordSession::PasswordSession(ClipboardManager& manager)
+    : manager_(manager), vault_(std::make_unique<PasswordVault>(manager.getDataDir())),
+      generation_(passwordAccess().generation()) {}
+
+ClipboardManager::PasswordSession::~PasswordSession() = default;
+
+bool ClipboardManager::PasswordSession::load() { return vault_->load(); }
+size_t ClipboardManager::PasswordSession::size() const { return vault_->size(); }
+const std::string& ClipboardManager::PasswordSession::description(size_t index) const {
+    return vault_->description(index);
+}
+
+bool ClipboardManager::PasswordSession::live() const {
+    return manager_.isEnabled() && generation_ == passwordAccess().generation();
+}
+
+bool ClipboardManager::PasswordSession::active() const {
+    return live() && passwordAccess().active(GetTickCount64());
+}
+
+bool ClipboardManager::PasswordSession::acceptVerification() {
+    return live() && passwordAccess().verified(generation_, GetTickCount64());
+}
+
+void ClipboardManager::PasswordSession::lock() {
+    manager_.lockPasswords();
+    generation_ = passwordAccess().generation();
+}
+
+bool ClipboardManager::PasswordSession::valid(std::string_view name, std::string_view value) {
+    return PasswordVault::valid(name, value);
+}
+
+bool ClipboardManager::PasswordSession::add(std::string_view name, std::string_view value) {
+    return active() && vault_->add(name, value);
+}
+
+bool ClipboardManager::PasswordSession::remove(size_t index) {
+    return active() && vault_->remove(index);
+}
+
+bool ClipboardManager::PasswordSession::copy(size_t index) {
+    return active() && vault_->use(index, [this](std::string_view value) {
+        return active() && manager_.copyPassword(value);
+    });
+}
+
 bool ClipboardManager::passwordSourceBusy(uint64_t id) const {
     const auto queue = getPasteQueueSnapshot();
     return queue.autoFilling || std::any_of(queue.items.begin(), queue.items.end(),

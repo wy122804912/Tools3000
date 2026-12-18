@@ -16,6 +16,7 @@
 #include "capture/ShortcutHintOverlay.h"
 #include "capture/CornerRadiusHelper.h"
 #include "capture/CaptureToolbarLayout.h"
+#include "capture/CaptureToolbarConfig.h"
 #include "capture/CaptureToolbarAccessibility.h"
 #include "capture/CaptureSelectionGeometry.h"
 #include "capture/WgcWindowCaptureBackend.h"
@@ -90,8 +91,19 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 updateHoverCursor(pt);
                 return 0;
             }
-            // 普通截图模式下若任意核心动作绑定了鼠标中键，消费按下事件并在 WM_MBUTTONUP 执行，防止系统自动滚动干扰
+            // 普通截图模式下：
+            // 1) 中键落在主工具栏或拖拽柄上时消费按下事件，供 WM_MBUTTONUP 执行就地隐藏/恢复定制；
+            // 2) 若任意核心动作绑定了鼠标中键，消费按下事件并在 WM_MBUTTONUP 执行，防止系统自动滚动干扰。
             if (this && m_state && m_state->mode == OverlayMode::Screenshot) {
+                const auto curState = m_state->state.load();
+                if (curState == OverlayState::Selected || curState == OverlayState::Marking) {
+                    const POINT mpt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    if (!m_state->isPointBlockedByCapturePopup(mpt) &&
+                        (isPointInsideRectF(mpt, m_state->primaryToolbarRect) ||
+                         isPointInsideRectF(mpt, m_state->toolbarGripRect))) {
+                        return 0;
+                    }
+                }
                 const auto actionShortcuts = loadCaptureActionShortcutsFromConfig();
                 if (actionShortcuts.pin.isMouseButton() ||
                     actionShortcuts.ocr.isMouseButton() ||
@@ -115,6 +127,16 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                                           m_state->activeElement->tool == MarkupTool::Text &&
                                           m_state->activeElement->isEditing);
                 if (!editingText && !m_state->dragging && !m_state->isMarking) {
+                    const auto curStateNow = m_state->state.load();
+                    const bool hasSelNow = (curStateNow == OverlayState::Selected ||
+                                            curStateNow == OverlayState::Marking);
+                    const POINT mpt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    if (hasSelNow && !m_state->isPointBlockedByCapturePopup(mpt) &&
+                        (isPointInsideRectF(mpt, m_state->primaryToolbarRect) ||
+                         isPointInsideRectF(mpt, m_state->toolbarGripRect))) {
+                        handleToolbarMiddleClick(mpt);
+                        return 0;
+                    }
                     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                     const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
@@ -379,6 +401,31 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     }
                 }
 
+                // 0.5 原地精确尺寸输入模式点击路由（切换宽/高输入框，点击外部退出输入）
+                if (m_state->sizeInlineEdit.active) {
+                    const auto inEditR = [&](const D2D1_RECT_F& r) {
+                        return r.right > r.left && px >= r.left && px <= r.right && py >= r.top && py <= r.bottom;
+                    };
+                    if (inEditR(m_state->sizeInlineEdit.widthBoxRect)) {
+                        m_state->sizeInlineEdit.editingHeight = false;
+                        m_state->sizeInlineEdit.replaceOnFirstDigit = false;
+                        m_state->sizeInlineEdit.lastInputTick = GetTickCount();
+                        m_renderer->invalidate();
+                        return 0;
+                    }
+                    if (inEditR(m_state->sizeInlineEdit.heightBoxRect)) {
+                        m_state->sizeInlineEdit.editingHeight = true;
+                        m_state->sizeInlineEdit.replaceOnFirstDigit = false;
+                        m_state->sizeInlineEdit.lastInputTick = GetTickCount();
+                        m_renderer->invalidate();
+                        return 0;
+                    }
+                    if (inEditR(m_state->sizeHudRect)) {
+                        return 0;
+                    }
+                    cancelSizeInlineEdit();
+                }
+
                 // 1. 严格按渲染 Z 序自顶向下检测已展开弹出层（尺寸菜单 / 下拉菜单 / 样式子菜单），优先级高于底层 HUD 与二维码胶囊
                 if (m_state->isSizeMenuOpen) {
                     auto mr = m_state->sizeMenuRect;
@@ -405,6 +452,17 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                             m_state->showUnitInHud = !m_state->showUnitInHud;
                             tools3000::core::ConfigManager::instance().set<bool>(
                                 "/capture/showSizeUnit", m_state->showUnitInHud);
+                        } else if (inR(lay.customSizeRowRect)) {
+                            beginSizeInlineEdit(hwnd);
+                            return 0;
+                        } else {
+                            for (size_t i = 0; i < CaptureSelectionGeometry::kCommonSizePresets.size(); ++i) {
+                                if (inR(lay.presetChipRects[i])) {
+                                    const auto& preset = CaptureSelectionGeometry::kCommonSizePresets[i];
+                                    applyExactSelectionDimensions(hwnd, preset.width, preset.height);
+                                    return 0;
+                                }
+                            }
                         }
                         m_renderer->invalidate();
                         return 0;
@@ -419,10 +477,26 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     }
                 }
 
-                // 1.1 方案二独立属性微面板（边框 / 填充 / 字色 / 描边 / 外框 / 背景填充）点击路由
+                // 1.1 方案二独立属性微面板（边框 / 填充 / 字色 / 描边 / 外框 / 背景填充 / 形态与笔刷 / 橡皮擦）点击路由
                 if (m_state->stylePopover.type != StylePopoverType::None) {
                     const int hitIdx = hitTestStylePopover(*m_state, px, py);
                     if (hitIdx >= 0) {
+                        if (m_state->stylePopover.hitItems[hitIdx].kind == StylePopoverHitKind::SliderTrack) {
+                            m_state->stylePopover.isDraggingSlider = true;
+                            if (m_state->stylePopover.type == StylePopoverType::EffectBrushStyle &&
+                                m_state->activeElement &&
+                                (m_state->activeElement->tool == MarkupTool::Mosaic ||
+                                 m_state->activeElement->tool == MarkupTool::Blur ||
+                                 m_state->activeElement->tool == MarkupTool::Inpaint)) {
+                                m_state->markup.pushUndoSnapshot();
+                            }
+                            bool markupDirty = false;
+                            if (applyStylePopoverSliderAtX(*m_state, px, markupDirty) && markupDirty) {
+                                m_renderer->markMarkupDirty();
+                            }
+                            m_renderer->invalidate();
+                            return 0;
+                        }
                         bool markupDirty = false;
                         const auto res = applyStylePopoverItem(*m_state, hitIdx, markupDirty);
                         if (res == StylePopoverCommitResult::RequestCustomColor) {
@@ -567,15 +641,14 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     }
                 }
 
-                // 1.3 线型 / 箭头样式子菜单点击与外部自动收起
+                // 1.3 线型 / 箭头样式子菜单点击与外部自动收起（Press-then-Release）
                 SubmenuType dismissedSubmenu = SubmenuType::None;
                 if (m_state->openSubmenu != SubmenuType::None) {
-                    for (const auto& sbtn : m_state->submenuButtons) {
+                    for (size_t si = 0; si < m_state->submenuButtons.size(); ++si) {
+                        const auto& sbtn = m_state->submenuButtons[si];
                         if (px >= sbtn.rect.left && px <= sbtn.rect.right &&
                             py >= sbtn.rect.top && py <= sbtn.rect.bottom) {
-                            const ToolbarButton copied = sbtn;
-                            executeToolbarCommand(copied);
-                            m_renderer->invalidate();
+                            beginToolbarButtonPress(hwnd, sbtn, static_cast<int>(si), /*isSubmenu=*/true, false);
                             return 0;
                         }
                     }
@@ -628,45 +701,20 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                             return 0;
                         }
                     }
-                    // 主工具栏形状组按钮（第 1 个）：已激活形状/聚光灯时点击右下角小箭头区，直接弹出「几何图形 / 聚光灯」切换菜单
+                    // 主工具栏形状组按钮（第 1 个）：已激活形状/聚光灯时点击右下角小箭头区，松手后弹出「几何图形 / 聚光灯」切换菜单
+                    bool openShapeDropdown = false;
                     if (!button->isSecondary && !m_state->toolbarButtons.empty() &&
                         button == &m_state->toolbarButtons[0] && button->hasDropdown &&
                         m_state->mode == OverlayMode::Screenshot) {
-                        const float curScale = (m_state->dpiScale > 0.0f) ? m_state->dpiScale : 1.0f;
+                        const float curScale = (m_state->toolbarLayoutScale > 0.1f) ? m_state->toolbarLayoutScale : (m_state->dpiScale > 0.0f ? m_state->dpiScale : 1.0f);
                         const bool isShapeOrSpotActive = m_state->isMarkupToolActive &&
                             (m_state->currentTool == MarkupTool::Rectangle ||
                              m_state->currentTool == MarkupTool::Ellipse ||
                              m_state->currentTool == MarkupTool::Line ||
                              m_state->currentTool == MarkupTool::Spotlight);
-                        if (isShapeOrSpotActive && px >= button->rect.right - 11.0f * curScale) {
-                            openDropdownMenu(DropdownType::ShapeMode, button->rect);
-                            m_renderer->invalidate();
-                            return 0;
-                        }
+                        openShapeDropdown = isShapeOrSpotActive && px >= button->rect.right - 11.0f * curScale;
                     }
-                    // 如果正在编辑文字且点击的不是文本属性设置按钮，退出编辑
-                    if (m_state->activeElement && m_state->activeElement->tool == MarkupTool::Text && m_state->activeElement->isEditing) {
-                        if (button->command != ToolbarCommand::SelectColor &&
-                            button->command != ToolbarCommand::ChooseCustomColor &&
-                            button->command != ToolbarCommand::ToggleFill &&
-                            button->command != ToolbarCommand::CycleStrokeWidth &&
-                            button->command != ToolbarCommand::ToggleTextOutline &&
-                            button->command != ToolbarCommand::SelectTextOutlineColor &&
-                            button->command != ToolbarCommand::ToggleCurvedTextMode &&
-                            button->command != ToolbarCommand::ToggleTextFontDropdown &&
-                            button->command != ToolbarCommand::ToggleTextStyleDropdown &&
-                            button->command != ToolbarCommand::SelectTextColorTarget) {
-                            m_state->activeElement->isEditing = false;
-                            m_state->isSelectingText = false;
-                            if (m_state->activeElement->text.empty()) {
-                                m_state->markup.removeElement(m_state->activeElement->id);
-                                m_state->activeElement = nullptr;
-                            }
-                            m_renderer->markMarkupDirty();
-                            syncShortcutHintContext();
-                        }
-                    }
-                    executeToolbarCommand(*button);
+                    beginToolbarButtonPress(hwnd, *button, -1, /*isSubmenu=*/false, openShapeDropdown);
                     return 0;
                 }
 
@@ -1087,8 +1135,29 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     }
                 }
 
-                // 5. 选区内部点击流转：未激活元素选中 vs 空白区域开始绘制
+                // 5. 选区内部点击流转：画笔橡皮擦直达 vs 未激活元素选中 vs 空白区域开始绘制
                 if (inSelection) {
+                    if (m_state->isMarkupToolActive && m_state->currentTool == MarkupTool::Eraser) {
+                        if (m_state->activeElement) {
+                            m_state->activeElement->isActive = false;
+                            m_state->activeElement->isEditing = false;
+                            if (m_state->activeElement->tool == MarkupTool::Text && m_state->activeElement->text.empty()) {
+                                m_state->markup.removeElement(m_state->activeElement->id);
+                            }
+                            m_state->activeElement = nullptr;
+                        }
+                        prepareMarkupBase();
+                        if (m_state->markupBaseReady) {
+                            m_state->eraserStartSnapshot = m_state->markup.captureSnapshot();
+                            m_state->hasEraserSnapshot = true;
+                            m_state->eraserMutated = false;
+                            m_state->isErasingStroke = true;
+                            m_state->hasLastEraserPt = false;
+                            applyEraserStrokeStep(point);
+                        }
+                        return 0;
+                    }
+
                     // 测试是否命中画布上的其他标注元素（空心未填充矩形只命中描边轮廓，不遮挡内部绘制）
                     HitResult hit = m_state->markup.getElementAtEx(local, 5, markupHandleScale);
                     if (hit.element) {
@@ -1108,6 +1177,15 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                         m_state->saveCurrentToToolFamily(m_state->currentTool);
                         m_state->isMarkupToolActive = true;
                         m_state->currentTool = hit.element->tool;
+                        if (hit.element->tool == MarkupTool::Mosaic ||
+                            hit.element->tool == MarkupTool::Blur ||
+                            hit.element->tool == MarkupTool::Inpaint) {
+                            m_state->effectFreehandMode = hit.element->isFreehandMask;
+                            if (hit.element->isFreehandMask) {
+                                m_state->effectBrushWidth = std::clamp(
+                                    static_cast<int>(std::lround(hit.element->thickness)), 8, 64);
+                            }
+                        }
                         m_state->isEditingOutlineColor = false;
                         m_state->currentShapeColorChannel = 0;
                         m_state->currentStrokeWidth = static_cast<int>(std::round(hit.element->thickness));
@@ -1127,6 +1205,7 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                                     m_state->currentEndCap = LineCapStyle::OpenArrow;
                                     break;
                                 case ArrowStyle::Tech:
+                                case ArrowStyle::HollowTapered:
                                     m_state->currentStartCap = LineCapStyle::None;
                                     m_state->currentEndCap = LineCapStyle::StealthArrow;
                                     break;
@@ -1456,16 +1535,15 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
         case WM_MOUSEMOVE: {
             if (!this) break;
 
-            // 高回报率鼠标 (1000Hz~4000Hz) 队列合并：非自由画笔涂鸦态下直接吸收消息队列中积压的陈旧过期 WM_MOUSEMOVE，
-            // 确保每帧 D2D 合成始终直达物理光标最新坐标，彻底消除长时运行或 4K 多屏下的拖尾粘滞。
-            if (!(m_state->isMarking && m_state->currentTool == MarkupTool::Pen)) {
-                MSG coalesced{};
-                int drained = 0;
-                while (drained < 32 &&
-                       PeekMessageW(&coalesced, hwnd, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE)) {
-                    wParam = coalesced.wParam;
-                    lParam = coalesced.lParam;
-                    ++drained;
+            // 高回报率鼠标严格保序合并：仅当队头鼠标消息确为 WM_MOUSEMOVE 且非画笔涂鸦/非工具栏按压态时吸收
+            if (CaptureToolbarPressState::canCoalesceMouseMove(
+                    m_state->isMarking && m_state->currentTool == MarkupTool::Pen, m_state->pressedToolbarButton.active)) {
+                MSG nextMouse{}, coalesced{};
+                for (int drained = 0; drained < 32 &&
+                     PeekMessageW(&nextMouse, hwnd, WM_MOUSEFIRST, WM_MOUSELAST, PM_NOREMOVE) &&
+                     CaptureToolbarPressState::shouldAbsorbNextMouseMessage(nextMouse.message) &&
+                     PeekMessageW(&coalesced, hwnd, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE); ++drained) {
+                    wParam = coalesced.wParam; lParam = coalesced.lParam;
                 }
             }
 
@@ -1621,6 +1699,23 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 }
             }
 
+            if (m_state->pressedToolbarButton.active) {
+                const bool leftDown = (wParam & MK_LBUTTON) != 0;
+                MSG pendingUp{};
+                const bool hasQueuedUp = !leftDown && hwnd &&
+                    PeekMessageW(&pendingUp, hwnd, WM_LBUTTONUP, WM_LBUTTONUP, PM_NOREMOVE) != 0;
+                if (CaptureToolbarPressState::shouldCancelPressOnMoveWithoutLeftButton(true, leftDown, hasQueuedUp)) {
+                    const auto snap = m_state->pressedToolbarButton.takeAndReset();
+                    if (snap.acquiredCapture && hwnd && GetCapture() == hwnd) ReleaseCapture();
+                    m_renderer->invalidate();
+                } else {
+                    m_renderer->invalidate();
+                    m_state->lastMousePos = m_state->currentCursor;
+                    updateHoverCursor(m_state->currentCursor);
+                    return 0;
+                }
+            }
+
             if (m_state->stylePopover.type != StylePopoverType::None) {
                 const float mx = static_cast<float>(m_state->currentCursor.x);
                 const float my = static_cast<float>(m_state->currentCursor.y);
@@ -1690,6 +1785,22 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     }
                 }
                 m_renderer->invalidate();
+            }
+
+            if (m_state->stylePopover.isDraggingSlider) {
+                bool markupDirty = false;
+                if (applyStylePopoverSliderAtX(*m_state, static_cast<float>(m_state->currentCursor.x), markupDirty) &&
+                    markupDirty) {
+                    m_renderer->markMarkupDirty();
+                }
+                m_renderer->invalidate();
+                return 0;
+            }
+
+            if (m_state->isErasingStroke) {
+                applyEraserStrokeStep(m_state->currentCursor);
+                m_state->lastMousePos = m_state->currentCursor;
+                return 0;
             }
 
             if (m_state->sliderPopup.isDragging) {
@@ -2248,6 +2359,11 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
         case WM_LBUTTONUP: {
             if (!this) break;
 
+            if (m_state->pressedToolbarButton.active) {
+                completeToolbarButtonPress(hwnd, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+                return 0;
+            }
+
             if (m_state->isLongImageMode() &&
                 m_state->longCanvas.dragMode != CaptureState::LongCanvasDragMode::None) {
                 const auto prevDrag = m_state->longCanvas.dragMode;
@@ -2264,6 +2380,31 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
 
             if (m_state->isDraggingToolbar) {
                 m_state->isDraggingToolbar = false;
+                m_renderer->invalidate();
+                updateHoverCursor(m_state->currentCursor);
+                return 0;
+            }
+
+            if (m_state->stylePopover.isDraggingSlider) {
+                m_state->stylePopover.isDraggingSlider = false;
+                saveUserMarkupPreferences(*m_state);
+                updateHoverMenuStateOnMouseMove(hwnd, m_state->currentCursor, false);
+                m_renderer->invalidate();
+                updateHoverCursor(m_state->currentCursor);
+                return 0;
+            }
+
+            if (m_state->isErasingStroke) {
+                m_state->isErasingStroke = false;
+                m_state->hasLastEraserPt = false;
+                if (m_state->hasEraserSnapshot) {
+                    m_state->hasEraserSnapshot = false;
+                    if (m_state->eraserMutated) {
+                        m_state->markup.commitUndoSnapshot(std::move(m_state->eraserStartSnapshot));
+                        m_renderer->markMarkupDirty();
+                    }
+                }
+                m_state->eraserMutated = false;
                 m_renderer->invalidate();
                 updateHoverCursor(m_state->currentCursor);
                 return 0;
@@ -2597,6 +2738,14 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     }
                 }
                 rebuildToolbarButtons(currentSelectionRect());
+                // 双击顶部尺寸胶囊：原地激活精确像素尺寸 (W × H) 行内输入，绝不误触发双击确认截图
+                if (m_state->sizeHudRect.right > m_state->sizeHudRect.left &&
+                    pt.x >= m_state->sizeHudRect.left && pt.x <= m_state->sizeHudRect.right &&
+                    pt.y >= m_state->sizeHudRect.top && pt.y <= m_state->sizeHudRect.bottom) {
+                    beginSizeInlineEdit(hwnd);
+                    updateHoverCursor(pt);
+                    return 0;
+                }
                 if (m_state->toolbarGripRect.right > m_state->toolbarGripRect.left &&
                     pt.x >= m_state->toolbarGripRect.left && pt.x <= m_state->toolbarGripRect.right &&
                     pt.y >= m_state->toolbarGripRect.top && pt.y <= m_state->toolbarGripRect.bottom) {
@@ -2671,10 +2820,15 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                         return handleMessage(hwnd, WM_LBUTTONDOWN, wParam, lParam);
 
                     case DoubleClickIntent::RepeatToolbarAction:
-                        if (hitBtn) executeToolbarCommand(*hitBtn);
-                        return 0;
+                        return handleMessage(hwnd, WM_LBUTTONDOWN, wParam, lParam);
 
                     case DoubleClickIntent::ConsumeNoOp:
+                        if (hitBtn && isTerminalToolbarCommand(hitBtn->command) &&
+                            !(m_state->lastTerminalToolbarCommand == hitBtn->command &&
+                              m_state->lastTerminalToolbarTriggerTick != 0 &&
+                              (GetTickCount() - m_state->lastTerminalToolbarTriggerTick) <= GetDoubleClickTime())) {
+                            return handleMessage(hwnd, WM_LBUTTONDOWN, wParam, lParam);
+                        }
                         return 0;
 
                     case DoubleClickIntent::ToggleSelectionCornerRadius:
@@ -2817,6 +2971,7 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                                         m_state->currentEndCap = LineCapStyle::OpenArrow;
                                         break;
                                     case ArrowStyle::Tech:
+                                    case ArrowStyle::HollowTapered:
                                         m_state->currentStartCap = LineCapStyle::None;
                                         m_state->currentEndCap = LineCapStyle::StealthArrow;
                                         break;
@@ -2908,44 +3063,25 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
 
         case WM_RBUTTONUP: {
             if (!this) break;
+            m_state->pressedToolbarButton.cancel();
             CaptureShortcutPolicy::cancelShiftTapCandidate(m_state->shiftTapCandidate);
 
-            // 0. 已选区截图态下右键点击主工具栏：
-            //    - 第 1 个形状组按钮：弹出「几何图形 / 聚光灯」模式切换菜单
+            // 0. 已选区截图态下右键点击主/二级工具栏：
+            //    - 形状组按钮：弹出「几何图形 / 聚光灯」模式切换菜单
             //    - 「快速保存」按钮：弹出系统另存为对话框 (SaveAs)
+            //    - 其余主/二级工具栏区域或拖拽柄：弹出就地工具栏定制菜单（隐藏按钮 / 恢复全部 / 自定义工具栏...），绝不误清选区
             if (m_state->mode == OverlayMode::Screenshot &&
                 ((int)m_state->state.load() == (int)OverlayState::Selected ||
                  (int)m_state->state.load() == (int)OverlayState::Marking)) {
                 POINT rpt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                 rebuildToolbarButtons(currentSelectionRect());
-                const bool blockedByDropdown =
-                    (m_state->stylePopover.type != StylePopoverType::None &&
-                     isPointInsideRectF(rpt, m_state->stylePopover.popupRect)) ||
-                    (m_state->dropdownMenu.type != DropdownType::None &&
-                     (isPointInsideRectF(rpt, m_state->dropdownMenu.menuRect) ||
-                      isPointInsideRectF(rpt, m_state->dropdownMenu.childMenuRect))) ||
-                    (m_state->sliderPopup.type != SliderPopupType::None &&
-                     isPointInsideRectF(rpt, m_state->sliderPopup.popupRect)) ||
-                    (m_state->openSubmenu != SubmenuType::None &&
-                     isPointInsideRectF(rpt, m_state->openSubmenuRect));
-                if (!blockedByDropdown && !m_state->toolbarButtons.empty()) {
-                    const auto& shapeBtn = m_state->toolbarButtons[0];
-                    if (rpt.x >= shapeBtn.rect.left && rpt.x <= shapeBtn.rect.right &&
-                        rpt.y >= shapeBtn.rect.top && rpt.y <= shapeBtn.rect.bottom) {
-                        openDropdownMenu(DropdownType::ShapeMode, shapeBtn.rect);
-                        m_renderer->invalidate();
-                        return 0;
-                    }
-                    for (const auto& btn : m_state->toolbarButtons) {
-                        if (rpt.x >= btn.rect.left && rpt.x <= btn.rect.right &&
-                            rpt.y >= btn.rect.top && rpt.y <= btn.rect.bottom) {
-                            const auto rightAction = resolveToolbarCompletionAction(btn.command, /*isRightClick=*/true);
-                            if (rightAction && *rightAction == CaptureCompletionAction::SaveAs) {
-                                triggerSaveSelectionAs(hwnd);
-                                return 0;
-                            }
-                        }
-                    }
+                const bool onAnyToolbar =
+                    isPointInsideRectF(rpt, m_state->primaryToolbarRect) ||
+                    isPointInsideRectF(rpt, m_state->toolbarGripRect) ||
+                    isPointInsideRectF(rpt, m_state->secondaryToolbarRect);
+                if (!m_state->isPointBlockedByCapturePopup(rpt) && onAnyToolbar) {
+                    handleToolbarRightClick(hwnd, rpt);
+                    return 0;
                 }
             } else if (m_state->mode == OverlayMode::RecordRegion &&
                        m_state->recordSetup.format != RecordFormat::GIF &&
@@ -3072,6 +3208,68 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void CaptureInput::handleToolbarRightClick(HWND hwnd, POINT rpt) {
+    std::string hitCustomId;
+    for (const auto& btn : m_state->toolbarButtons) {
+        if (!isPointInsideRectF(rpt, btn.rect)) continue;
+        if (btn.command == ToolbarCommand::SelectTool && btn.hasDropdown) {
+            openDropdownMenu(DropdownType::ShapeMode, btn.rect);
+            if (m_renderer) m_renderer->invalidate();
+            return;
+        }
+        const auto rightAction = resolveToolbarCompletionAction(btn.command, /*isRightClick=*/true);
+        if (rightAction && *rightAction == CaptureCompletionAction::SaveAs) {
+            triggerSaveSelectionAs(hwnd);
+            return;
+        }
+        const std::string_view cid = resolveCaptureToolbarCustomId(btn);
+        if (!cid.empty()) hitCustomId.assign(cid.data(), cid.size());
+        break;
+    }
+    const bool isZh = tools3000::core::isUiLanguageChinese();
+    const bool hasHiddenButtons = !loadCaptureToolbarHiddenFromConfig().empty();
+    tools3000::core::WinUtils::applyNativeMenuTheme();
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    constexpr UINT kCmdHideBtn = 1, kCmdRestoreAll = 2, kCmdOpenCustomizer = 3;
+    bool hasPriorItem = false;
+    if (!hitCustomId.empty()) {
+        AppendMenuW(menu, MF_STRING, kCmdHideBtn, tools3000::core::trWCstrFor(isZh, L"隐藏此按钮", L"Hide this button"));
+        hasPriorItem = true;
+    }
+    if (hasHiddenButtons) {
+        AppendMenuW(menu, MF_STRING, kCmdRestoreAll, tools3000::core::trWCstrFor(isZh, L"恢复全部工具栏按钮", L"Restore all toolbar buttons"));
+        hasPriorItem = true;
+    }
+    if (hasPriorItem) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCmdOpenCustomizer, tools3000::core::trWCstrFor(isZh, L"自定义工具栏...", L"Customize toolbar..."));
+    POINT screenPt = rpt;
+    ClientToScreen(hwnd, &screenPt);
+    struct ModalMenuGuard {
+        HoverMenuControllerState& hm;
+        explicit ModalMenuGuard(HoverMenuControllerState& h) noexcept : hm(h) { hm.modalDialogActive = true; }
+        ~ModalMenuGuard() noexcept { hm.modalDialogActive = false; }
+    } modalGuard(m_state->hoverMenu);
+    const UINT chosen = static_cast<UINT>(TrackPopupMenuEx(
+        menu, tools3000::core::resolvePopupMenuAlignFlags() | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+        screenPt.x, screenPt.y, hwnd, nullptr));
+    DestroyMenu(menu);
+    if (chosen == kCmdHideBtn && !hitCustomId.empty()) {
+        (void)applyToolbarInPlaceToggle(false, hitCustomId);
+    } else if (chosen == kCmdRestoreAll) {
+        (void)applyToolbarInPlaceToggle(true);
+    } else if (chosen == kCmdOpenCustomizer) {
+        ShortcutHintOverlay::instance().hide();
+        if (m_cancelCb) m_cancelCb();
+        tools3000::core::MainThreadDispatcher::instance().post([]() {
+            tools3000::core::MessageBridge::instance().invokeHandler("tray.action", {{"action", "openSettings"}, {"page", "capture"}});
+            tools3000::core::MessageBridge::instance().pushEvent("settings:navigate", {
+                {"page", "capture"}, {"navId", "capture"}, {"subTab", "screenshot"}, {"focusSection", "toolbar_customizer"}
+            });
+        });
+    }
 }
 
 } // namespace tools3000::capture

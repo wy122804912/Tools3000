@@ -25,7 +25,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarPlacement};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{h_flex, v_flex, TitleBar};
+use gpui_kit::component::{h_flex, v_flex, Sizable as _, Size, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     canvas, div, hsla, point, px, AnyElement, AppContext as _, Bounds, ClipboardItem,
@@ -36,7 +36,7 @@ use gpui_kit::{
 use serde_json::{json, Value};
 use tools3000_ipc_client::{call_rpc, call_rpc_fire_and_forget};
 use tools3000_settings_model::{
-    action_label_en, build_domain_update_rpc_with_context, count_modified_settings,
+    action_label_en, build_domain_update_rpc_with_context, count_modified_settings_for_page,
     default_active_plugins, default_sub_tab, default_value, evaluate_dependency,
     evaluate_dependency_hints, find_page_by_id, float_stepper_from_hundredths,
     float_stepper_to_hundredths, hotkey_supports_app_exclusion, is_modified,
@@ -54,32 +54,36 @@ use crate::assets_icons::{lucide_svg, nav_icon_name};
 use crate::host_router::is_ipc_connected;
 use crate::i18n::{self, h_dir, is_rtl, ltr_isolate, RtlStyledExt};
 use crate::ipc_errors::friendly_backend_error;
+use crate::typography::{fpx, scale_dim, spx};
 use crate::theme_bridge::{
     apply_gpui_theme, current_surface_material, detect_system_dark_mode, normalize_accent_id,
     set_current_surface_material, sync_theme_font_for_current_locale, GpuiPalette, SurfaceMaterial,
 };
 use crate::ui_primitives::{
-    animated_page_enter, clear_search_capsule, desktop_status_bar, elevated_card, flat_divider,
-    floating_shadows, hotkey_empty_prompt, hotkey_recorder_slot, hotkey_recording_prompt,
-    kbd_combo, kbd_combo_compact, mono_nav_icon, paper_surface, pill_shadows, section_heading,
-    segmented_item, segmented_track, t3k_btn_icon, truncated_text_with_tooltip, TypographyExt as _,
-    BTN_H_COMPACT, BTN_H_STANDARD, R_CARD, R_CHIP, R_CONTROL, TAB_H_STANDARD, TITLEBAR_H,
+    animated_page_enter, cache_process_icon_uri, clear_app_icon_cache, clear_search_capsule,
+    desktop_status_bar, elevated_card, flat_divider, floating_shadows, get_cached_process_icon,
+    hotkey_empty_prompt, hotkey_exclusion_trigger, hotkey_recorder_slot, hotkey_recording_prompt,
+    kbd_combo,
+    kbd_combo_compact, mono_nav_icon, paper_surface, pill_shadows, section_heading, segmented_item,
+    segmented_track, t3k_btn_icon, t3k_button, truncated_text_with_tooltip, T3kButton,
+    TypographyExt as _, BTN_H_COMPACT, BTN_H_STANDARD, R_CARD, R_CHIP, R_CONTROL, TAB_H_STANDARD,
+    TITLEBAR_H,
 };
 use crate::window_shell::{current_working_set_mb, GpuiHostDiagnostics};
 
-#[path = "settings_modals.rs"]
+#[path = "settings_modals/mod.rs"]
 mod settings_modals;
 #[path = "settings_topbar.rs"]
 mod settings_topbar;
 #[path = "gesture_studio.rs"]
 pub(super) mod gesture_studio;
-#[path = "settings_pages_system.rs"]
+#[path = "settings_system/mod.rs"]
 mod pages_system;
 #[path = "stats_studio.rs"]
 mod stats_studio;
-#[path = "settings_pages_media.rs"]
+#[path = "settings_media/mod.rs"]
 mod pages_media;
-#[path = "settings_pages_control.rs"]
+#[path = "settings_control/mod.rs"]
 mod pages_control;
 #[path = "settings_pages_wm_tabs.rs"]
 mod pages_wm_tabs;
@@ -393,13 +397,13 @@ pub(super) fn tab_icon_name(icon_id: &str) -> &'static str {
     }
 }
 
-/// 统一构造精密桌面高度按钮（26px / 30px / 32px，r_6 圆角）
-pub(super) fn std_button(id: impl Into<SharedString>, label: impl Into<SharedString>, height: f32) -> Button {
-    Button::new(id.into())
-        .h(px(height))
-        .px(px(11.0))
-        .rounded(px(R_CONTROL))
-        .label(label.into())
+/// 统一构造全站微晶物理质感按钮（13px 清晰字号 / 500+ 饱满字重 / 28px 紧凑或 32px 标准高度 / 8px 圆角）
+pub(super) fn std_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    height: f32,
+) -> T3kButton {
+    t3k_button(id, label, height)
 }
 
 /// 统一构造中性幽灵图标按钮（带 tooltip，r_6 圆角，自动经多语言管线翻译中文 tooltip）
@@ -411,15 +415,17 @@ pub(super) fn icon_button(
 ) -> Button {
     let raw_tip: SharedString = tip.into();
     let localized_tip = i18n::tr_zh(raw_tip.as_ref());
+    let icon_token = size_px.clamp(16.0, crate::ui_primitives::BTN_SIZE_TOKEN_COMPACT_PX);
     Button::new(id.into())
         .ghost()
-        .size(px(size_px))
-        .rounded(px(R_CONTROL))
+        .with_size(Size::Size(spx(icon_token)))
+        .size(spx(size_px))
+        .rounded(spx(R_CONTROL))
         .icon(t3k_btn_icon(lucide_name))
         .tooltip(localized_tip)
 }
 
-/// 多项可折行中性单选芯片（选中态白底 + 1.5px 细描边 + 勾选微图标，支持 RTL）
+/// 多项可折行高克制中性微晶芯片（对标 Arke / Linear / macOS：未选中柔和轨道灰，选中纯净卡片白/暗底 + 1px 柔和描边 + 轻投影 + 清晰高对比主文，彻底告别刺眼粗蓝框贴纸）
 pub(super) fn selectable_chip(
     id: impl Into<ElementId>,
     label: impl Into<String>,
@@ -428,29 +434,38 @@ pub(super) fn selectable_chip(
 ) -> Stateful<Div> {
     let el = h_dir()
         .id(id)
-        .h(px(BTN_H_COMPACT))
+        .h(spx(BTN_H_COMPACT))
         .max_w_full()
         .overflow_hidden()
-        .px(px(10.0))
-        .rounded(px(R_CONTROL))
-        .gap(px(5.0))
+        .px(spx(10.0))
+        .rounded(spx(R_CONTROL))
+        .gap(spx(5.5))
         .items_center()
         .cursor_pointer()
-        .bg(pal.surface_bg)
-        .text_size(px(crate::typography::TYPE_CAPTION))
+        .bg(if active {
+            pal.surface_bg
+        } else {
+            pal.control_track
+        })
+        .text_size(fpx(crate::typography::TYPE_CAPTION))
         .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-        .text_color(if active { pal.accent_text } else { pal.text_secondary });
+        .text_color(if active { pal.text_primary } else { pal.text_secondary });
 
     let lbl_el = div().min_w_0().truncate().child(label.into());
     if active {
-        el.border(px(1.5))
-            .border_color(pal.accent)
-            .child(lucide_svg("check", 12.0).flex_shrink_0().text_color(pal.accent_text))
+        el.border_1()
+            .border_color(pal.accent_border)
+            .shadow(pill_shadows(pal.dark))
+            .child(lucide_svg("check", scale_dim(11.5)).flex_shrink_0().text_color(pal.accent_text))
             .child(lbl_el)
     } else {
         el.border_1()
-            .border_color(pal.border_subtle)
-            .hover(move |s| s.bg(pal.wash).text_color(pal.text_primary))
+            .border_color(pal.border_hairline)
+            .hover(move |s| {
+                s.bg(pal.surface_elevated)
+                    .border_color(pal.border_subtle)
+                    .text_color(pal.text_primary)
+            })
             .child(lbl_el)
     }
 }
@@ -467,16 +482,16 @@ pub(super) fn segmented_icon_item(
     let fg = if active { pal.text_primary } else { pal.text_secondary };
     let el = h_dir()
         .id(id)
-        .h(px(height_px))
-        .px(px(11.0))
+        .h(spx(height_px))
+        .px(spx(11.0))
         .flex_shrink_0()
-        .rounded(px(5.0))
-        .gap(px(6.0))
+        .rounded(spx(5.0))
+        .gap(spx(6.0))
         .items_center()
         .justify_center()
         .cursor_pointer()
         .whitespace_nowrap()
-        .text_size(px(crate::typography::TYPE_BODY))
+        .text_size(fpx(crate::typography::TYPE_BODY))
         .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
         .text_color(fg);
 
@@ -489,7 +504,7 @@ pub(super) fn segmented_icon_item(
         el.hover(move |s| s.bg(pal.wash).text_color(pal.text_primary))
     };
 
-    el.child(lucide_svg(icon_name, 13.5).text_color(fg))
+    el.child(lucide_svg(icon_name, scale_dim(13.5)).text_color(fg))
         .child(label.into())
 }
 
@@ -503,9 +518,9 @@ pub(super) fn flat_trash_button(
     let localized_tip = i18n::tr_zh(raw_tip.as_ref());
     div()
         .id(id)
-        .size(px(26.0))
+        .size(spx(26.0))
         .flex_shrink_0()
-        .rounded(px(R_CONTROL))
+        .rounded(spx(R_CONTROL))
         .flex()
         .items_center()
         .justify_center()
@@ -513,7 +528,7 @@ pub(super) fn flat_trash_button(
         .text_color(pal.text_muted)
         .hover(move |s| s.bg(pal.wash).text_color(pal.danger))
         .tooltip(move |w, cx| Tooltip::new(localized_tip.clone()).build(w, cx))
-        .child(lucide_svg("trash-2", 13.5).text_color(pal.text_muted))
+        .child(lucide_svg("trash-2", scale_dim(13.5)).text_color(pal.text_muted))
 }
 
 /// 识别单独按下的修饰键标准名（用于 Double+Ctrl / Double+Alt / Double+Shift 双击修饰键录制）
@@ -576,8 +591,13 @@ pub fn format_recorded_hotkey_ex(ev: &KeyDownEvent, allow_single_key: bool) -> O
     };
 
     let m = ev.keystroke.modifiers;
-    let is_fn_key = key_token.starts_with('F') && key_token.len() >= 2 && key_token[1..].chars().all(|c| c.is_ascii_digit());
-    if !allow_single_key && !m.control && !m.alt && !m.shift && !m.platform && !is_fn_key {
+    let is_fn_key = key_token
+        .strip_prefix('F')
+        .and_then(|s| s.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n));
+    // 非单键模式（全局热键）：必须包含 Ctrl/Alt/Win 主修饰键，或是 F1~F24 功能键；
+    // 严禁裸单键与纯 Shift+<字母/数字/空格/标点>（例如 Shift+A / Shift+1 / Shift+Space）劫持日常打字！
+    if !allow_single_key && !m.control && !m.alt && !m.platform && !is_fn_key {
         return None;
     }
 
@@ -596,6 +616,105 @@ pub fn format_recorded_hotkey_ex(ev: &KeyDownEvent, allow_single_key: bool) -> O
     }
     parts.push(&key_token);
     Some(parts.join("+"))
+}
+
+/// 全局热键安全分级（1:1 对齐 C++ 后端安全策略）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeySafetyTier {
+    /// 常规安全组合键，可直接绑定
+    Safe,
+    /// 高频系统/编辑器通用单 Ctrl 组合键（如 Ctrl+C / Ctrl+F / Ctrl+Tab），需弹窗二次确认
+    DangerousCommon,
+    /// 系统核心保留键（Win+L / Ctrl+Alt+Delete / Alt+Tab / Ctrl+Shift+Esc / Alt+F4），绝对禁止绑定
+    HardBlocked,
+}
+
+/// 判定给定全局快捷键组合的安全分级（与 C++ 后端 1:1 对齐）
+pub fn classify_global_hotkey_safety(combo: &str) -> HotkeySafetyTier {
+    let trimmed = combo.trim();
+    if trimmed.is_empty() {
+        return HotkeySafetyTier::Safe;
+    }
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut win = false;
+    let mut is_double = false;
+    let mut main_key = String::new();
+
+    for raw_tok in trimmed.split('+') {
+        let tok = raw_tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        match tok.to_ascii_lowercase().as_str() {
+            "double" => is_double = true,
+            "ctrl" | "control" => ctrl = true,
+            "alt" | "menu" => alt = true,
+            "shift" => shift = true,
+            "win" | "super" | "meta" | "platform" => win = true,
+            "del" | "delete" => main_key = "DELETE".to_string(),
+            "esc" | "escape" => main_key = "ESC".to_string(),
+            "ret" | "return" | "enter" => main_key = "ENTER".to_string(),
+            "back" | "backspace" => main_key = "BACKSPACE".to_string(),
+            "tab" => main_key = "TAB".to_string(),
+            other => main_key = other.to_ascii_uppercase(),
+        }
+    }
+
+    if is_double || main_key.is_empty() {
+        return HotkeySafetyTier::Safe;
+    }
+
+    // 1. 绝对禁止的系统核心保留组合键（1:1 对齐 C++ HotkeyPolicy::classifyHotkeySafety）
+    let is_win_l = win && !ctrl && !alt && !shift && main_key == "L";
+    let is_ctrl_alt_del = ctrl && alt && !win && main_key == "DELETE";
+    let is_alt_tab = alt && !ctrl && !shift && !win && main_key == "TAB";
+    let is_ctrl_shift_esc = ctrl && shift && !alt && !win && main_key == "ESC";
+    let is_alt_f4 = alt && !ctrl && !shift && !win && main_key == "F4";
+    if is_win_l || is_ctrl_alt_del || is_alt_tab || is_ctrl_shift_esc || is_alt_f4 {
+        return HotkeySafetyTier::HardBlocked;
+    }
+
+    // 2. 单 Ctrl + 高频编辑键（设为全局热键将全局劫持复制/粘贴/查找/保存/撤销等基础操作）
+    if ctrl && !alt && !shift && !win {
+        let dangerous_key = matches!(
+            main_key.as_str(),
+            "A" | "C" | "F" | "N" | "P" | "R" | "S" | "T" | "V" | "W" | "X" | "Y" | "Z"
+                | "TAB" | "ENTER" | "BACKSPACE"
+        );
+        if dangerous_key {
+            return HotkeySafetyTier::DangerousCommon;
+        }
+    }
+
+    // 3. 无修饰或仅 Shift 修饰的字母/数字/空格（与 C++ classifyHotkeySafety 镜像一致）
+    if !ctrl && !alt && !win {
+        let is_plain_typing_key = main_key == "SPACE"
+            || (main_key.len() == 1
+                && main_key
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphanumeric()));
+        if is_plain_typing_key {
+            return HotkeySafetyTier::DangerousCommon;
+        }
+    }
+
+    HotkeySafetyTier::Safe
+}
+
+/// 仅动作发送器（手势/触发角/键盘映射目标输出）与透传白名单录制允许 `allowSystemCombos: true`；
+/// 所有全局触发热键录制一律强制 `false`，防止录键时按 Alt+Tab 切窗或按 Win 被底层直接劫持误绑。
+pub(super) fn inline_hotkey_allows_system_combos(target: &str) -> bool {
+    matches!(target, "gst-hotkey" | "hc-hotkey" | "rm-to" | "rm-pt")
+}
+
+/// 全局触发类内联热键（WindowKit 热键、动作流热键、远控急救热键等）须拦截系统硬保留键
+pub(super) fn inline_hotkey_blocks_hard_reserved(target: &str) -> bool {
+    target.starts_with("wm-hk:")
+        || target.starts_with("workflow:")
+        || target == "setting:rem-shortcut"
 }
 
 #[cfg(test)]
@@ -719,10 +838,12 @@ pub(super) enum LazyInputSlot {
     BackupS3Ak,
     BackupS3Sk,
     BackupPassphrase,
+    BackupRestorePass,
     GlobalExcl,
     TodoQuickAdd,
     WfName,
     WfDesc,
+    WfSampleText,
     PinGroupName,
     HistorySearch,
     HotcornerKeystroke,
@@ -755,12 +876,14 @@ impl LazyInputSlot {
             Self::BackupS3Ak => ("Access Key ID", false),
             Self::BackupS3Sk => ("Secret Access Key", true),
             Self::BackupPassphrase => ("AES-256-GCM 端到端加密口令", true),
+            Self::BackupRestorePass => ("输入该备份包的 AES-256 解密口令", true),
             Self::GlobalExcl => ("输入进程名（如 valorant.exe）按回车或点击添加", false),
             Self::TodoQuickAdd => ("快速添加一条待办至「我的一天」，支持 #标签，回车即存...", false),
             Self::WfName => ("动作流名称（如：净化文本并翻译）", false),
             Self::WfDesc => ("简要描述用途（可选）", false),
+            Self::WfSampleText => ("输入或粘贴测试文本，实时查看动作流处理结果...", false),
             Self::PinGroupName => ("输入贴图分组新名称...", false),
-            Self::HistorySearch => ("按文件名、路径或日期筛选截图历史...", false),
+            Self::HistorySearch => ("按文件名、应用、窗口标题或日期筛选...", false),
             Self::HotcornerKeystroke => ("自定义快捷键（如 Win+Tab / Ctrl+Shift+S）", false),
             Self::TeSearch => ("搜索触发词、展开正文或标签...", false),
             Self::TeTrigger => ("触发缩写（如 ;sig 或 ;mail）", false),
@@ -792,12 +915,14 @@ impl LazyInputSlot {
             Self::BackupS3Ak => "Access Key ID",
             Self::BackupS3Sk => "Secret Access Key",
             Self::BackupPassphrase => "AES-256-GCM end-to-end encryption passphrase",
+            Self::BackupRestorePass => "Enter AES-256 passphrase for this backup package",
             Self::GlobalExcl => "Enter process name (e.g. valorant.exe) and press Enter",
             Self::TodoQuickAdd => "Quick add task to My Day, supports #tags, press Enter...",
             Self::WfName => "Workflow name (e.g. Clean text & translate)",
             Self::WfDesc => "Short description (optional)",
+            Self::WfSampleText => "Enter or paste sample text to preview workflow output...",
             Self::PinGroupName => "Enter new pin group name...",
-            Self::HistorySearch => "Filter capture history by name, path, or date...",
+            Self::HistorySearch => "Filter by filename, app, window title, or date...",
             Self::HotcornerKeystroke => "Custom shortcut (e.g. Win+Tab / Ctrl+Shift+S)",
             Self::TeSearch => "Search triggers, expanded text, or tags...",
             Self::TeTrigger => "Trigger abbreviation (e.g. ;sig or ;mail)",
@@ -813,7 +938,11 @@ impl LazyInputSlot {
             Self::FeedbackTitle => "Summarize the issue or suggestion in one sentence...",
             Self::FeedbackContact => "Optional email or GitHub username for follow-up",
         };
-        i18n::t_or("", zh, en)
+        let key = match self {
+            Self::WfSampleText => "workflows.sandbox_sample_placeholder",
+            _ => "",
+        };
+        i18n::t_or(key, zh, en)
     }
 
     pub(super) const fn backup_field_key(self) -> Option<&'static str> {
@@ -897,6 +1026,10 @@ pub struct SettingsAppView {
     pub(super) pending_toasts: Arc<Mutex<Vec<(String, bool)>>>,
     pub(super) pending_action_results: Arc<Mutex<Vec<(String, Value)>>>,
     pub(super) open_windows: Vec<Value>,
+    /// 本会话已通过 `system.getProcessIcons` 查询过的规范化进程名（带负缓存保护，冷退场时清空）
+    proc_icon_queried: HashSet<String>,
+    /// 当前正在异步查询中的规范化进程名集合（防并发重复请求）
+    proc_icon_inflight: HashSet<String>,
 
     // ── 通用控件惰性输入框 & 快捷键录制态 ──
     pub(super) text_inputs: HashMap<String, Entity<InputState>>,
@@ -906,6 +1039,7 @@ pub struct SettingsAppView {
     pub(super) inline_hotkey_target: Option<String>,
     pub(super) inline_hotkey_allow_single: bool,
     pub(super) last_mod_tap: Option<(&'static str, std::time::Instant)>,
+    pub(super) mouse_down_cancelled_recording: Option<(String, std::time::Instant)>,
     pub(super) hotkey_conflicts: HashMap<String, String>,
     pub(super) hotkeys_list: Vec<Value>,
     pub(super) global_exclusions: Vec<String>,
@@ -945,6 +1079,26 @@ pub struct SettingsAppView {
     pub(super) backup_detected_folders: Vec<Value>,
     pub(super) backup_hydrated: bool,
     pub(super) backup_last_status: Option<String>,
+    pub(super) backup_scope_settings: bool,
+    pub(super) backup_scope_gesture_scripts: bool,
+    pub(super) backup_scope_todo: bool,
+    pub(super) backup_scope_clipboard: bool,
+    pub(super) backup_scope_api_secrets: bool,
+    pub(super) backup_scope_preserve_local_paths: bool,
+    pub(super) backup_scope_clip_text: bool,
+    pub(super) backup_scope_clip_color: bool,
+    pub(super) backup_scope_clip_image: bool,
+    pub(super) backup_scope_clip_file: bool,
+    pub(super) backup_scope_clip_max_img_kb: i32,
+    pub(super) backup_scope_clip_max_total_mb: i32,
+    pub(super) backup_scope_clip_max_items: i32,
+    pub(super) backup_local_inspect_path: Option<String>,
+    pub(super) backup_local_inspect_summary: Option<Value>,
+    pub(super) backup_local_requires_passphrase: bool,
+    pub(super) backup_local_export_encrypt: bool,
+    pub(super) backup_local_busy: bool,
+    pub(super) backup_sync_busy: bool,
+    pub(super) backup_sync_status: Option<Value>,
 
     // ── 动作流工作台 ──
     pub(super) workflows_catalog: Vec<Value>,
@@ -966,6 +1120,11 @@ pub struct SettingsAppView {
     pub(super) editing_pin_group_id: Option<i64>,
     pub(super) history_items: Vec<Value>,
     pub(super) history_filter: String,
+    pub(super) history_starred_only: bool,
+    pub(super) history_app_filter: String,
+    pub(super) cap_tmpl_debounce_seq: u64,
+    pub(super) capture_toolbar_customizer_open: bool,
+    capture_toolbar_drag: Option<pages_media::CaptureToolbarDrag>,
     pub(super) ocr_status: Value,
     pub(super) inpaint_status: Value,
     pub(super) clipboard_stats: Value,
@@ -984,6 +1143,9 @@ pub struct SettingsAppView {
     pub(super) gesture_add_scope_open: bool,
     pub(super) gesture_add_scope_effect: i64,
     pub(super) gesture_pro_apps_expanded: bool,
+    pub(super) gesture_sandbox: gesture_studio::GestureSandboxState,
+    pub(super) gesture_pause_ticker_seq: u64,
+    pub(super) gesture_state_synced_ms: u64,
     pub(super) selected_hotcorner: &'static str,
     pub(super) te_rules: Vec<Value>,
     pub(super) te_filter: String,
@@ -1072,19 +1234,50 @@ impl SettingsAppView {
             }
             let key = ev.keystroke.key.as_str();
             let ctrl = ev.keystroke.modifiers.control;
+            let is_ctrl_v = ctrl
+                && !ev.keystroke.modifiers.alt
+                && !ev.keystroke.modifiers.shift
+                && key.eq_ignore_ascii_case("v");
+            let is_ui_scale_shortcut = crate::typography::parse_ui_scale_shortcut_delta(
+                key, ctrl, ev.keystroke.modifiers.alt, ev.keystroke.modifiers.shift, ev.keystroke.modifiers.platform,
+            ).is_some();
             let is_global_shortcut = (ctrl && !ev.keystroke.modifiers.alt
                 && (key.eq_ignore_ascii_case("b") || key.eq_ignore_ascii_case("k")))
+                || is_ui_scale_shortcut
                 || key.eq_ignore_ascii_case("escape");
-            let (is_recording, should_handle) = weak_self
+            let (is_recording, should_handle, feedback_form_active) = weak_self
                 .upgrade()
                 .map(|ent| {
                     let s = ent.read(cx);
                     let rec = s.recording_hotkey.is_some() || s.inline_hotkey_target.is_some();
                     let modal_esc = (s.active_modal.is_some() || s.gesture_editor_open)
                         && key.eq_ignore_ascii_case("escape");
-                    (rec, rec || modal_esc || is_global_shortcut)
+                    let fb_form = !rec
+                        && matches!(s.active_modal, Some(ActiveModal::Feedback))
+                        && s.feedback_result.is_none()
+                        && !s.ui_flags.get("fb_preview_open").copied().unwrap_or(false);
+                    (rec, rec || modal_esc || is_global_shortcut, fb_form)
                 })
-                .unwrap_or((false, false));
+                .unwrap_or((false, false, false));
+
+            // 反馈弹窗表单态单点 Ctrl+V 快捷贴图：
+            // 1) 剪贴板有纯文本时完全放行给输入框，绝不劫持文字粘贴；
+            // 2) 剪贴板无纯文本时拦截并 stop_propagation，避免向下冒泡到 settings_modals.rs 造成一次贴出两张图，
+            //    同时保证刚打开弹窗未点输入框时也能一键 Ctrl+V 贴图。
+            if feedback_form_active && is_ctrl_v {
+                let has_clipboard_text = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .is_some_and(|t| !t.is_empty());
+                if !has_clipboard_text {
+                    let _ = weak_self.update(cx, |this, cx| {
+                        this.trigger_feedback_clipboard_image_paste(cx);
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+
             if should_handle {
                 let kd = KeyDownEvent {
                     keystroke: ev.keystroke.clone(),
@@ -1103,9 +1296,13 @@ impl SettingsAppView {
         }));
 
         subs.push(cx.observe_window_bounds(window, |this, window, cx| {
-            // 窗口跨屏拖动时实时同步当前显示器 ICC 色彩空间；
+            // 窗口跨屏拖动时实时同步当前显示器 ICC 色彩空间与高分屏自适应 UI 缩放；
             // 严禁在 120Hz 拖缩放热路径同步写盘，位置持久化由失焦与关闭事件负责，保障零掉帧丝滑缩放！
-            if crate::window_shell::sync_color_profile_for_window_title("Tools3000 设置中心") {
+            let color_changed =
+                crate::window_shell::sync_color_profile_for_window_title("Tools3000 设置中心");
+            let scale_changed =
+                crate::window_shell::sync_ui_scale_for_window_title("Tools3000 设置中心");
+            if color_changed || scale_changed {
                 apply_gpui_theme(this.dark, &this.accent, Some(window), cx);
                 cx.notify();
             }
@@ -1113,27 +1310,58 @@ impl SettingsAppView {
 
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
-                if crate::window_shell::sync_color_profile_for_window_title("Tools3000 设置中心") {
+                let color_changed =
+                    crate::window_shell::sync_color_profile_for_window_title("Tools3000 设置中心");
+                let scale_changed =
+                    crate::window_shell::sync_ui_scale_for_window_title("Tools3000 设置中心");
+                if color_changed || scale_changed {
                     apply_gpui_theme(this.dark, &this.accent, Some(window), cx);
                     cx.notify();
                 }
                 if this.active_page == "history" && is_ipc_connected() {
-                    this.fetch_rpc_into("_capture_history", "capture.getHistory", json!({}), cx);
+                    this.fetch_rpc_into(
+                        "_history",
+                        "history.getAll",
+                        json!({ "includeThumbnails": true }),
+                        cx,
+                    );
                 }
             } else {
+                this.cancel_hotkey_recording(cx);
+                this.capture_toolbar_drag = None;
                 crate::window_shell::save_settings_window_placement("Tools3000 设置中心");
             }
         }));
 
-        window.on_window_should_close(cx, |_window, _cx| {
+        let weak_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            if weak_close
+                .update(cx, |this, cx| {
+                    this.cancel_hotkey_recording(cx);
+                })
+                .is_err()
+                && is_ipc_connected()
+            {
+                call_rpc_fire_and_forget(
+                    "settings",
+                    "hotkey.setPaused",
+                    json!({ "paused": false, "nativeCapture": false }),
+                );
+            }
             crate::window_shell::save_settings_window_placement("Tools3000 设置中心");
             true
         });
 
         let page = initial_page.unwrap_or_else(|| "general".to_string());
-        let sub_tab = initial_sub_tab
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| default_sub_tab(&page).to_string());
+        let open_toolbar_customizer = page == "capture"
+            && initial_sub_tab.as_deref() == Some("toolbar_customizer");
+        let sub_tab = if open_toolbar_customizer {
+            "screenshot".to_string()
+        } else {
+            initial_sub_tab
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| default_sub_tab(&page).to_string())
+        };
         let initial_theme = if dark { "dark".to_string() } else { "light".to_string() };
 
         let (async_dirty, async_wake_rx) = AsyncWakeFlag::new();
@@ -1246,6 +1474,8 @@ impl SettingsAppView {
             pending_toasts,
             pending_action_results,
             open_windows: Vec::new(),
+            proc_icon_queried: HashSet::new(),
+            proc_icon_inflight: HashSet::new(),
             text_inputs: HashMap::new(),
             textarea_inputs: HashMap::new(),
             text_input_last_backend: HashMap::new(),
@@ -1253,6 +1483,7 @@ impl SettingsAppView {
             inline_hotkey_target: None,
             inline_hotkey_allow_single: false,
             last_mod_tap: None,
+            mouse_down_cancelled_recording: None,
             hotkey_conflicts: HashMap::new(),
             hotkeys_list: Vec::new(),
             global_exclusions: Vec::new(),
@@ -1287,6 +1518,26 @@ impl SettingsAppView {
             backup_detected_folders: Vec::new(),
             backup_hydrated: false,
             backup_last_status: None,
+            backup_scope_settings: true,
+            backup_scope_gesture_scripts: true,
+            backup_scope_todo: true,
+            backup_scope_clipboard: false,
+            backup_scope_api_secrets: false,
+            backup_scope_preserve_local_paths: true,
+            backup_scope_clip_text: true,
+            backup_scope_clip_color: true,
+            backup_scope_clip_image: false,
+            backup_scope_clip_file: false,
+            backup_scope_clip_max_img_kb: 2048,
+            backup_scope_clip_max_total_mb: 16,
+            backup_scope_clip_max_items: 500,
+            backup_local_inspect_path: None,
+            backup_local_inspect_summary: None,
+            backup_local_requires_passphrase: false,
+            backup_local_export_encrypt: false,
+            backup_local_busy: false,
+            backup_sync_busy: false,
+            backup_sync_status: None,
             workflows_catalog: Vec::new(),
             wf_create_open: false,
             wf_new_input: "selected_text",
@@ -1302,6 +1553,11 @@ impl SettingsAppView {
             editing_pin_group_id: None,
             history_items: Vec::new(),
             history_filter: String::new(),
+            history_starred_only: false,
+            history_app_filter: String::new(),
+            cap_tmpl_debounce_seq: 0,
+            capture_toolbar_customizer_open: open_toolbar_customizer,
+            capture_toolbar_drag: None,
             ocr_status: json!({}),
             inpaint_status: json!({}),
             clipboard_stats: json!({}),
@@ -1318,6 +1574,9 @@ impl SettingsAppView {
             gesture_add_scope_open: false,
             gesture_add_scope_effect: 2,
             gesture_pro_apps_expanded: false,
+            gesture_sandbox: gesture_studio::GestureSandboxState::default(),
+            gesture_pause_ticker_seq: 0,
+            gesture_state_synced_ms: 0,
             selected_hotcorner: "topRight",
             te_rules: Vec::new(),
             te_filter: String::new(),
@@ -1386,8 +1645,19 @@ impl SettingsAppView {
             return;
         }
         self.dark = dark;
-        self.accent = canonical;
+        self.accent = canonical.clone();
         apply_gpui_theme(dark, &self.accent, Some(window), cx);
+        // 立即广播给宿主主循环（同步 cur_dark/cur_accent 及托盘/搜索/待办等全部已开窗口，零空窗滞后）
+        crate::host_router::push_host_command(crate::host_router::HostUiCommand::SetAppearance {
+            dark: Some(dark),
+            accent: Some(canonical),
+            surface_material: Some(self.surface_material.as_str().to_string()),
+            ui_scale: None,
+            lang: None,
+            resolved_lang: None,
+            active_custom_pack_id: None,
+            is_rtl: None,
+        });
         cx.notify();
     }
 
@@ -1403,6 +1673,16 @@ impl SettingsAppView {
         self.surface_material = material;
         set_current_surface_material(material);
         apply_gpui_theme(self.dark, &self.accent, Some(window), cx);
+        crate::host_router::push_host_command(crate::host_router::HostUiCommand::SetAppearance {
+            dark: Some(self.dark),
+            accent: Some(self.accent.clone()),
+            surface_material: Some(material.as_str().to_string()),
+            ui_scale: None,
+            lang: None,
+            resolved_lang: None,
+            active_custom_pack_id: None,
+            is_rtl: None,
+        });
         cx.notify();
     }
 
@@ -1429,6 +1709,7 @@ impl SettingsAppView {
     }
 
     pub(super) fn close_gesture_editor(&mut self, cx: &mut Context<Self>) {
+        self.cancel_hotkey_recording(cx);
         self.gesture_editor_open = false;
         self.gesture_editing_idx = None;
         self.ui_flags.insert("gst_screen_recording".into(), false);
@@ -1654,6 +1935,7 @@ impl SettingsAppView {
                         LazyInputSlot::BackupS3Ak,
                         LazyInputSlot::BackupS3Sk,
                         LazyInputSlot::BackupPassphrase,
+                        LazyInputSlot::BackupRestorePass,
                     ]);
                 }
                 if open_excl {
@@ -1666,7 +1948,11 @@ impl SettingsAppView {
                 }
             }
             "workflows" => {
-                needed.extend_from_slice(&[LazyInputSlot::WfName, LazyInputSlot::WfDesc]);
+                needed.extend_from_slice(&[
+                    LazyInputSlot::WfName,
+                    LazyInputSlot::WfDesc,
+                    LazyInputSlot::WfSampleText,
+                ]);
             }
             "todo" => {
                 needed.push(LazyInputSlot::TodoQuickAdd);
@@ -1742,12 +2028,19 @@ impl SettingsAppView {
         if self.active_page != "stats" {
             self.domains.remove("_stats_history");
         }
+        if !matches!(self.active_modal, Some(ActiveModal::Feedback)) {
+            self.clear_feedback_heavy_cache();
+        }
+        // 冷退场同步释放全局软件图标位图缓存与会话查询记录，确保闲置/隐藏态零滞留堆内存
+        clear_app_icon_cache();
+        self.proc_icon_queried.clear();
+        self.proc_icon_inflight.clear();
         self.text_inputs.clear();
         cx.notify();
     }
 
     pub fn navigate(&mut self, page: &str, sub_tab: Option<String>, cx: &mut Context<Self>) {
-        if self.recording_hotkey.is_some() {
+        if self.recording_hotkey.is_some() || self.inline_hotkey_target.is_some() {
             self.cancel_hotkey_recording(cx);
         }
         let prev_page = self.active_page.clone();
@@ -1766,9 +2059,16 @@ impl SettingsAppView {
             self.page_anim_seq = self.page_anim_seq.wrapping_add(1);
         }
         self.active_page = target.to_string();
-        self.active_sub_tab = sub_tab.unwrap_or_else(|| default_sub_tab(target).to_string());
+        if target == "capture" && sub_tab.as_deref() == Some("toolbar_customizer") {
+            self.active_sub_tab = "screenshot".to_string();
+            self.capture_toolbar_customizer_open = true;
+        } else {
+            self.active_sub_tab = sub_tab.unwrap_or_else(|| default_sub_tab(target).to_string());
+        }
+        self.capture_toolbar_drag = None;
         self.main_scroll_handle.set_offset(point(px(0.0), px(0.0)));
         self.search_query.clear();
+        self.modified_only = false;
         self.advanced_expanded = matches!(self.view_mode, SettingsViewMode::Advanced);
         self.reset_confirm_pending = false;
         self.stats_clear_confirm = false;
@@ -1779,6 +2079,7 @@ impl SettingsAppView {
             self.refresh_todo_local_state();
         }
         self.fetch_domain_for_page(target, cx);
+        self.prefetch_process_icons_for_current_state(cx);
         cx.notify();
     }
 
@@ -1834,15 +2135,58 @@ impl SettingsAppView {
             "pin:groupsChanged" => {
                 self.fetch_rpc_into("_pin_groups", "capture.pinGroupControl", json!({}), cx);
             }
-            "capture:shortcutsChanged" => {
+            "capture:shortcutsChanged"
+            | "capture:toolbarChanged"
+            | "capture.toolbarChanged"
+            | "capture:toolbarConfigChanged" => {
                 self.fetch_rpc_into("capture", "capture.getSettings", json!({}), cx);
             }
+            "capture:openToolbarCustomizer" | "capture.openToolbarCustomizer" => {
+                self.navigate("capture", Some("screenshot".to_string()), cx);
+                self.capture_toolbar_customizer_open = true;
+                self.fetch_rpc_into("capture", "capture.getSettings", json!({}), cx);
+                cx.notify();
+            }
+            "ui:openSettings" | "settings:open" | "settings:navigate" => {
+                let focus_section = payload
+                    .get("focusSection")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let target_page = payload
+                    .get("page")
+                    .or_else(|| payload.get("navId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let target_sub_tab = payload
+                    .get("subTab")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                if focus_section == "toolbar_customizer" {
+                    self.navigate("capture", Some("screenshot".to_string()), cx);
+                    self.capture_toolbar_customizer_open = true;
+                    self.fetch_rpc_into("capture", "capture.getSettings", json!({}), cx);
+                    cx.notify();
+                } else if let Some(pg) = target_page {
+                    self.navigate(pg, target_sub_tab, cx);
+                }
+            }
             "capture:regionHistoryChanged" => {
-                self.fetch_rpc_into("_saved_regions", "capture.getRegionHistory", json!({}), cx);
+                if self.active_page == "capture" {
+                    self.fetch_rpc_into("_saved_regions", "capture.getRegionHistory", json!({}), cx);
+                }
             }
             "capture:historyChanged" | "capture.historyChanged" => {
                 if self.active_page == "history" {
-                    self.fetch_rpc_into("_capture_history", "capture.getHistory", json!({}), cx);
+                    self.fetch_rpc_into(
+                        "_history",
+                        "history.getAll",
+                        json!({ "includeThumbnails": true }),
+                        cx,
+                    );
                 }
             }
             "devToolbox:settingsChanged" => {
@@ -1878,14 +2222,32 @@ impl SettingsAppView {
             }
             "gesture:screenRecordCaptured" | "gesture.screenRecordCaptured" => {
                 self.ui_flags.insert("gst_screen_recording".into(), false);
+                let captured_code = payload
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let captured_upper = captured_code.to_ascii_uppercase();
+                let is_rocker = captured_upper.contains("LCLICK")
+                    || captured_upper.contains("RCLICK")
+                    || captured_upper.contains("MCLICK");
                 self.ui_values.insert("gst_screen_record_captured".into(), payload);
                 self.gesture_editor_open = true;
                 self.toast_text = Some((
-                    i18n::t_or_str(
-                        "",
-                        "已捕获屏幕绘制的手势轨迹，已自动填入编辑器",
-                        "Captured on-screen gesture stroke and filled it into the editor",
-                    ),
+                    if is_rocker {
+                        i18n::t_or_str(
+                            "gesture.rocker.capturedToast",
+                            "已捕获双键摇杆手势，已自动填入编辑器（保存启用后将自动开启摇杆支持）",
+                            "Captured rocker gesture and filled it into the editor (rocker support auto-enables on save)",
+                        )
+                    } else {
+                        i18n::t_or_str(
+                            "",
+                            "已捕获屏幕绘制的手势轨迹，已自动填入编辑器",
+                            "Captured on-screen gesture stroke and filled it into the editor",
+                        )
+                    },
                     false,
                 ));
                 cx.notify();
@@ -1939,9 +2301,19 @@ impl SettingsAppView {
                     ));
                     cx.notify();
                 } else if let Some(tag) = target_tag {
+                    if let Some(uri) = payload
+                        .get("iconDataUri")
+                        .or_else(|| payload.get("icon"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        cache_process_icon_uri(&proc_name, uri);
+                    }
                     self.ui_values
                         .insert(format!("picked_app_meta:{tag}"), payload);
                     self.apply_window_picker_selection(&tag, &proc_name, cx);
+                    self.request_process_icons_for([proc_name], cx);
                 } else {
                     self.toast_text = Some((
                         fmt_bilingual(
@@ -2115,6 +2487,11 @@ impl SettingsAppView {
                     self.fetch_rpc_into("spotlight", "spotlight.getSettings", json!({}), cx);
                 }
             }
+            "screenAnnotator:stateChanged" => {
+                if self.active_page == "spotlight" {
+                    self.fetch_rpc_into("screenAnnotator", "screenAnnotator.getSettings", json!({}), cx);
+                }
+            }
             "remote:stateChanged" => {
                 if self.active_page == "remote_boost" {
                     self.fetch_rpc_into("remote", "remote.getSettings", json!({}), cx);
@@ -2129,6 +2506,24 @@ impl SettingsAppView {
             }
             "i18n:customPacksChanged" => {
                 self.fetch_rpc_into("_custom_lang_packs", "i18n.listCustomPacks", json!({}), cx);
+            }
+            "appearance:changed" => {
+                if let Some(sc) = payload.get("uiScale").and_then(Value::as_str) {
+                    let norm = tools3000_design_tokens::ui_scale::normalize_ui_scale_pref(sc);
+                    let dom = self
+                        .domains
+                        .entry("general".into())
+                        .or_insert_with(|| json!({}));
+                    write_dotted_value(dom, "uiScale", json!(norm));
+                    crate::theme_bridge::apply_appearance_ui_scale_update(&norm, None, cx);
+                    cx.notify();
+                }
+            }
+            "ocr:settingsChanged" | "ocr.settingsChanged" | "ocr:statusChanged" => {
+                if self.active_page == "ocr" {
+                    self.fetch_rpc_into("ocr", "ocr.getSettings", json!({}), cx);
+                    self.fetch_rpc_into("_ocr_status", "ocr.getStatus", json!({}), cx);
+                }
             }
             _ => {}
         }
@@ -2275,6 +2670,208 @@ impl SettingsAppView {
         cx.notify();
     }
 
+    // ── 全站进程真实彩色图标轻量异步预取器（去重 + 负缓存 + <=64 项分批） ──
+
+    /// 按需异步拉取一批进程名的真实系统软件图标（命中 LRU 缓存、已查过无图标或正在查询中的进程一律跳过）
+    pub(super) fn request_process_icons_for(
+        &mut self,
+        raw_names: impl IntoIterator<Item = String>,
+        _cx: &mut Context<Self>,
+    ) {
+        if !is_ipc_connected() {
+            return;
+        }
+        let batches = plan_process_icon_batches(
+            raw_names,
+            &self.proc_icon_queried,
+            &self.proc_icon_inflight,
+            |norm| get_cached_process_icon(norm).is_some(),
+        );
+        for batch in batches {
+            for norm in &batch {
+                self.proc_icon_inflight.insert(norm.clone());
+            }
+            let queried_batch = batch.clone();
+            let q = self.pending_domain_updates.clone();
+            let dirty = self.async_dirty.clone();
+            call_rpc(
+                "settings",
+                "system.getProcessIcons",
+                json!({ "processNames": batch }),
+                move |resp| {
+                    let envelope = json!({
+                        "queried": queried_batch,
+                        "icons": resp.get("icons").cloned().unwrap_or_else(|| json!({})),
+                    });
+                    if let Ok(mut g) = q.lock() {
+                        g.push(("_proc_icons".to_string(), envelope));
+                    }
+                    dirty.store(true, Ordering::Release);
+                },
+            );
+        }
+    }
+
+    /// 收集当前全站已加载配置与当前页面中涉及的所有进程名，增量批量预取软件图标
+    pub(super) fn prefetch_process_icons_for_current_state(&mut self, cx: &mut Context<Self>) {
+        if !is_ipc_connected() {
+            return;
+        }
+        let mut names: Vec<String> = Vec::new();
+
+        // 1. 快捷键全局排除 + 单条热键按应用避让
+        names.extend(self.global_exclusions.iter().cloned());
+        for apps in self.per_hotkey_exclusions.values() {
+            names.extend(apps.iter().cloned());
+        }
+
+        // 2. 鼠标手势：作用域规则（专属应用 / 免打扰禁用）+ 内置专业 CAD/3D 避让名单
+        for rule in &self.gesture_scope_rules {
+            if let Some(p) = rule.get("processName").and_then(Value::as_str) {
+                names.push(p.to_string());
+            }
+        }
+        if let Some(arr) = self
+            .domains
+            .get("gesture")
+            .and_then(|d| d.get("proRightClickPresetApps"))
+            .and_then(Value::as_array)
+        {
+            for app in arr {
+                if let Some(p) = app.get("processName").and_then(Value::as_str) {
+                    names.push(p.to_string());
+                }
+            }
+        }
+
+        // 3. 窗口管理：SnapZones 与 AltDrag 排除名单
+        if let Some(wm) = self.domains.get("window_manager") {
+            collect_known_process_names_from_json_value(
+                wm.pointer("/settings/snapZones/excludedApps")
+                    .or_else(|| wm.pointer("/snapZones/excludedApps")),
+                &mut names,
+            );
+            collect_known_process_names_from_json_value(
+                wm.pointer("/settings/altDrag/excludedApps")
+                    .or_else(|| wm.pointer("/altDrag/excludedApps")),
+                &mut names,
+            );
+        }
+
+        // 4. 键盘映射：排除应用 + 分应用配置集
+        if let Some(rm) = self.domains.get("keyboard_remapper") {
+            collect_known_process_names_from_json_value(rm.get("excludedApps"), &mut names);
+            if let Some(profs) = rm.get("appProfiles").and_then(Value::as_array) {
+                for p in profs {
+                    if let Some(pn) = p.get("processName").and_then(Value::as_str) {
+                        names.push(pn.to_string());
+                    }
+                }
+            }
+        }
+
+        // 5. 剪贴板隐私排除（同时支持逗号串与数组）
+        if let Some(clip) = self.domains.get("clipboard") {
+            collect_known_process_names_from_json_value(clip.get("excludedApps"), &mut names);
+        }
+
+        // 6. 快捷短语：自定义排除进程 + 内置 11 个敏感进程
+        if let Some(te) = self.domains.get("text_expander") {
+            collect_known_process_names_from_json_value(te.get("excludedProcesses"), &mut names);
+            collect_known_process_names_from_json_value(
+                te.get("sensitiveProcesses")
+                    .or_else(|| te.get("builtinSensitiveProcesses")),
+                &mut names,
+            );
+        }
+        if self.active_page == "text_expander" {
+            for proc_n in [
+                "keepass.exe",
+                "keepassxc.exe",
+                "1password.exe",
+                "bitwarden.exe",
+                "enpass.exe",
+                "lastpass.exe",
+                "roboform.exe",
+                "dashlane.exe",
+                "mstsc.exe",
+                "credentialuibroker.exe",
+                "consent.exe",
+            ] {
+                names.push(proc_n.to_string());
+            }
+        }
+
+        // 7. 对话框助手：黑名单 + 应用路径记忆
+        names.extend(self.dialog_blacklist.iter().cloned());
+        for mem in &self.dialog_app_memories {
+            if let Some(p) = mem
+                .get("processName")
+                .or_else(|| mem.get("appName"))
+                .and_then(Value::as_str)
+            {
+                names.push(p.to_string());
+            }
+        }
+
+        // 8. 触发角排除应用（若后端返回）
+        if let Some(hc) = self.domains.get("hotcorner") {
+            collect_known_process_names_from_json_value(
+                hc.get("excludedApps").or_else(|| hc.get("excludedProcesses")),
+                &mut names,
+            );
+        }
+
+        // 9. 远控增强：受管远控客户端列表
+        if let Some(rem) = self.domains.get("remote") {
+            collect_known_process_names_from_json_value(rem.get("targetProcesses"), &mut names);
+        }
+
+        // 10. 截图历史来源应用 & 当前运行中窗口列表
+        for item in &self.history_items {
+            if let Some(app) = item.get("sourceApp").and_then(Value::as_str) {
+                names.push(app.to_string());
+            }
+        }
+        for w in &self.open_windows {
+            if let Some(p) = w.get("processName").and_then(Value::as_str) {
+                names.push(p.to_string());
+            }
+        }
+
+        self.request_process_icons_for(names, cx);
+    }
+
+    /// 反馈弹窗表单态单点 Ctrl+V 贴图执行器（由顶层 intercept_keystrokes 在确认无纯文本后调用）
+    fn trigger_feedback_clipboard_image_paste(&mut self, cx: &mut Context<Self>) {
+        let cur_count = count_feedback_screenshots_from_strings(&self.ui_strings);
+        if cur_count >= 5 {
+            self.toast_text = Some((
+                i18n::t_or_str(
+                    "",
+                    "已附满 5 张截图，请先移除不需要的图片后再添加",
+                    "Maximum of 5 screenshots reached; remove one before adding another",
+                ),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        if !is_ipc_connected() {
+            self.toast_text = Some((
+                i18n::t_or_str(
+                    "",
+                    "独立预览模式无法读取系统剪贴板图片",
+                    "Cannot read system clipboard image in standalone preview mode",
+                ),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        self.fetch_rpc_into("__fb_clip_img", "feedback.readClipboardImage", json!({}), cx);
+    }
+
     // ── 异步 IPC 数据拉取与回包消费 ────────────────────────────────────────
     pub(super) fn notify_async_dirty(&self) {
         self.async_dirty.store(true, Ordering::Release);
@@ -2389,9 +2986,12 @@ impl SettingsAppView {
                 self.fetch_rpc_into("window_manager", "windowManager.getSettings", json!({}), cx);
                 self.fetch_rpc_into("_open_windows", "window.getOpenWindows", json!({}), cx);
                 self.fetch_rpc_into("_hotkeys", "hotkey.getAll", json!({}), cx);
+                self.fetch_rpc_into("_workflows", "workflow.getAll", json!({}), cx);
             }
             "hotcorner" => {
                 self.fetch_rpc_into("hotcorner", "hotcorner.getSettings", json!({}), cx);
+                self.fetch_rpc_into("window_manager", "windowManager.getSettings", json!({}), cx);
+                self.fetch_rpc_into("_workflows", "workflow.getAll", json!({}), cx);
             }
             "text_expander" => {
                 self.fetch_rpc_into("text_expander", "textExpander.getSettings", json!({}), cx);
@@ -2409,6 +3009,7 @@ impl SettingsAppView {
                 self.fetch_rpc_into("keyboard_remapper", "keyboardRemapper.getSettings", json!({}), cx);
                 self.fetch_rpc_into("window_manager", "windowManager.getSettings", json!({}), cx);
                 self.fetch_rpc_into("_open_windows", "window.getOpenWindows", json!({}), cx);
+                self.fetch_rpc_into("_workflows", "workflow.getAll", json!({}), cx);
             }
             "search" => {
                 // 严格遵守 DEMAND_START 铁律：只做只读配置与状态观测，绝不调用 search.warmup
@@ -2436,6 +3037,7 @@ impl SettingsAppView {
             }
             "spotlight" => {
                 self.fetch_rpc_into("spotlight", "spotlight.getSettings", json!({}), cx);
+                self.fetch_rpc_into("screenAnnotator", "screenAnnotator.getSettings", json!({}), cx);
                 self.fetch_rpc_into("_hotkeys", "hotkey.getAll", json!({}), cx);
             }
             "remote_boost" => {
@@ -2468,6 +3070,110 @@ impl SettingsAppView {
             }
             _ => {}
         }
+    }
+}
+
+/// 规范化进程名用于 `system.getProcessIcons` 预取去重与负缓存（过滤通配符/正则与空串）
+pub(super) fn normalize_process_icon_lookup_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 含通配符或正则元字符的规则（如 `^(chrome|msedge)\.exe$` / `*game*`）不是具体进程名
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '|' | '{' | '}'))
+    {
+        return None;
+    }
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
+    if base.is_empty() || base.len() > 128 {
+        return None;
+    }
+    Some(base.to_ascii_lowercase())
+}
+
+/// 从混合 JSON 值（字符串数组或逗号/分号/换行分隔文本）中提取进程名列表
+pub(super) fn collect_known_process_names_from_json_value(
+    val: Option<&Value>,
+    out: &mut Vec<String>,
+) {
+    match val {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    for part in s.split([',', ';', '，', '；', '\n']) {
+                        let t = part.trim();
+                        if !t.is_empty() {
+                            out.push(t.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Some(Value::String(s)) => {
+            for part in s.split([',', ';', '，', '；', '\n']) {
+                let t = part.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 去重、应用负缓存/已缓存/在途过滤并按单批最多 64 项切分进程图标请求批次
+pub(super) fn plan_process_icon_batches(
+    raw_names: impl IntoIterator<Item = String>,
+    queried: &HashSet<String>,
+    inflight: &HashSet<String>,
+    mut is_cached: impl FnMut(&str) -> bool,
+) -> Vec<Vec<String>> {
+    const MAX_BATCH: usize = 64;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut pending: Vec<String> = Vec::new();
+    for raw in raw_names {
+        let Some(norm) = normalize_process_icon_lookup_name(&raw) else {
+            continue;
+        };
+        if !seen.insert(norm.clone()) {
+            continue;
+        }
+        if queried.contains(&norm) || inflight.contains(&norm) || is_cached(&norm) {
+            continue;
+        }
+        pending.push(norm);
+    }
+    pending.chunks(MAX_BATCH).map(|c| c.to_vec()).collect()
+}
+
+/// 统计当前反馈弹窗已附加截图数量（与 settings_modals.rs 的 `fb_screenshots_json` / `fb_screenshot_uri` 协议对齐）
+fn count_feedback_screenshots_from_strings(ui_strings: &HashMap<String, String>) -> usize {
+    if let Some(raw_json) = ui_strings
+        .get("fb_screenshots_json")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw_json) {
+            return arr
+                .iter()
+                .filter(|item| {
+                    item.get("dataUri")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                })
+                .count()
+                .min(5);
+        }
+    }
+    if ui_strings
+        .get("fb_screenshot_uri")
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        1
+    } else {
+        0
     }
 }
 
@@ -2514,8 +3220,30 @@ impl SettingsAppView {
             .map(|mut q| q.drain(..).collect())
             .unwrap_or_default();
 
+        let mut should_prefetch_proc_icons = false;
+
         for (k, v) in updates {
+            if k != "_proc_icons" {
+                should_prefetch_proc_icons = true;
+            }
             match k.as_str() {
+                "_proc_icons" => {
+                    if let Some(arr) = v.get("queried").and_then(Value::as_array) {
+                        for item in arr {
+                            if let Some(norm) = item.as_str() {
+                                self.proc_icon_inflight.remove(norm);
+                                self.proc_icon_queried.insert(norm.to_string());
+                            }
+                        }
+                    }
+                    if let Some(icons_map) = v.get("icons").and_then(Value::as_object) {
+                        for (proc_name, uri_val) in icons_map {
+                            if let Some(uri) = uri_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                cache_process_icon_uri(proc_name, uri);
+                            }
+                        }
+                    }
+                }
                 "_autostart" => {
                     if let Some(en) = v.get("enabled").and_then(Value::as_bool) {
                         let dom = self.domains.entry("general".to_string()).or_insert_with(|| json!({}));
@@ -2691,16 +3419,28 @@ impl SettingsAppView {
                     if let Some(s) = v.get("settings") {
                         self.hydrate_backup_form(s, window, cx);
                     }
+                    self.ui_values.insert("backup_meta".into(), v);
                 }
                 "_backup_snapshots" => {
                     if let Some(arr) = v.get("snapshots").and_then(Value::as_array) {
                         self.backup_snapshots = arr.clone();
                     }
                 }
+                sync_tag @ ("__bak_save_then_run"
+                | "__bak_save_then_sync_auto"
+                | "__bak_save_then_sync_push"
+                | "__bak_save_then_sync_pull"
+                | "_backup_sync_status") => {
+                    let _ = self.handle_backup_sync_rpc_result(sync_tag, &v, cx);
+                }
                 "_workflows" => {
                     if let Some(arr) = v.get("items").and_then(Value::as_array) {
                         self.workflows_catalog = arr.clone();
                     }
+                }
+                "_wf_dry_run" => {
+                    self.ui_flags.insert("wf_dry_run_loading".into(), false);
+                    self.ui_values.insert("wf_dry_run_result".into(), v);
                 }
                 "_pin_groups" => {
                     self.pin_group_state = v;
@@ -2868,6 +3608,13 @@ impl SettingsAppView {
                                 appearance_dirty = true;
                             }
                         }
+                        if let Some(sc) = v.get("uiScale").and_then(Value::as_str) {
+                            let norm = tools3000_design_tokens::ui_scale::normalize_ui_scale_pref(sc);
+                            if norm != crate::typography::current_ui_scale_pref() {
+                                crate::typography::set_ui_scale_pref(&norm);
+                                appearance_dirty = true;
+                            }
+                        }
                         if appearance_dirty {
                             apply_gpui_theme(self.dark, &self.accent, Some(window), cx);
                         }
@@ -2903,6 +3650,11 @@ impl SettingsAppView {
                                 self.keycast_position = pos.to_string();
                             }
                         }
+                    } else if other == "gesture" {
+                        self.gesture_state_synced_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
                     }
                     self.domains.insert(other.to_string(), v);
                 }
@@ -2973,6 +3725,15 @@ impl SettingsAppView {
                         }
                     }
                 }
+            } else if matches!(
+                tag.as_str(),
+                "_backup_export_local"
+                    | "_backup_inspect_local"
+                    | "_backup_import_local"
+                    | "_backup_now_done"
+                    | "_backup_sync_done"
+            ) {
+                self.handle_backup_async_action(&tag, &val, window, cx);
             } else if tag == "_backup_browse_folder" {
                 if let Some(p) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     let owned = p.to_string();
@@ -3255,6 +4016,9 @@ impl SettingsAppView {
                 if let Some(list) = arr {
                     self.open_windows = list.clone();
                 }
+            } else if tag == "wf_dry_run" || tag == "_wf_dry_run" {
+                self.ui_flags.insert("wf_dry_run_loading".into(), false);
+                self.ui_values.insert("wf_dry_run_result".into(), val);
             } else if let Some(page_to_refresh) = tag.strip_prefix("_refresh_page:") {
                 self.fetch_domain_for_page(page_to_refresh, cx);
             }
@@ -3264,6 +4028,10 @@ impl SettingsAppView {
             if let Some(last) = toasts.drain(..).last() {
                 self.toast_text = Some(last);
             }
+        }
+
+        if should_prefetch_proc_icons {
+            self.prefetch_process_icons_for_current_state(cx);
         }
     }
 
@@ -3288,6 +4056,7 @@ impl SettingsAppView {
         if let Some(ps) = s.get("s3ForcePathStyle").and_then(Value::as_bool) {
             self.backup_s3_path_style = ps;
         }
+        self.hydrate_backup_scope(s);
         if let Some(last) = s
             .get("lastBackupAtIso")
             .or_else(|| s.get("lastBackupTime"))
@@ -3488,6 +4257,12 @@ impl SettingsAppView {
                 self.text_inputs.clear();
             }
         }
+        // 实时同步全局界面缩放倍率并刷新全部窗口
+        if def.id == "gen-ui-scale" {
+            if let Some(sc) = normalized.as_str() {
+                crate::theme_bridge::apply_appearance_ui_scale_update(sc, None, cx);
+            }
+        }
 
         // 模块总开关同步触发 plugins.setEnabled，确保 DLL 加载/卸载、内存修剪与模块页 100% 联动
         if let (Some(pid), Some(en)) = (plugin_id_for_master_toggle(def.id), normalized.as_bool()) {
@@ -3683,7 +4458,33 @@ impl SettingsAppView {
     }
 
     // ── 工业级快捷键真实录制状态机（WH_KEYBOARD_LL nativeCapture + 双击修饰键 + 内联录键） ──
+    fn consume_matching_mouse_down_cancel(&mut self, tag: &str) -> bool {
+        if let Some((prev_tag, at)) = self.mouse_down_cancelled_recording.take() {
+            if prev_tag == tag && at.elapsed() <= Duration::from_millis(600) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn cancel_hotkey_recording_from_outside_mouse_down(&mut self, cx: &mut Context<Self>) {
+        if let Some(active_tag) = self
+            .recording_hotkey
+            .as_ref()
+            .map(|n| format!("global:{n}"))
+            .or_else(|| self.inline_hotkey_target.as_ref().map(|t| format!("inline:{t}")))
+        {
+            self.mouse_down_cancelled_recording = Some((active_tag, std::time::Instant::now()));
+            self.cancel_hotkey_recording(cx);
+        } else {
+            self.mouse_down_cancelled_recording = None;
+        }
+    }
+
     pub(super) fn begin_hotkey_recording(&mut self, hotkey_name: String, cx: &mut Context<Self>) {
+        if self.consume_matching_mouse_down_cancel(&format!("global:{hotkey_name}")) {
+            return;
+        }
         self.inline_hotkey_target = None;
         self.last_mod_tap = None;
         self.recording_hotkey = Some(hotkey_name.clone());
@@ -3691,7 +4492,7 @@ impl SettingsAppView {
             call_rpc_fire_and_forget(
                 "settings",
                 "hotkey.setPaused",
-                json!({ "paused": true, "nativeCapture": true, "allowSystemCombos": true }),
+                json!({ "paused": true, "nativeCapture": true, "allowSystemCombos": false }),
             );
         }
         let disp = resolve_hotkey_display_name_i18n(&hotkey_name, &i18n::current_settings_i18n());
@@ -3713,16 +4514,24 @@ impl SettingsAppView {
         allow_single_key: bool,
         cx: &mut Context<Self>,
     ) {
+        let t = target.into();
+        if self.consume_matching_mouse_down_cancel(&format!("inline:{t}")) {
+            return;
+        }
         self.recording_hotkey = None;
         self.last_mod_tap = None;
-        let t = target.into();
+        let allow_system_combos = inline_hotkey_allows_system_combos(&t);
         self.inline_hotkey_target = Some(t);
         self.inline_hotkey_allow_single = allow_single_key;
         if is_ipc_connected() {
             call_rpc_fire_and_forget(
                 "settings",
                 "hotkey.setPaused",
-                json!({ "paused": true, "nativeCapture": true, "allowSystemCombos": true }),
+                json!({
+                    "paused": true,
+                    "nativeCapture": true,
+                    "allowSystemCombos": allow_system_combos
+                }),
             );
         }
         self.toast_text = Some((
@@ -3745,12 +4554,104 @@ impl SettingsAppView {
         self.inline_hotkey_target = None;
         self.inline_hotkey_allow_single = false;
         self.last_mod_tap = None;
+        self.mouse_down_cancelled_recording = None;
         if is_ipc_connected() {
             call_rpc_fire_and_forget(
                 "settings",
                 "hotkey.setPaused",
                 json!({ "paused": false, "nativeCapture": false }),
             );
+        }
+        if !combo.is_empty()
+            && inline_hotkey_blocks_hard_reserved(target)
+            && classify_global_hotkey_safety(combo) == HotkeySafetyTier::HardBlocked
+        {
+            self.toast_text = Some((
+                fmt_bilingual(
+                    "已拦截系统核心保留快捷键 {{combo}}，禁止设为全局热键",
+                    "Blocked system-reserved shortcut {{combo}}; cannot be bound globally",
+                    &[("combo", combo)],
+                ),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        if let Some(wf_id) = target.strip_prefix("workflow:") {
+            let wf_label = self
+                .workflows_catalog
+                .iter()
+                .find(|w| w.get("id").and_then(Value::as_str) == Some(wf_id))
+                .and_then(|w| w.get("name").and_then(Value::as_str))
+                .map(str::to_string)
+                .unwrap_or_else(|| wf_id.to_string());
+            if !combo.is_empty()
+                && classify_global_hotkey_safety(combo) == HotkeySafetyTier::DangerousCommon
+            {
+                self.open_confirm_modal(
+                    i18n::t_or_str("", "确认绑定常用通用快捷键", "Confirm Common Shortcut Binding"),
+                    fmt_bilingual(
+                        "{{combo}} 是系统与所有软件的通用常用快捷键，设为「{{name}}」的全局热键将覆盖页内查找、复制粘贴等基础操作。确定仍要强制绑定吗？",
+                        "{{combo}} is a universal shortcut across Windows and apps. Binding it globally to \"{{name}}\" will override basic actions like find, copy, or save. Force bind anyway?",
+                        &[("combo", combo), ("name", wf_label.as_str())],
+                    ),
+                    i18n::t_or_str("", "仍要强制绑定", "Force Bind Anyway"),
+                    true,
+                    "workflow.setHotkey",
+                    json!({
+                        "id": wf_id,
+                        "hotkey": combo,
+                        "allowDangerousCommon": true
+                    }),
+                    fmt_bilingual(
+                        "已将「{{name}}」强制绑定为 {{combo}}",
+                        "Force-bound \"{{name}}\" to {{combo}}",
+                        &[("name", wf_label.as_str()), ("combo", combo)],
+                    ),
+                    "workflows",
+                    cx,
+                );
+                return;
+            }
+            for item in &mut self.workflows_catalog {
+                if item.get("id").and_then(Value::as_str) == Some(wf_id) {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("hotkey".into(), json!(combo));
+                    }
+                }
+            }
+            let toast_msg = if combo.is_empty() {
+                fmt_bilingual(
+                    "已清空「{{name}}」快捷键",
+                    "Cleared shortcut for \"{{name}}\"",
+                    &[("name", wf_label.as_str())],
+                )
+            } else if combo.eq_ignore_ascii_case("Ctrl+Space") {
+                fmt_bilingual(
+                    "已将「{{name}}」绑定为 {{combo}}（已由底层钩子接管系统默认中英文切换键）",
+                    "Bound \"{{name}}\" to {{combo}} (system IME toggle overridden by low-level hook)",
+                    &[("name", wf_label.as_str()), ("combo", combo)],
+                )
+            } else {
+                fmt_bilingual(
+                    "已将「{{name}}」绑定为 {{combo}}",
+                    "Bound \"{{name}}\" to {{combo}}",
+                    &[("name", wf_label.as_str()), ("combo", combo)],
+                )
+            };
+            if is_ipc_connected() {
+                self.invoke_host_action_and_refresh(
+                    "workflow.setHotkey",
+                    json!({ "id": wf_id, "hotkey": combo }),
+                    toast_msg,
+                    "workflows",
+                    cx,
+                );
+            } else {
+                self.toast_text = Some((toast_msg, false));
+            }
+            cx.notify();
+            return;
         }
         if let Some(setting_id) = target.strip_prefix("setting:") {
             if let Some(def) = tools3000_settings_model::find_setting_by_id(setting_id) {
@@ -3812,6 +4713,61 @@ impl SettingsAppView {
     ) {
         self.recording_hotkey = None;
         self.last_mod_tap = None;
+        self.mouse_down_cancelled_recording = None;
+        let disp = resolve_hotkey_display_name_i18n(hotkey_name, &i18n::current_settings_i18n());
+        if is_ipc_connected() {
+            call_rpc_fire_and_forget(
+                "settings",
+                "hotkey.setPaused",
+                json!({ "paused": false, "nativeCapture": false }),
+            );
+        }
+
+        // 全局热键高危键分级拦截：HardBlocked 直接红字拒绝；DangerousCommon 弹二次确认框，取消则不留痕迹
+        if !combo.is_empty() {
+            match classify_global_hotkey_safety(combo) {
+                HotkeySafetyTier::HardBlocked => {
+                    self.toast_text = Some((
+                        fmt_bilingual(
+                            "已拦截系统核心保留快捷键 {{combo}}，禁止设为全局热键",
+                            "Blocked system-reserved shortcut {{combo}}; cannot be bound globally",
+                            &[("combo", combo)],
+                        ),
+                        true,
+                    ));
+                    cx.notify();
+                    return;
+                }
+                HotkeySafetyTier::DangerousCommon => {
+                    self.open_confirm_modal(
+                        i18n::t_or_str("", "确认绑定常用通用快捷键", "Confirm Common Shortcut Binding"),
+                        fmt_bilingual(
+                            "{{combo}} 是系统与所有软件的通用常用快捷键，设为「{{name}}」的全局热键将覆盖页内查找、复制粘贴等基础操作。确定仍要强制绑定吗？",
+                            "{{combo}} is a universal shortcut across Windows and apps. Binding it globally to \"{{name}}\" will override basic actions like find, copy, or save. Force bind anyway?",
+                            &[("combo", combo), ("name", disp.as_str())],
+                        ),
+                        i18n::t_or_str("", "仍要强制绑定", "Force Bind Anyway"),
+                        true,
+                        "hotkey.rebind",
+                        json!({
+                            "name": hotkey_name,
+                            "hotkey": combo,
+                            "allowDangerousCommon": true
+                        }),
+                        fmt_bilingual(
+                            "已将「{{name}}」强制绑定为 {{combo}}",
+                            "Force-bound \"{{name}}\" to {{combo}}",
+                            &[("name", disp.as_str()), ("combo", combo)],
+                        ),
+                        "hotkeys",
+                        cx,
+                    );
+                    return;
+                }
+                HotkeySafetyTier::Safe => {}
+            }
+        }
+
         let dom = self.domains.entry("hotkeys".to_string()).or_insert_with(|| json!({}));
         write_dotted_value(dom, hotkey_name, json!(combo));
         for item in &mut self.hotkeys_list {
@@ -3821,13 +4777,7 @@ impl SettingsAppView {
                 }
             }
         }
-        let disp = resolve_hotkey_display_name_i18n(hotkey_name, &i18n::current_settings_i18n());
         if is_ipc_connected() {
-            call_rpc_fire_and_forget(
-                "settings",
-                "hotkey.setPaused",
-                json!({ "paused": false, "nativeCapture": false }),
-            );
             let label = if combo.is_empty() {
                 fmt_bilingual(
                     "已清空「{{name}}」快捷键",
@@ -4055,6 +5005,11 @@ impl SettingsAppView {
                 self.fetch_rpc_into("_stats_locks", "stats.getKeyboardLockStates", json!({}), cx);
             }
         }
+        // 1.45 截图工具栏拖拽排序态按 Esc 优先取消拖拽
+        if self.capture_toolbar_drag.is_some() && key == "escape" {
+            self.cancel_capture_toolbar_drag(cx);
+            return;
+        }
         // 1.5 顶栏弹出浮卡打开时按 Esc 优先优雅关闭
         if self.active_topbar_popover.is_some() && key == "escape" {
             self.active_topbar_popover = None;
@@ -4149,6 +5104,20 @@ impl SettingsAppView {
             let focus_handle = self.search_input.read(cx).focus_handle(cx);
             window.focus(&focus_handle, cx);
             cx.notify();
+            return;
+        }
+        // 5. Ctrl+= / Ctrl+- / Ctrl+0 快捷实时调整全局界面缩放并持久化至 /general/uiScale
+        let mods = &ev.keystroke.modifiers;
+        if let Some(delta) = crate::typography::parse_ui_scale_shortcut_delta(key, mods.control, mods.alt, mods.shift, mods.platform) {
+            let next_pref = tools3000_design_tokens::ui_scale::step_ui_scale_pref(crate::typography::current_ui_scale_factor(), delta);
+            let dom = self.domains.entry("general".into()).or_insert_with(|| json!({}));
+            write_dotted_value(dom, "uiScale", json!(next_pref));
+            crate::theme_bridge::apply_appearance_ui_scale_update(&next_pref, Some(window), cx);
+            if is_ipc_connected() {
+                call_rpc_fire_and_forget("settings", "general.updateSettings", json!({ "uiScale": next_pref }));
+            }
+            self.toast_text = Some((crate::theme_bridge::format_ui_scale_toast_label(&next_pref, crate::typography::current_ui_scale_factor()), false));
+            cx.notify();
         }
     }
 
@@ -4204,8 +5173,35 @@ impl SettingsAppView {
         area
     }
 
+    /// 惰性创建双语多行文本域（使用 `i18n::t_or` 占位，适配战役 4 新增设置页多行配置零 i18n 门禁阻断）
+    pub(super) fn get_or_create_textarea_bilingual(
+        &mut self,
+        key: &str,
+        placeholder_zh: &str,
+        placeholder_en: &str,
+        min_rows: usize,
+        max_rows: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextareaState> {
+        if let Some(existing) = self.textarea_inputs.get(key) {
+            return existing.clone();
+        }
+        let ph = i18n::t_or("", placeholder_zh, placeholder_en);
+        let min_r = min_rows.max(2);
+        let max_r = max_rows.max(min_r + 2);
+        let area = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(ph)
+                .soft_wrap(true)
+                .auto_grow(min_r, max_r)
+        });
+        self.textarea_inputs.insert(key.to_string(), area.clone());
+        area
+    }
+
     /// 惰性获取或创建设置项文本输入框（按 def.id 缓存 + 后端异步回包自动同步，彻底消除首帧空值/默认值冻结）
-    fn ensure_setting_input(
+    pub(super) fn ensure_setting_input(
         &mut self,
         def: &'static SettingDef,
         cur_val: &str,
@@ -4252,6 +5248,34 @@ impl SettingsAppView {
             st
         });
         let sub = cx.subscribe_in(&input, window, move |this, state, ev: &InputEvent, window, cx| {
+            if def.id == "cap-filename-tmpl" && matches!(ev, InputEvent::Change) {
+                let next = state.read(cx).value().to_string();
+                this.cap_tmpl_debounce_seq = this.cap_tmpl_debounce_seq.wrapping_add(1);
+                let seq = this.cap_tmpl_debounce_seq;
+                let commit_val = next.clone();
+                cx.spawn(async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(280))
+                        .await;
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.cap_tmpl_debounce_seq != seq {
+                            return;
+                        }
+                        let existing = resolve_setting_display_string(&resolve_domain_value(
+                            &view.domains,
+                            def,
+                        ));
+                        if existing != commit_val {
+                            view.text_input_last_backend
+                                .insert(def.id.to_string(), commit_val.clone());
+                            view.commit_setting(def, json!(commit_val), cx);
+                        }
+                    });
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
             if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                 let next = state.read(cx).value().to_string();
                 let existing = resolve_setting_display_string(&resolve_domain_value(&this.domains, def));
@@ -4275,6 +5299,9 @@ impl SettingsAppView {
                     return;
                 }
                 if next != existing {
+                    if def.id == "cap-filename-tmpl" {
+                        this.cap_tmpl_debounce_seq = this.cap_tmpl_debounce_seq.wrapping_add(1);
+                    }
                     this.text_input_last_backend
                         .insert(def.id.to_string(), next.clone());
                     this.commit_setting(def, json!(next), cx);
@@ -4528,7 +5555,7 @@ impl SettingsAppView {
                                 .min_w_0()
                                 .whitespace_normal()
                                 .text_start_dir()
-                                .text_size(px(crate::typography::TYPE_BODY))
+                                .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(pal.text_primary)
                                 .child(row_title),
@@ -4540,7 +5567,7 @@ impl SettingsAppView {
                                     .min_w_0()
                                     .whitespace_normal()
                                     .text_start_dir()
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .text_color(pal.text_muted)
                                     .child(row_desc),
                             )
@@ -4608,12 +5635,14 @@ impl SettingsAppView {
                     .sum::<usize>()
             })
             .sum();
-        let choice_use_segmented = def.kind == ControlKind::Choice
+        // 统一单选控件美学：2~4 项常规短/中选项一律居右精致分段器，彻底废除占满整行的笨重宽框圆点卡片；
+        // 仅在多语种超长文案或 >=5 项时平滑退化为轻盈分段换行或中性微晶胶囊，确保全站高度一致。
+        let choice_use_inline_segmented = def.kind == ControlKind::Choice
             && def.choices.len() <= 4
-            && max_choice_visual_units <= 14
-            && total_choice_visual_units <= 36;
+            && max_choice_visual_units <= 20
+            && total_choice_visual_units <= 54;
         let stacked_control = is_narrow
-            || (def.kind == ControlKind::Choice && !choice_use_segmented)
+            || (def.kind == ControlKind::Choice && !choice_use_inline_segmented)
             || matches!(def.kind, ControlKind::PathPicker | ControlKind::ColorPicker)
             || (def.kind == ControlKind::TextInput && !is_inline_hk);
 
@@ -4634,7 +5663,7 @@ impl SettingsAppView {
                 h_flex()
                     .gap(px(8.0))
                     .items_center()
-                    .text_size(px(crate::typography::TYPE_CAPTION))
+                    .text_size(fpx(crate::typography::TYPE_CAPTION))
                     .text_color(pal.text_muted)
                     .child(ltr_isolate(&format!("{}–{}", def.min_val, def.max_val)))
                     .child(div().w(px(88.0)).child(Input::new(&input)))
@@ -4659,12 +5688,10 @@ impl SettingsAppView {
                     .items_center()
                     .flex_shrink_0()
                     .child(
-                        Button::new(SharedString::from(format!("dec-{}", def.id)))
+                        std_button(SharedString::from(format!("dec-{}", def.id)), "-", BTN_H_COMPACT)
                             .outline()
-                            .h(px(28.0))
-                            .w(px(28.0))
-                            .rounded(px(R_CONTROL))
-                            .label("-")
+                            .w(px(BTN_H_COMPACT))
+                            .px(px(0.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let next = (cur - step).clamp(min_v, max_v);
                                 this.commit_setting(def, json!(next), cx);
@@ -4673,8 +5700,8 @@ impl SettingsAppView {
                     .child(
                         div()
                             .min_w(px(52.0))
-                            .h(px(28.0))
-                            .px(px(10.0))
+                            .h(crate::typography::spx(BTN_H_COMPACT))
+                            .px(crate::typography::spx(10.0))
                             .rounded(px(R_CONTROL))
                             .bg(pal.input_bg)
                             .border_1()
@@ -4682,7 +5709,7 @@ impl SettingsAppView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(crate::typography::TYPE_BODY))
+                            .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                             .font_weight(FontWeight::SEMIBOLD)
                             .tabular_nums()
                             .whitespace_nowrap()
@@ -4690,12 +5717,10 @@ impl SettingsAppView {
                             .child(ltr_isolate(&val_text)),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("inc-{}", def.id)))
+                        std_button(SharedString::from(format!("inc-{}", def.id)), "+", BTN_H_COMPACT)
                             .outline()
-                            .h(px(28.0))
-                            .w(px(28.0))
-                            .rounded(px(R_CONTROL))
-                            .label("+")
+                            .w(px(BTN_H_COMPACT))
+                            .px(px(0.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let next = (cur + step).clamp(min_v, max_v);
                                 this.commit_setting(def, json!(next), cx);
@@ -4726,12 +5751,10 @@ impl SettingsAppView {
                     .items_center()
                     .flex_shrink_0()
                     .child(
-                        Button::new(SharedString::from(format!("fdec-{}", def.id)))
+                        std_button(SharedString::from(format!("fdec-{}", def.id)), "-", BTN_H_COMPACT)
                             .outline()
-                            .h(px(28.0))
-                            .w(px(28.0))
-                            .rounded(px(R_CONTROL))
-                            .label("-")
+                            .w(px(BTN_H_COMPACT))
+                            .px(px(0.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let next_h = (cur_h - step_h).clamp(def.min_val, def.max_val);
                                 let next_f = float_stepper_from_hundredths(next_h);
@@ -4741,8 +5764,8 @@ impl SettingsAppView {
                     .child(
                         div()
                             .min_w(px(60.0))
-                            .h(px(28.0))
-                            .px(px(10.0))
+                            .h(crate::typography::spx(BTN_H_COMPACT))
+                            .px(crate::typography::spx(10.0))
                             .rounded(px(R_CONTROL))
                             .bg(pal.input_bg)
                             .border_1()
@@ -4750,7 +5773,7 @@ impl SettingsAppView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(crate::typography::TYPE_BODY))
+                            .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                             .font_weight(FontWeight::SEMIBOLD)
                             .tabular_nums()
                             .whitespace_nowrap()
@@ -4758,12 +5781,10 @@ impl SettingsAppView {
                             .child(ltr_isolate(&formatted)),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("finc-{}", def.id)))
+                        std_button(SharedString::from(format!("finc-{}", def.id)), "+", BTN_H_COMPACT)
                             .outline()
-                            .h(px(28.0))
-                            .w(px(28.0))
-                            .rounded(px(R_CONTROL))
-                            .label("+")
+                            .w(px(BTN_H_COMPACT))
+                            .px(px(0.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let next_h = (cur_h + step_h).clamp(def.min_val, def.max_val);
                                 let next_f = float_stepper_from_hundredths(next_h);
@@ -4773,17 +5794,19 @@ impl SettingsAppView {
                     .into_any_element()
             }
             ControlKind::Choice => {
-                // 短选项：中性灰白分段器 (segmented_track + flex_wrap + segmented_item)
-                // 多项或长选项：现代微晶单选卡片网格或可折行芯片，防长语种重叠裁切
+                // 全站统一单选视觉语言：
+                // - 2~4 项：统一使用精致滑轨分段器（常规与标题同行居右；超长多语种自动折行且不撑成巨型圆点方框）
+                // - >=5 项：使用统一克制中性微晶胶囊流（selectable_chip），彻底消灭同页 3 种单选形态割裂
                 let cur_s = val
                     .as_str()
                     .map(|s| s.to_string())
                     .or_else(|| val.as_i64().map(|n| n.to_string()))
                     .or_else(|| val.as_f64().map(|f| format!("{f}")))
                     .unwrap_or_default();
-                if choice_use_segmented {
+                if def.choices.len() <= 4 {
                     segmented_track(pal)
                         .flex_wrap()
+                        .when(!choice_use_inline_segmented, |el| el.max_w_full())
                         .children(def.choices.iter().enumerate().map(|(idx, opt)| {
                             let active = cur_s.eq_ignore_ascii_case(opt.value)
                                 || (cur_s.parse::<f64>().ok().zip(opt.value.parse::<f64>().ok()))
@@ -4806,102 +5829,6 @@ impl SettingsAppView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.commit_setting(def, json!(next_val), cx);
                             }))
-                        }))
-                        .into_any_element()
-                } else if def.choices.len() >= 2 && def.choices.len() <= 4 {
-                    // 2~4 项长选项：等宽现代微晶单选卡片网格（逻辑首端圆标 + 自动折行清晰标题 + 柔光选中态）
-                    h_dir()
-                        .w_full()
-                        .gap(px(8.0))
-                        .flex_wrap()
-                        .items_stretch()
-                        .children(def.choices.iter().enumerate().map(|(idx, opt)| {
-                            let active = cur_s.eq_ignore_ascii_case(opt.value)
-                                || (cur_s.parse::<f64>().ok().zip(opt.value.parse::<f64>().ok()))
-                                    .map(|(a, b)| (a - b).abs() < 1e-6)
-                                    .unwrap_or(false);
-                            let next_val = opt.value;
-                            let opt_label = choice_labels
-                                .get(idx)
-                                .cloned()
-                                .unwrap_or_else(|| {
-                                    i18n::t_or(opt.label_key, opt.fallback_zh, opt.fallback_en)
-                                });
-                            h_dir()
-                                .id(SharedString::from(format!("ch-{}-{idx}", def.id)))
-                                .flex_1()
-                                .min_w(px(176.0))
-                                .min_h(px(40.0))
-                                .px(px(12.0))
-                                .py(px(8.0))
-                                .gap(px(8.5))
-                                .items_center()
-                                .rounded(px(9.0))
-                                .cursor_pointer()
-                                .bg(if active {
-                                    pal.accent_soft
-                                } else {
-                                    pal.surface_elevated
-                                })
-                                .when(active, |el| {
-                                    el.border(px(1.5))
-                                        .border_color(pal.accent)
-                                        .shadow(pill_shadows(pal.dark))
-                                })
-                                .when(!active, |el| {
-                                    el.border_1()
-                                        .border_color(pal.border_subtle)
-                                        .hover(move |s| {
-                                            s.bg(pal.wash).border_color(pal.border_strong)
-                                        })
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.commit_setting(def, json!(next_val), cx);
-                                }))
-                                .child(
-                                    div()
-                                        .size(px(15.0))
-                                        .flex_shrink_0()
-                                        .rounded(px(99.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .bg(if active {
-                                            pal.accent
-                                        } else {
-                                            gpui_kit::transparent_black()
-                                        })
-                                        .border_1()
-                                        .border_color(if active {
-                                            pal.accent
-                                        } else {
-                                            pal.border_strong
-                                        })
-                                        .when(active, |dot| {
-                                            dot.child(
-                                                lucide_svg("check", 9.5).text_color(pal.on_accent),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .whitespace_normal()
-                                        .text_start_dir()
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
-                                        .font_weight(if active {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if active {
-                                            pal.accent_text
-                                        } else {
-                                            pal.text_primary
-                                        })
-                                        .child(opt_label),
-                                )
                         }))
                         .into_any_element()
                 } else {
@@ -4955,39 +5882,45 @@ impl SettingsAppView {
                         .items_center()
                         .flex_shrink_0()
                         .child(
-                            hotkey_recorder_slot(
-                                SharedString::from(format!("irec-{}", def.id)),
-                                is_rec_inline,
-                                false,
-                                pal,
-                            )
-                            .tooltip(move |w, cx| Tooltip::new(inline_slot_tip.clone()).build(w, cx))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if is_rec_inline {
-                                    this.cancel_hotkey_recording(cx);
-                                } else {
-                                    this.begin_inline_hotkey_recording(
-                                        tk.clone(),
-                                        allow_single,
-                                        cx,
-                                    );
-                                }
-                            }))
-                            .child(if is_rec_inline {
-                                hotkey_recording_prompt(
-                                    i18n::t_or("", "请按键... (Esc)", "Press keys... (Esc)"),
-                                    pal,
-                                )
-                                .into_any_element()
-                            } else if cur_preview.is_empty() {
-                                hotkey_empty_prompt(
-                                    i18n::t_or("", "未绑定 · 点击录制", "Unbound · Click to record"),
-                                    pal,
-                                )
-                                .into_any_element()
-                            } else {
-                                kbd_combo(&cur_preview, pal).into_any_element()
-                            }),
+                            div()
+                                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    hotkey_recorder_slot(
+                                        SharedString::from(format!("irec-{}", def.id)),
+                                        is_rec_inline,
+                                        false,
+                                        pal,
+                                    )
+                                    .tooltip(move |w, cx| Tooltip::new(inline_slot_tip.clone()).build(w, cx))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if is_rec_inline {
+                                            this.cancel_hotkey_recording(cx);
+                                        } else {
+                                            this.begin_inline_hotkey_recording(
+                                                tk.clone(),
+                                                allow_single,
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .child(if is_rec_inline {
+                                        hotkey_recording_prompt(
+                                            i18n::t_or("", "请按键... (Esc)", "Press keys... (Esc)"),
+                                            pal,
+                                        )
+                                        .into_any_element()
+                                    } else if cur_preview.is_empty() {
+                                        hotkey_empty_prompt(
+                                            i18n::t_or("", "未绑定 · 点击录制", "Unbound · Click to record"),
+                                            pal,
+                                        )
+                                        .into_any_element()
+                                    } else {
+                                        kbd_combo(&cur_preview, pal).into_any_element()
+                                    }),
+                                ),
                         )
                         .when(!cur_preview.is_empty() && !is_rec_inline, |row| {
                             row.child(
@@ -5002,6 +5935,9 @@ impl SettingsAppView {
                                 })),
                             )
                         })
+                        .into_any_element()
+                } else if def.id == "cap-filename-tmpl" {
+                    self.render_capture_filename_template_editor(def, &cur_str, pal, window, cx)
                         .into_any_element()
                 } else {
                     let inp_entity = self.ensure_setting_input(def, &cur_str, window, cx);
@@ -5252,7 +6188,7 @@ impl SettingsAppView {
                     .child(
                         div()
                             .px(px(2.0))
-                            .text_size(px(crate::typography::TYPE_CAPTION))
+                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.text_muted)
                             .child(active_label),
@@ -5269,11 +6205,12 @@ impl SettingsAppView {
                 let is_rec = self.recording_hotkey.as_deref() == Some(hk_name);
                 let conflict = self.hotkey_conflicts.get(hk_name).cloned();
                 let supports_excl = hotkey_supports_app_exclusion(hk_name);
-                let excl_cnt = self
+                let excl_apps: Vec<String> = self
                     .per_hotkey_exclusions
                     .get(hk_name)
-                    .map(Vec::len)
-                    .unwrap_or(0);
+                    .cloned()
+                    .unwrap_or_default();
+                let setting_row_group = SharedString::from(format!("setting-row-{}", def.id));
                 let hk_start = hk_name.to_string();
                 let hk_clear = hk_name.to_string();
                 let hk_excl_name = hk_name.to_string();
@@ -5293,67 +6230,62 @@ impl SettingsAppView {
                             .items_center()
                             .flex_wrap()
                             .when(supports_excl, |row| {
-                                let excl_cnt_s = excl_cnt.to_string();
-                                let lbl = if excl_cnt > 0 {
-                                    fmt_bilingual(
-                                        "避让 ({{count}})",
-                                        "Excluded ({{count}})",
-                                        &[("count", excl_cnt_s.as_str())],
-                                    )
-                                } else {
-                                    i18n::t_or_str("", "避让应用", "Exclude Apps")
-                                };
                                 row.child(
-                                    std_button(
+                                    hotkey_exclusion_trigger(
                                         SharedString::from(format!("hk-excl-{}", def.id)),
-                                        lbl,
-                                        BTN_H_COMPACT,
+                                        setting_row_group.clone(),
+                                        &excl_apps,
+                                        pal,
                                     )
-                                    .outline()
-                                    .icon(t3k_btn_icon("shield"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_hotkey_exclusion_modal(hk_excl_name.clone(), cx);
                                     })),
                                 )
                             })
                             .child(
-                                hotkey_recorder_slot(
-                                    SharedString::from(format!("hk-slot-{}", def.id)),
-                                    is_rec,
-                                    conflict.is_some(),
-                                    pal,
-                                )
-                                .tooltip(move |w, cx| Tooltip::new(hk_slot_tip.clone()).build(w, cx))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if is_rec {
-                                        this.cancel_hotkey_recording(cx);
-                                    } else {
-                                        this.begin_hotkey_recording(hk_start.clone(), cx);
-                                    }
-                                }))
-                                .child(if is_rec {
-                                    hotkey_recording_prompt(
-                                        i18n::t_or(
-                                            "",
-                                            "请按下快捷键... (Esc 取消)",
-                                            "Press shortcut... (Esc to cancel)",
-                                        ),
-                                        pal,
-                                    )
-                                    .into_any_element()
-                                } else if raw.is_empty() {
-                                    hotkey_empty_prompt(
-                                        i18n::t_or(
-                                            "",
-                                            "未绑定 · 点击录制",
-                                            "Unbound · Click to record",
-                                        ),
-                                        pal,
-                                    )
-                                    .into_any_element()
-                                } else {
-                                    kbd_combo(raw, pal).into_any_element()
-                                }),
+                                div()
+                                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        hotkey_recorder_slot(
+                                            SharedString::from(format!("hk-slot-{}", def.id)),
+                                            is_rec,
+                                            conflict.is_some(),
+                                            pal,
+                                        )
+                                        .tooltip(move |w, cx| Tooltip::new(hk_slot_tip.clone()).build(w, cx))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if is_rec {
+                                                this.cancel_hotkey_recording(cx);
+                                            } else {
+                                                this.begin_hotkey_recording(hk_start.clone(), cx);
+                                            }
+                                        }))
+                                        .child(if is_rec {
+                                            hotkey_recording_prompt(
+                                                i18n::t_or(
+                                                    "",
+                                                    "请按下快捷键... (Esc 取消)",
+                                                    "Press shortcut... (Esc to cancel)",
+                                                ),
+                                                pal,
+                                            )
+                                            .into_any_element()
+                                        } else if raw.is_empty() {
+                                            hotkey_empty_prompt(
+                                                i18n::t_or(
+                                                    "",
+                                                    "未绑定 · 点击录制",
+                                                    "Unbound · Click to record",
+                                                ),
+                                                pal,
+                                            )
+                                            .into_any_element()
+                                        } else {
+                                            kbd_combo(raw, pal).into_any_element()
+                                        }),
+                                    ),
                             )
                             .when(!raw.is_empty() && !is_rec, |row| {
                                 row.child(
@@ -5382,7 +6314,7 @@ impl SettingsAppView {
                                 .child(lucide_svg("circle-alert", 12.5).text_color(pal.danger))
                                 .child(
                                     div()
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(pal.danger)
                                         .child(conflict_text),
@@ -5460,7 +6392,7 @@ impl SettingsAppView {
                             .min_w_0()
                             .whitespace_normal()
                             .text_start_dir()
-                            .text_size(px(crate::typography::TYPE_BODY))
+                            .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.text_primary)
                             .child(row_title),
@@ -5473,7 +6405,7 @@ impl SettingsAppView {
                                 .flex_shrink_0()
                                 .rounded(px(R_CHIP))
                                 .bg(pal.accent_soft)
-                                .text_size(px(crate::typography::TYPE_CAPTION))
+                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                 .font_weight(FontWeight::MEDIUM)
                                 .whitespace_nowrap()
                                 .text_color(pal.accent_text)
@@ -5490,6 +6422,8 @@ impl SettingsAppView {
                                 let dft = default_value(def);
                                 if let Some(inp) = this.text_inputs.get(def.id).cloned() {
                                     let s = resolve_setting_display_string(&dft);
+                                    this.text_input_last_backend
+                                        .insert(def.id.to_string(), s.clone());
                                     inp.update(cx, |st, cx| st.set_value(s, window, cx));
                                 }
                                 this.commit_setting(def, dft, cx);
@@ -5511,7 +6445,7 @@ impl SettingsAppView {
                                 .child(lucide_svg("lock", 11.5).text_color(pal.warning))
                                 .child(
                                     div()
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .font_weight(FontWeight::MEDIUM)
                                         .whitespace_nowrap()
                                         .text_color(pal.warning)
@@ -5534,7 +6468,7 @@ impl SettingsAppView {
                                     .bg(pal.control_track)
                                     .border_1()
                                     .border_color(pal.border_hairline)
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .font_weight(FontWeight::MEDIUM)
                                     .whitespace_normal()
                                     .text_start_dir()
@@ -5551,7 +6485,7 @@ impl SettingsAppView {
                         .min_w_0()
                         .whitespace_normal()
                         .text_start_dir()
-                        .text_size(px(crate::typography::TYPE_CAPTION))
+                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                         .text_color(pal.text_muted)
                         .child(row_desc),
                 )
@@ -5584,9 +6518,12 @@ impl SettingsAppView {
         };
 
         let start_pad = if is_child_row { 26.0 } else { 16.0 };
+        let row_group = SharedString::from(format!("setting-row-{}", def.id));
+        let hover_highlight = matches!(def.kind, ControlKind::HotkeyRow) && !is_row_disabled;
 
         if stacked_control {
             v_flex()
+                .group(row_group)
                 .w_full()
                 .min_w_0()
                 .relative()
@@ -5595,6 +6532,7 @@ impl SettingsAppView {
                 .py(px(12.0))
                 .when(!is_first, |row| row.border_t_1().border_color(pal.divider))
                 .when(is_row_disabled, |row| row.bg(pal.wash))
+                .when(hover_highlight, |row| row.hover(move |s| s.bg(pal.wash)))
                 .gap(px(9.0))
                 .when(is_child_row, |row| {
                     row.child(
@@ -5614,6 +6552,7 @@ impl SettingsAppView {
                 .into_any_element()
         } else {
             h_dir()
+                .group(row_group)
                 .w_full()
                 .min_w_0()
                 .relative()
@@ -5622,6 +6561,7 @@ impl SettingsAppView {
                 .py(px(12.0))
                 .when(!is_first, |row| row.border_t_1().border_color(pal.divider))
                 .when(is_row_disabled, |row| row.bg(pal.wash))
+                .when(hover_highlight, |row| row.hover(move |s| s.bg(pal.wash)))
                 .items_center()
                 .justify_between()
                 .gap(px(16.0))
@@ -5780,30 +6720,30 @@ impl SettingsAppView {
 
         let clear_search_tip = i18n::t_or_str("common.clear", "清空搜索", "Clear search");
 
-        // 展开态 232px 静谧精密侧栏（RTL 自动镜像至右侧 + 逻辑末端 1px 细分隔线）
+        // 展开态 232px 静谧精密侧栏（RTL 自动镜像至右侧 + 逻辑末端 1px 细分隔线，随全局 UI 缩放同步）
         v_flex()
-            .w(px(232.0))
+            .w(spx(232.0))
             .h_full()
             .flex_shrink_0()
             .bg(pal.sidebar_bg)
             .border_end_1()
             .border_color(pal.border_hairline)
-            .pt(px(6.0))
-            .gap(px(8.0))
+            .pt(spx(6.0))
+            .gap(spx(8.0))
             // 1. 对标 WebView2 侧栏顶部清透搜索框（内置 Ctrl+K 柔和提示徽章）
             .child(
-                div().w_full().px(px(10.0)).child(
+                div().w_full().px(spx(10.0)).child(
                     h_dir()
-                        .h(px(32.0))
+                        .h(spx(32.0))
                         .w_full()
                         .items_center()
-                        .gap(px(6.0))
-                        .px(px(9.0))
-                        .rounded(px(8.0))
+                        .gap(spx(6.0))
+                        .px(spx(9.0))
+                        .rounded(spx(8.0))
                         .bg(pal.surface_bg)
                         .border_1()
                         .border_color(pal.border_subtle)
-                        .child(lucide_svg("search", 13.5).text_color(pal.text_muted))
+                        .child(lucide_svg("search", scale_dim(13.5)).text_color(pal.text_muted))
                         .child(
                             div().flex_1().min_w_0().child(
                                 Input::new(&self.search_input).appearance(false),
@@ -5834,7 +6774,7 @@ impl SettingsAppView {
                                     .bg(pal.surface_elevated)
                                     .border_1()
                                     .border_color(pal.border_hairline)
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .font_weight(FontWeight::MEDIUM)
                                     .whitespace_nowrap()
                                     .text_color(pal.text_muted)
@@ -5874,7 +6814,7 @@ impl SettingsAppView {
                                     .px(px(12.0))
                                     .pb(px(4.0))
                                     .text_start_dir()
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.text_muted)
                                     .child(title),
@@ -5888,11 +6828,11 @@ impl SettingsAppView {
                                 h_dir()
                                     .id(SharedString::from(format!("nav-{}", page.id)))
                                     .relative()
-                                    .h(px(34.0))
-                                    .px(px(12.0))
-                                    .rounded(px(8.0))
+                                    .h(spx(34.0))
+                                    .px(spx(12.0))
+                                    .rounded(spx(8.0))
                                     .items_center()
-                                    .gap(px(10.0))
+                                    .gap(spx(10.0))
                                     .cursor_pointer()
                                     .when(active, |el| {
                                         el.bg(pal.nav_active_bg)
@@ -5930,7 +6870,7 @@ impl SettingsAppView {
                                             .min_w_0()
                                             .truncate()
                                             .text_start_dir()
-                                            .text_size(px(crate::typography::TYPE_BODY))
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                                             .font_weight(if active {
                                                 FontWeight::SEMIBOLD
                                             } else {
@@ -5952,21 +6892,21 @@ impl SettingsAppView {
                     .child(
                         h_dir()
                             .w_full()
-                            .h(px(34.0))
-                            .px(px(8.0))
-                            .gap(px(4.0))
+                            .h(spx(34.0))
+                            .px(spx(8.0))
+                            .gap(spx(4.0))
                             .items_center()
                             .child(
                                 h_dir()
                                     .id("open-feedback-modal")
                                     .flex_1()
                                     .min_w_0()
-                                    .h(px(28.0))
-                                    .px(px(6.0))
-                                    .rounded(px(R_CONTROL))
+                                    .h(spx(28.0))
+                                    .px(spx(6.0))
+                                    .rounded(spx(R_CONTROL))
                                     .items_center()
                                     .justify_center()
-                                    .gap(px(4.5))
+                                    .gap(spx(4.5))
                                     .cursor_pointer()
                                     .text_color(pal.text_secondary)
                                     .hover(move |s| s.bg(pal.wash).text_color(pal.text_primary))
@@ -5978,12 +6918,12 @@ impl SettingsAppView {
                                         this.active_modal = Some(ActiveModal::Feedback);
                                         cx.notify();
                                     }))
-                                    .child(lucide_svg("message-square-plus", 13.0).text_color(pal.text_muted))
+                                    .child(lucide_svg("message-square-plus", scale_dim(13.0)).text_color(pal.text_muted))
                                     .child(
                                         div()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                             .font_weight(FontWeight::MEDIUM)
                                             .child(i18n::t_or("nav.feedback", "反馈", "Feedback")),
                                     ),
@@ -5993,12 +6933,12 @@ impl SettingsAppView {
                                     .id("open-onboarding-modal")
                                     .flex_1()
                                     .min_w_0()
-                                    .h(px(28.0))
-                                    .px(px(6.0))
-                                    .rounded(px(R_CONTROL))
+                                    .h(spx(28.0))
+                                    .px(spx(6.0))
+                                    .rounded(spx(R_CONTROL))
                                     .items_center()
                                     .justify_center()
-                                    .gap(px(4.5))
+                                    .gap(spx(4.5))
                                     .cursor_pointer()
                                     .text_color(pal.text_secondary)
                                     .hover(move |s| s.bg(pal.wash).text_color(pal.text_primary))
@@ -6013,7 +6953,7 @@ impl SettingsAppView {
                                         div()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                             .font_weight(FontWeight::MEDIUM)
                                             .child(i18n::t_or("", "引导", "Guide")),
                                     ),
@@ -6063,7 +7003,15 @@ impl SettingsAppView {
             "window_manager" => Some(self.render_window_manager_stage(pal, is_narrow, window, cx).into_any_element()),
             "keyboard_remapper" => Some(self.render_keyboard_remapper_workbench(pal, is_narrow, window, cx).into_any_element()),
             "search" => Some(self.render_search_workbench(pal, is_narrow, window, cx).into_any_element()),
-            "dialog_enhancer" => Some(self.render_dialog_enhancer_workbench(pal, is_narrow, window, cx).into_any_element()),
+            "dialog_enhancer" => {
+                if self.active_sub_tab == "lists"
+                    || self.domains.get("dialog").and_then(|d| d.get("hotkeyConflict")).and_then(Value::as_bool).unwrap_or(false)
+                {
+                    Some(self.render_dialog_enhancer_workbench(pal, is_narrow, window, cx).into_any_element())
+                } else {
+                    None
+                }
+            }
             "file_locksmith" => Some(self.render_file_locksmith_workbench(pal, is_narrow, window, cx).into_any_element()),
             "picasa_viewer" => Some(self.render_picasa_viewer_workbench(pal, is_narrow, window, cx).into_any_element()),
             "keycast" => Some(self.render_keycast_stage(pal, is_narrow, window, cx).into_any_element()),
@@ -6098,6 +7046,7 @@ impl SettingsAppView {
 
 impl Render for SettingsAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::theme_bridge::sync_window_rem_size(window);
         // 按当前激活页面与模态窗按需懒建输入控件，并自动淘汰非活跃页的输入实体与订阅
         self.ensure_inputs_for_active_context(window, cx);
         // 双保险同步搜索框 IME 值
@@ -6122,18 +7071,36 @@ impl Render for SettingsAppView {
             .iter()
             .filter(|t| t.page_id == self.active_page)
             .collect();
-        let modified_count = count_modified_settings(&self.domains);
+        let cur_sub_tab = if page_tabs.is_empty() { "" } else { self.active_sub_tab.as_str() };
         let searching = !self.search_query.trim().is_empty();
 
         let filter = QueryFilter {
             page_id: &self.active_page,
-            sub_tab: if page_tabs.is_empty() { "" } else { &self.active_sub_tab },
+            sub_tab: cur_sub_tab,
             search_query: &self.search_query,
             modified_only: self.modified_only,
             view_mode: self.view_mode,
             page_advanced_expanded: self.advanced_expanded,
         };
         let query_res = query_settings(&self.domains, &settings_i18n, &filter);
+        // 方案 B（极简克制 · 局部页内精确化）：
+        // 非搜索态严格按当前页面/子页签统计真实已修改项数，纯信息/工具页与 0 修改页完全隐身，零跨页数字串联；
+        // 全局搜索态严格统计当前搜索结果中的已修改项数，确保按钮计数与筛选结果 1:1 对齐。
+        let modified_count = if searching {
+            let mod_search_filter = QueryFilter {
+                page_id: &self.active_page,
+                sub_tab: cur_sub_tab,
+                search_query: &self.search_query,
+                modified_only: true,
+                view_mode: self.view_mode,
+                page_advanced_expanded: true,
+            };
+            let mod_search_res = query_settings(&self.domains, &settings_i18n, &mod_search_filter);
+            mod_search_res.primary_items.len() + mod_search_res.advanced_items.len()
+        } else {
+            count_modified_settings_for_page(&self.domains, &self.active_page, cur_sub_tab)
+        };
+        let show_modified_filter_btn = modified_count > 0 || self.modified_only;
 
         // 全局搜索命中但所属模块已停用时，收集一键启用提示卡片
         let disabled_hit_pages: Vec<_> = if searching {
@@ -6161,9 +7128,29 @@ impl Render for SettingsAppView {
         };
 
         // 按 (section_zh, section_en) 稳定归组（同类高级项展开时归并回已有同名分组卡片，彻底消除同名卡片分裂）
+        // 在「文本识别与翻译 -> 翻译」正常浏览态，工作台已高定可视化承载通道/Claude/AI 风格与术语表，
+        // 避免与底部通用 Schema 行上下重复（全局搜索与「仅看已修改」模式下依然完整可检可调）。
+        let suppress_ocr_translate_workbench_ids = !searching
+            && !self.modified_only
+            && self.active_page == "ocr"
+            && self.active_sub_tab == "translate";
         let mut grouped_sections: Vec<(&'static str, &'static str, Vec<&'static SettingDef>)> =
             Vec::new();
         for def in query_res.primary_items.iter().chain(query_res.advanced_items.iter()) {
+            if suppress_ocr_translate_workbench_ids
+                && matches!(
+                    def.id,
+                    "tr-provider"
+                        | "tr-claude-url"
+                        | "tr-claude-model"
+                        | "tr-claude-key"
+                        | "tr-prompt-preset"
+                        | "tr-custom-prompt"
+                        | "tr-glossary"
+                )
+            {
+                continue;
+            }
             let sec_zh = if def.section_zh.is_empty() {
                 "常用配置"
             } else {
@@ -6212,7 +7199,7 @@ impl Render for SettingsAppView {
             }
         }
 
-        let workbench_el = if !searching && !(self.modified_only && is_custom_wm_tab) {
+        let workbench_el = if !searching && !self.modified_only {
             self.render_page_workbench(pal, is_narrow, window, cx)
         } else {
             None
@@ -6277,7 +7264,7 @@ impl Render for SettingsAppView {
                                         .min_w_0()
                                         .whitespace_normal()
                                         .text_start_dir()
-                                        .text_size(px(crate::typography::TYPE_BODY))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(pal.text_secondary)
                                         .child(i18n::t_or(
@@ -6313,7 +7300,7 @@ impl Render for SettingsAppView {
                                                 .min_w_0()
                                                 .whitespace_normal()
                                                 .text_start_dir()
-                                                .text_size(px(crate::typography::TYPE_BODY))
+                                                .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child(p_title),
                                         )
@@ -6323,7 +7310,7 @@ impl Render for SettingsAppView {
                                                 .min_w_0()
                                                 .whitespace_normal()
                                                 .text_start_dir()
-                                                .text_size(px(crate::typography::TYPE_CAPTION))
+                                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                 .text_color(pal.text_muted)
                                                 .child(p_sub),
                                         ),
@@ -6347,6 +7334,47 @@ impl Render for SettingsAppView {
             .children(top_section_cards)
             .when_some(workbench_el, |c, el| c.child(el))
             .children(bottom_section_cards)
+            // 仅看已修改态下本页已全部恢复默认时的友好空态引导（避免留下空白画布）
+            .when(
+                !searching
+                    && self.modified_only
+                    && query_res.primary_items.is_empty()
+                    && query_res.advanced_items.is_empty(),
+                |c| {
+                    c.child(
+                        elevated_card(pal)
+                            .p(px(28.0))
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(lucide_svg("check-circle-2", 22.0).text_color(pal.success))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_center()
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_SUBHEAD))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(i18n::t_or(
+                                        "",
+                                        "当前页面所有设置均为默认值",
+                                        "All settings on this page are at their defaults",
+                                    )),
+                            )
+                            .child(
+                                std_button(
+                                    "exit-modified-only-empty",
+                                    i18n::t_or("", "查看全部设置", "Show All Settings"),
+                                    BTN_H_STANDARD,
+                                )
+                                .outline()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.modified_only = false;
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                },
+            )
             // 空搜索结果友好提示
             .when(searching && query_res.primary_items.is_empty() && query_res.advanced_items.is_empty(), |c| {
                 c.child(
@@ -6357,7 +7385,7 @@ impl Render for SettingsAppView {
                         .child(lucide_svg("search", 22.0).text_color(pal.text_muted))
                         .child(
                             div()
-                                .text_size(px(crate::typography::TYPE_SUBHEAD))
+                                .text_size(crate::typography::fpx(crate::typography::TYPE_SUBHEAD))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(i18n::t_or(
                                     "",
@@ -6367,7 +7395,7 @@ impl Render for SettingsAppView {
                         )
                         .child(
                             div()
-                                .text_size(px(crate::typography::TYPE_CAPTION))
+                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                 .text_color(pal.text_muted)
                                 .child(i18n::t_or(
                                     "",
@@ -6430,17 +7458,17 @@ impl Render for SettingsAppView {
                     h_dir()
                         .id("expand-advanced")
                         .w_full()
+                        .h(px(38.0))
                         .px(px(14.0))
-                        .py(px(11.0))
                         .rounded(px(R_CARD))
-                        .bg(pal.surface_bg)
+                        .bg(pal.surface_elevated)
                         .border_1()
-                        .border_color(pal.border_subtle)
-                        .gap(px(12.0))
+                        .border_color(pal.border_hairline)
+                        .gap(px(10.0))
                         .items_center()
                         .justify_between()
                         .cursor_pointer()
-                        .hover(move |s| s.bg(pal.wash).border_color(pal.border_strong))
+                        .hover(move |s| s.bg(pal.wash).border_color(pal.border_subtle))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.advanced_expanded = true;
                             cx.notify();
@@ -6449,86 +7477,59 @@ impl Render for SettingsAppView {
                             h_dir()
                                 .flex_1()
                                 .min_w_0()
-                                .gap(px(10.0))
+                                .gap(px(8.0))
                                 .items_center()
                                 .child(
-                                    div()
-                                        .size(px(30.0))
+                                    lucide_svg("sliders-horizontal", 13.0)
                                         .flex_shrink_0()
-                                        .rounded(px(8.0))
-                                        .bg(pal.surface_elevated)
-                                        .border_1()
-                                        .border_color(pal.border_hairline)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            lucide_svg("sliders-horizontal", 14.0)
-                                                .text_color(pal.text_secondary),
-                                        ),
+                                        .text_color(pal.text_muted),
                                 )
                                 .child(
-                                    v_flex()
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .whitespace_nowrap()
+                                        .text_color(pal.text_secondary)
+                                        .child(i18n::t_or(
+                                            "",
+                                            "展开更多可调选项",
+                                            "Show More Options",
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(99.0))
+                                        .bg(pal.control_track)
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .whitespace_nowrap()
+                                        .tabular_nums()
+                                        .text_color(pal.text_secondary)
+                                        .child(count_badge),
+                                )
+                                .child(
+                                    div()
                                         .flex_1()
                                         .min_w_0()
-                                        .items_start_dir()
-                                        .gap(px(2.0))
-                                        .child(
-                                            h_dir()
-                                                .gap(px(7.0))
-                                                .items_center()
-                                                .flex_wrap()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(crate::typography::TYPE_BODY))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(pal.text_primary)
-                                                        .child(i18n::t_or(
-                                                            "",
-                                                            "展开更多可调选项",
-                                                            "Show More Options",
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .px(px(6.5))
-                                                        .py(px(1.0))
-                                                        .flex_shrink_0()
-                                                        .rounded(px(99.0))
-                                                        .bg(pal.accent_soft)
-                                                        .text_size(px(crate::typography::TYPE_CAPTION))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .whitespace_nowrap()
-                                                        .text_color(pal.accent_text)
-                                                        .child(count_badge),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .min_w_0()
-                                                .text_start_dir()
-                                                .text_size(px(crate::typography::TYPE_CAPTION))
-                                                .text_color(pal.text_muted)
-                                                .truncate()
-                                                .child(preview_summary),
-                                        ),
+                                        .text_start_dir()
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                        .text_color(pal.text_muted)
+                                        .truncate()
+                                        .child(preview_summary),
                                 ),
                         )
                         .child(
                             h_dir()
                                 .flex_shrink_0()
-                                .h(px(26.0))
-                                .px(px(10.0))
-                                .rounded(px(99.0))
-                                .bg(pal.surface_elevated)
-                                .border_1()
-                                .border_color(pal.border_subtle)
                                 .gap(px(4.0))
                                 .items_center()
                                 .child(
                                     div()
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .font_weight(FontWeight::MEDIUM)
                                         .whitespace_nowrap()
                                         .text_color(pal.text_secondary)
@@ -6586,11 +7587,18 @@ impl Render for SettingsAppView {
         } else {
             i18n::t_or_str("sidebar.modifiedOnly", "仅看已修改", "Modified Only")
         };
-        let version = self.update_state.get("currentVersion")
+        let host_ver = self
+            .update_state
+            .get("currentVersion")
+            .or_else(|| self.system_info.get("appVersion"))
             .or_else(|| self.system_info.get("version"))
             .and_then(Value::as_str)
-            .unwrap_or(env!("CARGO_PKG_VERSION"));
-        let ver_str = format!("Tools3000 v{version}");
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ver_str = format!(
+            "Tools3000 v{}",
+            host_ver.unwrap_or(env!("CARGO_PKG_VERSION"))
+        );
         let status_left_text = if ipc_online {
             ltr_isolate(&ver_str).to_string()
         } else {
@@ -6615,11 +7623,17 @@ impl Render for SettingsAppView {
             .relative()
             .bg(pal.window_bg)
             .text_color(pal.text_primary)
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.cancel_hotkey_recording_from_outside_mouse_down(cx);
+                }),
+            )
             .on_key_down(cx.listener(Self::handle_key_down))
             // 1. 极净 36px 外框一体顶栏（全面支持 RTL 逻辑镜像：品牌与快捷区随语种自动对调）
             .child(
                 TitleBar::new()
-                    .h(px(TITLEBAR_H))
+                    .h(crate::typography::spx(TITLEBAR_H))
                     .bg(pal.titlebar_bg)
                     .border_0()
                     .child(
@@ -6682,7 +7696,7 @@ impl Render for SettingsAppView {
                                                             .min_w_0()
                                                             .whitespace_normal()
                                                             .text_start_dir()
-                                                            .text_size(px(crate::typography::TYPE_DISPLAY))
+                                                            .text_size(crate::typography::fpx(crate::typography::TYPE_DISPLAY))
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(pal.text_primary)
                                                             .child(page_title_header),
@@ -6693,59 +7707,61 @@ impl Render for SettingsAppView {
                                                             .min_w_0()
                                                             .whitespace_normal()
                                                             .text_start_dir()
-                                                            .text_size(px(crate::typography::TYPE_BODY))
+                                                            .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                                                             .text_color(pal.text_muted)
                                                             .child(page_subtitle_header),
                                                     ),
                                             )
-                                            .child({
+                                            .when(show_modified_filter_btn, |row| {
                                                 let mod_only = self.modified_only;
-                                                h_dir()
-                                                    .id("toggle-modified-only")
-                                                    .h(px(28.0))
-                                                    .px(px(10.0))
-                                                    .flex_shrink_0()
-                                                    .rounded(px(R_CONTROL))
-                                                    .gap(px(5.5))
-                                                    .items_center()
-                                                    .cursor_pointer()
-                                                    .bg(if mod_only { pal.accent_soft } else { pal.surface_bg })
-                                                    .border_1()
-                                                    .border_color(if mod_only {
-                                                        pal.accent_border
-                                                    } else {
-                                                        pal.border_subtle
-                                                    })
-                                                    .hover(move |s| {
-                                                        s.bg(if mod_only { pal.accent_soft } else { pal.wash })
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.modified_only = !this.modified_only;
-                                                        cx.notify();
-                                                    }))
-                                                    .child(
-                                                        lucide_svg("list-filter", 13.0).text_color(if mod_only {
-                                                            pal.accent_text
+                                                row.child(
+                                                    h_dir()
+                                                        .id("toggle-modified-only")
+                                                        .h(px(28.0))
+                                                        .px(px(10.0))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(R_CONTROL))
+                                                        .gap(px(5.5))
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .bg(if mod_only { pal.accent_soft } else { pal.surface_bg })
+                                                        .border_1()
+                                                        .border_color(if mod_only {
+                                                            pal.accent_border
                                                         } else {
-                                                            pal.text_secondary
-                                                        }),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(crate::typography::TYPE_CAPTION))
-                                                            .font_weight(if mod_only {
-                                                                FontWeight::SEMIBOLD
-                                                            } else {
-                                                                FontWeight::MEDIUM
-                                                            })
-                                                            .whitespace_nowrap()
-                                                            .text_color(if mod_only {
+                                                            pal.border_subtle
+                                                        })
+                                                        .hover(move |s| {
+                                                            s.bg(if mod_only { pal.accent_soft } else { pal.wash })
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.modified_only = !this.modified_only;
+                                                            cx.notify();
+                                                        }))
+                                                        .child(
+                                                            lucide_svg("list-filter", 13.0).text_color(if mod_only {
                                                                 pal.accent_text
                                                             } else {
                                                                 pal.text_secondary
-                                                            })
-                                                            .child(modified_filter_label),
-                                                    )
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                                                .font_weight(if mod_only {
+                                                                    FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    FontWeight::MEDIUM
+                                                                })
+                                                                .whitespace_nowrap()
+                                                                .text_color(if mod_only {
+                                                                    pal.accent_text
+                                                                } else {
+                                                                    pal.text_secondary
+                                                                })
+                                                                .child(modified_filter_label),
+                                                        ),
+                                                )
                                             }),
                                     )
                                     // 紧凑高质感自适应子分页导航栏（支持 RTL 逻辑流与多语言自动换行）
@@ -6780,7 +7796,9 @@ impl Render for SettingsAppView {
                                                                 )
                                                                 .px(px(14.0))
                                                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.cancel_hotkey_recording(cx);
                                                                     this.active_sub_tab = next_t.clone();
+                                                                    this.modified_only = false;
                                                                     this.main_scroll_handle
                                                                         .set_offset(point(px(0.0), px(0.0)));
                                                                     this.page_anim_seq = this.page_anim_seq.wrapping_add(1);
@@ -6846,10 +7864,11 @@ impl Render for SettingsAppView {
                                         .px(px(12.0))
                                         .py(px(9.0))
                                         .rounded(px(R_CARD))
-                                        .bg(pal.surface_bg)
+                                        .bg(pal.popover_bg)
                                         .border_1()
-                                        .border_color(if is_err { pal.danger } else { pal.border_strong })
+                                        .border_color(if is_err { pal.danger } else { pal.overlay_border })
                                         .shadow(floating_shadows(pal.dark))
+                                        .occlude()
                                         .gap(px(9.0))
                                         .items_center()
                                         .child(
@@ -6865,7 +7884,7 @@ impl Render for SettingsAppView {
                                                 .min_w_0()
                                                 .whitespace_normal()
                                                 .text_start_dir()
-                                                .text_size(px(crate::typography::TYPE_CAPTION))
+                                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(pal.text_primary)
                                                 .child(msg),
@@ -6923,6 +7942,10 @@ impl Render for SettingsAppView {
                             }),
                     ),
             )
+            // 3.5 截图工具栏原生指针拖拽排序全窗透明接管层（4px 死区 + 悬浮跟随预览行，绝不阻断普通交互）
+            .when(self.capture_toolbar_drag.is_some(), |root| {
+                root.child(self.render_capture_toolbar_drag_scrim(window, pal, cx))
+            })
             // 4. 顶栏语言 / 外观与材质实体浮卡层（严防 Mica 透字重影，与模态窗互斥）
             .when_some(
                 if self.active_modal.is_none() && !self.gesture_editor_open {
@@ -6954,133 +7977,4 @@ impl Render for SettingsAppView {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn snap_layout_grid_parser_resolves_real_cpp_zone_geometry_never_zero() {
-        let lay = json!({
-            "id": "priority_grid",
-            "name": "Priority Grid",
-            "type": "grid",
-            "rows": 1,
-            "columns": 3,
-            "rowPercents": [100],
-            "colPercents": [25, 50, 25],
-            "cellMap": [[0, 1, 2]]
-        });
-        let zones = resolve_snap_layout_zones(&lay);
-        assert_eq!(zones.len(), 3);
-        assert!((zones[0].w_pct - 0.25).abs() < 0.01);
-        assert!((zones[1].w_pct - 0.50).abs() < 0.01);
-        assert!((zones[2].w_pct - 0.25).abs() < 0.01);
-    }
-
-    #[test]
-    fn window_manager_action_and_nested_layout_contract_match_cpp() {
-        assert_eq!(canonical_wm_action("openLayoutEditor"), "open_layout_editor");
-        assert_eq!(canonical_wm_action("showZonesPreview"), "show_zones_preview");
-        let nested = json!({
-            "enabled": true,
-            "settings": {
-                "snapZones": {
-                    "layouts": [
-                        { "id": "col3", "name": "三列", "type": "grid", "rows": 1, "columns": 3 }
-                    ]
-                }
-            }
-        });
-        let arr = extract_snap_layouts_array(&nested).expect("must read /settings/snapZones/layouts");
-        assert_eq!(arr.len(), 1);
-    }
-
-    #[test]
-    fn all_page_tab_icons_resolve_to_embedded_svg() {
-        use crate::assets_icons::Tools3000Assets;
-        use gpui_kit::AssetSource as _;
-        for tab in PAGE_TABS {
-            let name = tab_icon_name(tab.icon_id);
-            let path = crate::assets_icons::t3k_icon_path(name);
-            let loaded = Tools3000Assets.load(path.as_ref()).expect("load ok");
-            assert!(loaded.is_some(), "missing svg for tab {} -> {path}", tab.id);
-        }
-    }
-
-    #[test]
-    fn format_recorded_hotkey_builds_canonical_strings_and_blocks_bare_letters() {
-        let mut ev = KeyDownEvent {
-            keystroke: gpui_kit::Keystroke {
-                modifiers: gpui_kit::Modifiers {
-                    control: true,
-                    alt: true,
-                    shift: false,
-                    platform: false,
-                    function: false,
-                },
-                key: "x".to_string(),
-                key_char: None,
-            },
-            is_held: false,
-            prefer_character_input: false,
-        };
-        assert_eq!(format_recorded_hotkey(&ev).as_deref(), Some("Ctrl+Alt+X"));
-
-        // 单字母无修饰键应拒绝，防打字劫持
-        ev.keystroke.modifiers.control = false;
-        ev.keystroke.modifiers.alt = false;
-        assert_eq!(format_recorded_hotkey(&ev), None);
-
-        // 单独 F1 允许
-        ev.keystroke.key = "f1".to_string();
-        assert_eq!(format_recorded_hotkey(&ev).as_deref(), Some("F1"));
-
-        // #249 Ctrl+Space 规范格式化（配合 intercept_keystrokes 的 stop_propagation 阻止 IME 劫持）
-        ev.keystroke.modifiers.control = true;
-        ev.keystroke.key = "space".to_string();
-        assert_eq!(format_recorded_hotkey(&ev).as_deref(), Some("Ctrl+Space"));
-    }
-
-    #[test]
-    fn async_wake_flag_notifies_immediately_and_exits_cleanly_when_dropped() {
-        let (flag, rx) = AsyncWakeFlag::new();
-        let raw_dirty = flag.dirty_flag();
-        assert!(!raw_dirty.load(Ordering::Acquire));
-
-        flag.store(true, Ordering::Release);
-        assert!(raw_dirty.load(Ordering::Acquire));
-        assert!(rx.recv_timeout(Duration::from_millis(50)).is_ok());
-
-        // 释放全部 Sender 后接收端自动感知 Disconnected，确保关窗零线程泄漏
-        drop(flag);
-        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
-    }
-
-    #[test]
-    fn parse_stats_history_value_normalizes_and_sorts_object_map() {
-        let raw = json!({
-            "2026-12-10": {
-                "totalKeys": 420,
-                "leftClicks": 80,
-                "rightClicks": 12,
-                "mouseDistance": 9600.0,
-                "scrolls": 35,
-                "keyMap": { "65": 50, "32": 90 }
-            },
-            "2026-12-08": {
-                "totalKeys": 150,
-                "leftClicks": 20,
-                "rightClicks": 5,
-                "mouseDistance": 3200.0,
-                "scrolls": 10,
-                "keyMap": { "13": 18 }
-            }
-        });
-        let rows = parse_stats_history_value(&raw);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].get("date").and_then(Value::as_str), Some("2026-12-08"));
-        assert_eq!(rows[0].get("totalKeys").and_then(Value::as_u64), Some(150));
-        assert_eq!(rows[1].get("date").and_then(Value::as_str), Some("2026-12-10"));
-        assert_eq!(rows[1].get("leftClicks").and_then(Value::as_u64), Some(80));
-        assert_eq!(rows[1].pointer("/keyMap/32").and_then(Value::as_u64), Some(90));
-    }
-}
+mod tests;

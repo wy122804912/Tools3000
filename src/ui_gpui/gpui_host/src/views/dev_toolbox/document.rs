@@ -2,6 +2,7 @@
 //! Only the rows requested by GPUI are styled. The source is never wrapped
 //! or re-encoded for copy, search, history or saving.
 use super::*;
+use crate::typography::fpx;
 use crate::theme_bridge::cached_mono_font_family;
 use crate::views::quicklook::code_markdown::json_palette;
 use gpui_kit::{Font, ScrollStrategy, StyledText, TextRun, UniformListScrollHandle};
@@ -223,7 +224,7 @@ impl Document {
                     .w(px(56.))
                     .pr(px(8.))
                     .text_right()
-                    .text_size(px(crate::typography::TYPE_CAPTION))
+                    .text_size(fpx(crate::typography::TYPE_CAPTION))
                     .text_color(p.text_muted)
                     .child(label),
             )

@@ -192,6 +192,26 @@ struct HeadlessHistory {
     }
 };
 
+TEST_F(PasswordVaultTest, DialogSessionKeepsOnlyLabelsVisibleAndRejectsStaleVerification) {
+    HeadlessHistory history;
+    ASSERT_TRUE(history.open(dir));
+    ClipboardManager::PasswordSession session(history.manager);
+    ASSERT_TRUE(session.load());
+    EXPECT_FALSE(session.add("Synthetic", "sample"));
+    ASSERT_TRUE(session.acceptVerification());
+    ASSERT_TRUE(session.add("Synthetic", "sample"));
+    session.lock();
+    ASSERT_EQ(session.size(), 1u);
+    EXPECT_EQ(session.description(0), "Synthetic");
+    EXPECT_FALSE(session.active());
+    EXPECT_FALSE(session.remove(0));
+    EXPECT_FALSE(session.copy(0));
+    history.manager.lockPasswords();
+    EXPECT_FALSE(session.live());
+    EXPECT_FALSE(session.acceptVerification());
+    EXPECT_FALSE(passwordAccess().active(GetTickCount64()));
+}
+
 TEST_F(PasswordVaultTest, UnmarkedRemoteReplaySkipsPlainRichAndQueueWhileLocked) {
     HeadlessHistory history;
     ASSERT_TRUE(history.open(dir));

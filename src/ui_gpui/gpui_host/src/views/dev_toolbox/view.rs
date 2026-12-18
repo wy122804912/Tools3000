@@ -1,4 +1,5 @@
 use super::*;
+use crate::typography::fpx;
 use crate::assets_icons::lucide_svg;
 use engine::{JoinWith, SplitBy};
 use gpui_kit::{component::tooltip::Tooltip, Focusable as _};
@@ -30,7 +31,7 @@ pub(super) fn button(
         .rounded(px(6.))
         .flex_shrink_0()
         .cursor_pointer()
-        .text_size(px(crate::typography::TYPE_BODY))
+        .text_size(fpx(crate::typography::TYPE_BODY))
         .whitespace_nowrap()
         .bg(if active {
             p.accent_soft
@@ -145,7 +146,7 @@ impl Toolbox {
                         .mt(px(16.))
                         .mb(px(3.))
                         .px(px(9.))
-                        .text_size(px(crate::typography::TYPE_CAPTION))
+                        .text_size(fpx(crate::typography::TYPE_CAPTION))
                         .text_color(p.text_muted)
                         .child(tr("编码转换")),
                 );
@@ -631,7 +632,7 @@ impl Toolbox {
                         h_flex().flex_wrap().gap(px(8.)).child(tr(label)).child(
                             div()
                                 .text_color(p.text_muted)
-                                .text_size(px(crate::typography::TYPE_CAPTION))
+                                .text_size(fpx(crate::typography::TYPE_CAPTION))
                                 .child(hint),
                         ),
                     )
@@ -719,7 +720,7 @@ impl Toolbox {
             .flex_shrink_0()
             .overflow_hidden()
             .text_color(p.text_secondary)
-            .text_size(px(crate::typography::TYPE_BODY))
+            .text_size(fpx(crate::typography::TYPE_BODY))
             .child(label)
             .child(div().flex_1());
         if input && self.large.is_some() {
@@ -774,7 +775,7 @@ impl Toolbox {
             .min_h_0()
             .overflow_hidden()
             .py(px(8.))
-            .text_size(px(crate::typography::TYPE_SUBHEAD));
+            .text_size(fpx(crate::typography::TYPE_SUBHEAD));
         if password && input {
             return pane.child(self.password_form(p, cx));
         }
@@ -848,7 +849,7 @@ impl Toolbox {
             .py(px(9.))
             .gap(px(5.))
             .flex_shrink_0()
-            .text_size(px(crate::typography::TYPE_CAPTION))
+            .text_size(fpx(crate::typography::TYPE_CAPTION))
             .text_color(p.text_muted);
         if let Some(e) = &self.fail {
             if matches!(
@@ -1098,7 +1099,7 @@ impl Render for Toolbox {
             .size_full()
             .bg(p.window_bg)
             .text_color(p.text_primary)
-            .text_size(px(crate::typography::TYPE_BODY))
+            .text_size(fpx(crate::typography::TYPE_BODY))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::keys))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, w, cx| {
@@ -1265,7 +1266,7 @@ impl Toolbox {
         )
         .child(
             div()
-                .text_size(px(crate::typography::TYPE_CAPTION))
+                .text_size(fpx(crate::typography::TYPE_CAPTION))
                 .text_color(p.text_muted)
                 .child(format!(
                     "{date}   ·   {}",
@@ -1319,7 +1320,7 @@ impl Toolbox {
                         p,
                         self.kind == k,
                     )
-                    .text_size(px(crate::typography::TYPE_CAPTION))
+                    .text_size(fpx(crate::typography::TYPE_CAPTION))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.kind = k;
                         cx.notify()
@@ -1434,7 +1435,7 @@ impl Toolbox {
         panel = panel.child(list).child(
             div()
                 .text_color(p.text_muted)
-                .text_size(px(crate::typography::TYPE_CAPTION))
+                .text_size(fpx(crate::typography::TYPE_CAPTION))
                 .child(tr("本地明文保存")),
         );
         if let Some(msg) = &self.history_error {
