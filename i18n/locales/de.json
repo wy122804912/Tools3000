@@ -4,13 +4,13 @@
   },
   "devToolboxSettings": {
     "title": "Entwicklerwerkzeuge",
-    "subtitle": "Offline-Werkzeuge für JSON, Kodierungen, Zeitstempel, Bilder, Passwörter, Token, QR-Codes, Berechnungen und Textstatistiken",
+    "subtitle": "JSON-Formatierung, cURL-Anfragen, Kodierungen, Bilder, Passwörter, Token, QR-Codes, Rechner, Textstatistiken und Trennzeichen",
     "enable": "Entwicklerwerkzeuge aktivieren",
     "lifecycle": "Der separate Prozess startet beim Öffnen und endet beim Schließen des Fensters.",
     "open": "Entwicklerwerkzeuge öffnen",
     "shortcut": "Standard ist Ctrl+Alt+J. Das Kürzel lässt sich ändern oder entfernen.",
     "json": "Verlauf der JSON-Formatierung",
-    "codec": "Konvertierungsverlauf",
+    "codec": "Konvertierungs- und cURL-Verlauf",
     "history": "Verlauf automatisch speichern",
     "privacy": "Der Verlauf wird lokal im Klartext gespeichert. Schalten Sie die Aufzeichnung vor dem Verarbeiten sensibler Daten aus. Im Verlauf können Sie sie pausieren oder Einträge löschen.",
     "days": "Aufbewahrung in Tagen",
@@ -18,8 +18,8 @@
     "size": "Maximaler Speicherplatz (MiB)",
     "prune": "Sobald ein Grenzwert erreicht ist, werden die ältesten Einträge entfernt.",
     "opening": "Entwicklerwerkzeuge werden geöffnet",
-    "intro": "Aktivieren Sie die Entwicklerwerkzeuge unter Module für den Rechner, Textstatistiken und Offline-Werkzeuge zu JSON, Kodierungen, Passwörtern, Token und QR-Codes. Nach dem Schließen läuft nichts im Hintergrund.",
-    "codecPrivacy": "Der Verlauf speichert Token und QR-Inhalte lokal im Klartext, erzeugte Passwörter werden nie erfasst. Vor der Arbeit mit sensiblen Daten die Aufzeichnung pausieren oder ausschalten."
+    "intro": "Aktivieren Sie die Entwicklerwerkzeuge, um cURL-Anfragen zu senden oder JSON, Kodierungen, Bilder und Text offline zu bearbeiten. Beim Schließen des Fensters werden die Ressourcen freigegeben.",
+    "codecPrivacy": "Die folgenden Grenzen gelten für den Konvertierungsverlauf und den cURL-Verlauf jeweils separat. Token, QR-Code-Inhalte, Anfragen und Antworten werden lokal im Klartext gespeichert. Generierte Passwörter werden nicht aufgezeichnet. Pausieren Sie die Aufzeichnung vor der Verarbeitung sensibler Daten."
   },
   "devToolboxHistory": {
     "search": "Inhalt oder Notizen suchen",
@@ -41,6 +41,29 @@
     "divideByZero": "Division durch null nicht möglich",
     "undefined": "Ergebnis außerhalb des gültigen Bereichs oder undefiniert",
     "parenthesis": "Schließende Klammer fehlt"
+  },
+  "devToolboxCurl": {
+    "name": "cURL-Anfrage",
+    "send": "Ausführen",
+    "sending": "Senden…",
+    "input": "cURL-Befehl (Bash)",
+    "response": "Antwort",
+    "hint": "cURL-Befehl für Bash einfügen und mit Ctrl+Enter ausführen",
+    "plainHistory": "Anfragen und Antworten werden im Klartext gespeichert und können sensible Daten enthalten",
+    "restored": "Verlaufseintrag",
+    "text": "Nur Text",
+    "empty": "Leere Antwort",
+    "invalid": "Ungültiger cURL-Befehl für Bash. Prüfen Sie Anführungszeichen und Argumente.",
+    "option": "Diese cURL-Option wird nicht unterstützt",
+    "url": "Geben Sie genau eine HTTP- oder HTTPS-URL ein.",
+    "unsafe": "Skriptausführung, Zugriff auf lokale Dateien und Variablenersetzung sind nicht zulässig.",
+    "unavailable": "Die Systemversion von cURL konnte nicht gestartet werden",
+    "timeout": "Zeitüberschreitung bei der Anfrage",
+    "network": "Anfrage fehlgeschlagen. Prüfen Sie die Netzwerkverbindung und die URL.",
+    "tls": "TLS-Verbindung oder Zertifikatsprüfung fehlgeschlagen",
+    "size": "Die Antwort ist größer als 10 MiB",
+    "encoding": "Die Antwort ist kein gültiger UTF-8-Text",
+    "cancel": "Anfrage abbrechen"
   },
   "devToolboxQr": {
     "title": "QR-Code",

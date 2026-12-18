@@ -51,7 +51,7 @@ const BUILTIN_MODULES: &[BuiltinModuleSpec] = &[
         related_pages: &[],
         domain: "capture",
         name_zh: "开发工具箱",
-        desc_zh: "离线工具包括 JSON 格式化、编码与时间戳转换、图片、密码、Token、二维码、数学计算器和文本统计",
+        desc_zh: "JSON 格式化、cURL 请求、编码转换、图片、密码、Token、二维码、计算器、文本统计和分隔转换",
         icon: "terminal",
     },
     // 域 2：输入、手势与窗口掌控

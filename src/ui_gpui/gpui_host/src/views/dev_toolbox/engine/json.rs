@@ -1,6 +1,6 @@
 //! Parse the grammar directly, copying original tokens instead of materializing
-//! a map or floating point values. Duplicate keys, numeric precision and escapes
-//! all survive both indentation and compaction.
+//! a map or floating point values. Pretty printing only normalizes optional
+//! slash escapes in HTTP(S) URL values. Compaction preserves all escapes.
 use super::{Options, ToolError};
 
 const MAX_DEPTH: usize = 128;
@@ -25,6 +25,19 @@ pub(super) fn format(input: &str, options: Options) -> Result<String, ToolError>
         return Err(parser.error("Unexpected content after JSON value"));
     }
     Ok(parser.output)
+}
+
+fn starts_with_web_url(s: &str) -> bool {
+    fn slash(s: &str) -> Option<&str> {
+        s.strip_prefix('/').or_else(|| s.strip_prefix(r"\/"))
+    }
+
+    ["http:", "https:"].iter().any(|scheme| {
+        s.split_at_checked(scheme.len())
+            .is_some_and(|(prefix, rest)| {
+                prefix.eq_ignore_ascii_case(scheme) && slash(rest).and_then(slash).is_some()
+            })
+    })
 }
 
 struct Parser<'a> {
@@ -81,7 +94,7 @@ impl Parser<'_> {
         let start = self.pos;
         match self.peek() {
             Some(b'[' | b'{') => return self.collection(depth),
-            Some(b'"') => self.string()?,
+            Some(b'"') => return self.string(true),
             Some(b'-' | b'0'..=b'9') => self.number()?,
             Some(b't' | b'f' | b'n') => {
                 let literal = match self.peek() {
@@ -97,8 +110,12 @@ impl Parser<'_> {
             }
             _ => return Err(self.error("Expected a JSON value")),
         }
-        self.check_size(self.pos - start)?;
-        self.output.push_str(&self.input[start..self.pos]);
+        self.copy_span(start, self.pos)
+    }
+
+    fn copy_span(&mut self, start: usize, end: usize) -> Result<(), ToolError> {
+        self.check_size(end - start)?;
+        self.output.push_str(&self.input[start..end]);
         Ok(())
     }
 
@@ -118,10 +135,8 @@ impl Parser<'_> {
                     if self.peek() != Some(b'"') {
                         return Err(self.error("Expected a quoted property name"));
                     }
-                    let start = self.pos;
-                    self.string()?;
-                    self.check_size(self.pos - start + 2)?;
-                    self.output.push_str(&self.input[start..self.pos]);
+                    self.string(false)?;
+                    self.check_size(2)?;
                     self.space();
                     if !self.eat(b':') {
                         return Err(self.error("Expected ':' after property name"));
@@ -153,17 +168,26 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn string(&mut self) -> Result<(), ToolError> {
+    fn string(&mut self, is_value: bool) -> Result<(), ToolError> {
+        let mut start = self.pos;
         self.pos += 1; // opening quote
+        let readable_url =
+            is_value && !self.indent.is_empty() && starts_with_web_url(&self.input[self.pos..]);
         while let Some(ch) = self.peek() {
             match ch {
                 b'"' => {
                     self.pos += 1;
-                    return Ok(());
+                    return self.copy_span(start, self.pos);
                 }
                 b'\\' => {
                     self.pos += 1;
                     match self.peek() {
+                        Some(b'/') if readable_url => {
+                            // Only skip the escape marker, never a literal backslash (\\).
+                            self.copy_span(start, self.pos - 1)?;
+                            start = self.pos;
+                            self.pos += 1;
+                        }
                         Some(b'u') => {
                             self.pos += 1;
                             for _ in 0..4 {
@@ -218,6 +242,28 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pretty_urls_only_normalize_optional_slash_escapes_in_values() {
+        let source = r#"{"https:\/\/key":["https:\/\/example.invalid\/image\/a.png?t=123","HTTP:/\/x\/a","https://x\/a\\\/b\u4E2D","text\/more","https:\\/\\/literal","C:\\files\\a"]}"#;
+        let pretty = format(source, Options::default()).unwrap();
+        assert!(pretty.contains(r#""https:\/\/key":"#));
+        assert!(pretty.contains(r#""https://example.invalid/image/a.png?t=123""#));
+        assert!(pretty.contains(r#""HTTP://x/a""#));
+        assert!(pretty.contains(r#""https://x/a\\/b\u4E2D""#));
+        assert!(pretty.contains(r#""text\/more""#));
+        assert!(pretty.contains(r#""https:\\/\\/literal""#));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&pretty).unwrap(),
+            serde_json::from_str::<serde_json::Value>(source).unwrap()
+        );
+        assert_eq!(format(&pretty, Options::default()).unwrap(), pretty);
+        let compact = Options {
+            pretty: false,
+            ..Default::default()
+        };
+        assert_eq!(format(source, compact).unwrap(), source);
+    }
 
     #[test]
     fn preserves_order_repeated_keys_escapes_and_numbers() {

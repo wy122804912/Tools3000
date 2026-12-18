@@ -4,13 +4,13 @@
   },
   "devToolboxSettings": {
     "title": "開發工具箱",
-    "subtitle": "離線工具包括 JSON 格式化、編碼與時間戳記轉換、圖片、密碼、Token、QR 碼、數學計算機和文字統計",
+    "subtitle": "JSON 格式化、cURL 請求、編碼轉換、圖片、密碼、Token、QR 碼、計算機、文字統計和分隔符號轉換",
     "enable": "啟用開發工具箱",
     "lifecycle": "開啟時才啟動獨立處理程序，關閉視窗後即釋放資源。",
     "open": "開啟開發工具箱",
     "shortcut": "預設為 Ctrl+Alt+J，可變更或解除綁定。",
     "json": "JSON 格式化記錄",
-    "codec": "編碼轉換記錄",
+    "codec": "編碼轉換與 cURL 記錄",
     "history": "自動儲存歷史記錄",
     "privacy": "歷史記錄以明文儲存在本機。處理敏感資訊前請關閉記錄，或在工具箱的歷史記錄面板中暫停或清空記錄。",
     "days": "保留天數",
@@ -18,8 +18,8 @@
     "size": "儲存空間上限 (MiB)",
     "prune": "達到任一上限時，自動清除最早的記錄。",
     "opening": "正在開啟開發工具箱",
-    "intro": "在功能模組啟用開發工具箱，離線處理 JSON、編碼、密碼、Token 和 QR 碼，也能使用數學計算機和文字統計。關閉後不佔用背景資源。",
-    "codecPrivacy": "編碼記錄會在本機以明文儲存 Token 和 QR 碼內容，不記錄產生的密碼。處理敏感資訊前請關閉或暫停記錄。"
+    "intro": "啟用開發工具箱後可傳送 cURL 請求，也可離線處理 JSON、編碼、圖片和文字。關閉視窗後會釋放資源。",
+    "codecPrivacy": "下列上限分別套用至編碼轉換和 cURL 記錄。Token、QR 碼 內容、請求和回應會以明文儲存在本機，不會記錄產生的密碼。處理敏感資訊前請暫停記錄。"
   },
   "devToolboxHistory": {
     "search": "搜尋內容或備註",
@@ -41,6 +41,29 @@
     "divideByZero": "不能除以零",
     "undefined": "結果超出範圍或未定義",
     "parenthesis": "缺少右括號"
+  },
+  "devToolboxCurl": {
+    "name": "cURL 請求",
+    "send": "執行",
+    "sending": "請求中…",
+    "input": "cURL 指令（Bash）",
+    "response": "回應",
+    "hint": "貼上 Bash 的 cURL 指令，按 Ctrl+Enter 執行",
+    "plainHistory": "請求和回應會以明文儲存，可能包含敏感資訊",
+    "restored": "歷史快照",
+    "text": "純文字",
+    "empty": "回應為空",
+    "invalid": "無法解析 Bash 的 cURL 指令，請檢查引號和參數",
+    "option": "不支援此 cURL 參數",
+    "url": "請提供一個 HTTP 或 HTTPS 網址",
+    "unsafe": "不允許執行指令碼、讀取本機檔案或展開變數",
+    "unavailable": "無法啟動系統的 cURL",
+    "timeout": "請求逾時",
+    "network": "請求失敗，請檢查網路和網址",
+    "tls": "TLS 連線或憑證驗證失敗",
+    "size": "回應超過 10 MiB",
+    "encoding": "回應並非有效的 UTF-8 文字",
+    "cancel": "取消請求"
   },
   "devToolboxQr": {
     "title": "QR 碼",

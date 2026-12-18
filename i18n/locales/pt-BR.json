@@ -4,13 +4,13 @@
   },
   "devToolboxSettings": {
     "title": "Ferramentas de desenvolvimento",
-    "subtitle": "Ferramentas offline para JSON, codificações, datas, imagens, senhas, tokens, códigos QR, cálculos e estatísticas de texto",
+    "subtitle": "Formatação JSON, requisições cURL, conversão de codificação, imagens, senhas, tokens, códigos QR, calculadora, estatísticas de texto e troca de delimitadores",
     "enable": "Ativar ferramentas de desenvolvimento",
     "lifecycle": "Um processo separado é iniciado ao abrir a janela e encerrado ao fechá-la.",
     "open": "Abrir ferramentas de desenvolvimento",
     "shortcut": "O atalho padrão é Ctrl+Alt+J. Você pode alterá-lo ou removê-lo.",
     "json": "Histórico de formatação JSON",
-    "codec": "Histórico de conversões",
+    "codec": "Histórico de conversões e cURL",
     "history": "Salvar histórico automaticamente",
     "privacy": "O histórico é salvo localmente sem criptografia. Desative-o antes de processar dados sensíveis. Você pode pausá-lo ou limpá-lo no painel do histórico.",
     "days": "Dias de retenção",
@@ -18,8 +18,8 @@
     "size": "Armazenamento máximo (MiB)",
     "prune": "Quando um limite é atingido, as entradas mais antigas são removidas.",
     "opening": "Abrindo ferramentas de desenvolvimento",
-    "intro": "Ative as ferramentas de desenvolvimento em Módulos para usar a calculadora e as estatísticas de texto e trabalhar com JSON, codificações, senhas, tokens e códigos QR offline. Nenhum processo fica ativo após fechar.",
-    "codecPrivacy": "O histórico grava tokens e conteúdo QR localmente sem criptografia e nunca guarda as senhas geradas. Pause ou desative o histórico antes de tratar dados sensíveis."
+    "intro": "Ative as ferramentas de desenvolvimento para enviar requisições cURL ou trabalhar com JSON, codificações, imagens e texto offline. Os recursos são liberados ao fechar a janela.",
+    "codecPrivacy": "Os limites abaixo valem separadamente para os históricos de conversões e de cURL. Tokens, conteúdo de códigos QR, requisições e respostas são salvos localmente em texto simples. As senhas geradas não são registradas. Pause o histórico antes de processar dados sensíveis."
   },
   "devToolboxHistory": {
     "search": "Pesquisar conteúdo ou notas",
@@ -41,6 +41,29 @@
     "divideByZero": "Não é possível dividir por zero",
     "undefined": "Resultado fora do intervalo ou indefinido",
     "parenthesis": "Falta um parêntese de fechamento"
+  },
+  "devToolboxCurl": {
+    "name": "Requisição cURL",
+    "send": "Executar",
+    "sending": "Enviando…",
+    "input": "Comando cURL (Bash)",
+    "response": "Resposta",
+    "hint": "Cole um comando cURL para Bash e pressione Ctrl+Enter para executar",
+    "plainHistory": "Requisições e respostas são salvas em texto simples e podem conter dados sensíveis",
+    "restored": "Registro do histórico",
+    "text": "Texto simples",
+    "empty": "Resposta vazia",
+    "invalid": "Não foi possível interpretar o comando cURL para Bash. Verifique as aspas e os argumentos.",
+    "option": "Esta opção do cURL não é compatível",
+    "url": "Informe uma única URL HTTP ou HTTPS",
+    "unsafe": "Não é permitido executar scripts, ler arquivos locais nem expandir variáveis",
+    "unavailable": "Não foi possível iniciar o cURL do sistema",
+    "timeout": "Tempo limite da requisição esgotado",
+    "network": "Falha na requisição. Verifique a conexão e a URL.",
+    "tls": "Falha na conexão TLS ou na verificação do certificado",
+    "size": "A resposta excede 10 MiB",
+    "encoding": "A resposta não é um texto UTF-8 válido",
+    "cancel": "Cancelar requisição"
   },
   "devToolboxQr": {
     "title": "Código QR",

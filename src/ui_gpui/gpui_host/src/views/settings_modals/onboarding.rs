@@ -524,7 +524,7 @@ impl SettingsAppView {
                         ("zap", 0x7C3AED, 0xA78BFA, i18n::t_or("", "超级动作面板：选中文字或文件一键呼出动作流，支持无弹窗原位翻译替换", "Super Panel: trigger action flows on selected text or files, including in-place translation"), Some(hk_super.clone())),
                         ("sliders-horizontal", 0x0067C0, 0x60A5FA, i18n::t_or("", "自由编排工作流：将截图、OCR、翻译、短语与系统命令按快捷键或手势任意串联", "Custom Workflows: chain capture, OCR, translate, snippets, and commands via hotkeys or gestures"), None),
                         ("square-check", 0x059669, 0x34D399, i18n::t_or("", "独立任务栏待办：原生纯 Rust + WAL 零丢失存储，支持我的一天、循环与子步骤", "Standalone Taskbar To Do: native Rust + WAL storage with My Day, recurrence, and subtasks"), Some(hk_todo.clone())),
-                        ("terminal", 0x0D9488, 0x2DD4BF, i18n::tr_zh("在功能模块启用开发工具箱，离线处理 JSON、编码、密码、Token 和二维码，也可使用数学计算器和文本统计。关闭后不占用后台资源。"), None),
+                        ("terminal", 0x0D9488, 0x2DD4BF, i18n::tr_zh("启用开发工具箱后可发送 cURL 请求，也可离线处理 JSON、编码、图片和文本。关闭窗口后释放资源。"), None),
                         ("download", 0xD97706, 0xFBBF24, i18n::t_or("", "Microsoft To Do 一键无损迁移：自动探测本机数据库，100% 保留清单与任务原序", "One-click lossless migration from Microsoft To Do preserving all lists and task ordering"), None),
                     ],
                     // 默认首发「分屏与工作区」，紧承首页核心能力矩阵

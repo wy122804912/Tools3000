@@ -4,13 +4,13 @@
   },
   "devToolboxSettings": {
     "title": "Strumenti per sviluppatori",
-    "subtitle": "Strumenti offline per JSON, codifiche, timestamp, immagini, password, token, codici QR, calcoli e statistiche del testo",
+    "subtitle": "Formattazione JSON, richieste cURL, codifiche, immagini, password, token, codici QR, calcolatrice, statistiche di testo e modifica dei delimitatori",
     "enable": "Attiva strumenti per sviluppatori",
     "lifecycle": "All'apertura si avvia un processo separato che termina alla chiusura della finestra.",
     "open": "Apri strumenti per sviluppatori",
     "shortcut": "La scorciatoia predefinita è Ctrl+Alt+J. Puoi modificarla o rimuoverla.",
     "json": "Cronologia formattazione JSON",
-    "codec": "Cronologia conversioni",
+    "codec": "Cronologia delle conversioni e di cURL",
     "history": "Salva automaticamente la cronologia",
     "privacy": "La cronologia viene salvata in locale in chiaro. Disattivala prima di trattare dati sensibili. Puoi sospenderla o cancellarla dal pannello della cronologia.",
     "days": "Giorni di conservazione",
@@ -18,8 +18,8 @@
     "size": "Spazio massimo (MiB)",
     "prune": "Quando si raggiunge un limite, le voci meno recenti vengono eliminate.",
     "opening": "Apertura degli strumenti per sviluppatori",
-    "intro": "Attiva gli strumenti per sviluppatori in Moduli per usare la calcolatrice e le statistiche del testo e gestire JSON, codifiche, password, token e codici QR offline. Alla chiusura non restano processi in background.",
-    "codecPrivacy": "La cronologia salva i token e i contenuti QR in locale in chiaro e non registra le password generate. Sospendila o disattivala prima di trattare dati sensibili."
+    "intro": "Attiva gli strumenti di sviluppo per inviare richieste cURL o elaborare JSON, codifiche, immagini e testo offline. Le risorse vengono liberate alla chiusura della finestra.",
+    "codecPrivacy": "I limiti seguenti si applicano separatamente alla cronologia delle conversioni e a quella di cURL. I token, il contenuto dei codici QR, le richieste e le risposte vengono salvati in chiaro sul dispositivo. Le password generate sono escluse. Sospendi la registrazione prima di elaborare dati sensibili."
   },
   "devToolboxHistory": {
     "search": "Cerca contenuti o note",
@@ -41,6 +41,29 @@
     "divideByZero": "Impossibile dividere per zero",
     "undefined": "Risultato fuori intervallo o non definito",
     "parenthesis": "Manca la parentesi di chiusura"
+  },
+  "devToolboxCurl": {
+    "name": "Richiesta cURL",
+    "send": "Esegui",
+    "sending": "Invio…",
+    "input": "Comando cURL (Bash)",
+    "response": "Risposta",
+    "hint": "Incolla un comando cURL per Bash e premi Ctrl+Enter per eseguirlo",
+    "plainHistory": "Le richieste e le risposte vengono salvate in chiaro e possono contenere dati sensibili",
+    "restored": "Istantanea della cronologia",
+    "text": "Testo normale",
+    "empty": "Risposta vuota",
+    "invalid": "Impossibile interpretare il comando cURL per Bash. Verifica le virgolette e gli argomenti.",
+    "option": "Opzione cURL non supportata",
+    "url": "Inserisci un solo URL HTTP o HTTPS",
+    "unsafe": "Non è consentito eseguire script, leggere file locali o espandere variabili",
+    "unavailable": "Impossibile avviare la versione di sistema di cURL",
+    "timeout": "Tempo di attesa della richiesta scaduto",
+    "network": "Richiesta non riuscita. Verifica la connessione e l’URL.",
+    "tls": "Connessione TLS o verifica del certificato non riuscita",
+    "size": "La risposta supera i 10 MiB",
+    "encoding": "La risposta non è un testo UTF-8 valido",
+    "cancel": "Annulla richiesta"
   },
   "devToolboxQr": {
     "title": "Codice QR",

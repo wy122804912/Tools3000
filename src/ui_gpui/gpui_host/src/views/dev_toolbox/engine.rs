@@ -1,9 +1,11 @@
-//! Local, side-effect-free conversions shared by the editor and history replay.
+//! Conversion engine. Only send_curl performs I/O and it requires an explicit send action.
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
 mod codec;
+mod curl;
+pub use curl::{http_output, send_curl, HttpResponse, PendingRequest};
 mod credentials;
 mod qr;
 pub use credentials::Password;
@@ -23,6 +25,7 @@ pub use picture::mime;
 pub enum Tool {
     #[default]
     Json,
+    Curl,
     Text,
     Time,
     Image,
@@ -119,6 +122,7 @@ pub struct Request {
 
 #[derive(Clone, Default)]
 pub struct Output {
+    pub http: Option<HttpResponse>,
     pub output: String,
     pub statistics: Statistics,
     pub item_count: usize,
@@ -170,6 +174,7 @@ pub fn run(request: &Request) -> Result<Output, ToolError> {
         return Err(ToolError::new("Input exceeds 10 MiB"));
     }
     let output = match opts.tool {
+        Tool::Curl => return Err(ToolError::new("Invalid Bash cURL")),
         Tool::Json => json::format(&request.input, opts)?,
         Tool::Text => codec::text(&request.input, opts)?,
         Tool::Time => codec::time(&request.input, opts)?,

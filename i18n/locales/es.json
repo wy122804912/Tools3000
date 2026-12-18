@@ -4,13 +4,13 @@
   },
   "devToolboxSettings": {
     "title": "Herramientas de desarrollo",
-    "subtitle": "Herramientas sin conexión para JSON, codificaciones, fechas, imágenes, contraseñas, tokens, códigos QR, cálculos y estadísticas de texto",
+    "subtitle": "Formato JSON, solicitudes cURL, conversión de codificación, imágenes, contraseñas, tokens, códigos QR, calculadora, estadísticas de texto y cambio de delimitadores",
     "enable": "Activar herramientas de desarrollo",
     "lifecycle": "Se inicia un proceso independiente al abrir la ventana y termina al cerrarla.",
     "open": "Abrir herramientas de desarrollo",
     "shortcut": "El atajo predeterminado es Ctrl+Alt+J. Puedes cambiarlo o quitarlo.",
     "json": "Historial de formato JSON",
-    "codec": "Historial de conversiones",
+    "codec": "Historial de conversiones y cURL",
     "history": "Guardar el historial automáticamente",
     "privacy": "El historial se guarda localmente en texto sin cifrar. Desactívalo antes de tratar datos sensibles. Puedes pausarlo o borrarlo en el panel de historial.",
     "days": "Días de conservación",
@@ -18,8 +18,8 @@
     "size": "Almacenamiento máximo (MiB)",
     "prune": "Al alcanzar cualquier límite, se eliminan las entradas más antiguas.",
     "opening": "Abriendo herramientas de desarrollo",
-    "intro": "Activa Herramientas de desarrollo en Módulos para usar la calculadora y las estadísticas de texto y trabajar con JSON, codificaciones, contraseñas, tokens y códigos QR sin conexión. No consume recursos en segundo plano al cerrarse.",
-    "codecPrivacy": "El historial guarda los tokens y el contenido QR localmente sin cifrar. Las contraseñas generadas nunca se guardan. Pausa o desactiva el historial antes de tratar datos sensibles."
+    "intro": "Activa las herramientas de desarrollo para enviar solicitudes cURL o trabajar sin conexión con JSON, codificaciones, imágenes y texto. Al cerrar la ventana se liberan los recursos.",
+    "codecPrivacy": "Los siguientes límites se aplican por separado al historial de conversiones y al de cURL. Los tokens, el contenido de los códigos QR, las solicitudes y las respuestas se guardan localmente sin cifrar. No se registran las contraseñas generadas. Pausa el historial antes de procesar datos confidenciales."
   },
   "devToolboxHistory": {
     "search": "Buscar contenido o notas",
@@ -41,6 +41,29 @@
     "divideByZero": "No se puede dividir entre cero",
     "undefined": "Resultado fuera de rango o indefinido",
     "parenthesis": "Falta el paréntesis de cierre"
+  },
+  "devToolboxCurl": {
+    "name": "Solicitud cURL",
+    "send": "Ejecutar",
+    "sending": "Enviando…",
+    "input": "Comando cURL (Bash)",
+    "response": "Respuesta",
+    "hint": "Pega un comando cURL para Bash y pulsa Ctrl+Enter para ejecutarlo",
+    "plainHistory": "Las solicitudes y respuestas se guardan en texto sin cifrar y pueden contener datos confidenciales",
+    "restored": "Captura del historial",
+    "text": "Texto sin formato",
+    "empty": "Respuesta vacía",
+    "invalid": "No se pudo interpretar el comando cURL para Bash. Revisa las comillas y los argumentos.",
+    "option": "Esta opción de cURL no es compatible",
+    "url": "Introduce una sola URL HTTP o HTTPS",
+    "unsafe": "No se permite ejecutar scripts, leer archivos locales ni expandir variables",
+    "unavailable": "No se pudo iniciar el cURL del sistema",
+    "timeout": "Se agotó el tiempo de espera de la solicitud",
+    "network": "Error en la solicitud. Comprueba la conexión y la URL.",
+    "tls": "Error de conexión TLS o de verificación del certificado",
+    "size": "La respuesta supera los 10 MiB",
+    "encoding": "La respuesta no es texto UTF-8 válido",
+    "cancel": "Cancelar solicitud"
   },
   "devToolboxQr": {
     "title": "Código QR",

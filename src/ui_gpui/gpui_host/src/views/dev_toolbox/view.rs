@@ -1,6 +1,7 @@
 use super::*;
 use crate::typography::fpx;
 use crate::assets_icons::lucide_svg;
+use crate::i18n::t;
 use engine::{JoinWith, SplitBy};
 use gpui_kit::{component::tooltip::Tooltip, Focusable as _};
 use gpui_kit::{
@@ -66,6 +67,7 @@ pub(super) fn button(
 fn name(tool: Tool) -> SharedString {
     tr(match tool {
         Tool::Json => "JSON 格式化",
+        Tool::Curl => return t("devToolboxCurl.name"),
         Tool::Calculator => "数学计算器",
         Tool::Statistics => "文本统计",
         Tool::Delimiter => "分隔转换",
@@ -127,6 +129,7 @@ impl Toolbox {
             .bg(p.sidebar_bg);
         for (ix, (tool, icon)) in [
             (Tool::Json, "file-code-2"),
+            (Tool::Curl, "terminal"),
             (Tool::Calculator, "calculator"),
             (Tool::Statistics, "chart-column"),
             (Tool::Delimiter, "columns-3"),
@@ -182,7 +185,12 @@ impl Toolbox {
             .gap(px(5.))
             .py(px(10.))
             .flex_shrink_0();
-        let caption = if json {
+        let sending = self.pending_http.is_some();
+        let caption = if sending {
+            t("devToolboxCurl.cancel")
+        } else if opts.tool == Tool::Curl {
+            t("devToolboxCurl.send")
+        } else if json {
             tr("格式化")
         } else if opts.image_input() {
             tr("打开文件")
@@ -203,7 +211,9 @@ impl Toolbox {
             row = row.child(
                 button(
                     "go",
-                    if opts.image_input() {
+                    if sending {
+                        "x"
+                    } else if opts.image_input() {
                         "folder-open"
                     } else {
                         "play"
@@ -214,7 +224,12 @@ impl Toolbox {
                 )
                 .bg(p.accent)
                 .text_color(p.on_accent)
-                .on_click(cx.listener(|this, _, w, cx| {
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    if sending {
+                        this.reset_result();
+                        cx.notify();
+                        return;
+                    }
                     this.options.pretty = true;
                     if this.options.image_input() {
                         this.pick(w, cx)
@@ -238,6 +253,17 @@ impl Toolbox {
                     button("open", "folder-open", tr("打开文件"), p, false)
                         .on_click(cx.listener(|this, _, w, cx| this.pick(w, cx))),
                 );
+        }
+        if opts.tool == Tool::Curl {
+            row = row.child(
+                button("paste-curl", "clipboard-list", tr("粘贴"), p, false).on_click(cx.listener(
+                    |this, _, w, cx| {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                            this.submit(Source::Paste(text), w, cx);
+                        }
+                    },
+                )),
+            );
         }
         if picture {
             row = row.child(
@@ -581,6 +607,19 @@ impl Toolbox {
                 }
                 row = row.child(sources).child(targets);
             }
+            Tool::Curl => {
+                let hint = if !self.config.limits[1].enabled {
+                    tr("已关闭历史")
+                } else if self.paused[self.pause_index()] {
+                    tr("已暂停记录")
+                } else {
+                    t("devToolboxCurl.plainHistory")
+                };
+                row = row
+                    .text_size(fpx(crate::typography::TYPE_CAPTION))
+                    .child(lucide_svg("circle-alert", 15.).text_color(p.text_muted))
+                    .child(hint);
+            }
             Tool::Token => {
                 let history = if !self.config.limits[1].enabled {
                     "已关闭历史"
@@ -698,7 +737,13 @@ impl Toolbox {
             self.options.image_output()
         };
         let password = self.options.tool == Tool::Password;
-        let label = if input && password {
+        let label = if self.options.tool == Tool::Curl {
+            if input {
+                t("devToolboxCurl.input")
+            } else {
+                t("devToolboxCurl.response")
+            }
+        } else if input && password {
             tr("密码选项")
         } else if image {
             tr("图片预览")
@@ -721,8 +766,21 @@ impl Toolbox {
             .overflow_hidden()
             .text_color(p.text_secondary)
             .text_size(fpx(crate::typography::TYPE_BODY))
-            .child(label)
-            .child(div().flex_1());
+            .child(label);
+        if let Some(http) = self.media.http.as_ref().filter(|_| !input) {
+            let color = match http.status {
+                200..=299 => p.success,
+                400..=599 => p.danger,
+                _ => p.accent_text,
+            };
+            header = header.child(
+                div()
+                    .text_color(color)
+                    .text_size(fpx(crate::typography::TYPE_CAPTION))
+                    .child(format!("{} · HTTP {}", http.method, http.status)),
+            );
+        }
+        header = header.child(div().flex_1());
         if input && self.large.is_some() {
             header = header.child(button("edit", "pencil", tr("回到编辑"), p, false).on_click(
                 cx.listener(|this, _, w, cx| {
@@ -825,6 +883,18 @@ impl Toolbox {
                         }),
                 );
             }
+        } else if self.pending_http.is_some()
+            || self.media.http.as_ref().is_some_and(|h| h.body.is_empty())
+        {
+            body = body
+                .justify_center()
+                .items_center()
+                .text_color(p.text_muted)
+                .child(if self.pending_http.is_some() {
+                    t("devToolboxCurl.sending")
+                } else {
+                    t("devToolboxCurl.empty")
+                });
         } else if let Some(doc) = &self.output {
             body = body.child(self.result_view(doc, p, cx));
         } else {
@@ -855,7 +925,8 @@ impl Toolbox {
             if matches!(
                 self.options.tool,
                 Tool::Password | Tool::Token | Tool::Qr | Tool::Delimiter
-            ) {
+            ) || (self.options.tool == Tool::Curl && e.range.is_empty())
+            {
                 return row.child(
                     div()
                         .text_color(p.danger)
@@ -881,8 +952,24 @@ impl Toolbox {
                 .on_click(cx.listener(|this, _, w, cx| this.locate_error(w, cx))),
             );
         } else {
-            let label = if self.busy {
+            let label = if self.pending_http.is_some() {
+                t("devToolboxCurl.sending").to_string()
+            } else if self.busy {
                 tr("处理中…").to_string()
+            } else if let Some(http) = &self.media.http {
+                let kind = if http.body.is_empty() {
+                    t("devToolboxCurl.empty")
+                } else if self.media.format == "json" {
+                    SharedString::from("JSON")
+                } else {
+                    t("devToolboxCurl.text")
+                };
+                format!(
+                    "{kind}  ·  {} ms  ·  {}   {}",
+                    http.elapsed_ms,
+                    size_label(http.body.len()),
+                    self.note
+                )
             } else if self.options.tool == Tool::Delimiter && self.media.item_count != 0 {
                 format!(
                     "{} {}  ·  {}    {}",
@@ -912,6 +999,7 @@ impl Toolbox {
             } else {
                 match self.options.tool {
                     Tool::Json => tr("拖入 JSON 或粘贴完整内容自动格式化").to_string(),
+                    Tool::Curl => t("devToolboxCurl.hint").to_string(),
                     Tool::Text | Tool::Password | Tool::Calculator | Tool::Statistics => {
                         "Ctrl + Enter".to_owned()
                     }
@@ -1008,6 +1096,11 @@ impl Toolbox {
         }
         match e.keystroke.key.as_str() {
             "enter" if ctrl => {
+                if self.options.tool == Tool::Curl && e.is_held {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 self.options.pretty = true;
                 self.run(w, cx)
             }
@@ -1296,7 +1389,7 @@ impl Toolbox {
                 })),
             ))
             .child(Input::new(&self.filter));
-        if !json {
+        if !json && self.options.tool != Tool::Curl {
             let mut choices = h_flex().flex_wrap().gap(px(2.));
             for (ix, k) in [
                 None,
@@ -1328,7 +1421,7 @@ impl Toolbox {
                 );
             }
             panel = panel.child(choices);
-        } else {
+        } else if json {
             let mut choices = h_flex().flex_wrap().gap(px(2.));
             for (ix, (kind, label)) in [
                 (None, "全部"),
@@ -1436,7 +1529,11 @@ impl Toolbox {
             div()
                 .text_color(p.text_muted)
                 .text_size(fpx(crate::typography::TYPE_CAPTION))
-                .child(tr("本地明文保存")),
+                .child(if self.options.tool == Tool::Curl {
+                    t("devToolboxCurl.plainHistory")
+                } else {
+                    tr("本地明文保存")
+                }),
         );
         if let Some(msg) = &self.history_error {
             panel = panel.child(div().text_color(p.danger).child(msg.clone()));
@@ -1467,8 +1564,8 @@ impl Toolbox {
                     )),
                 );
         } else {
-            let idx = self.idx();
-            if self.config.limits[idx].enabled {
+            let idx = self.pause_index();
+            if self.config.limits[self.idx()].enabled {
                 let paused = self.paused[idx];
                 footer = footer.child(
                     button(

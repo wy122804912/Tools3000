@@ -4,13 +4,13 @@
   },
   "devToolboxSettings": {
     "title": "Developer Toolbox",
-    "subtitle": "Offline tools for JSON, encodings, timestamps, images, passwords, tokens, QR codes, math and text statistics",
+    "subtitle": "JSON, cURL requests, encoding, images, passwords, tokens, QR codes, math, text statistics and delimiters",
     "enable": "Enable Developer Toolbox",
     "lifecycle": "The toolbox runs in a separate process that exits when you close its window.",
     "open": "Open Developer Toolbox",
     "shortcut": "Defaults to Ctrl+Alt+J. Change or clear the shortcut here.",
     "json": "JSON Formatting History",
-    "codec": "Conversion History",
+    "codec": "Conversion and cURL history",
     "history": "Save history automatically",
     "privacy": "History is stored locally in plain text. Turn it off before handling sensitive data. You can pause or clear it in the history panel.",
     "days": "Days to keep",
@@ -18,8 +18,8 @@
     "size": "Maximum storage (MiB)",
     "prune": "The oldest entries are removed when any limit is reached.",
     "opening": "Opening Developer Toolbox",
-    "intro": "Enable Developer Toolbox in Modules for offline calculations, text statistics, JSON, encoding, password, token and QR tools. It uses no background resources when closed.",
-    "codecPrivacy": "Conversion history stores tokens and QR content locally in plain text. Generated passwords are never logged. Pause or turn off history before handling sensitive data."
+    "intro": "Enable Developer Toolbox to send cURL requests or work with JSON, encodings, images and text offline. Closing the window frees its resources.",
+    "codecPrivacy": "Conversion and cURL histories use these limits separately. Tokens, QR content, requests and responses are stored locally in plain text. Generated passwords are excluded. Pause history before processing sensitive data."
   },
   "devToolboxHistory": {
     "search": "Search content or notes",
@@ -41,6 +41,29 @@
     "divideByZero": "Cannot divide by zero",
     "undefined": "Result is out of range or undefined",
     "parenthesis": "Missing closing parenthesis"
+  },
+  "devToolboxCurl": {
+    "name": "cURL Request",
+    "send": "Run",
+    "sending": "Sending…",
+    "input": "cURL command (Bash)",
+    "response": "Response",
+    "hint": "Paste a Bash cURL command and press Ctrl+Enter to run it",
+    "plainHistory": "Requests and responses are saved in plain text and may contain sensitive data",
+    "restored": "History snapshot",
+    "text": "Plain text",
+    "empty": "Empty response",
+    "invalid": "Cannot parse the Bash cURL command. Check quotes and arguments.",
+    "option": "Unsupported cURL option",
+    "url": "Enter one HTTP or HTTPS URL",
+    "unsafe": "Scripts, local file access and variable expansion are not allowed",
+    "unavailable": "Cannot start the system cURL executable",
+    "timeout": "Request timed out",
+    "network": "Request failed. Check your connection and the URL.",
+    "tls": "TLS connection or certificate verification failed",
+    "size": "Response exceeds 10 MiB",
+    "encoding": "Response is not valid UTF-8 text",
+    "cancel": "Cancel request"
   },
   "devToolboxQr": {
     "title": "QR code",

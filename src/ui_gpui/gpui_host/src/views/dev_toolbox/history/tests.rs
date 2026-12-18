@@ -368,3 +368,105 @@ fn different_custom_delimiters_replay_independently() {
     assert_eq!(insert(root, &req).remark, "IDs");
     assert_eq!(list(root, Codec, Limits::default(), "").unwrap().len(), 2);
 }
+
+fn response(status: u16, body: &str) -> Output {
+    Output {
+        http: Some(engine::HttpResponse {
+            method: "POST".into(),
+            host: "example.invalid:8080".into(),
+            status,
+            elapsed_ms: 42,
+            body: body.into(),
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn curl_snapshot_keeps_latest_response_and_replays_offline() {
+    let sandbox = Sandbox::new();
+    let root = &sandbox.0;
+    let limits = Limits::default();
+    let req = request(
+        Tool::Curl,
+        "curl 'https://example.invalid:8080/orders?key=private-param' \\\r\n  -H 'Cookie: sid=private-cookie' -d 'note=☀'",
+    );
+    let cat = Category::Curl;
+    let dir = directory(root, cat).unwrap();
+    let first = save(root, &req, &response(200, "first"), limits)
+        .unwrap()
+        .unwrap();
+    let old = body_path(&dir, &read_index(&dir, cat).unwrap()[0].body);
+    change(root, cat, Change::Pin(first.id.clone(), true)).unwrap();
+    change(root, cat, Change::Remark(first.id.clone(), "sample".into())).unwrap();
+
+    let body = concat!(
+        r#"{"id":184467440737095516161,"message":"private-reply","url":"https:\/\/example.invalid\/a"}"#,
+        "\r\n"
+    );
+    let latest = save(root, &req, &response(404, body), limits)
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.id, first.id);
+    assert!(latest.pinned_at_ms.is_some());
+    assert_eq!(latest.remark, "sample");
+    assert_eq!(latest.summary, "POST example.invalid:8080 · HTTP 404");
+    assert!(!old.exists());
+    let index = fs::read_to_string(dir.join(INDEX)).unwrap();
+    assert!(!index.contains("private-"));
+    assert!(!index.contains("/orders"));
+    let path = body_path(&dir, &read_index(&dir, cat).unwrap()[0].body);
+    let plain = fs::read_to_string(&path).unwrap();
+    assert!(plain.contains(&req.input));
+    assert!(plain.ends_with(body));
+    assert_eq!(latest.size_bytes, plain.len() as u64);
+    for keyword in ["", "PRIVATE-PARAM", "private-reply", "sample"] {
+        assert_eq!(list(root, cat, limits, keyword).unwrap().len(), 1);
+    }
+    assert!(list(root, Codec, limits, "").unwrap().is_empty());
+    let (restored, output) = restore(root, cat, &latest.id).unwrap();
+    assert_eq!(restored.input, req.input);
+    let http = output.http.unwrap();
+    assert_eq!((http.status, http.elapsed_ms), (404, 42));
+    assert_eq!(http.body, body);
+    assert!(output.output.contains("184467440737095516161"));
+    assert!(output.output.contains(r#""https://example.invalid/a""#));
+    assert!(output.output.contains('\n'));
+    assert_eq!(fs::read_to_string(dir.join(INDEX)).unwrap(), index);
+
+    delete(root, cat, &latest.id).unwrap();
+    assert!(!path.exists());
+    assert!(list(root, cat, limits, "").unwrap().is_empty());
+}
+
+#[test]
+fn curl_limits_cover_the_response_and_invalid_snapshots_fail_closed() {
+    let sandbox = Sandbox::new();
+    let root = &sandbox.0;
+    let cat = Category::Curl;
+    let limits = Limits {
+        max_mib: 1,
+        ..Default::default()
+    };
+    let req = request(Tool::Curl, "curl https://example.invalid/");
+    let off = Limits {
+        enabled: false,
+        ..limits
+    };
+    assert!(save(root, &req, &response(204, ""), off).unwrap().is_none());
+    assert!(save(root, &req, &Output::default(), limits).is_err());
+    let initial = save(root, &req, &response(204, ""), limits)
+        .unwrap()
+        .unwrap();
+    let oversized = response(200, &"X".repeat(1024 * 1024));
+    assert!(save(root, &req, &oversized, limits).is_err());
+    let (_, kept) = restore(root, cat, &initial.id).unwrap();
+    assert_eq!(kept.http.unwrap().status, 204);
+
+    let dir = directory(root, cat).unwrap();
+    let path = body_path(&dir, &read_index(&dir, cat).unwrap()[0].body);
+    fs::write(&path, vec![b'!'; initial.size_bytes as usize]).unwrap();
+    assert!(restore(root, cat, &initial.id).is_err());
+    clear(root, cat).unwrap();
+    assert!(!path.exists());
+}

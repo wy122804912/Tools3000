@@ -4,13 +4,13 @@
   },
   "devToolboxSettings": {
     "title": "开发工具箱",
-    "subtitle": "离线工具包括 JSON 格式化、编码与时间戳转换、图片、密码、Token、二维码、数学计算器和文本统计",
+    "subtitle": "JSON 格式化、cURL 请求、编码转换、图片、密码、Token、二维码、计算器、文本统计和分隔转换",
     "enable": "启用开发工具箱",
     "lifecycle": "仅在打开时启动独立进程，关闭窗口后释放资源。",
     "open": "打开开发工具箱",
     "shortcut": "默认 Ctrl+Alt+J，可更改或解绑。",
     "json": "JSON 格式化历史",
-    "codec": "编码转换历史",
+    "codec": "编码转换与 cURL 历史",
     "history": "自动保存历史",
     "privacy": "历史以明文保存在本地。处理敏感信息前请关闭记录，或在工具箱的历史面板中暂停或清空记录。",
     "days": "保留天数",
@@ -18,8 +18,8 @@
     "size": "最大存储空间 (MiB)",
     "prune": "达到任一上限时，自动清理最早的记录。",
     "opening": "正在打开开发工具箱",
-    "intro": "在功能模块启用开发工具箱，离线处理 JSON、编码、密码、Token 和二维码，也可使用数学计算器和文本统计。关闭后不占用后台资源。",
-    "codecPrivacy": "编码历史会在本地明文保存 Token 和二维码内容，不记录生成的密码。处理敏感信息前请关闭或暂停记录。"
+    "intro": "启用开发工具箱后可发送 cURL 请求，也可离线处理 JSON、编码、图片和文本。关闭窗口后释放资源。",
+    "codecPrivacy": "编码和 cURL 历史分别按以下限额保留。Token、二维码、请求和响应会以明文保存在本地，不记录生成的密码。处理敏感信息前请暂停记录。"
   },
   "devToolboxHistory": {
     "search": "搜索内容或备注",
@@ -41,6 +41,29 @@
     "divideByZero": "不能除以零",
     "undefined": "结果超出范围或无定义",
     "parenthesis": "缺少右括号"
+  },
+  "devToolboxCurl": {
+    "name": "cURL 请求",
+    "send": "执行",
+    "sending": "请求中…",
+    "input": "cURL 命令（Bash）",
+    "response": "响应",
+    "hint": "粘贴 Bash cURL，按 Ctrl+Enter 执行",
+    "plainHistory": "请求和响应以明文保存，可能包含敏感信息",
+    "restored": "历史快照",
+    "text": "纯文本",
+    "empty": "空响应",
+    "invalid": "无法解析 Bash cURL，请检查引号和参数",
+    "option": "不支持此 cURL 参数",
+    "url": "请提供一个 HTTP 或 HTTPS 地址",
+    "unsafe": "不允许执行脚本、读取本地文件或展开变量",
+    "unavailable": "无法启动系统 cURL",
+    "timeout": "请求超时",
+    "network": "请求失败，请检查网络和地址",
+    "tls": "TLS 连接或证书验证失败",
+    "size": "响应超过 10 MiB",
+    "encoding": "响应不是有效的 UTF-8 文本",
+    "cancel": "取消请求"
   },
   "devToolboxQr": {
     "title": "二维码",

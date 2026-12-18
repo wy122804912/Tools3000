@@ -4,13 +4,13 @@
   },
   "devToolboxSettings": {
     "title": "Outils de développement",
-    "subtitle": "Outils hors ligne pour JSON, encodages, horodatages, images, mots de passe, jetons, codes QR, calculs et statistiques de texte",
+    "subtitle": "Formatage JSON, requêtes cURL, encodages, images, mots de passe, jetons, codes QR, calculatrice, statistiques de texte et séparateurs",
     "enable": "Activer les outils de développement",
     "lifecycle": "Un processus distinct démarre à l'ouverture et s'arrête à la fermeture de la fenêtre.",
     "open": "Ouvrir les outils de développement",
     "shortcut": "Raccourci par défaut Ctrl+Alt+J. Vous pouvez le modifier ou le supprimer.",
     "json": "Historique du formatage JSON",
-    "codec": "Historique des conversions",
+    "codec": "Historique des conversions et de cURL",
     "history": "Enregistrer automatiquement l'historique",
     "privacy": "L'historique est stocké localement en clair. Désactivez-le avant de traiter des données sensibles. Vous pouvez le suspendre ou l'effacer dans le panneau d'historique.",
     "days": "Durée de conservation en jours",
@@ -18,8 +18,8 @@
     "size": "Stockage maximal (MiB)",
     "prune": "Dès qu'une limite est atteinte, les entrées les plus anciennes sont supprimées.",
     "opening": "Ouverture des outils de développement",
-    "intro": "Activez les outils de développement dans Modules pour utiliser la calculatrice et les statistiques de texte et traiter JSON, encodages, mots de passe, jetons et codes QR hors ligne. Aucun processus ne reste actif après fermeture.",
-    "codecPrivacy": "L'historique enregistre les jetons et contenus des codes QR en clair sur cet appareil, jamais les mots de passe générés. Suspendez ou désactivez l'historique avant de traiter des données sensibles."
+    "intro": "Activez les outils de développement pour envoyer des requêtes cURL ou traiter hors ligne le JSON, les encodages, les images et le texte. La fermeture de la fenêtre libère les ressources.",
+    "codecPrivacy": "Les limites ci-dessous s’appliquent séparément aux historiques des conversions et de cURL. Les jetons, le contenu des codes QR, les requêtes et les réponses sont enregistrés en clair sur cet appareil. Les mots de passe générés sont exclus. Suspendez l’enregistrement avant de traiter des données sensibles."
   },
   "devToolboxHistory": {
     "search": "Rechercher dans le contenu et les notes",
@@ -41,6 +41,29 @@
     "divideByZero": "Division par zéro impossible",
     "undefined": "Résultat hors limites ou non défini",
     "parenthesis": "Parenthèse fermante manquante"
+  },
+  "devToolboxCurl": {
+    "name": "Requête cURL",
+    "send": "Exécuter",
+    "sending": "Envoi…",
+    "input": "Commande cURL (Bash)",
+    "response": "Réponse",
+    "hint": "Collez une commande cURL pour Bash et appuyez sur Ctrl+Enter pour l’exécuter",
+    "plainHistory": "Les requêtes et réponses sont enregistrées en clair et peuvent contenir des données sensibles",
+    "restored": "Instantané de l’historique",
+    "text": "Texte brut",
+    "empty": "Réponse vide",
+    "invalid": "Impossible d’analyser la commande cURL pour Bash. Vérifiez les guillemets et les arguments.",
+    "option": "Cette option cURL n’est pas prise en charge",
+    "url": "Saisissez une seule URL HTTP ou HTTPS",
+    "unsafe": "L’exécution de scripts, la lecture de fichiers locaux et l’expansion de variables sont interdites",
+    "unavailable": "Impossible de lancer la version système de cURL",
+    "timeout": "Délai d’attente de la requête dépassé",
+    "network": "Échec de la requête. Vérifiez la connexion et l’URL.",
+    "tls": "Échec de la connexion TLS ou de la vérification du certificat",
+    "size": "La réponse dépasse 10 MiB",
+    "encoding": "La réponse n’est pas un texte UTF-8 valide",
+    "cancel": "Annuler la requête"
   },
   "devToolboxQr": {
     "title": "Code QR",

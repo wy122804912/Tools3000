@@ -4,13 +4,13 @@
   },
   "devToolboxSettings": {
     "title": "Alat pengembang",
-    "subtitle": "Alat luring untuk JSON, pengodean, waktu, gambar, kata sandi, token, kode QR, kalkulator dan statistik teks",
+    "subtitle": "Pemformatan JSON, permintaan cURL, konversi pengodean, gambar, kata sandi, token, kode QR, kalkulator, statistik teks, dan penggantian pemisah",
     "enable": "Aktifkan alat pengembang",
     "lifecycle": "Proses terpisah berjalan saat jendela dibuka dan berhenti saat ditutup.",
     "open": "Buka alat pengembang",
     "shortcut": "Pintasan bawaan adalah Ctrl+Alt+J. Anda bisa mengubah atau menghapusnya.",
     "json": "Riwayat pemformatan JSON",
-    "codec": "Riwayat konversi",
+    "codec": "Riwayat konversi dan cURL",
     "history": "Simpan riwayat otomatis",
     "privacy": "Riwayat disimpan secara lokal sebagai teks biasa. Nonaktifkan pencatatan sebelum memproses data sensitif. Anda dapat menjeda atau menghapusnya di panel riwayat.",
     "days": "Masa simpan (hari)",
@@ -18,8 +18,8 @@
     "size": "Penyimpanan maksimum (MiB)",
     "prune": "Entri terlama otomatis dihapus saat salah satu batas tercapai.",
     "opening": "Membuka alat pengembang",
-    "intro": "Aktifkan alat pengembang di Modul untuk memakai kalkulator dan statistik teks serta menangani JSON, pengodean, kata sandi, token dan kode QR secara luring. Alat ini tidak berjalan di latar belakang setelah ditutup.",
-    "codecPrivacy": "Riwayat menyimpan token dan isi kode QR secara lokal sebagai teks biasa. Kata sandi yang dibuat tidak dicatat. Nonaktifkan atau jeda pencatatan sebelum memproses data sensitif."
+    "intro": "Aktifkan alat pengembang untuk mengirim permintaan cURL atau mengolah JSON, pengodean, gambar, dan teks secara luring. Sumber daya akan dilepas saat jendela ditutup.",
+    "codecPrivacy": "Batas berikut berlaku secara terpisah untuk riwayat konversi dan riwayat cURL. Token, isi kode QR, permintaan, dan respons disimpan secara lokal sebagai teks biasa. Kata sandi yang dibuat tidak dicatat. Jeda pencatatan sebelum memproses data sensitif."
   },
   "devToolboxHistory": {
     "search": "Cari isi atau catatan",
@@ -41,6 +41,29 @@
     "divideByZero": "Tidak dapat membagi dengan nol",
     "undefined": "Hasil di luar rentang atau tidak terdefinisi",
     "parenthesis": "Kurang tanda kurung tutup"
+  },
+  "devToolboxCurl": {
+    "name": "Permintaan cURL",
+    "send": "Jalankan",
+    "sending": "Mengirim…",
+    "input": "Perintah cURL (Bash)",
+    "response": "Respons",
+    "hint": "Tempel perintah cURL untuk Bash, lalu tekan Ctrl+Enter untuk menjalankannya",
+    "plainHistory": "Permintaan dan respons disimpan sebagai teks biasa dan mungkin berisi data sensitif",
+    "restored": "Cuplikan riwayat",
+    "text": "Teks biasa",
+    "empty": "Respons kosong",
+    "invalid": "Tidak dapat mengurai perintah cURL untuk Bash. Periksa tanda kutip dan argumen.",
+    "option": "Opsi cURL ini tidak didukung",
+    "url": "Masukkan satu URL HTTP atau HTTPS",
+    "unsafe": "Menjalankan skrip, membaca berkas lokal, dan mengekspansi variabel tidak diizinkan",
+    "unavailable": "Tidak dapat menjalankan cURL bawaan sistem",
+    "timeout": "Waktu permintaan habis",
+    "network": "Permintaan gagal. Periksa koneksi jaringan dan URL.",
+    "tls": "Koneksi TLS atau verifikasi sertifikat gagal",
+    "size": "Respons melebihi 10 MiB",
+    "encoding": "Respons bukan teks UTF-8 yang valid",
+    "cancel": "Batalkan permintaan"
   },
   "devToolboxQr": {
     "title": "Kode QR",

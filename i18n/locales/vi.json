@@ -4,13 +4,13 @@
   },
   "devToolboxSettings": {
     "title": "Bộ công cụ lập trình",
-    "subtitle": "Công cụ ngoại tuyến cho JSON, mã hóa, thời gian, ảnh, mật khẩu, token, mã QR, máy tính và thống kê văn bản",
+    "subtitle": "Định dạng JSON, yêu cầu cURL, chuyển đổi mã hóa, hình ảnh, mật khẩu, token, mã QR, máy tính, thống kê văn bản và đổi dấu phân cách",
     "enable": "Bật bộ công cụ lập trình",
     "lifecycle": "Một tiến trình riêng khởi chạy khi mở cửa sổ và kết thúc khi đóng cửa sổ.",
     "open": "Mở bộ công cụ lập trình",
     "shortcut": "Phím tắt mặc định là Ctrl+Alt+J. Bạn có thể thay đổi hoặc xóa phím tắt.",
     "json": "Lịch sử định dạng JSON",
-    "codec": "Lịch sử chuyển đổi",
+    "codec": "Lịch sử chuyển đổi và cURL",
     "history": "Tự động lưu lịch sử",
     "privacy": "Lịch sử được lưu trên máy dưới dạng văn bản thuần. Hãy tắt ghi lịch sử trước khi xử lý dữ liệu nhạy cảm. Bạn có thể tạm dừng hoặc xóa lịch sử trong bảng lịch sử.",
     "days": "Số ngày lưu",
@@ -18,8 +18,8 @@
     "size": "Dung lượng tối đa (MiB)",
     "prune": "Các mục cũ nhất sẽ tự động bị xóa khi đạt bất kỳ giới hạn nào.",
     "opening": "Đang mở bộ công cụ lập trình",
-    "intro": "Bật bộ công cụ lập trình trong Mô-đun để dùng máy tính, xem thống kê văn bản và xử lý JSON, mã hóa, mật khẩu, token và mã QR ngoại tuyến. Công cụ không chạy nền sau khi đóng.",
-    "codecPrivacy": "Lịch sử lưu token và nội dung mã QR trên máy dưới dạng văn bản thuần và không ghi mật khẩu được tạo. Hãy tắt hoặc tạm dừng ghi trước khi xử lý dữ liệu nhạy cảm."
+    "intro": "Bật bộ công cụ lập trình để gửi yêu cầu cURL hoặc xử lý JSON, mã hóa, hình ảnh và văn bản khi ngoại tuyến. Tài nguyên được giải phóng khi đóng cửa sổ.",
+    "codecPrivacy": "Các giới hạn sau áp dụng riêng cho lịch sử chuyển đổi và lịch sử cURL. Token, nội dung mã QR, yêu cầu và phản hồi được lưu trên thiết bị dưới dạng văn bản không mã hóa. Mật khẩu được tạo sẽ không được lưu. Hãy tạm dừng ghi lịch sử trước khi xử lý thông tin nhạy cảm."
   },
   "devToolboxHistory": {
     "search": "Tìm nội dung hoặc ghi chú",
@@ -41,6 +41,29 @@
     "divideByZero": "Không thể chia cho 0",
     "undefined": "Kết quả ngoài phạm vi hoặc không xác định",
     "parenthesis": "Thiếu dấu ngoặc đóng"
+  },
+  "devToolboxCurl": {
+    "name": "Yêu cầu cURL",
+    "send": "Chạy",
+    "sending": "Đang gửi…",
+    "input": "Lệnh cURL (Bash)",
+    "response": "Phản hồi",
+    "hint": "Dán lệnh cURL cho Bash rồi nhấn Ctrl+Enter để chạy",
+    "plainHistory": "Yêu cầu và phản hồi được lưu dưới dạng văn bản không mã hóa và có thể chứa thông tin nhạy cảm",
+    "restored": "Bản ghi lịch sử",
+    "text": "Văn bản thuần túy",
+    "empty": "Phản hồi trống",
+    "invalid": "Không thể phân tích lệnh cURL cho Bash. Hãy kiểm tra dấu nháy và tham số.",
+    "option": "Tùy chọn cURL này không được hỗ trợ",
+    "url": "Nhập một địa chỉ HTTP hoặc HTTPS duy nhất",
+    "unsafe": "Không cho phép chạy tập lệnh, đọc tệp cục bộ hoặc khai triển biến",
+    "unavailable": "Không thể khởi chạy cURL của hệ thống",
+    "timeout": "Yêu cầu đã hết thời gian chờ",
+    "network": "Yêu cầu thất bại. Hãy kiểm tra kết nối mạng và địa chỉ.",
+    "tls": "Không thể kết nối TLS hoặc xác minh chứng chỉ",
+    "size": "Phản hồi vượt quá 10 MiB",
+    "encoding": "Phản hồi không phải là văn bản UTF-8 hợp lệ",
+    "cancel": "Hủy yêu cầu"
   },
   "devToolboxQr": {
     "title": "Mã QR",

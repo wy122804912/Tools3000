@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::engine::{self, Options, Output, Request, Tool, MAX_INPUT_BYTES};
 
+mod curl;
 #[cfg(test)]
 mod tests;
 
@@ -33,14 +34,15 @@ const INVALID_BODY: &str = "Invalid history data";
 pub enum Category {
     Json,
     Codec,
+    Curl,
 }
 
 impl From<Tool> for Category {
     fn from(tool: Tool) -> Self {
-        if tool == Tool::Json {
-            Self::Json
-        } else {
-            Self::Codec
+        match tool {
+            Tool::Json => Self::Json,
+            Tool::Curl => Self::Curl,
+            _ => Self::Codec,
         }
     }
 }
@@ -116,12 +118,20 @@ fn directory(root: &Path, category: Category) -> Result<PathBuf, String> {
     let name = match category {
         Category::Json => "json",
         Category::Codec => "codec",
+        Category::Curl => "curl",
     };
     Ok(root.join("dev_toolbox").join("history").join(name))
 }
 
 fn body_path(dir: &Path, body: &str) -> PathBuf {
     dir.join(format!("{body}.bin"))
+}
+
+fn max_body_size(category: Category) -> usize {
+    match category {
+        Category::Curl => curl::MAX_STORED,
+        _ => MAX_INPUT_BYTES,
+    }
 }
 
 fn read_index(dir: &Path, category: Category) -> Result<Vec<Entry>, String> {
@@ -134,7 +144,7 @@ fn read_index(dir: &Path, category: Category) -> Result<Vec<Entry>, String> {
     if entries.iter().any(|e| {
         !valid_id(&e.record.id)
             || !valid_id(&e.body)
-            || e.record.size_bytes > MAX_INPUT_BYTES as u64
+            || e.record.size_bytes > max_body_size(category) as u64
             || e.record.options.tool == Tool::Password
             || Category::from(e.record.options.tool) != category
     }) {
@@ -292,6 +302,9 @@ fn remove_orphans(dir: &Path, entries: &[Entry]) -> Result<(), String> {
 }
 
 fn summary(request: &Request, output: &Output) -> String {
+    if request.options.tool == Tool::Curl {
+        return output.http.as_ref().map(curl::summary).unwrap_or_default();
+    }
     if request.options.tool == Tool::Image {
         return format!(
             "{} · {} × {}",
@@ -331,7 +344,7 @@ fn same_operation(a: Options, b: Options) -> bool {
             Tool::Time => a.time_unit == b.time_unit && a.utc == b.utc,
             Tool::Image => a.image_encode == b.image_encode,
             Tool::Qr => a.qr_generate == b.qr_generate,
-            Tool::Token | Tool::Calculator | Tool::Statistics => true,
+            Tool::Token | Tool::Calculator | Tool::Statistics | Tool::Curl => true,
             Tool::Delimiter => a.split_by == b.split_by && a.join_with == b.join_with,
             Tool::Password => false,
         }
@@ -347,33 +360,47 @@ pub fn save(
         return Ok(None);
     }
     let options = request.options;
+    let category = Category::from(options.tool);
+    let snapshot;
     let bytes = match options.tool {
+        Tool::Curl => {
+            let response = output.http.as_ref().ok_or(INVALID_BODY)?;
+            snapshot = curl::encode(&request.input, response)?;
+            snapshot.as_slice()
+        }
         Tool::Image => &output.image_bytes[..],
         Tool::Qr if !options.qr_generate => &request.bytes[..],
         _ => request.input.as_bytes(),
     };
-    if bytes.len() > MAX_INPUT_BYTES
+    if bytes.len() > max_body_size(category)
         || bytes.len() as u64 > limits.max_mib.saturating_mul(1024 * 1024)
     {
         return Err("Entry exceeds history size limit".into());
     }
     let _lock = LOCK.lock().map_err(|_| IO_ERROR)?;
-    let category = Category::from(options.tool);
     let dir = directory(root, category)?;
     let mut entries = read_index(&dir, category)?;
     let mut hasher = DefaultHasher::new();
-    hasher.write(bytes);
+    hasher.write(if category == Category::Curl {
+        request.input.as_bytes()
+    } else {
+        bytes
+    });
     let fingerprint = hasher.finish();
-    let body = entries
+    let previous_body = entries
         .iter()
+        .filter(|e| e.fingerprint == fingerprint)
         .find(|e| {
-            e.fingerprint == fingerprint
-                && e.record.size_bytes == bytes.len() as u64
-                && read_body(&dir, e).is_ok_and(|data| data == bytes)
+            if category == Category::Curl {
+                read_body(&dir, e)
+                    .and_then(|data| curl::decode(&data))
+                    .is_ok_and(|(command, _)| command == request.input)
+            } else {
+                e.record.size_bytes == bytes.len() as u64
+                    && read_body(&dir, e).is_ok_and(|data| data == bytes)
+            }
         })
         .map(|e| e.body.clone());
-    let new_body = body.is_none();
-    let body = body.unwrap_or_else(id);
     let delimiter =
         if options.tool == Tool::Delimiter && options.join_with == engine::JoinWith::Custom {
             request.delimiter.as_str()
@@ -381,16 +408,22 @@ pub fn save(
             ""
         };
     let existing = entries.iter().position(|e| {
-        e.body == body
+        Some(&e.body) == previous_body.as_ref()
             && same_operation(e.record.options, options)
             && e.record.delimiter == delimiter
     });
-    let (record_id, remark, pinned_at_ms) = if let Some(i) = existing {
-        let previous = entries.remove(i).record;
-        (previous.id, previous.remark, previous.pinned_at_ms)
+    let previous = existing.map(|i| entries.remove(i));
+    let (record_id, remark, pinned_at_ms) = if let Some(entry) = &previous {
+        let r = &entry.record;
+        (r.id.clone(), r.remark.clone(), r.pinned_at_ms)
     } else {
         (id(), String::new(), None)
     };
+    // Identical requests can produce different responses. Publish a fresh
+    // snapshot first and only retire the old one after the index is durable.
+    let reuse = previous_body.filter(|_| category != Category::Curl);
+    let new_body = reuse.is_none();
+    let body = reuse.unwrap_or_else(id);
     let record = Record {
         id: record_id,
         delimiter: delimiter.to_owned(),
@@ -420,7 +453,8 @@ pub fn save(
             },
         },
     );
-    let removed = trim(&mut entries, limits, record.timestamp_ms);
+    let mut removed = trim(&mut entries, limits, record.timestamp_ms);
+    removed.extend(previous);
     if entries.is_empty() {
         return Ok(None);
     }
@@ -448,6 +482,11 @@ pub fn restore(root: &Path, category: Category, id: &str) -> Result<(Request, Ou
         options,
         ..Default::default()
     };
+    if options.tool == Tool::Curl {
+        let (command, response) = curl::decode(&data)?;
+        request.input = command;
+        return Ok((request, engine::http_output(response, options)));
+    }
     if options.tool == Tool::Image || options.image_input() {
         if options.image_input() {
             request.bytes = data;

@@ -3,6 +3,16 @@ use crate::i18n;
 /// 引擎使用固定错误文本，界面按当前语言查表。保留已翻译或未知的错误。
 pub(super) fn localize(message: &str) -> String {
     let key = match message {
+        "Invalid Bash cURL" => "devToolboxCurl.invalid",
+        "Unsupported cURL option" => "devToolboxCurl.option",
+        "Expected one HTTP or HTTPS URL" => "devToolboxCurl.url",
+        "Unsafe cURL input" => "devToolboxCurl.unsafe",
+        "System cURL unavailable" => "devToolboxCurl.unavailable",
+        "HTTP timeout" => "devToolboxCurl.timeout",
+        "HTTP TLS error" => "devToolboxCurl.tls",
+        "HTTP request failed" => "devToolboxCurl.network",
+        "HTTP response too large" => "devToolboxCurl.size",
+        "HTTP response is not UTF-8" => "devToolboxCurl.encoding",
         "Input exceeds 10 MiB" => "devToolboxErrors.inputSize",
         "Expected a Base64 data URI" => "devToolboxErrors.dataUri",
         "Encoded image exceeds the Base64 length limit" => "devToolboxErrors.encodedSize",

@@ -4,13 +4,13 @@
   },
   "devToolboxSettings": {
     "title": "Narzędzia programisty",
-    "subtitle": "Narzędzia offline do JSON, kodowań, dat, obrazów, haseł, tokenów i kodów QR oraz kalkulator i statystyki tekstu",
+    "subtitle": "Formatowanie JSON, żądania cURL, konwersja kodowania, obrazy, hasła, tokeny, kody QR, kalkulator, statystyki tekstu i zmiana separatorów",
     "enable": "Włącz narzędzia programisty",
     "lifecycle": "Otwarcie okna uruchamia osobny proces, który kończy się po zamknięciu okna.",
     "open": "Otwórz narzędzia programisty",
     "shortcut": "Domyślny skrót to Ctrl+Alt+J. Możesz go zmienić lub usunąć.",
     "json": "Historia formatowania JSON",
-    "codec": "Historia konwersji",
+    "codec": "Historia konwersji i żądań cURL",
     "history": "Automatycznie zapisuj historię",
     "privacy": "Historia jest zapisywana lokalnie bez szyfrowania. Przed pracą z poufnymi danymi wyłącz zapisywanie. W panelu historii możesz je wstrzymać lub wyczyścić historię.",
     "days": "Liczba dni przechowywania",
@@ -18,8 +18,8 @@
     "size": "Maksymalny rozmiar (MiB)",
     "prune": "Po osiągnięciu dowolnego limitu usuwane są najstarsze wpisy.",
     "opening": "Otwieranie narzędzi programisty",
-    "intro": "Włącz narzędzia programisty w modułach, by korzystać offline z kalkulatora i statystyk tekstu oraz pracować z JSON, kodowaniami, hasłami, tokenami i kodami QR. Po zamknięciu nie działają w tle.",
-    "codecPrivacy": "Historia zapisuje tokeny i treść kodów QR lokalnie bez szyfrowania. Wygenerowane hasła nie są zapisywane. Przed pracą z poufnymi danymi wyłącz lub wstrzymaj zapis."
+    "intro": "Włącz narzędzia programisty, aby wysyłać żądania cURL lub pracować offline z danymi JSON, kodowaniem, obrazami i tekstem. Zamknięcie okna zwalnia zasoby.",
+    "codecPrivacy": "Poniższe limity obowiązują osobno dla historii konwersji i historii cURL. Tokeny, treść kodów QR, żądania i odpowiedzi są zapisywane lokalnie bez szyfrowania. Wygenerowane hasła nie są zapisywane. Przed przetwarzaniem poufnych danych wstrzymaj zapis historii."
   },
   "devToolboxHistory": {
     "search": "Szukaj w treści i notatkach",
@@ -41,6 +41,29 @@
     "divideByZero": "Nie można dzielić przez zero",
     "undefined": "Wynik poza zakresem lub niezdefiniowany",
     "parenthesis": "Brak nawiasu zamykającego"
+  },
+  "devToolboxCurl": {
+    "name": "Żądanie cURL",
+    "send": "Wykonaj",
+    "sending": "Wysyłanie…",
+    "input": "Polecenie cURL (Bash)",
+    "response": "Odpowiedź",
+    "hint": "Wklej polecenie cURL dla Bash i naciśnij Ctrl+Enter, aby je wykonać",
+    "plainHistory": "Żądania i odpowiedzi są zapisywane bez szyfrowania i mogą zawierać poufne dane",
+    "restored": "Migawka z historii",
+    "text": "Zwykły tekst",
+    "empty": "Pusta odpowiedź",
+    "invalid": "Nie można odczytać polecenia cURL dla Bash. Sprawdź cudzysłowy i argumenty.",
+    "option": "Nieobsługiwana opcja cURL",
+    "url": "Podaj jeden adres URL HTTP lub HTTPS",
+    "unsafe": "Wykonywanie skryptów, odczyt plików lokalnych i rozwijanie zmiennych są niedozwolone",
+    "unavailable": "Nie można uruchomić systemowej wersji cURL",
+    "timeout": "Upłynął limit czasu żądania",
+    "network": "Żądanie nie powiodło się. Sprawdź połączenie z siecią i adres URL.",
+    "tls": "Nie udało się nawiązać połączenia TLS lub zweryfikować certyfikatu",
+    "size": "Rozmiar odpowiedzi przekracza 10 MiB",
+    "encoding": "Odpowiedź nie jest prawidłowym tekstem UTF-8",
+    "cancel": "Anuluj żądanie"
   },
   "devToolboxQr": {
     "title": "Kod QR",

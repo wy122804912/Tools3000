@@ -4,13 +4,13 @@
   },
   "devToolboxSettings": {
     "title": "Geliştirici araçları",
-    "subtitle": "JSON, kodlama, zaman damgası, görüntü, parola, belirteç ve QR kodları için çevrimdışı araçlar, hesap makinesi ve metin istatistikleri",
+    "subtitle": "JSON biçimlendirme, cURL istekleri, kodlama dönüşümü, resimler, parolalar, belirteçler, QR kodları, hesap makinesi, metin istatistikleri ve ayraç değiştirme",
     "enable": "Geliştirici araçlarını etkinleştir",
     "lifecycle": "Açılışta ayrı bir işlem başlar ve pencere kapatılınca sonlanır.",
     "open": "Geliştirici araçlarını aç",
     "shortcut": "Varsayılan kısayol Ctrl+Alt+J. Kısayolu değiştirebilir veya kaldırabilirsiniz.",
     "json": "JSON biçimlendirme geçmişi",
-    "codec": "Dönüştürme geçmişi",
+    "codec": "Dönüştürme ve cURL geçmişi",
     "history": "Geçmişi otomatik kaydet",
     "privacy": "Geçmiş cihazda düz metin olarak saklanır. Hassas verileri işlemeden önce kaydı kapatın. Geçmiş panelinden kaydı duraklatabilir veya geçmişi temizleyebilirsiniz.",
     "days": "Saklama süresi (gün)",
@@ -18,8 +18,8 @@
     "size": "Depolama sınırı (MiB)",
     "prune": "Herhangi bir sınıra ulaşıldığında en eski kayıtlar silinir.",
     "opening": "Geliştirici araçları açılıyor",
-    "intro": "Modüller bölümünde geliştirici araçlarını açın. Hesap makinesi, metin istatistikleri, JSON, kodlama, parola, belirteç ve QR araçları çevrimdışı çalışır. Kapatıldığında arka planda çalışmaz.",
-    "codecPrivacy": "Geçmiş, belirteçleri ve QR içeriğini yerel olarak düz metinde saklar. Üretilen parolalar kaydedilmez. Hassas verileri işlemeden önce kaydı kapatın veya duraklatın."
+    "intro": "Geliştirici araçlarını etkinleştirerek cURL istekleri gönderebilir veya JSON, kodlama, resim ve metin işlemlerini çevrimdışı yapabilirsiniz. Pencereyi kapattığınızda kaynaklar serbest bırakılır.",
+    "codecPrivacy": "Aşağıdaki sınırlar dönüştürme ve cURL geçmişlerine ayrı ayrı uygulanır. Belirteçler, QR kodu içeriği, istekler ve yanıtlar yerel olarak düz metin biçiminde saklanır. Oluşturulan parolalar kaydedilmez. Hassas verileri işlemeden önce kaydı duraklatın."
   },
   "devToolboxHistory": {
     "search": "İçerik veya not ara",
@@ -41,6 +41,29 @@
     "divideByZero": "Sıfıra bölünemez",
     "undefined": "Sonuç aralık dışında veya tanımsız",
     "parenthesis": "Kapanış parantezi eksik"
+  },
+  "devToolboxCurl": {
+    "name": "cURL isteği",
+    "send": "Çalıştır",
+    "sending": "Gönderiliyor…",
+    "input": "cURL komutu (Bash)",
+    "response": "Yanıt",
+    "hint": "Bash için cURL komutunu yapıştırın ve çalıştırmak için Ctrl+Enter tuşlarına basın",
+    "plainHistory": "İstekler ve yanıtlar düz metin olarak kaydedilir ve hassas bilgiler içerebilir",
+    "restored": "Geçmiş kaydı",
+    "text": "Düz metin",
+    "empty": "Boş yanıt",
+    "invalid": "Bash için cURL komutu ayrıştırılamadı. Tırnak işaretlerini ve bağımsız değişkenleri kontrol edin.",
+    "option": "Bu cURL seçeneği desteklenmiyor",
+    "url": "Tek bir HTTP veya HTTPS adresi girin",
+    "unsafe": "Betik çalıştırmaya, yerel dosyaları okumaya veya değişkenleri genişletmeye izin verilmez",
+    "unavailable": "Sistemdeki cURL başlatılamadı",
+    "timeout": "İstek zaman aşımına uğradı",
+    "network": "İstek başarısız oldu. Ağ bağlantısını ve adresi kontrol edin.",
+    "tls": "TLS bağlantısı veya sertifika doğrulaması başarısız oldu",
+    "size": "Yanıt 10 MiB sınırını aşıyor",
+    "encoding": "Yanıt geçerli bir UTF-8 metni değil",
+    "cancel": "İsteği iptal et"
   },
   "devToolboxQr": {
     "title": "QR kodu",

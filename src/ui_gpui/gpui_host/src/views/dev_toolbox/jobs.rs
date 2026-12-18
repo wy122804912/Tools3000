@@ -4,6 +4,7 @@ use std::io::{Cursor, Read};
 
 pub(super) enum Source {
     Run(String, Vec<u8>),
+    SendCurl(String, Arc<std::sync::atomic::AtomicBool>),
     Paste(String),
     Preview(String),
     Delimited {
@@ -34,11 +35,18 @@ pub(super) fn process(
     root: &Path,
     limits: Limits,
 ) -> Result<Processed, String> {
+    let draft = options.tool == Tool::Curl && matches!(source, Source::Paste(_));
     let mut restored = None;
+    let mut transfer = None;
     let mut delimiter = String::new();
-    let mut record = options.tool != Tool::Password;
+    let mut record = options.tool != Tool::Password && !draft;
     let (input, bytes) = match source {
         Source::Run(input, b) => (input, b),
+        Source::SendCurl(text, cancel) if options.tool == Tool::Curl => {
+            transfer = Some(cancel);
+            (text, vec![])
+        }
+        Source::SendCurl(..) => return Err("Invalid Bash cURL".into()),
         Source::Paste(s) => (s, vec![]),
         Source::Delimited {
             input,
@@ -103,7 +111,17 @@ pub(super) fn process(
     if options.tool == Tool::Json && req.input.starts_with('\u{feff}') {
         req.input.remove(0);
     }
-    let (mut media, error) = match restored.map(Ok).unwrap_or_else(|| engine::run(&req)) {
+    // Neither pasting a command nor loading its snapshot is permission to send.
+    let result = match (restored, transfer.as_ref()) {
+        (Some(output), _) => Ok(output),
+        (None, Some(cancel)) => engine::send_curl(&req.input, options, cancel),
+        _ if draft => Ok(Output::default()),
+        _ => engine::run(&req),
+    };
+    if transfer.is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Acquire)) {
+        return Err("HTTP request failed".into());
+    }
+    let (mut media, error) = match result {
         Ok(v) => (v, None),
         Err(e) => (Output::default(), Some(e)),
     };
@@ -120,10 +138,11 @@ pub(super) fn process(
     if options.tool == Tool::Statistics && error.is_none() {
         media.output = super::live::report(media.statistics);
     }
-    let output = error.is_none().then(|| {
+    let output = (error.is_none() && !draft).then(|| {
         Arc::new(Document::new(
             Arc::new(std::mem::take(&mut media.output)),
-            matches!(options.tool, Tool::Json | Tool::Token),
+            matches!(options.tool, Tool::Json | Tool::Token)
+                || (options.tool == Tool::Curl && media.format == "json"),
         ))
     });
     let mut input = req.input;
@@ -144,6 +163,17 @@ pub(super) fn process(
 
 impl Toolbox {
     pub(super) fn run(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.options.tool == Tool::Curl {
+            if self.busy {
+                return;
+            }
+            self.reset_result();
+            let pending = engine::PendingRequest::default();
+            let source = Source::SendCurl(self.input(cx), pending.0.clone());
+            self.pending_http = Some(pending);
+            self.submit(source, w, cx);
+            return;
+        }
         if self.options.tool == Tool::Password {
             self.options.password = engine::Password {
                 length: self.length.read(cx).value().trim().parse().unwrap_or(0),
@@ -174,7 +204,12 @@ impl Toolbox {
         let options = self.options;
         let limits = self.limits();
         let preview = matches!(source, Source::Preview(_));
+        let sending = matches!(source, Source::SendCurl(..));
+        if !sending {
+            self.pending_http = None;
+        }
         let keep = preview
+            || sending
             || (matches!(source, Source::Run(..))
                 && (self.large.is_some() || self.options.tool != Tool::Image));
         let source = if options.tool == Tool::Delimiter {
@@ -209,6 +244,7 @@ impl Toolbox {
                     return;
                 }
                 this.busy = false;
+                this.pending_http = None;
                 match result {
                     Ok(data) => {
                         let old = this.options;
@@ -255,6 +291,11 @@ impl Toolbox {
                         this.fail = data.error;
                         this.note = if let Some(problem) = data.warning {
                             format!("{} · {}", tr("历史保存失败"), errors::localize(&problem))
+                        } else if this.options.tool == Tool::Curl && this.media.http.is_none() {
+                            this.focus_input(w, cx);
+                            String::new()
+                        } else if this.options.tool == Tool::Curl && !sending {
+                            crate::i18n::t_str("devToolboxCurl.restored")
                         } else if preview {
                             String::new()
                         } else if options.live() && keep && limits.enabled && this.fail.is_none() {
@@ -345,7 +386,9 @@ impl Toolbox {
             )
         } else {
             (
-                if matches!(self.options.tool, Tool::Json | Tool::Token) {
+                if matches!(self.options.tool, Tool::Json | Tool::Token)
+                    || (self.options.tool == Tool::Curl && self.media.format == "json")
+                {
                     "result.json"
                 } else {
                     "result.txt"
@@ -486,6 +529,59 @@ mod tests {
             enabled: false,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn curl_paste_and_offline_restore_do_not_send_or_record() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let command = format!("curl http://{}/", listener.local_addr().unwrap());
+        let root = std::env::temp_dir().join(format!("t3k-curl-jobs-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let opts = Options {
+            tool: Tool::Curl,
+            ..Default::default()
+        };
+        let limits = Limits::default();
+        let draft = process(Source::Paste(command.clone()), opts, &root, limits).unwrap();
+        assert_eq!(draft.input, command);
+        assert!(draft.error.is_none() && draft.output.is_none());
+        assert!(history::list(&root, Category::Curl, limits, "")
+            .unwrap()
+            .is_empty());
+        let response = engine::HttpResponse {
+            method: "GET".into(),
+            host: "127.0.0.1".into(),
+            status: 200,
+            elapsed_ms: 12,
+            body: r#"{"test":1}"#.into(),
+        };
+        let req = Request {
+            options: opts,
+            input: command.clone(),
+            ..Default::default()
+        };
+        let saved = history::save(&root, &req, &engine::http_output(response, opts), limits)
+            .unwrap()
+            .unwrap();
+        let restored = process(
+            Source::History(Category::Curl, saved.id),
+            opts,
+            &root,
+            limits,
+        )
+        .unwrap();
+        assert_eq!(restored.input, command);
+        assert_eq!(
+            restored.output.unwrap().text.as_str(),
+            "{\n  \"test\": 1\n}"
+        );
+        assert_eq!(restored.media.http.unwrap().elapsed_ms, 12);
+        assert!(listener.accept().is_err());
+        let records = history::list(&root, Category::Curl, limits, "").unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].timestamp_ms, saved.timestamp_ms);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -69,13 +69,14 @@ struct Toolbox {
     fail: Option<engine::ToolError>,
     note: String,
     busy: bool,
+    pending_http: Option<engine::PendingRequest>,
     generation: u64,
     show_history: bool,
     rows: Vec<history::Record>,
     kind: Option<Tool>,
     pretty_filter: Option<bool>,
     revision: u64,
-    paused: [bool; 2],
+    paused: [bool; 3],
     confirm: bool,
     searching: bool,
     hit: std::ops::Range<usize>,
@@ -319,13 +320,14 @@ impl Toolbox {
             fail: None,
             note: String::new(),
             busy: false,
+            pending_http: None,
             generation: 0,
             show_history: false,
             rows: vec![],
             kind: None,
             pretty_filter: None,
             revision: 0,
-            paused: [false; 2],
+            paused: [false; 3],
             confirm: false,
             searching: false,
             hit: 0..0,
@@ -386,7 +388,11 @@ impl Toolbox {
         let limits = self.config.limits;
         cx.background_executor()
             .spawn(async move {
-                for (cat, limit) in [Category::Json, Category::Codec].into_iter().zip(limits) {
+                for (cat, limit) in [
+                    (Category::Json, limits[0]),
+                    (Category::Codec, limits[1]),
+                    (Category::Curl, limits[1]),
+                ] {
                     let _ = history::prune(&root, cat, limit);
                 }
             })
@@ -403,9 +409,17 @@ impl Toolbox {
     fn idx(&self) -> usize {
         usize::from(self.options.tool != Tool::Json)
     }
+    // cURL has its own history and pause switch, sharing the codec retention policy.
+    fn pause_index(&self) -> usize {
+        if self.options.tool == Tool::Curl {
+            2
+        } else {
+            self.idx()
+        }
+    }
     fn limits(&self) -> Limits {
         let mut limits = self.config.limits[self.idx()];
-        limits.enabled &= !self.paused[self.idx()];
+        limits.enabled &= !self.paused[self.pause_index()];
         limits
     }
     fn input(&self, cx: &App) -> String {
@@ -420,6 +434,7 @@ impl Toolbox {
             .unwrap_or_else(|| self.editor.read(cx).value().to_string())
     }
     fn reset_result(&mut self) {
+        self.pending_http = None;
         self.live_task = None;
         self.generation += 1;
         self.busy = false;
@@ -507,6 +522,9 @@ impl Toolbox {
         let ed = self.editor.read(cx);
         let complete = self.large.is_some() || ed.selected_range().len() == ed.value().len();
         match self.options.tool {
+            Tool::Curl if complete && (self.large.is_some() || text.len() > 192 * 1024) => {
+                self.submit(Source::Paste(text), w, cx);
+            }
             Tool::Json if complete => {
                 self.options.pretty = true;
                 self.submit(Source::Paste(text), w, cx);
@@ -527,6 +545,9 @@ impl Toolbox {
             return;
         }
         if let Some(e) = &self.fail {
+            if self.options.tool == Tool::Curl && e.range.is_empty() {
+                return;
+            }
             if let Some(doc) = &self.large {
                 doc.locate(e.range.start, &self.input_scroll)
             } else {
