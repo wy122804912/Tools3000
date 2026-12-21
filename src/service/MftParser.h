@@ -1,10 +1,12 @@
 #pragma once
 #include "FileIndexStore.h"
 #include "SearchExpression.h"
+#include "../common/VolumeMountPolicy.h"
 #include "content/IContentExtractor.h"
 #include "db/RunHistoryManager.h"
 #include <windows.h>
 #include <winioctl.h>
+#include <array>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -77,6 +79,7 @@ struct SearchExcludeOptions {
     bool excludeSystem = false;
     bool excludeFolders = false;
     bool excludeFiles = false;
+    bool excludeShortcuts = false;
 };
 
 struct ContentCandidate {
@@ -138,6 +141,7 @@ public:
     ~MftParser();
 
     bool Initialize(char driveLetter);
+    bool Initialize(const tools3000::common::volume_mount::VolumeDescriptor& desc);
     void EnumerateFiles();
     void requestStop() noexcept {
         m_StopRequested.store(true, std::memory_order_release);
@@ -301,6 +305,29 @@ public:
                               uint64_t lastUsn,
                               uint32_t volumeSerial);
 
+    /// 重放 EASYDL01 轻量增量侧车记录至只读基线之上的 Delta 层，并推进该卷 USN 游标
+    bool applyDeltaSidecar(const std::vector<uint64_t>& deletedFrns,
+                           const std::vector<FileRecordInit>& upserts,
+                           const std::vector<bool>& hydratedFlags,
+                           uint64_t newLastUsn,
+                           uint32_t expectedVolumeSerial,
+                           uint64_t expectedJournalId);
+
+    /// NTFS USN Journal 实时边界快照（供看门狗冷路径评估距环回安全边距，绝不在热路径调用）
+    struct UsnJournalBounds {
+        uint64_t journalId = 0;
+        uint64_t lowestValidUsn = 0;
+        uint64_t nextUsn = 0;
+        uint64_t maxSizeBytes = 0;
+        bool valid = false;
+    };
+    UsnJournalBounds queryUsnJournalBounds() const;
+
+    /// 单调递增的去重有效索引变更计数（用于区分真实文件变动与纯日志/游标噪音）
+    uint64_t getMeaningfulMutationCount() const noexcept {
+        return m_MeaningfulUsnMutationCount.load(std::memory_order_acquire);
+    }
+
     /// 保存 EASYDB03 后无中断热切入新只读基线并释放旧堆内存：
     /// 若保存窗口期间发生并发 USN 变更且持有卷句柄，自动通知调用方补跑一次轻量 USN 追赶，保证零丢事件。
     bool trySwapMappedBaselineAfterSave(tools3000::service::MappedVolumeBaseline baseline,
@@ -322,6 +349,9 @@ public:
     }
     bool isInitialScanDone() const noexcept {
         return m_InitialScanDone.load(std::memory_order_acquire);
+    }
+    bool lastEnumerateFailed() const noexcept {
+        return m_LastEnumerateFailed.load(std::memory_order_acquire);
     }
 
     enum class ScanPhase : uint8_t {
@@ -346,6 +376,31 @@ public:
     }
 
     char getDriveLetter() const { return m_DriveLetter; }
+    char getHostDriveLetter() const noexcept { return m_HostDriveLetter != 0 ? m_HostDriveLetter : m_DriveLetter; }
+    bool isMountPointVolume() const noexcept { return m_DriveLetter == 0 && !m_RootPath.empty(); }
+    const std::wstring& getRootPath() const noexcept { return m_RootPath; }
+    const std::wstring& getVolumeGuid() const noexcept { return m_VolumeGuid; }
+    const std::string& getVolumeKey() const noexcept { return m_VolumeKey; }
+    bool hasVolumeGuidBytes() const noexcept { return m_HasVolumeGuidBytes; }
+    const std::array<uint8_t, 16>& getVolumeGuidBytes() const noexcept { return m_VolumeGuidBytes; }
+    std::wstring getRootPrefixNoTrailingSlash() const {
+        if (!m_RootPath.empty()) {
+            std::wstring p = m_RootPath;
+            while (p.size() > 2 && p.back() == L'\\') p.pop_back();
+            return p;
+        }
+        return {static_cast<wchar_t>(getHostDriveLetter()), L':'};
+    }
+    uint64_t computeRootClauseMask(const SearchExpression& expr) const {
+        const auto segs = tools3000::common::volume_mount::splitMountRootSegments(m_RootPath);
+        if (segs.empty()) {
+            const wchar_t driveW = static_cast<wchar_t>(getHostDriveLetter());
+            return (driveW != 0) ? expr.computeDirectorySegmentMask(std::wstring_view(&driveW, 1)) : 0ULL;
+        }
+        uint64_t mask = 0ULL;
+        for (const auto& seg : segs) mask |= expr.computeDirectorySegmentMask(seg);
+        return mask;
+    }
     UINT getDriveType() const { return m_DriveType; }
     bool isRotationalDisk() const noexcept { return m_IsRotationalDisk; }
     bool isFallbackDirectoryWalk() const noexcept { return m_IsFallbackDirectoryWalk; }
@@ -374,6 +429,13 @@ public:
 
 private:
     char m_DriveLetter = 0;
+    char m_HostDriveLetter = 0;
+    std::wstring m_RootPath;
+    std::wstring m_DevicePath;
+    std::wstring m_VolumeGuid;
+    std::string m_VolumeKey;
+    std::array<uint8_t, 16> m_VolumeGuidBytes{};
+    bool m_HasVolumeGuidBytes = false;
     UINT m_DriveType = DRIVE_UNKNOWN;
     mutable std::shared_mutex m_VolumeHandleMutex;
     HANDLE m_hVolume = INVALID_HANDLE_VALUE;
@@ -386,6 +448,7 @@ private:
     std::atomic<uint64_t> m_CurrentUsn{0};
     std::atomic<bool> m_ValidateExistence{false};
     std::atomic<bool> m_InitialScanDone{false};
+    std::atomic<bool> m_LastEnumerateFailed{false};
 
     // Listener & Low-priority Background Hydration Threads
     std::atomic<bool> m_IsListening{false};
@@ -410,9 +473,11 @@ private:
     bool m_CachedExcludeSystem = false;
     bool m_CachedExcludeFolders = false;
     bool m_CachedExcludeFiles = false;
+    bool m_CachedExcludeShortcuts = false;
     std::vector<std::wstring> m_CachedExcludePatterns;
     SearchParseOptions m_CachedParseOptions{};
 
+    bool reopenVolumeHandleForScan();
     bool QueryUsnJournal();
     void EnumerateFilesViaDirectoryWalk(char driveLetter);
     void clearPendingUsnQueue();
@@ -449,4 +514,5 @@ private:
     std::atomic<uint8_t> m_ScanPhase{static_cast<uint8_t>(ScanPhase::Idle)};
     std::atomic<uint64_t> m_ScannedRecords{0};
     std::atomic<uint64_t> m_EstimatedRecords{0};
+    std::atomic<uint64_t> m_MeaningfulUsnMutationCount{0};
 };

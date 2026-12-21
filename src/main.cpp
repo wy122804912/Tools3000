@@ -66,6 +66,7 @@
 #include "core/config/ConfigManager.h"
 #include "core/hotkey/ContextualShortcutPolicy.h"
 #include "core/hotkey/HotkeyManager.h"
+#include "core/hotkey/HotkeyConflictValidator.h"
 #include "core/hotkey/KeyboardHook.h"
 #include "core/hotkey/MouseHook.h"
 #include "core/ipc/MessageBridge.h"
@@ -84,9 +85,11 @@
 #include "core/utils/ShellContextMenuService.h"
 #include "core/utils/FileLocksmithEngine.h"
 #include "core/diagnostics/FeedbackDiagnosticService.h"
+#include "core/diagnostics/FeedbackHistoryRpc.h"
 #include "core/utils/SessionIsolation.h"
 #include "core/ipc/AutoStartPolicy.h"
 #include "tray/TrayIcon.h"
+#include "ui/ExplorerTypeToSearchBridge.h"
 #include "ui/IClipboardPopupHost.h"
 #include "ui/SlintClipboardWindow.h"
 #include "ui/FileLocksmithWindow.h"
@@ -94,6 +97,7 @@
 #include "core/utils/OfficeAndPdfPreview.h"
 #include "ui/QuickLookPreviewHost.h"
 #include "ui/QuickTranslatePopupWindow.h"
+#include "ui/QuickTranslateZhConvertHelper.h"
 #include "ui/InPlaceTextReplacer.h"
 #include "ui/NativeSuperPanelHost.h"
 #include "ui/DevToolboxHost.h"
@@ -169,6 +173,7 @@ static std::optional<std::wstring> extractLaunchWorkspaceArg();
 static std::optional<std::filesystem::path> g_performanceScenarioOutput;
 static std::atomic<bool> g_restartLaunchStarted{false};
 static HPOWERNOTIFY g_powerNotify = nullptr;
+static HPOWERNOTIFY g_displayPowerNotify = nullptr;
 static HWINEVENTHOOK g_fullscreenWinEventHook = nullptr;
 static HWINEVENTHOOK g_fullscreenMoveSizeHook = nullptr;
 static tools3000::core::SubscriptionId g_hostThemeSubId = 0;
@@ -362,9 +367,7 @@ void syncWorkflowHotkeys() {
 
     std::unordered_map<std::string, std::pair<std::string, tools3000::core::HotkeyDef>> desired;
     for (const auto& wf : workflows) {
-        if (isTranslateInPlacePresetId(wf.id)) {
-            continue;
-        }
+        if (isTranslateInPlacePresetId(wf.id) || wf.id == tools3000::ui::QuickTranslateZhConvertHelper::kPresetId) continue;
         if (!wf.enabled || wf.hotkey.empty()) {
             continue;
         }
@@ -1335,6 +1338,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/,
     tools3000::core::MainThreadDispatcher::instance().initialize(hwndMessage);
     WTSRegisterSessionNotification(hwndMessage, NOTIFY_FOR_THIS_SESSION);
     g_powerNotify = RegisterSuspendResumeNotification(hwndMessage, DEVICE_NOTIFY_WINDOW_HANDLE);
+    g_displayPowerNotify = RegisterPowerSettingNotification(hwndMessage, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
 
     // ── 7. 初始化其他子系统 ──────────────────────────────────────────────
     const auto cliLaunchWorkspace = extractLaunchWorkspaceArg();
@@ -2081,16 +2085,7 @@ void initializeSubsystems(HWND hwnd) {
         auto& hkMgr = tools3000::core::HotkeyManager::instance();
         const bool exclusionInitialized = cfg.get<bool>("/hotkeys/appExclusionInitialized", false);
 
-        std::vector<std::string> globalExcluded;
-        if (const auto rawGlobal = cfg.get<nlohmann::json>("/hotkeys/globalExcludedApps", nlohmann::json::array());
-            rawGlobal.is_array()) {
-            for (const auto& item : rawGlobal) {
-                if (item.is_string()) {
-                    globalExcluded.push_back(item.get<std::string>());
-                }
-            }
-        }
-        hkMgr.setGlobalExcludedApps(globalExcluded);
+        hkMgr.syncGlobalExcludedAppsFromConfig();
 
         auto rawPerHotkey = cfg.get<nlohmann::json>("/hotkeys/perHotkeyExcludedApps", nlohmann::json::object());
         if (!exclusionInitialized) {
@@ -2103,18 +2098,8 @@ void initializeSubsystems(HWND hwnd) {
             cfg.set("/hotkeys/perHotkeyExcludedApps", rawPerHotkey);
             cfg.set("/hotkeys/appExclusionInitialized", true);
         }
-        if (rawPerHotkey.is_object()) {
-            for (auto it = rawPerHotkey.begin(); it != rawPerHotkey.end(); ++it) {
-                if (!it.value().is_array()) continue;
-                std::vector<std::string> apps;
-                for (const auto& item : it.value()) {
-                    if (item.is_string()) {
-                        apps.push_back(item.get<std::string>());
-                    }
-                }
-                hkMgr.setHotkeyExcludedApps(it.key(), apps);
-            }
-        }
+        hkMgr.syncPerHotkeyExcludedAppsFromConfig();
+        hkMgr.syncUserFullscreenExemptFromConfig();
         if (HWND initFg = GetForegroundWindow()) {
             hkMgr.updateForegroundProcess(tools3000::core::WinUtils::getProcessNameFromWindow(initFg));
         }
@@ -2125,19 +2110,19 @@ void initializeSubsystems(HWND hwnd) {
     {
         const bool searchEnabledAtLaunch = pm.isEnabledAtLaunch("search");
         g_searchFeatureEnabled.store(searchEnabledAtLaunch, std::memory_order_release);
-        tools3000::core::HotkeyManager::instance().setHotkeyFeatureEnabled("Toggle Search", searchEnabledAtLaunch);
-        tools3000::core::HotkeyManager::instance().setHotkeyFeatureEnabled("Search In Current Folder", searchEnabledAtLaunch);
-
+        auto& hkMgrSearch = tools3000::core::HotkeyManager::instance();
+        hkMgrSearch.setHotkeysFeatureEnabled({"Toggle Search", "Search In Current Folder", "Takeover Win+S Search"}, searchEnabledAtLaunch);
+        tools3000::ui::ExplorerTypeToSearchBridge::instance().install(searchEnabledAtLaunch);
         const tools3000::core::HotkeyDef searchFallback{tools3000::core::ModKey::Alt, VK_SPACE};
-        const auto searchText = tools3000::core::ConfigManager::instance().get<std::string>(
-            "/hotkeys/Toggle Search", searchFallback.toString());
+        const auto searchText = tools3000::core::ConfigManager::instance().get<std::string>("/hotkeys/Toggle Search", searchFallback.toString());
         const auto searchHotkey = searchText.empty() ? tools3000::core::HotkeyDef{}
             : tools3000::core::HotkeyDef::fromString(searchText).value_or(searchFallback);
-
-        const auto folderSearchText = tools3000::core::ConfigManager::instance().get<std::string>(
-            "/hotkeys/Search In Current Folder", "");
+        const auto folderSearchText = tools3000::core::ConfigManager::instance().get<std::string>("/hotkeys/Search In Current Folder", "");
         const auto folderSearchHotkey = folderSearchText.empty() ? tools3000::core::HotkeyDef{}
             : tools3000::core::HotkeyDef::fromString(folderSearchText).value_or(tools3000::core::HotkeyDef{});
+        const tools3000::core::HotkeyDef winSDef{tools3000::core::ModKey::Win, 'S'};
+        const auto takeoverWinSHotkey = (tools3000::core::ConfigManager::instance().get<bool>("/search/takeoverWinS", false) && !(searchHotkey == winSDef))
+            ? winSDef : tools3000::core::HotkeyDef{};
 
         auto openSearchWithScope = [](bool forceCurrentFolderScope) {
             if (!g_searchFeatureEnabled.load(std::memory_order_acquire)) {
@@ -2204,16 +2189,10 @@ void initializeSubsystems(HWND hwnd) {
                     R"({"id":0,"method":"search.warmup","params":{}})", [](std::string) {});
             }
         };
-        auto toggleSearchSafe = [openSearchWithScope]() {
-            openSearchWithScope(false);
-        };
-
-        tools3000::core::HotkeyManager::instance().registerHotkey("Toggle Search", searchHotkey, [toggleSearchSafe]() {
-            toggleSearchSafe();
-        });
-        tools3000::core::HotkeyManager::instance().registerHotkey("Search In Current Folder", folderSearchHotkey, [openSearchWithScope]() {
-            openSearchWithScope(true);
-        });
+        auto toggleSearchSafe = [openSearchWithScope]() { openSearchWithScope(false); };
+        hkMgrSearch.registerHotkey("Toggle Search", searchHotkey, toggleSearchSafe);
+        hkMgrSearch.registerHotkey("Search In Current Folder", folderSearchHotkey, [openSearchWithScope]() { openSearchWithScope(true); });
+        hkMgrSearch.registerHotkey("Takeover Win+S Search", takeoverWinSHotkey, toggleSearchSafe, true);
 
         auto pushGpuiMemoryPolicyNow = []() {
             auto& gpui = tools3000::ui::NativeUiHostClient::gpuiInstance();
@@ -2262,28 +2241,24 @@ void initializeSubsystems(HWND hwnd) {
                             {"globalExcludedApps", tools3000::core::HotkeyManager::instance().getGlobalExcludedApps()}
                         });
                     });
-                } else if (e.key == "/general/fullscreenMode" ||
+                } else if (e.key == "/hotkeys/fullscreenExempt" ||
+                           e.key == "/general/fullscreenMode" ||
                            e.key == "/gesture/autoBypassFullscreen" ||
                            e.key == "/capture" ||
                            e.key == "/capture/autoBypassFullscreen") {
-                    tools3000::core::MainThreadDispatcher::instance().postDeferred([]() {
+                    const bool reloadUserExempt = (e.key == "/hotkeys/fullscreenExempt");
+                    tools3000::core::MainThreadDispatcher::instance().postDeferred([reloadUserExempt]() {
+                        if (reloadUserExempt) {
+                            tools3000::core::HotkeyManager::instance().syncUserFullscreenExemptFromConfig();
+                        }
                         syncForegroundFullscreenState(true);
                     });
                 } else if (e.key == "*") {
                     tools3000::core::MainThreadDispatcher::instance().postDeferred([]() {
-                        auto& cfg = tools3000::core::ConfigManager::instance();
-                        std::vector<std::string> reloaded;
-                        if (const auto rawGlobal = cfg.get<nlohmann::json>("/hotkeys/globalExcludedApps", nlohmann::json::array());
-                            rawGlobal.is_array()) {
-                            for (const auto& item : rawGlobal) {
-                                if (item.is_string()) {
-                                    reloaded.push_back(item.get<std::string>());
-                                }
-                            }
-                        }
                         auto& hkMgr = tools3000::core::HotkeyManager::instance();
                         const auto prevExcluded = hkMgr.getGlobalExcludedApps();
-                        hkMgr.setGlobalExcludedApps(reloaded);
+                        hkMgr.syncGlobalExcludedAppsFromConfig();
+                        hkMgr.syncUserFullscreenExemptFromConfig();
                         const auto nextExcluded = hkMgr.getGlobalExcludedApps();
                         syncForegroundFullscreenState(true);
                         if (nextExcluded != prevExcluded) {
@@ -2299,8 +2274,8 @@ void initializeSubsystems(HWND hwnd) {
         tools3000::core::EventBus::instance().subscribe<tools3000::core::SearchStateChangedEvent>(
             [](const tools3000::core::SearchStateChangedEvent& e) {
                 g_searchFeatureEnabled.store(e.enabled, std::memory_order_release);
-                tools3000::core::HotkeyManager::instance().setHotkeyFeatureEnabled("Toggle Search", e.enabled);
-                tools3000::core::HotkeyManager::instance().setHotkeyFeatureEnabled("Search In Current Folder", e.enabled);
+                tools3000::core::HotkeyManager::instance().setHotkeysFeatureEnabled(
+                    {"Toggle Search", "Search In Current Folder", "Takeover Win+S Search"}, e.enabled);
                 if (!e.enabled) {
                     tools3000::core::MainThreadDispatcher::instance().post([]() {
                         auto& gpui = tools3000::ui::NativeUiHostClient::gpuiInstance();
@@ -2527,6 +2502,7 @@ void initializeSubsystems(HWND hwnd) {
         GetCursorPos(&cursorPt);
         tools3000::ui::InPlaceTextReplacer::instance().triggerSilentTranslateReplace(cursorPt, fg);
     });
+    tools3000::ui::QuickTranslateZhConvertHelper::registerHostIntegrations();
 
     // 独立翻译窗口全局热键（默认 Alt+Shift+T）+ 划词浮窗展开回调 + 划词小图标/三连空格按需监听
     const tools3000::core::HotkeyDef openTranslatorFallback{
@@ -2682,6 +2658,7 @@ void initializeSubsystems(HWND hwnd) {
         }
 
         auto& hm = tools3000::core::HotkeyManager::instance();
+        if (id == tools3000::ui::QuickTranslateZhConvertHelper::kPresetId) return tools3000::ui::QuickTranslateZhConvertHelper::handlePresetHotkeyUpdate(rawHotkey);
         if (isTranslateInPlacePresetId(id)) {
             constexpr const char* kTranslateHotkeyName = "Translate In-Place";
             const auto prevDef = hm.getHotkeyDef(kTranslateHotkeyName);
@@ -3438,6 +3415,7 @@ void initializeSubsystems(HWND hwnd) {
             {"relayFallbackReason", res.relayFallbackReason},
             {"bundleRequired", res.bundleRequired},
             {"trackingId", res.trackingId},
+            {"issueNumber", res.issueNumber},
             {"issueUrl", res.issueUrl},
             {"exportedBundlePath", res.exportedBundlePath},
             {"exportedScreenshotPath", res.exportedScreenshotPath},
@@ -3480,6 +3458,7 @@ void initializeSubsystems(HWND hwnd) {
         tools3000::core::WinUtils::openUrl(tools3000::core::WinUtils::utf8ToWstring(url));
         return {{"success", true}};
     });
+    tools3000::core::registerFeedbackHistoryRpcHandlers();
 
     // 注册导出诊断日志 IPC 处理器（模态保存框 + 磁盘合并解压必须在异步池执行，严禁阻塞 UI 消息泵）
     tools3000::core::MessageBridge::instance().markMethodAsync("app.exportLogs");
@@ -3866,6 +3845,12 @@ void initializeSubsystems(HWND hwnd) {
                 wParam == WM_MOUSEWHEEL) {
                 tools3000::core::KeyboardHook::instance().notifyMouseActivity();
             }
+            // Issue #164：电影放大活跃期按住 Alt+左键拖动即时瞬态画圈标记（普通左键 100% 穿透）
+            if (wParam == WM_LBUTTONDOWN || wParam == WM_MOUSEMOVE || wParam == WM_LBUTTONUP) {
+                if (tools3000::ui::ScreenAnnotatorOverlay::instance().handleZoomQuickDrawMouseEvent(wParam, data.pt)) {
+                    return true;
+                }
+            }
             if (wParam != WM_MOUSEWHEEL) {
                 return false;
             }
@@ -4237,15 +4222,8 @@ void initializeSubsystems(HWND hwnd) {
                         {"hotkey", rawEmergency}
                     };
                 }
-                const auto conflict = tools3000::core::HotkeyManager::instance().checkConflict(emDef, "");
-                if (conflict.hasConflict) {
-                    return {
-                        {"success", false},
-                        {"error", conflict.conflictWith.empty() ? std::string("hotkey conflict") : conflict.conflictWith},
-                        {"conflictType", conflict.conflictType},
-                        {"conflictWith", conflict.conflictWith},
-                        {"hotkey", emDef.toString()}
-                    };
+                if (const auto err = tools3000::core::HotkeyConflictValidator::validateRemoteEmergencyShortcut(emDef)) {
+                    return *err;
                 }
                 s.emergencyShortcut = emDef.toString();
             } else {
@@ -4443,6 +4421,7 @@ void initializeSubsystems(HWND hwnd) {
                 {"hotkey", s.hotkey},
                 {"maxItems", s.maxItems},
                 {"maxDays", s.maxDays},
+                {"trashRetentionDays", s.trashRetentionDays},
                 {"maxImageMb", s.maxImageMb},
                 {"autoPaste", s.autoPaste},
                 {"plainTextByDefault", s.plainTextByDefault},
@@ -4451,6 +4430,8 @@ void initializeSubsystems(HWND hwnd) {
                 {"hidePinnedInOtherCategories", s.hidePinnedInOtherCategories},
                 {"hideOnBlur", s.hideOnBlur},
                 {"hideOnPaste", s.hideOnPaste},
+                {"dedupEnabled", s.dedupEnabled},
+                {"promoteOnPaste", s.promoteOnPaste},
                 {"keepOpenAfterDrag", s.keepOpenAfterDrag},
                 {"singleClickPaste", s.singleClickPaste},
                 {"autoFocusSearchOnShow", s.autoFocusSearchOnShow},
@@ -4487,6 +4468,7 @@ void initializeSubsystems(HWND hwnd) {
             if (enabledProvided) s.enabled = params["enabled"].get<bool>();
             if (params.contains("maxItems") && params["maxItems"].is_number_integer()) s.maxItems = params["maxItems"].get<int>();
             if (params.contains("maxDays") && params["maxDays"].is_number_integer()) s.maxDays = params["maxDays"].get<int>();
+            if (params.contains("trashRetentionDays") && params["trashRetentionDays"].is_number_integer()) s.trashRetentionDays = params["trashRetentionDays"].get<int>();
             if (params.contains("maxImageMb") && params["maxImageMb"].is_number_integer()) s.maxImageMb = params["maxImageMb"].get<int>();
             if (params.contains("autoPaste") && params["autoPaste"].is_boolean()) s.autoPaste = params["autoPaste"].get<bool>();
             if (params.contains("plainTextByDefault") && params["plainTextByDefault"].is_boolean()) s.plainTextByDefault = params["plainTextByDefault"].get<bool>();
@@ -4501,6 +4483,8 @@ void initializeSubsystems(HWND hwnd) {
             if (params.contains("hideOnPaste") && params["hideOnPaste"].is_boolean()) {
                 s.hideOnPaste = params["hideOnPaste"].get<bool>();
             }
+            if (params.contains("dedupEnabled") && params["dedupEnabled"].is_boolean()) s.dedupEnabled = params["dedupEnabled"].get<bool>();
+            if (params.contains("promoteOnPaste") && params["promoteOnPaste"].is_boolean()) s.promoteOnPaste = params["promoteOnPaste"].get<bool>();
             if (params.contains("keepOpenAfterDrag") && params["keepOpenAfterDrag"].is_boolean()) {
                 s.keepOpenAfterDrag = params["keepOpenAfterDrag"].get<bool>();
             }
@@ -6118,10 +6102,9 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         const std::string configuredTheme = cfg.get<std::string>("/general/theme", "system");
         if (configuredTheme == "system") {
             tools3000::core::EventBus::instance().publish(tools3000::core::ThemeChangedEvent{
-                configuredTheme,
-                cfg.get<std::string>("/general/accentColor", "blue"),
-                cfg.get<std::string>("/general/trayIconTheme", "system")
+                configuredTheme, cfg.get<std::string>("/general/accentColor", "blue"), cfg.get<std::string>("/general/trayIconTheme", "system")
             });
+            tools3000::core::MessageBridge::instance().broadcastAppearanceChanged(true);
         }
         return 0;
     }
@@ -6152,6 +6135,19 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     }
 
     if (msg == WM_POWERBROADCAST) {
+        if (wParam == PBT_POWERSETTINGCHANGE && lParam != 0) {
+            const auto* setting = reinterpret_cast<const POWERBROADCAST_SETTING*>(lParam);
+            if (setting->PowerSetting == GUID_CONSOLE_DISPLAY_STATE && setting->DataLength >= 1) {
+                if (setting->Data[0] == 0) {
+                    LOG_INFO("Display power off detected (GUID_CONSOLE_DISPLAY_STATE=0); dismissing transient overlays");
+                    tools3000::core::EventBus::instance().publish(tools3000::core::CancelTransientUiEvent{});
+                    tools3000::ui::CinemaZoomEngine::instance().handleSystemInterruption("display_off");
+                    tools3000::ui::SpotlightOverlay::instance().dismiss();
+                    tools3000::ui::ScreenAnnotatorOverlay::instance().exitAndClear();
+                }
+            }
+            return TRUE;
+        }
         tools3000::core::EventBus::instance().publish(tools3000::core::CancelTransientUiEvent{});
         tools3000::core::EventBus::instance().publish(tools3000::core::SystemPowerChangedEvent{static_cast<uint32_t>(wParam)});
         if (wParam == PBT_APMSUSPEND) {
@@ -6180,6 +6176,10 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         if (g_fullscreenWinEventHook) {
             UnhookWinEvent(g_fullscreenWinEventHook);
             g_fullscreenWinEventHook = nullptr;
+        }
+        if (g_displayPowerNotify) {
+            UnregisterPowerSettingNotification(g_displayPowerNotify);
+            g_displayPowerNotify = nullptr;
         }
         if (g_powerNotify) {
             UnregisterSuspendResumeNotification(g_powerNotify);

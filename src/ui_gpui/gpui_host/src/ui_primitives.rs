@@ -42,10 +42,9 @@ use crate::theme_bridge::{
 #[allow(unused_imports)]
 pub use crate::typography::{
     fpx, lh_body_px, lh_caption_px, lh_display_px, lh_subhead_px, lh_title_px, quantize_type_size,
-    scale_dim, scale_font, spx, tabular_num_features, type_body_px, type_caption_px,
-    type_display_px, type_subhead_px, type_title_px, TypographyExt, LH_CAPTION, TYPE_BODY,
-    TYPE_CAPTION, TYPE_DISPLAY, TYPE_HARDWARE_SILKSCREEN, TYPE_SUBHEAD, TYPE_TITLE, WEIGHT_BODY,
-    WEIGHT_STRONG,
+    scale_dim, scale_font, spx, tabular_num_features, type_caption_px, TypographyExt, LH_CAPTION,
+    TYPE_BODY, TYPE_CAPTION, TYPE_DISPLAY, TYPE_HARDWARE_SILKSCREEN, TYPE_SUBHEAD, TYPE_TITLE,
+    WEIGHT_BODY, WEIGHT_STRONG,
 };
 
 /// 精密桌面控件高度令牌（对齐 WinUI 3 Fluent 2 / macOS Sequoia / Linear 舒展按键尺度）
@@ -885,8 +884,10 @@ pub enum KeycapVisual {
 pub fn resolve_keycap_visual(raw_token: &str) -> KeycapVisual {
     let trimmed = raw_token.trim();
     match trimmed.to_ascii_lowercase().as_str() {
-        // Windows 田字格徽标键
-        "win" | "windows" | "lwin" | "rwin" | "super" | "meta" => KeycapVisual::Icon("key-win"),
+        // Windows 田字格徽标键（显式区分左右侧别 LWin / RWin，泛用 Win 仍显示四格徽标）
+        "lwin" => KeycapVisual::Text("LWin"),
+        "rwin" => KeycapVisual::Text("RWin"),
+        "win" | "windows" | "super" | "meta" => KeycapVisual::Icon("key-win"),
         // 实体四向方向键
         "up" | "arrowup" | "↑" => KeycapVisual::Icon("arrow-up"),
         "down" | "arrowdown" | "↓" => KeycapVisual::Icon("arrow-down"),
@@ -914,8 +915,14 @@ pub fn resolve_keycap_visual(raw_token: &str) -> KeycapVisual {
             KeycapVisual::Text("PrtSc")
         }
         "control" | "ctrl" => KeycapVisual::Text("Ctrl"),
+        "lctrl" | "lcontrol" => KeycapVisual::Text("LCtrl"),
+        "rctrl" | "rcontrol" => KeycapVisual::Text("RCtrl"),
         "alt" | "option" => KeycapVisual::Text("Alt"),
+        "lalt" | "loption" => KeycapVisual::Text("LAlt"),
+        "ralt" | "roption" | "altgr" => KeycapVisual::Text("RAlt"),
         "shift" => KeycapVisual::Text("Shift"),
+        "lshift" => KeycapVisual::Text("LShift"),
+        "rshift" => KeycapVisual::Text("RShift"),
         "capslock" | "caps lock" | "caps" => KeycapVisual::Text("Caps"),
         "scrolllock" | "scroll lock" | "scrlk" => KeycapVisual::Text("ScrLk"),
         "numlock" | "num lock" => KeycapVisual::Text("NumLock"),
@@ -928,6 +935,9 @@ pub fn resolve_keycap_visual(raw_token: &str) -> KeycapVisual {
         "apps" | "menu" => KeycapVisual::Text("Menu"),
         "backquote" | "grave" => KeycapVisual::Text("`"),
         "double" => KeycapVisual::Text("双击"),
+        "mousemiddle" | "middleclick" | "mbutton" | "midclick" => KeycapVisual::Text("鼠标中键"),
+        "mousex1" | "xbutton1" | "mouseback" | "x1" | "side1" => KeycapVisual::Text("侧键 1"),
+        "mousex2" | "xbutton2" | "mouseforward" | "x2" | "side2" => KeycapVisual::Text("侧键 2"),
         _ => KeycapVisual::Verbatim,
     }
 }
@@ -952,6 +962,9 @@ pub fn format_keycap_text_token(raw_token: &str) -> String {
         KeycapVisual::Icon("volume-2") => i18n::t_or_str("", "音量+", "Vol+"),
         KeycapVisual::Icon(_) => trimmed.to_string(),
         KeycapVisual::Text("双击") => i18n::t_or_str("", "双击", "Double"),
+        KeycapVisual::Text("鼠标中键") => i18n::t_or_str("", "鼠标中键", "Middle Click"),
+        KeycapVisual::Text("侧键 1") => i18n::t_or_str("", "侧键 1", "Mouse X1"),
+        KeycapVisual::Text("侧键 2") => i18n::t_or_str("", "侧键 2", "Mouse X2"),
         KeycapVisual::Text(lbl) => lbl.to_string(),
         KeycapVisual::Verbatim => trimmed.to_string(),
     }
@@ -981,6 +994,12 @@ fn render_keycap_glyph(
         KeycapVisual::Text(lbl) => {
             let rendered = if lbl == "双击" {
                 i18n::tr_zh("双击")
+            } else if lbl == "鼠标中键" {
+                i18n::t_or("", "鼠标中键", "Middle Click")
+            } else if lbl == "侧键 1" {
+                i18n::t_or("", "侧键 1", "Mouse X1")
+            } else if lbl == "侧键 2" {
+                i18n::t_or("", "侧键 2", "Mouse X2")
             } else {
                 ltr_isolate(lbl)
             };
@@ -3814,5 +3833,18 @@ mod tests {
         assert!(many.contains("4"));
         assert!(many.contains("a.exe, b.exe, c.exe ..."));
         assert!(!many.contains("d.exe"));
+    }
+
+    #[test]
+    fn resolve_keycap_visual_distinguishes_sided_modifiers() {
+        assert_eq!(resolve_keycap_visual("LAlt"), KeycapVisual::Text("LAlt"));
+        assert_eq!(resolve_keycap_visual("ralt"), KeycapVisual::Text("RAlt"));
+        assert_eq!(resolve_keycap_visual("LCtrl"), KeycapVisual::Text("LCtrl"));
+        assert_eq!(resolve_keycap_visual("RCtrl"), KeycapVisual::Text("RCtrl"));
+        assert_eq!(resolve_keycap_visual("LShift"), KeycapVisual::Text("LShift"));
+        assert_eq!(resolve_keycap_visual("RShift"), KeycapVisual::Text("RShift"));
+        assert_eq!(resolve_keycap_visual("LWin"), KeycapVisual::Text("LWin"));
+        assert_eq!(resolve_keycap_visual("RWin"), KeycapVisual::Text("RWin"));
+        assert_eq!(resolve_keycap_visual("Win"), KeycapVisual::Icon("key-win"));
     }
 }

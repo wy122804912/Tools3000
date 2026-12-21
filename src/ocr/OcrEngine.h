@@ -14,6 +14,8 @@
 #ifndef TOOLS3000_OCR_OCRENGINE_H
 #define TOOLS3000_OCR_OCRENGINE_H
 
+#include "ocr/OcrParagraphMergePolicy.h"
+
 #include "core/translate/VlmVisionOcr.h"
 
 #include <array>
@@ -79,6 +81,11 @@ struct OcrWordToken {
     float y = 0.0f;
     float w = 0.0f;
     float h = 0.0f;
+    /// 来自 WinRT Windows.Media.Ocr OcrLine 的全局唯一行号（-1 表示无原生行信息）
+    int nativeLineId = -1;
+    /// 所属原生 OcrLine 在预处理图像坐标系下的纵向包络 [top, bottom]
+    float nativeLineTop = 0.0f;
+    float nativeLineBottom = 0.0f;
     float cy() const noexcept { return y + h * 0.5f; }
     float right() const noexcept { return x + w; }
     float bottom() const noexcept { return y + h; }
@@ -162,6 +169,9 @@ public:
     static std::string sliceUtf8Codepoints(std::string_view utf8, size_t startIndex, size_t endExclusive);
     static std::vector<cv::Rect> buildProportionalCharBoxes(std::string_view utf8, const cv::Rect& bounds);
 
+    /// 评估 Windows OCR 原始词块集合质量（对孤立纯标点碎片占比过高施加扣分，防暗底反相噪点反胜清晰原图）
+    static size_t scoreRecognizedTokensQuality(const std::vector<OcrWordToken>& tokens) noexcept;
+
     /// 基于递归 XY-Cut (垂直空白投影分栏 + 水平跨栏切分) 将原始词块聚类为有序行结果，栏内大间距使用 \t 拼接，并同步生成字符级 charBoxes
     static std::vector<OcrResult> assembleLinesWithXYCut(
         std::vector<OcrWordToken> tokens,
@@ -240,12 +250,16 @@ public:
     /// 从配置中枢读取当前生效的 OCR 换行处理模式（单一事实源，自动规范化）
     static std::string loadConfiguredLineBreakMode();
 
-    /// 智能合并段落内因版面宽度产生的硬换行，保留真实段落/列表/代码块换行
-    static std::wstring smartMergeParagraphs(const std::wstring& rawMultiLineText);
+    /// 智能合并段落内因版面宽度产生的硬换行，保留真实段落/列表/标题/缩进/表格换行
+    /// 可选映射按输入物理行记录非空显示段落序号，空行对应 -1
+    static std::wstring smartMergeParagraphs(const std::wstring& rawMultiLineText,
+                                             std::vector<int>* lineToParagraph = nullptr);
     static std::string smartMergeParagraphsUtf8(const std::string& rawMultiLineUtf8);
 
     /// 按指定换行处理模式格式化 OCR 多行文本（preserve 原样保留 / smart_merge 智能合并段落 / single_line 全部折叠为单行）
-    static std::wstring formatTextForLineBreakMode(const std::wstring& rawMultiLineText, std::string_view mode);
+    static std::wstring formatTextForLineBreakMode(const std::wstring& rawMultiLineText,
+                                                   std::string_view mode,
+                                                   std::vector<int>* lineToParagraph = nullptr);
     static std::string formatTextForLineBreakModeUtf8(const std::string& rawMultiLineUtf8, std::string_view mode);
 
 private:

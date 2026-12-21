@@ -56,8 +56,9 @@ public:
     HotkeyDef getSearchPreviewShortcut() const noexcept;
     uint64_t packedSearchPreviewShortcut() const noexcept;
     void setKeyboardActivityCallback(std::function<void(DWORD vkCode, WPARAM wParam)> cb);
-    /// 注册共享底层键盘观察者（供 TextExpander 复用全局唯一 WH_KEYBOARD_LL，杜绝双钩子串行延迟）
-    void setTextExpanderObserver(std::function<void(const KBDLLHOOKSTRUCT& data, WPARAM wParam)> observer);
+    /// 注册共享底层键盘观察者（供 TextExpander 复用全局唯一 WH_KEYBOARD_LL，杜绝双钩子串行延迟）：
+    /// 返回 true 表示触发分隔键已被同步消费，钩子将直接吞掉该 KeyDown 并在 TTL 内连带吞掉配对 KeyUp
+    void setTextExpanderObserver(std::function<bool(const KBDLLHOOKSTRUCT& data, WPARAM wParam)> observer);
 
     /// 原生钩子辅助录键通道（仅在前端 HotkeyRecorder 录制态开启，截获被系统抢占的 Win+V / Win+E 等组合并抑制开始菜单）
     void setNativeCaptureCallback(std::function<void(const std::string& hotkeyStr)> cb);
@@ -70,6 +71,9 @@ public:
 
     /// 文件对话框 / 资源管理器直接打字唤起内嵌搜索拦截器（按需挂载，位于 QuickLook 空格预览之后，平时 1ns 原子读跳过）
     void setDirectTypeInterceptor(std::function<bool(const KBDLLHOOKSTRUCT& data, WPARAM wParam)> interceptor);
+
+    /// 资源管理器直接打字直唤完整全局搜索拦截器（独立于对话框助手内嵌小条，位于其后且 1ns 原子读跳过）
+    void setExplorerDirectTypeInterceptor(std::function<bool(const KBDLLHOOKSTRUCT& data, WPARAM wParam)> interceptor);
 
     /// 注入无害虚拟键码 (0xE8) 抑制松开 Win 键时误弹 Windows 开始菜单（PowerToys / AutoHotkey 行业标准）
     static void suppressWinStartMenu() noexcept;
@@ -90,26 +94,30 @@ public:
     static constexpr uint8_t kModMaskShift = 0x04;
     static constexpr uint8_t kModMaskWin   = 0x08;
 
-    /// 物理修饰键 8 位位图常量（与 m_physicalModBits 布局单一事实源对齐）
-    static constexpr uint8_t kPhysBitLCtrl  = 0x01;
-    static constexpr uint8_t kPhysBitRCtrl  = 0x02;
-    static constexpr uint8_t kPhysBitLAlt   = 0x04;
-    static constexpr uint8_t kPhysBitRAlt   = 0x08;
-    static constexpr uint8_t kPhysBitLShift = 0x10;
-    static constexpr uint8_t kPhysBitRShift = 0x20;
-    static constexpr uint8_t kPhysBitLWin   = 0x40;
-    static constexpr uint8_t kPhysBitRWin   = 0x80;
+    /// 物理修饰键 8 位位图常量（复用 HotkeyPolicy.h 单一事实源，与 HotkeyDef::modSideMask 及 m_physicalModBits 对齐）
+    static constexpr uint8_t kPhysBitLCtrl  = kModSideBitLCtrl;
+    static constexpr uint8_t kPhysBitRCtrl  = kModSideBitRCtrl;
+    static constexpr uint8_t kPhysBitLAlt   = kModSideBitLAlt;
+    static constexpr uint8_t kPhysBitRAlt   = kModSideBitRAlt;
+    static constexpr uint8_t kPhysBitLShift = kModSideBitLShift;
+    static constexpr uint8_t kPhysBitRShift = kModSideBitRShift;
+    static constexpr uint8_t kPhysBitLWin   = kModSideBitLWin;
+    static constexpr uint8_t kPhysBitRWin   = kModSideBitRWin;
 
     /// 安全自愈时间窗常量（单一事实源）
     static constexpr uint64_t kSoftReleaseWindowMs = 1500;
     static constexpr uint64_t kPhysicalModStaleHealMs = 150;
     static constexpr uint64_t kConsumedContextVkTtlMs = 1500;
+    static constexpr uint64_t kConsumedTextExpanderVkTtlMs = 1500;
 
     /// 纯算法：判定进程可执行路径/文件名是否属于 Tools3000 自身录键宿主（Tools3000.exe / Tools3000_GpuiHost.exe）
     static bool isTools3000CaptureProcessName(std::wstring_view imagePathOrName) noexcept;
 
     /// 纯算法：判定上下文快捷键已消费键码记录是否仍在 TTL 有效期内（超时自动自愈防吞后续打字）
     static bool isConsumedContextVkAlive(uint64_t consumedTickMs, uint64_t nowTickMs) noexcept;
+
+    /// 纯算法：判定 TextExpander 已同步消费的触发分隔键记录是否仍在 TTL 有效期内（超时自动自愈防卡滞）
+    static bool isConsumedTextExpanderVkAlive(uint64_t consumedTickMs, uint64_t nowTickMs) noexcept;
 
     /// 纯算法：计算需无条件自愈清零的陈旧物理修饰键位图（逻辑松开超过 150ms 即自愈，绝不被软释放掩码抑制 30 秒）
     static uint8_t computeStalePhysicalModBitsToHeal(
@@ -210,6 +218,9 @@ public:
     /// 受控自动化测试按键注入入口（严格仅在 TOOLS3000_ALLOW_INJECTED_KEYBOARD=1 时生效，供无活动输入桌面的后台 CI 会话驱动完整回显管线）
     bool injectTestKeyEvent(DWORD vkCode, UINT scanCode, bool isKeyUp, DWORD flags = LLKHF_INJECTED);
 
+    /// 仅供单元测试：直接向底层钩子回调派发受控按键事件并返回是否被吞键消费（LRESULT != 0）
+    bool dispatchKeyEventForTesting(DWORD vkCode, UINT scanCode, bool isKeyUp, DWORD flags = 0);
+
 private:
     KeyboardHook();
     ~KeyboardHook();
@@ -218,6 +229,7 @@ private:
     void inputThreadWorker(HANDLE readyEvent);
     void reclaimRetiredCallbacksLocked() noexcept;
     void rebuildHookHotkeyIndicesLocked() noexcept;
+    void clearConsumedTextExpanderVks() noexcept;
 
     struct HookHotkeyEntry {
         int id = 0;
@@ -234,7 +246,7 @@ private:
     using ContextPriorityInterceptorFn = std::function<bool(DWORD, WPARAM, ModKey)>;
     using LowLevelKeyInterceptorFn = std::function<bool(const KBDLLHOOKSTRUCT&, WPARAM)>;
     using ActivityCallbackFn = std::function<void(DWORD, WPARAM)>;
-    using TextExpanderObserverFn = std::function<void(const KBDLLHOOKSTRUCT&, WPARAM)>;
+    using TextExpanderObserverFn = std::function<bool(const KBDLLHOOKSTRUCT&, WPARAM)>;
     using NativeCaptureCallbackFn = std::function<void(const std::string&)>;
     using OverlayNavInterceptorFn = std::function<bool(DWORD, WPARAM, ModKey)>;
     using DirectTypeInterceptorFn = std::function<bool(const KBDLLHOOKSTRUCT&, WPARAM)>;
@@ -305,6 +317,9 @@ private:
     std::atomic<TextExpanderObserverFn*> m_textExpanderObserverPtr{nullptr};
     std::unique_ptr<TextExpanderObserverFn> m_textExpanderObserverHolder;
     std::vector<std::unique_ptr<TextExpanderObserverFn>> m_retiredTextExpanderObservers;
+    std::atomic<bool> m_hasConsumedTextExpanderVk{false};
+    std::unordered_map<DWORD, uint64_t> m_consumedTextExpanderVks;
+    std::mutex m_textExpanderConsumeMutex;
 
     std::atomic<NativeCaptureCallbackFn*> m_nativeCaptureCallbackPtr{nullptr};
     std::unique_ptr<NativeCaptureCallbackFn> m_nativeCaptureCallbackHolder;
@@ -318,6 +333,10 @@ private:
     std::unique_ptr<DirectTypeInterceptorFn> m_directTypeInterceptorHolder;
     std::vector<std::unique_ptr<DirectTypeInterceptorFn>> m_retiredDirectTypeInterceptors;
 
+    std::atomic<DirectTypeInterceptorFn*> m_explorerDirectTypeInterceptorPtr{nullptr};
+    std::unique_ptr<DirectTypeInterceptorFn> m_explorerDirectTypeInterceptorHolder;
+    std::vector<std::unique_ptr<DirectTypeInterceptorFn>> m_retiredExplorerDirectTypeInterceptors;
+
     mutable std::mutex m_callbackMutex;
     std::atomic<bool> m_hasNativeCaptureConsumedVks{false};
     std::unordered_map<DWORD, uint64_t> m_nativeCaptureConsumedVks;
@@ -325,6 +344,7 @@ private:
     std::atomic<bool> m_nativeCaptureSystemCombos{false};
     std::atomic<DWORD> m_nativeCapturePendingSoloWinVk{0};
     std::atomic<bool> m_nativeCaptureSawOtherKeyDuringWin{false};
+    std::atomic<bool> m_allowInjectedKeyboardForTest{false};
     std::atomic<DWORD> m_pendingModifierVk{0};
     std::atomic<bool> m_comboTriggered{false};
 

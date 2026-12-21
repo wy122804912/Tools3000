@@ -152,6 +152,8 @@ set_property(SOURCE src/Tools3000.rc PROPERTY OBJECT_DEPENDS
 )
 
 # ── 1. Tools3000Core (动态库) ───────────────────────────────────────────────────────
+# The portable fork verifies its own GitHub release assets in UpdateChecker.cpp.
+list(REMOVE_ITEM CORE_SOURCES "${CMAKE_SOURCE_DIR}/src/core/update/UpdateAssetVerification.cpp")
 add_library(Tools3000Core SHARED ${CORE_SOURCES} "${CMAKE_BINARY_DIR}/generated/Tools3000Version.cpp")
 tools3000_add_version_resource(Tools3000Core "Tools3000 Core Runtime" "Tools3000Core.dll" VFT_DLL)
 target_compile_definitions(Tools3000Core PRIVATE TOOLS3000CORE_EXPORTS)
@@ -175,6 +177,10 @@ set(CAPTURE_OBJECT_SOURCES
     src/capture/CaptureBackend.cpp
     src/capture/WgcWindowCaptureBackend.cpp
     src/capture/CaptureToolbarLayout.cpp
+    src/capture/CaptureBindings.cpp
+    src/capture/CaptureBindingPopup.cpp
+    src/capture/CaptureToolbarCustomizer.cpp
+    src/capture/CaptureDisplayPalette.cpp
     src/capture/CaptureDropdownMenu.cpp
     src/capture/CaptureStylePopover.cpp
     src/capture/CaptureColorDialog.cpp
@@ -211,6 +217,7 @@ set(CAPTURE_OBJECT_SOURCES
     src/capture/RecordingIndicator.cpp
     src/capture/RecordingGpuProbe.cpp
     src/capture/ScrollCapture.cpp
+    src/capture/ScrollCapturePan.cpp
     src/capture/ScrollCaptureEditorOverlay.cpp
     src/capture/ScrollCaptureOverlay.cpp
     src/capture/ShortcutHintOverlay.cpp
@@ -223,9 +230,12 @@ set(CAPTURE_OBJECT_SOURCES
     src/capture/PinContextMenuModel.cpp
     src/capture/PinContextMenu.cpp
     src/capture/PinFloatingBarWindow.cpp
+    src/capture/PinNotePopup.cpp
+    src/capture/PinNoteCaptionWindow.cpp
     src/capture/PinBorderChromeWindow.cpp
     src/capture/PinImageContextMenu.cpp
     src/capture/PinMemoryGovernor.cpp
+    src/capture/PinSessionStore.cpp
     src/capture/CaptureHistory.cpp
     src/capture/CaptureFeedbackSound.cpp
 )
@@ -251,7 +261,7 @@ target_link_libraries(capture_objects PUBLIC Tools3000Core
     shlwapi shell32 user32 gdi32 ole32 oleaut32 advapi32 comctl32 windowscodecs winhttp windowsapp Shcore imm32 ws2_32
 )
 
-# 2. gesture_objects (11 个源文件)
+# 2. gesture_objects (12 个源文件)
 set(GESTURE_OBJECT_SOURCES
     src/gesture/GestureRecognizer.cpp
     src/gesture/ScopeRule.cpp
@@ -259,6 +269,7 @@ set(GESTURE_OBJECT_SOURCES
     src/gesture/GestureProfile.cpp
     src/gesture/BuiltinCommands.cpp
     src/gesture/HotCornerEngine.cpp
+    src/gesture/HotZoneIndicatorOverlay.cpp
     src/gesture/MouseHook.cpp
     src/gesture/GesturePacer.cpp
     src/gesture/GestureEngine.cpp
@@ -278,6 +289,7 @@ set(SERVICE_OBJECT_SOURCES
     src/service/MappedSnapshot.cpp
     src/service/FileIndexStore.cpp
     src/service/MftParser.cpp
+    src/service/MftParserDelta.cpp
     src/service/MftParserQuery.cpp
     src/service/db/RunHistoryManager.cpp
     src/service/db/SearchHistoryManager.cpp
@@ -299,6 +311,21 @@ if("${CMAKE_GENERATOR_PLATFORM}" STREQUAL "ARM64" OR "${VCPKG_TARGET_TRIPLET}" M
 else()
     set(RUSTC_TARGET_TRIPLE "x86_64-pc-windows-msvc")
 endif()
+# The GPUI host compiles display.rs directly. Native UI uses the same transform
+# via a static batch adapter, without an IPC dependency on the host process.
+set(RUST_DISPLAY_LIB "${CMAKE_BINARY_DIR}/lib/tools3000_display_rs.lib")
+add_custom_command(
+    OUTPUT "${RUST_DISPLAY_LIB}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"
+    COMMAND "${RUSTC_EXECUTABLE}" --edition 2021 --crate-name tools3000_display_rs
+            -C metadata=tools3000_display_rs --crate-type staticlib --target "${RUSTC_TARGET_TRIPLE}"
+            -C opt-level=3 -C panic=abort "${CMAKE_SOURCE_DIR}/src/color/native.rs" -o "${RUST_DISPLAY_LIB}"
+    DEPENDS src/color/native.rs src/color/display.rs src/color/accents.rs
+    VERBATIM
+)
+add_custom_target(tools3000_display_rs_target DEPENDS "${RUST_DISPLAY_LIB}")
+add_dependencies(capture_objects tools3000_display_rs_target)
+
 set(RUST_CONTENT_LIB "${CMAKE_BINARY_DIR}/lib/tools3000_content_rs.lib")
 set(RUST_CONTENT_SRC "${CMAKE_SOURCE_DIR}/src/service/rust_content/src/lib.rs")
 add_custom_command(
@@ -359,6 +386,7 @@ add_custom_command(
     COMMAND "${RUSTC_EXECUTABLE}" --edition 2021 --crate-name tools3000_clipboard_rs -C metadata=tools3000_clipboard_rs --crate-type staticlib --target "${RUSTC_TARGET_TRIPLE}" -C opt-level=3 -C panic=abort "${RUST_CLIPBOARD_SRC}" -o "${RUST_CLIPBOARD_LIB}"
     DEPENDS
         "${RUST_CLIPBOARD_SRC}"
+        "${CMAKE_SOURCE_DIR}/src/clipboard/rust_clipboard/src/dedup.rs"
         "${CMAKE_SOURCE_DIR}/src/clipboard/rust_clipboard/src/model.rs"
         "${CMAKE_SOURCE_DIR}/src/clipboard/rust_clipboard/src/storage.rs"
         "${CMAKE_SOURCE_DIR}/src/clipboard/rust_clipboard/src/store.rs"
@@ -390,11 +418,14 @@ set(UI_OBJECT_SOURCES
     src/clipboard/ClipboardBackup.cpp
     src/clipboard/PasswordVault.cpp
     src/clipboard/PasswordClipboard.cpp
+    src/clipboard/ClipboardNoteSync.cpp
+    src/clipboard/ClipboardTrashBridge.cpp
     src/clipboard/ClipboardNativeDrag.cpp
     src/clipboard/PasteQueueEngine.cpp
     src/ui/PasteQueueOverlay.cpp
     src/text_expander/TextExpanderManager.cpp
     src/ui/QuickTranslatePopupWindow.cpp
+    src/ui/QuickTranslateZhConvertHelper.cpp
     src/ui/InPlaceTextReplacer.cpp
     src/ui/NativeSuperPanelHost.cpp
     src/ui/NativeUiHostClient.cpp
@@ -403,8 +434,11 @@ set(UI_OBJECT_SOURCES
     src/ui/SpotlightOverlayInputController.cpp
     src/ui/SpotlightOverlayRenderer.cpp
     src/ui/ScreenAnnotatorOverlay.cpp
+    src/ui/ScreenAnnotatorTextRenderer.cpp
+    src/ui/ScreenAnnotatorZoomBridge.cpp
     src/ui/QuickLookPreviewHost.cpp
     src/ui/TodoReminderService.cpp
+    src/ui/ExplorerTypeToSearchBridge.cpp
     src/tray/TrayIcon.cpp
 )
 add_library(ui_objects OBJECT ${UI_OBJECT_SOURCES})
@@ -414,15 +448,18 @@ target_link_libraries(ui_objects PUBLIC "${RUST_CLIPBOARD_LIB}" "${RUST_KBD_REMA
     shlwapi shell32 user32 gdi32 ole32 oleaut32 advapi32 comctl32 shcore d2d1 dwrite wtsapi32 dwmapi windowscodecs version ${TOOLS3000_RUST_STD_WIN_LIBS}
 )
 
-# 7. ocr_objects (8 个源文件 — 供 Plugin_Capture 与 Capture/OCR 单测零重复编译共享)
+# 7. ocr_objects (12 个源文件 — 供 Plugin_Capture 与 Capture/OCR 单测零重复编译共享)
 set(OCR_OBJECT_SOURCES
     src/ocr/OcrEngine.cpp
+    src/ocr/OcrParagraphMergePolicy.cpp
     src/ocr/DeepOcrEngine.cpp
     src/ocr/DeepOcrEngineModel.cpp
     src/ocr/DeepOcrEnginePostprocess.cpp
+    src/ocr/DeepOcrTileDetector.cpp
     src/ocr/OcrWorkerClient.cpp
     src/ocr/OcrWorkerHost.cpp
     src/ocr/OcrTableReconstructor.cpp
+    src/ocr/OcrWorkbenchDocument.cpp
     src/ocr/OcrResultWindow.cpp
     src/ocr/OcrResultWindowWorkbench.cpp
 )
@@ -443,6 +480,7 @@ set(SEARCH_OBJECT_SOURCES
     src/search/BrowserBookmarkIndex.cpp
     src/search/SystemCommandCatalog.cpp
     src/search/InstalledAppIndex.cpp
+    src/search/InstalledAppIndexFusion.cpp
     src/search/EverythingIpcBridge.cpp
 )
 add_library(search_objects OBJECT ${SEARCH_OBJECT_SOURCES})
@@ -469,24 +507,33 @@ set_target_properties(Plugin_Gesture PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAK
 set(CAPTURE_OTHER_SOURCES
     src/capture/CaptureInput.cpp
     src/capture/CaptureInputCommands.cpp
+    src/capture/CaptureToolbarPanelInput.cpp
     src/capture/CaptureInputKeyboard.cpp
     src/capture/CaptureInputMouse.cpp
+    src/capture/CaptureCollageInput.cpp
     src/capture/CaptureDelayLoadHook.cpp
     src/capture/CaptureOverlay.cpp
     src/capture/CaptureWorkerEntry.cpp
     src/capture/MediaProbeWorker.cpp
     src/capture/CaptureRenderer.cpp
     src/capture/CaptureRendererHud.cpp
+    src/capture/CaptureCollageRenderer.cpp
+    src/capture/CollageEditorWindow.cpp
     src/capture/CaptureRendererMarkup.cpp
     src/capture/CaptureRendererToolbar.cpp
     src/capture/PinGroupBarOverlay.cpp
     src/capture/PinWindow.cpp
+    src/capture/PinFoldPreview.cpp
     src/capture/PinWindowInput.cpp
     src/capture/PinWindowOcr.cpp
     src/capture/PinWindowRender.cpp
+    src/capture/PinWindowLayeredAlpha.cpp
     src/capture/PinWindowTextReplace.cpp
     src/capture/PinWindowTranslate.cpp
+    src/capture/PinWindowNote.cpp
+    src/capture/PinWindowInlineAnnotate.cpp
     src/capture/PluginEntry.cpp
+    src/capture/PluginTranslateBridge.cpp
     src/capture/ScreenCapture.cpp
 )
 add_library(Plugin_Capture SHARED ${CAPTURE_OTHER_SOURCES} $<TARGET_OBJECTS:capture_objects> $<TARGET_OBJECTS:ocr_objects>)
@@ -494,7 +541,7 @@ tools3000_add_version_resource(Plugin_Capture "Tools3000 Capture Plugin" "Plugin
 tools3000_add_plugin_manifest(Plugin_Capture)
 target_compile_definitions(Plugin_Capture PRIVATE PLUGIN_EXPORTS)
 target_include_directories(Plugin_Capture PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(Plugin_Capture PRIVATE Tools3000Core
+target_link_libraries(Plugin_Capture PRIVATE Tools3000Core "${RUST_DISPLAY_LIB}" ${TOOLS3000_RUST_STD_WIN_LIBS}
     opencv_core opencv_imgproc opencv_imgcodecs opencv_photo opencv_dnn opencv_objdetect
     ZXing::ZXing
     ${AVCODEC_LIBRARY} ${AVFORMAT_LIBRARY} ${AVUTIL_LIBRARY} ${SWSCALE_LIBRARY} ${SWRESAMPLE_LIBRARY}
@@ -829,6 +876,7 @@ if(BUILD_TESTING)
         TARGET Tools3000Tests_Gesture
         TIER fast
         DESKTOP_EXCLUSIVE
+        BIGOBJ
         SOURCES
             tests/unit/test_gesture_suite.cpp
         OBJECT_LIBS gesture_objects ui_objects
@@ -848,6 +896,7 @@ if(BUILD_TESTING)
         DOMAIN search
         TARGET Tools3000Tests_Search
         TIER fast
+        BIGOBJ
         RESOURCE_POOL cpu-parallel
         SOURCES
             tests/unit/test_search_suite.cpp
@@ -919,6 +968,7 @@ if(BUILD_TESTING)
         CMAKE_DEPS Plugin_Capture Tools3000
         INCLUDE_DIRS ${FFMPEG_INCLUDE_DIR} ${WEBP_INCLUDE_DIR} ${OpenCV_INCLUDE_DIRS}
         LINK_LIBS
+            "${RUST_DISPLAY_LIB}"
             ZLIB::ZLIB user32 shell32 gdi32 msimg32 dwmapi dcomp windowscodecs d3d11 dxgi
             ole32 oleaut32 wbemuuid shcore advapi32 mfplat mfreadwrite mfuuid shlwapi
             d2d1 dwrite winmm winhttp windowsapp dbghelp version
@@ -943,6 +993,7 @@ if(BUILD_TESTING)
         CMAKE_DEPS Plugin_Capture Tools3000
         INCLUDE_DIRS ${FFMPEG_INCLUDE_DIR} ${WEBP_INCLUDE_DIR} ${OpenCV_INCLUDE_DIRS}
         LINK_LIBS
+            "${RUST_DISPLAY_LIB}"
             ZLIB::ZLIB user32 shell32 gdi32 msimg32 dwmapi dcomp windowscodecs d3d11 dxgi
             ole32 oleaut32 shcore advapi32 mfplat mfreadwrite mfuuid shlwapi
             d2d1 dwrite winmm winhttp windowsapp version ${TOOLS3000_RUST_STD_WIN_LIBS}
@@ -988,6 +1039,8 @@ if(BUILD_TESTING)
         tests/visual/native_overlay_preview.cpp
         src/keycast/KeycastOverlay.cpp
         src/ocr/OcrTableReconstructor.cpp
+        src/ocr/OcrParagraphMergePolicy.cpp
+        src/ocr/OcrWorkbenchDocument.cpp
         src/ocr/OcrResultWindow.cpp
         src/ocr/OcrResultWindowWorkbench.cpp
         src/ui/ToastOverlay.cpp
@@ -1015,9 +1068,11 @@ if(BUILD_TESTING)
     add_executable(Tools3000OcrBench EXCLUDE_FROM_ALL
         tests/benchmark/ocr_engine_bench.cpp
         src/ocr/OcrEngine.cpp
+        src/ocr/OcrParagraphMergePolicy.cpp
         src/ocr/DeepOcrEngine.cpp
         src/ocr/DeepOcrEngineModel.cpp
         src/ocr/DeepOcrEnginePostprocess.cpp
+        src/ocr/DeepOcrTileDetector.cpp
         src/ocr/OcrWorkerClient.cpp
         src/ocr/OcrWorkerHost.cpp
         src/ocr/OcrTableReconstructor.cpp
@@ -1037,6 +1092,16 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/resources/locales")
             "${CMAKE_SOURCE_DIR}/resources/locales"
             "$<TARGET_FILE_DIR:Tools3000>/resources/locales"
         COMMENT "Syncing native i18n locale catalogs..."
+    )
+endif()
+
+if(EXISTS "${CMAKE_SOURCE_DIR}/resources/opencc/t3k_opencc.bin")
+    add_custom_command(TARGET Tools3000Core POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:Tools3000Core>/resources/opencc"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/resources/opencc/t3k_opencc.bin"
+            "$<TARGET_FILE_DIR:Tools3000Core>/resources/opencc/t3k_opencc.bin"
+        COMMENT "Deploying bundled OpenCC dictionary pack beside Tools3000Core..."
     )
 endif()
 

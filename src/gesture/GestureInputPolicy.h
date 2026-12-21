@@ -25,6 +25,14 @@
 
 namespace tools3000::gesture {
 
+// 轨迹位图独立回收。空闲设备可复用 3/5/9 分钟，避免每隔几十秒重新加载驱动。
+// 无法监听内存压力时退回通用浮层预算，收到低内存信号时在空闲点立即释放。
+inline constexpr uint32_t gestureDeviceIdleBudgetMs(
+    uint32_t overlayBudgetMs, bool monitoring, bool lowMemory) noexcept {
+    if (lowMemory) return 0;
+    return monitoring ? 12u * overlayBudgetMs : overlayBudgetMs;
+}
+
 /// 左键手势触发合法性校验：仅当对应边缘确实开启了滑动/左键手势或全局显式开启左键时才允许拦截
 inline bool isLeftButtonGestureAllowed(ScreenEdgeZone activeEdge, uint8_t modifiers, uint32_t triggerMask) noexcept {
     (void)modifiers;
@@ -752,7 +760,9 @@ inline bool isGestureExemptInteractiveClassName(std::wstring_view cls) noexcept 
            cls == L"Tools3000_DialogRibbon" ||
            cls == L"Tools3000_DialogRibbonOverlay" ||
            cls == L"Tools3000_ScreenAnnotatorCanvas" ||
-           cls == L"Tools3000_ScreenAnnotatorToolbar";
+           cls == L"Tools3000_ScreenAnnotatorToolbar" ||
+           cls == L"Tools3000_PinAnnotationToolbar" ||
+           cls == L"Tools3000_CollageEditorWindow";
 }
 
 /// 检查是否存在全局模态交互浮层处于可见状态（如全屏截图、长截图穿透框、非穿透态屏幕画板）
@@ -773,11 +783,23 @@ inline bool isGestureGlobalModalOverlayVisible() noexcept {
            visibleByClass(L"Tools3000_ScreenAnnotatorCanvas", true);
 }
 
+/// 识别 Windows 桌面顶层宿主窗口（Progman 或直接承载 SHELLDLL_DefView 的 WorkerW，避免误伤普通无桌面视图的 WorkerW）
+inline bool isDesktopHostWindow(HWND hwnd, std::wstring_view cls) noexcept {
+    if (!hwnd) return false;
+    if (cls == L"Progman") return true;
+    if (cls == L"WorkerW") {
+        return FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr;
+    }
+    return false;
+}
+
 /// 钩子按下瞬间光标命中的目标窗口分类结果（单次 WindowFromPoint 扫描即可同时判定）
 struct GestureHookPointClassification {
+    HWND rootHwnd = nullptr;
     bool isExemptOverlay = false;
     bool isTransientShellMenu = false;
     bool isTaskbarHost = false;
+    bool isDesktopHost = false;
 };
 
 /// 单次低开销判定指定物理坐标下的窗口分类（自动穿透 Tools3000 自身覆盖层，遍历自身/GA_ROOT/GA_ROOTOWNER）
@@ -809,7 +831,7 @@ inline GestureHookPointClassification classifyGestureHookPoint(POINT pt) noexcep
         }
     }
 
-    auto classifySingle = [&](HWND w) noexcept {
+    auto classifySingle = [&](HWND w, bool checkDesktop) noexcept {
         if (!w || !IsWindow(w)) return;
         wchar_t buf[128]{};
         if (GetClassNameW(w, buf, static_cast<int>(std::size(buf))) <= 0) return;
@@ -817,16 +839,20 @@ inline GestureHookPointClassification classifyGestureHookPoint(POINT pt) noexcep
         if (isGestureExemptInteractiveClassName(cls)) result.isExemptOverlay = true;
         if (isSystemTransientShellMenuClassName(cls)) result.isTransientShellMenu = true;
         if (isTaskbarHostClassName(cls)) result.isTaskbarHost = true;
+        if (checkDesktop && !result.isDesktopHost && isDesktopHostWindow(w, cls)) {
+            result.isDesktopHost = true;
+        }
     };
 
-    classifySingle(hit);
+    classifySingle(hit, true);
     const HWND root = GetAncestor(hit, GA_ROOT);
+    result.rootHwnd = (root && IsWindow(root)) ? root : hit;
     if (root && root != hit) {
-        classifySingle(root);
+        classifySingle(root, true);
     }
     const HWND rootOwner = GetAncestor(hit, GA_ROOTOWNER);
     if (rootOwner && rootOwner != hit && rootOwner != root) {
-        classifySingle(rootOwner);
+        classifySingle(rootOwner, false);
     }
     return result;
 }
@@ -839,8 +865,13 @@ inline constexpr bool shouldBypassHookForTargetWindow(
     WPARAM wParam,
     bool bypassTaskbarRightClick,
     bool bypassTaskbarMiddleClick,
-    bool bypassTaskbarAll) noexcept {
-    if (isExemptOverlay) {
+    bool bypassTaskbarAll,
+    bool isDesktopHost = false,
+    bool bypassDesktopRightClick = false,
+    bool bypassDesktopMiddleClick = false,
+    bool bypassDesktopAll = false,
+    bool isRecentBypassedGame = false) noexcept {
+    if (isExemptOverlay || isRecentBypassedGame) {
         return true;
     }
     if (isTransientShellMenu) {
@@ -857,6 +888,17 @@ inline constexpr bool shouldBypassHookForTargetWindow(
             return true;
         }
         if (wParam == WM_MBUTTONDOWN && bypassTaskbarMiddleClick) {
+            return true;
+        }
+    }
+    if (isDesktopHost) {
+        if (bypassDesktopAll) {
+            return true;
+        }
+        if (wParam == WM_RBUTTONDOWN && bypassDesktopRightClick) {
+            return true;
+        }
+        if (wParam == WM_MBUTTONDOWN && bypassDesktopMiddleClick) {
             return true;
         }
     }
@@ -1169,6 +1211,25 @@ inline int pickGestureTargetSlot(GestureTargetMode mode,
     return -1;
 }
 
+/// 屏幕边缘手势目标选择策略 (Issue #359)：
+/// 鼠标位于屏幕物理外缘时，若当前前台是一个非最大化小窗且背后垫着全屏应用，
+/// 按边缘 0px 坐标命中会击中背后全屏窗并触发 SetForegroundWindow 覆盖小窗破坏 Z-order。
+/// 因此屏幕边缘触发 (isEdgeTriggered == true) 时，只要存在有效前台窗口即锁定前台窗口 (slot 2)，
+/// 绝不拉起背后全屏应用；非边缘手势则 100% 沿用 pickGestureTargetSlot。
+inline int pickEffectiveGestureTargetSlot(GestureTargetMode mode,
+                                          bool isEdgeTriggered,
+                                          bool startOk,
+                                          bool endOk,
+                                          bool foregroundOk) noexcept {
+    if (isEdgeTriggered) {
+        if (foregroundOk) return 2;
+        if (startOk) return 0;
+        if (endOk) return 1;
+        return -1;
+    }
+    return pickGestureTargetSlot(mode, startOk, endOk, foregroundOk);
+}
+
 /// Alt+F4 应直接向目标窗口投递关闭，而不是再合成按键（覆盖层抢前台时 SendInput 会打空）。
 inline bool keyStrokeShouldPostClose(uint8_t modifiers, uint16_t virtualKey) noexcept {
     const uint8_t withoutAlt = static_cast<uint8_t>(modifiers & ~static_cast<uint8_t>(MOD_ALT));
@@ -1180,15 +1241,13 @@ inline bool keyStrokeIsCtrlW(uint8_t modifiers, uint16_t virtualKey) noexcept {
     return withoutCtrl == 0 && (modifiers & MOD_CONTROL) != 0 && virtualKey == 'W';
 }
 
-inline bool classNameStartsWith(std::wstring_view cls, std::wstring_view prefix) noexcept {
-    return cls.size() >= prefix.size() && cls.substr(0, prefix.size()) == prefix;
-}
-
-/// Chrome / Edge / Firefox / 资源管理器 / Electron IDE 把 Ctrl+W 当成关标签。
-inline bool isTabbedBrowserClassName(std::wstring_view cls) noexcept {
-    return classNameStartsWith(cls, L"Chrome_WidgetWin") ||
-           cls == L"MozillaWindowClass" ||
-           cls == L"CabinetWClass";
+/// 明确不支持 Ctrl+W 关闭标签页的已知无标签单窗宿主专有类名黑名单（宁缺毋滥）。
+/// 仅登记 100% 厂商专有且无多标签概念的单窗宿主；严禁加入 Qt / UWP 等通用框架类名，
+/// 避免误伤 Sublime Text、SumatraPDF、Adobe Acrobat、Notepad++、Windows Terminal、
+/// JetBrains IDE、WPS、Qt 多标签编辑器等一切支持 Ctrl+W 关闭当前标签/文档的第三方应用。
+inline bool isNonTabbedSingleWindowHostClassName(std::wstring_view cls) noexcept {
+    return cls == L"OrpheusBrowserHost" ||
+           cls == L"WeChatMainWndForPC";
 }
 
 /// CEF / Electron / Qt / UWP 等生产力宿主：即使无边框铺满屏幕，也不应按游戏全屏免打扰。
@@ -1222,15 +1281,20 @@ inline bool keyStrokeShouldDismissTools3000Ui(uint8_t modifiers, uint16_t virtua
     return keyStrokeIsCtrlW(modifiers, virtualKey);
 }
 
-/// Alt+F4 一律关窗。Ctrl+W 只在无标签页的宿主（网易云 Orpheus、微信 Qt 等）升格为关窗。
-/// 系统桌面 (Progman/WorkerW)、任务栏 (Shell_TrayWnd) 与菜单等系统级窗口严禁作为关窗目标。
+/// 判定手势按键是否应升格为直接关闭目标窗口（投递 WM_CLOSE + 兜底 Alt+F4）：
+/// - 系统桌面 (Progman/WorkerW)、任务栏 (Shell_TrayWnd) 与菜单等系统级外壳窗口严禁关窗；
+/// - Alt+F4 一律关窗；
+/// - Ctrl+W 默认忠实透传给目标窗口（交给应用自身关闭当前标签页/文档），仅对
+///   Tools3000 自身无标签原生窗口与极小显式单窗黑名单宿主升格为关窗。
 inline bool keyStrokeShouldCloseWindow(uint8_t modifiers, uint16_t virtualKey,
                                        std::wstring_view className) noexcept {
     if (isSystemDesktopOrShellWindow(className)) return false;
     if (keyStrokeShouldPostClose(modifiers, virtualKey)) return true;
     if (!keyStrokeIsCtrlW(modifiers, virtualKey)) return false;
-    if (isTools3000UiClassName(className)) return true;
-    return !isTabbedBrowserClassName(className);
+    if (isTools3000UiClassName(className)) {
+        return keyStrokeShouldDismissTools3000Ui(modifiers, virtualKey);
+    }
+    return isNonTabbedSingleWindowHostClassName(className);
 }
 
 /// 关窗目标走 owner 链：CEF 内嵌宿主往往是顶层窗，真正该关的是 GA_ROOTOWNER。

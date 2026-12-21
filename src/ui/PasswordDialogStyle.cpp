@@ -1,4 +1,5 @@
 #include "ui/PasswordDialogStyle.h"
+#include "core/utils/DpiUtils.h"
 #include "resource.h"
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -142,7 +143,7 @@ void PasswordDialogStyle::attach(HWND window, bool dark, COLORREF accent, const 
     }
     const MARGINS margins{1, 1, 1, 1};
     DwmExtendFrameIntoClientArea(window_, &margins);
-    dpi_ = (std::max)(96, static_cast<int>(GetDpiForWindow(window_)));
+    dpi_ = (std::max)(96, static_cast<int>(tools3000::core::dpi::effectiveDpiForWindow(window_)));
     fonts();
     SendMessageW(window_, DM_SETDEFID, IDOK, 0);
 }

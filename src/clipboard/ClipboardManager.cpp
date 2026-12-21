@@ -1056,13 +1056,14 @@ bool ClipboardManager::loadStoreOnCurrentThread(bool useBackgroundIo) {
         (void)tools3000::core::WinUtils::prefetchFileToOsCache(dataDir / L"app_meta.json", 4ULL * 1024ULL * 1024ULL);
 
         const std::string dataDirUtf8 = tools3000::core::WinUtils::wstringToUtf8(dataDir.wstring());
+        applyTrashPolicyFromSettings(getSettings().trashRetentionDays);
         t3k_clip_set_dedup_enabled(getSettings().dedupEnabled ? 1 : 0);
         PasswordVault::bindHistory(dataDir);
         ok = (t3k_clip_init(dataDirUtf8.c_str()) != 0);
         if (!ok) {
             LOG_ERROR("ClipboardManager: Rust persistent store init failed for {}", dataDirUtf8);
         } else {
-            t3k_clip_set_dedup_enabled(getSettings().dedupEnabled ? 1 : 0);
+            applyTrashPolicyFromSettings(getSettings().trashRetentionDays); t3k_clip_set_dedup_enabled(getSettings().dedupEnabled ? 1 : 0);
             std::lock_guard<std::mutex> lock(m_appMetaMutex);
             loadAppMetadataCacheLocked();
         }
@@ -1125,7 +1126,7 @@ bool ClipboardManager::initialize(
         cfg.get<int>("/clipboard/maxItems", kDefaultClipboardMaxItems),
         kMinClipboardMaxItems,
         kMaxClipboardMaxItems);
-    loaded.maxDays = std::clamp(cfg.get<int>("/clipboard/maxDays", 30), 0, 3650);
+    loaded.maxDays = std::clamp(cfg.get<int>("/clipboard/maxDays", 30), 0, 3650); syncTrashSettingsOnLoad(loaded);
     loaded.maxImageMb = std::clamp(cfg.get<int>("/clipboard/maxImageMb", 16), 1, 64);
     loaded.autoPaste = cfg.get<bool>("/clipboard/autoPaste", true);
     loaded.plainTextByDefault = cfg.get<bool>("/clipboard/plainTextByDefault", false);
@@ -1179,7 +1180,7 @@ bool ClipboardManager::initialize(
         m_blobsDir = m_dataDir / L"blobs";
     }
     m_pasteQueueHijackCtrlVFast.store(loaded.pasteQueueHijackCtrlV, std::memory_order_release);
-    t3k_clip_set_dedup_enabled(loaded.dedupEnabled ? 1 : 0);
+    t3k_clip_set_dedup_enabled(loaded.dedupEnabled ? 1 : 0); applyTrashPolicyFromSettings(loaded.trashRetentionDays);
     m_pasteQueue.setStateObserver([this](const PasteQueueSnapshot& snap) {
         handlePasteQueueSnapshotChanged(snap);
     });
@@ -1226,7 +1227,13 @@ bool ClipboardManager::initialize(
                 if (m_internalBypassDepth.load(std::memory_order_acquire) > 0) {
                     return;
                 }
-                if (ev.sequenceNumber == 0 || ev.pngBytes.size() <= 24) {
+                if (ev.sequenceNumber == 0) {
+                    return;
+                }
+                // 无论用户是否启用图片历史记录、是否超体积或命中排除名单，先无条件登记进程内旁路序列号，
+                // 彻底避免 45ms 后本进程 WM_CLIPBOARDUPDATE 回头调用 OpenClipboard 与用户 Ctrl+V 发生锁争抢！
+                m_lastBypassedSeq.store(static_cast<DWORD>(ev.sequenceNumber), std::memory_order_release);
+                if (ev.pngBytes.size() <= 24) {
                     return;
                 }
                 const ClipboardSettings snap = getSettings();
@@ -1238,11 +1245,8 @@ bool ClipboardManager::initialize(
                     return;
                 }
                 if (isExcludedProcessName(ev.sourceApp, snap.excludedApps)) {
-                    m_lastBypassedSeq.store(static_cast<DWORD>(ev.sequenceNumber), std::memory_order_release);
                     return;
                 }
-
-                m_lastBypassedSeq.store(static_cast<DWORD>(ev.sequenceNumber), std::memory_order_release);
                 PendingCaptureTask task{};
                 task.kind = 1; // Image
                 task.rawPngBytes = ev.pngBytes;
@@ -1270,6 +1274,7 @@ bool ClipboardManager::initialize(
     m_enabled.store(loaded.enabled, std::memory_order_release);
     m_initialized.store(true, std::memory_order_release);
     ensureListenerRegistered(loaded.enabled);
+    registerNoteSyncListener();
 
     // 6. 遵循依赖倒置原则 (DIP) 向 ConfigBackupService 注册剪贴板快照提供者（shutdown 时严格注销）
     tools3000::core::backup::ClipboardBackupProvider backupProvider{};
@@ -1398,7 +1403,7 @@ std::string ClipboardManager::normalizeListDensity(std::string_view raw) {
 bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
     ClipboardSettings clamped = next;
     clamped.maxItems = std::clamp(clamped.maxItems, kMinClipboardMaxItems, kMaxClipboardMaxItems);
-    clamped.maxDays = std::clamp(clamped.maxDays, 0, 3650);
+    clamped.maxDays = std::clamp(clamped.maxDays, 0, 3650); clamped.trashRetentionDays = std::clamp(clamped.trashRetentionDays, 0, kMaxClipboardTrashRetentionDays);
     clamped.maxImageMb = std::clamp(clamped.maxImageMb, 1, 64);
     clamped.listDensity = normalizeListDensity(clamped.listDensity);
     clamped.hoverPreviewMode = normalizeHoverPreviewMode(clamped.hoverPreviewMode);
@@ -1427,7 +1432,7 @@ bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
         {"clipboard", {
             {"enabled", clamped.enabled},
             {"maxItems", clamped.maxItems},
-            {"maxDays", clamped.maxDays},
+            {"maxDays", clamped.maxDays}, {"trashRetentionDays", clamped.trashRetentionDays},
             {"maxImageMb", clamped.maxImageMb},
             {"autoPaste", clamped.autoPaste},
             {"plainTextByDefault", clamped.plainTextByDefault},
@@ -1472,7 +1477,7 @@ bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
         ensureListenerRegistered(en);
     });
 
-    t3k_clip_set_dedup_enabled(clamped.dedupEnabled ? 1 : 0);
+    t3k_clip_set_dedup_enabled(clamped.dedupEnabled ? 1 : 0); applyTrashPolicyFromSettings(clamped.trashRetentionDays);
     if (m_initialized.load(std::memory_order_acquire) && m_storeReady.load(std::memory_order_acquire) &&
         m_storeInitOk.load(std::memory_order_acquire)) {
         (void)t3k_clip_prune(static_cast<uint32_t>(clamped.maxItems), static_cast<uint32_t>(clamped.maxDays));
@@ -1480,7 +1485,7 @@ bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
     tools3000::core::MessageBridge::instance().pushEvent(
         "clipboard:settingsChanged",
         {
-            {"autoPaste", clamped.autoPaste},
+            {"autoPaste", clamped.autoPaste}, {"trashRetentionDays", clamped.trashRetentionDays},
             {"plainTextByDefault", clamped.plainTextByDefault},
             {"dedupEnabled", clamped.dedupEnabled},
             {"promoteOnPaste", clamped.promoteOnPaste},

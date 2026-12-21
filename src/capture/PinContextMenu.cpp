@@ -473,11 +473,13 @@ void PinContextMenu::drawPlaneContents(ID2D1RenderTarget* rt,
     FloatingGlassBar::drawGlassPanel(
         rt, plane.layout.panelRect, PinContextMenuMetrics::kPanelCornerRadiusDip * s, pal.isDark, s);
 
-    ComPtr<ID2D1SolidColorBrush> textPrimaryBr, textSecondaryBr, textMutedBr;
+    ComPtr<ID2D1SolidColorBrush> textPrimaryBr, iconDefaultBr, iconHoverBr, textSecondaryBr, textMutedBr;
     ComPtr<ID2D1SolidColorBrush> accentBr, accentSoftBr, accentBorderBr, accentTextBr;
     ComPtr<ID2D1SolidColorBrush> hoverBr, dividerBr, dangerBgBr, dangerTextBr, whiteBr;
 
     rt->CreateSolidColorBrush(pal.textPrimary, textPrimaryBr.GetAddressOf());
+    rt->CreateSolidColorBrush(pal.iconDefault, iconDefaultBr.GetAddressOf());
+    rt->CreateSolidColorBrush(pal.iconHover, iconHoverBr.GetAddressOf());
     rt->CreateSolidColorBrush(pal.textSecondary, textSecondaryBr.GetAddressOf());
     rt->CreateSolidColorBrush(pal.textMuted, textMutedBr.GetAddressOf());
     rt->CreateSolidColorBrush(pal.accent, accentBr.GetAddressOf());
@@ -514,7 +516,8 @@ void PinContextMenu::drawPlaneContents(ID2D1RenderTarget* rt,
 
             ID2D1Brush* fgBrush = active
                 ? (accentTextBr ? accentTextBr.Get() : textPrimaryBr.Get())
-                : textPrimaryBr.Get();
+                : (hovered && iconHoverBr ? iconHoverBr.Get()
+                    : (iconDefaultBr ? iconDefaultBr.Get() : textPrimaryBr.Get()));
 
             const float iconSz = PinContextMenuMetrics::kHeaderIconSizeDip * s;
             const float cx = (rc.left + rc.right) * 0.5f;
@@ -1461,6 +1464,7 @@ PinMenuCommand PinContextMenu::runModalMenu(HWND ownerHwnd,
         m_selectedCommand.action != PinMenuAction::CloseAllPins &&
         m_selectedCommand.action != PinMenuAction::GroupCloseCurrent &&
         m_selectedCommand.action != PinMenuAction::GroupRenameCurrent &&
+        m_selectedCommand.action != PinMenuAction::EditNote &&
         m_selectedCommand.action != PinMenuAction::EditMarkup) {
         SetFocus(ownerHwnd);
     }

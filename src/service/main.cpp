@@ -34,6 +34,7 @@
 #include "SensitivePathGuard.h"
 #include "ServiceLifecyclePolicy.h"
 #include "ServiceMemoryPolicy.h"
+#include "PersistenceMetrics.h"
 #include "VolumeIndexPolicy.h"
 #include "QueryThreadPool.h"
 #include "AppLauncherCatalog.h"
@@ -197,8 +198,7 @@ std::atomic<int> g_InFlightUserQueries{0};
 std::atomic<size_t> g_MainPipeWorkerCount{tools3000::service::lifecycle::kMinMainPipeWorkers};
 tools3000::service::lifecycle::QueryConcurrencyGate g_QueryConcurrencyGate;
 std::mutex g_MemoryTrimMutex;
-std::mutex g_PersistedUsnMutex;
-std::unordered_map<char, uint64_t> g_LastPersistedUsnByDrive;
+tools3000::service::PersistenceCursorTracker g_PersistenceTracker;
 
 struct ScopedInFlightUserQuery {
     ScopedInFlightUserQuery() noexcept {
@@ -274,26 +274,20 @@ void querySelfMemoryUsage(uint64_t& outWorkingSetBytes, uint64_t& outPrivateByte
 }
 
 void recordPersistedUsns(const std::vector<MftParser*>& rawParsers) {
-    std::lock_guard<std::mutex> lock(g_PersistedUsnMutex);
-    for (const auto* parser : rawParsers) {
-        if (!parser || !parser->isInitialScanDone()) continue;
-        const char drive = static_cast<char>(std::toupper(static_cast<unsigned char>(parser->getDriveLetter())));
-        g_LastPersistedUsnByDrive[drive] = parser->getCurrentUsn();
-    }
+    g_PersistenceTracker.recordPersisted(rawParsers);
 }
 
-bool hasAnyUsnAdvancedSincePersist(const std::vector<MftParser*>& rawParsers) {
-    std::lock_guard<std::mutex> lock(g_PersistedUsnMutex);
-    for (const auto* parser : rawParsers) {
-        if (!parser || !parser->isInitialScanDone()) continue;
-        const char drive = static_cast<char>(std::toupper(static_cast<unsigned char>(parser->getDriveLetter())));
-        const uint64_t curUsn = parser->getCurrentUsn();
-        const auto it = g_LastPersistedUsnByDrive.find(drive);
-        if (it == g_LastPersistedUsnByDrive.end() || it->second != curUsn) {
-            return true;
-        }
-    }
-    return false;
+using tools3000::service::ParserMemoryBreakdown;
+using tools3000::service::PersistenceDeltaMetrics;
+using tools3000::service::collectParserMemoryBreakdown;
+using tools3000::service::toRawParserPointers;
+using tools3000::service::groupVolumesByPhysicalDisk;
+using tools3000::service::groupContainsRotationalDisk;
+
+PersistenceDeltaMetrics computePersistenceDeltaMetrics(
+    const std::vector<MftParser*>& rawParsers,
+    bool probeJournalWrapBounds) {
+    return g_PersistenceTracker.computeMetrics(rawParsers, probeJournalWrapBounds);
 }
 
 std::optional<CachedContentCandidatePlan> lookupCachedContentPlan(
@@ -720,39 +714,29 @@ std::vector<std::shared_ptr<MftParser>> snapshotParsers() {
     return g_MftParsers;
 }
 
-std::vector<MftParser*> toRawParserPointers(const std::vector<std::shared_ptr<MftParser>>& owners) {
-    std::vector<MftParser*> raw;
-    raw.reserve(owners.size());
-    for (const auto& p : owners) {
-        if (p) raw.push_back(p.get());
-    }
-    return raw;
-}
-
 void registerVolumeDeviceNotify(const std::shared_ptr<MftParser>& parser) noexcept {
     if (!parser) return;
     HANDLE hVol = parser->getVolumeHandle();
     if (hVol == INVALID_HANDLE_VALUE || hVol == nullptr) return;
     if (g_RunningAsWindowsService.load(std::memory_order_acquire) && g_StatusHandle != nullptr) {
-        (void)g_VolumeNotifyRegistry.registerVolumeHandle(
-            g_StatusHandle, DEVICE_NOTIFY_SERVICE_HANDLE, parser->getDriveLetter(), hVol);
+        (void)g_VolumeNotifyRegistry.registerVolumeHandleKey(
+            g_StatusHandle, DEVICE_NOTIFY_SERVICE_HANDLE, parser->getVolumeKey(), hVol, parser->getDriveLetter());
     } else if (HWND hwnd = g_HotplugWindow.load(std::memory_order_acquire); hwnd != nullptr) {
-        (void)g_VolumeNotifyRegistry.registerVolumeHandle(
-            hwnd, DEVICE_NOTIFY_WINDOW_HANDLE, parser->getDriveLetter(), hVol);
+        (void)g_VolumeNotifyRegistry.registerVolumeHandleKey(
+            hwnd, DEVICE_NOTIFY_WINDOW_HANDLE, parser->getVolumeKey(), hVol, parser->getDriveLetter());
     }
 }
 
-void unloadDrivesAsync(const std::vector<char>& drives, const char* reason) {
-    const uint32_t mask = tools3000::service::volume_policy::drivesToBitmask(drives);
-    if (mask == 0u) return;
-    for (char ch : drives) g_VolumeNotifyRegistry.unregisterDrive(ch);
+void unloadVolumeKeysAsync(const std::vector<std::string>& keys, const char* reason) {
+    if (keys.empty()) return;
+    std::unordered_set<std::string> keySet(keys.begin(), keys.end());
+    for (const auto& k : keySet) g_VolumeNotifyRegistry.unregisterVolumeKey(k);
     std::vector<std::shared_ptr<MftParser>> removed;
     {
         std::unique_lock<std::shared_mutex> lock(g_ParsersMutex);
         auto it = g_MftParsers.begin();
         while (it != g_MftParsers.end()) {
-            const char d = (*it) ? static_cast<char>(std::toupper(static_cast<unsigned char>((*it)->getDriveLetter()))) : '\0';
-            if (d >= 'A' && d <= 'Z' && (mask & (1u << (d - 'A'))) != 0u) {
+            if (*it && keySet.find((*it)->getVolumeKey()) != keySet.end()) {
                 removed.push_back(std::move(*it));
                 it = g_MftParsers.erase(it);
             } else {
@@ -762,7 +746,7 @@ void unloadDrivesAsync(const std::vector<char>& drives, const char* reason) {
     }
     for (auto& p : removed) {
         if (p) {
-            spdlog::info("Releasing and unloading volume {}: ({})", p->getDriveLetter(), reason);
+            spdlog::info("Releasing and unloading volume {} ({})", p->getVolumeKey(), reason);
             p->releaseVolumeHandleForRemoval();
         }
     }
@@ -779,40 +763,39 @@ void unloadDrivesAsync(const std::vector<char>& drives, const char* reason) {
 void handleVolumeDeviceEvent(DWORD eventType, LPVOID eventData) {
     namespace vp = tools3000::service::volume_policy;
     const auto action = vp::classifyDeviceEvent(eventType);
-    const auto drives = g_VolumeNotifyRegistry.resolveDrivesFromBroadcast(reinterpret_cast<const DEV_BROADCAST_HDR*>(eventData));
+    const auto keys = g_VolumeNotifyRegistry.resolveVolumeKeysFromBroadcast(reinterpret_cast<const DEV_BROADCAST_HDR*>(eventData));
     if (action == vp::DeviceRemovalAction::ReleaseHandleForQueryRemove) {
         const auto parsers = snapshotParsers();
-        for (char d : drives) {
-            g_VolumeNotifyRegistry.unregisterDriveForQueryRemove(d);
+        for (const auto& k : keys) {
+            g_VolumeNotifyRegistry.unregisterVolumeKeyForQueryRemove(k);
             for (const auto& p : parsers) {
-                if (p && std::toupper(static_cast<unsigned char>(p->getDriveLetter())) == d) {
-                    spdlog::info("DBT_DEVICEQUERYREMOVE on drive {}: released handle (closed={})",
-                                 d, p->releaseVolumeHandleForRemoval() ? "true" : "false");
+                if (p && p->getVolumeKey() == k) {
+                    spdlog::info("DBT_DEVICEQUERYREMOVE on volume {}: released handle (closed={})",
+                                 k, p->releaseVolumeHandleForRemoval() ? "true" : "false");
                 }
             }
         }
     } else if (action == vp::DeviceRemovalAction::RestoreAfterQueryRemoveFailed) {
-        if (drives.empty() || !g_IsRunning.load(std::memory_order_acquire) || !g_AcceptBackgroundJobs.load(std::memory_order_acquire)) return;
+        if (keys.empty() || !g_IsRunning.load(std::memory_order_acquire) || !g_AcceptBackgroundJobs.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> workerLock(g_DynamicWorkerThreadsMutex);
-        g_DynamicWorkerThreads.emplace_back([drives]() {
+        g_DynamicWorkerThreads.emplace_back([keys]() {
             for (const auto& p : snapshotParsers()) {
                 if (!p || !p->isVolumeRemoved()) continue;
-                const char d = static_cast<char>(std::toupper(static_cast<unsigned char>(p->getDriveLetter())));
-                if (g_IndexExcludeStore.isExcluded(d)) continue;
-                if (std::find(drives.begin(), drives.end(), d) != drives.end() && p->reopenVolumeHandleAndResume()) {
+                if (g_IndexExcludeStore.isExcludedVolume(p->getVolumeKey(), p->getDriveLetter())) continue;
+                if (std::find(keys.begin(), keys.end(), p->getVolumeKey()) != keys.end() && p->reopenVolumeHandleAndResume()) {
                     registerVolumeDeviceNotify(p);
-                    spdlog::info("DBT_DEVICEQUERYREMOVEFAILED on drive {}: restored handle and USN listener", d);
+                    spdlog::info("DBT_DEVICEQUERYREMOVEFAILED on volume {}: restored handle and USN listener", p->getVolumeKey());
                 }
             }
         });
-    } else if (action == vp::DeviceRemovalAction::UnloadRemovedVolume && !drives.empty()) {
-        unloadDrivesAsync(drives, "DBT_DEVICEREMOVECOMPLETE");
+    } else if (action == vp::DeviceRemovalAction::UnloadRemovedVolume && !keys.empty()) {
+        unloadVolumeKeysAsync(keys, "DBT_DEVICEREMOVECOMPLETE");
     }
 }
 
 tools3000::service::volume_policy::AggregatedVolumeTelemetry collectAggregatedVolumeTelemetry(
     const std::vector<std::shared_ptr<MftParser>>& parsers,
-    const std::vector<char>& excludedDrives,
+    const std::vector<std::string>& excludedVolumeKeys,
     bool searchIndexReady) {
     namespace vp = tools3000::service::volume_policy;
     std::vector<vp::VolumeTelemetrySample> samples;
@@ -823,9 +806,11 @@ tools3000::service::volume_policy::AggregatedVolumeTelemetry collectAggregatedVo
             p->getDriveLetter(), WStringToString(p->getVolumeLabel()),
             static_cast<uint8_t>(p->getScanPhase()), p->getFileCount(),
             p->getScannedRecords(), p->getEstimatedRecords(),
-            p->getScanStartTickMs(), p->isReadyForQuery(), p->isFallbackDirectoryWalk()});
+            p->getScanStartTickMs(), p->isReadyForQuery(), p->isFallbackDirectoryWalk(),
+            WStringToString(p->getRootPath()), p->getVolumeKey(),
+            WStringToString(p->getVolumeGuid()), p->isMountPointVolume()});
     }
-    return vp::aggregateVolumeTelemetry(samples, excludedDrives, GetTickCount64(), searchIndexReady);
+    return vp::aggregateVolumeTelemetry(samples, excludedVolumeKeys, GetTickCount64(), searchIndexReady);
 }
 
 tools3000::service::volume_policy::PartialQueryReadiness evaluateCurrentQueryReadiness(
@@ -833,70 +818,50 @@ tools3000::service::volume_policy::PartialQueryReadiness evaluateCurrentQueryRea
     namespace vp = tools3000::service::volume_policy;
     std::vector<vp::VolumeReadinessInfo> infos;
     for (const auto& p : snapshotParsers()) {
-        if (p) infos.push_back(vp::VolumeReadinessInfo{p->getDriveLetter(), p->isReadyForQuery(), !p->isReadyForQuery()});
+        if (p) {
+            infos.push_back(vp::VolumeReadinessInfo{
+                p->getDriveLetter(), p->isReadyForQuery(), !p->isReadyForQuery(),
+                p->getHostDriveLetter(), p->getVolumeKey()});
+        }
     }
     return vp::evaluateQueryReadiness(
         g_ParsersAssembled.load(std::memory_order_acquire), infos, requestedDrives,
         g_InitialIndexWorkers.load(std::memory_order_acquire) > 0);
 }
 
-bool mountDynamicVolumeAsync(char driveLetter) {
-    if (!std::isalpha(static_cast<unsigned char>(driveLetter))) return false;
-    const char upperDrive = static_cast<char>(std::toupper(static_cast<unsigned char>(driveLetter)));
-    if (g_IndexExcludeStore.isExcluded(upperDrive)) return false;
+bool mountDynamicVolumeDescriptorAsync(const tools3000::common::volume_mount::VolumeDescriptor& desc) {
+    if (desc.volumeKey.empty() || desc.mountRoot.empty()) return false;
+    if (g_IndexExcludeStore.isExcludedVolume(desc.volumeKey, desc.driveLetter)) return false;
     if (!g_IsRunning.load(std::memory_order_acquire) ||
-        !g_AcceptBackgroundJobs.load(std::memory_order_acquire)) {
-        return false;
-    }
-
-    const DWORD logicalMask = GetLogicalDrives();
-    if (!(logicalMask & (1u << (upperDrive - 'A')))) {
-        return false;
-    }
-
-    const std::wstring root{static_cast<wchar_t>(upperDrive), L':', L'\\'};
-    const UINT driveType = GetDriveTypeW(root.c_str());
-    if (driveType != DRIVE_FIXED &&
-        driveType != DRIVE_REMOVABLE &&
-        driveType != DRIVE_REMOTE &&
-        driveType != DRIVE_RAMDISK) {
-        return false;
-    }
+        !g_AcceptBackgroundJobs.load(std::memory_order_acquire)) return false;
 
     {
         std::shared_lock<std::shared_mutex> lock(g_ParsersMutex);
         for (const auto& existing : g_MftParsers) {
-            if (existing && std::toupper(static_cast<unsigned char>(existing->getDriveLetter())) == upperDrive) {
-                return false;
-            }
+            if (existing && existing->getVolumeKey() == desc.volumeKey) return false;
         }
     }
 
     auto parser = std::make_shared<MftParser>();
     parser->setRealTimeValidation(true);
-    if (!parser->Initialize(upperDrive)) {
-        return false;
-    }
+    if (!parser->Initialize(desc)) return false;
     registerVolumeDeviceNotify(parser);
 
     {
         std::unique_lock<std::shared_mutex> lock(g_ParsersMutex);
         if (!g_IsRunning.load(std::memory_order_acquire) ||
-            !g_AcceptBackgroundJobs.load(std::memory_order_acquire)) {
-            return false;
-        }
+            !g_AcceptBackgroundJobs.load(std::memory_order_acquire)) return false;
         for (const auto& existing : g_MftParsers) {
-            if (existing && std::toupper(static_cast<unsigned char>(existing->getDriveLetter())) == upperDrive) {
-                return false;
-            }
+            if (existing && existing->getVolumeKey() == desc.volumeKey) return false;
         }
         g_MftParsers.push_back(parser);
     }
 
+    const std::string volKey = desc.volumeKey;
     g_DynamicIndexWorkers.fetch_add(1, std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> workerLock(g_DynamicWorkerThreadsMutex);
-        g_DynamicWorkerThreads.emplace_back([parser, upperDrive]() {
+        g_DynamicWorkerThreads.emplace_back([parser, volKey]() {
             try {
                 parser->EnumerateFiles();
                 if (g_IsRunning.load(std::memory_order_acquire) &&
@@ -904,11 +869,11 @@ bool mountDynamicVolumeAsync(char driveLetter) {
                     parser->StartListening();
                 }
                 invalidateContentPlanCache();
-                spdlog::info("Dynamically indexed volume {}:", upperDrive);
+                spdlog::info("Dynamically indexed volume {}", volKey);
             } catch (const std::exception& e) {
-                spdlog::error("Dynamic indexing failed on drive {}: {}", upperDrive, e.what());
+                spdlog::error("Dynamic indexing failed on volume {}: {}", volKey, e.what());
             } catch (...) {
-                spdlog::error("Dynamic indexing failed on drive {} with unknown exception", upperDrive);
+                spdlog::error("Dynamic indexing failed on volume {} with unknown exception", volKey);
             }
             g_DynamicIndexWorkers.fetch_sub(1, std::memory_order_acq_rel);
         });
@@ -916,28 +881,75 @@ bool mountDynamicVolumeAsync(char driveLetter) {
     return true;
 }
 
+bool mountDynamicVolumeAsync(char driveLetter) {
+    if (!std::isalpha(static_cast<unsigned char>(driveLetter))) return false;
+    const char upperDrive = static_cast<char>(std::toupper(static_cast<unsigned char>(driveLetter)));
+    if ((GetLogicalDrives() & (1u << (upperDrive - 'A'))) == 0u) return false;
+    const std::wstring root{static_cast<wchar_t>(upperDrive), L':', L'\\'};
+    const UINT dt = GetDriveTypeW(root.c_str());
+    if (dt != DRIVE_FIXED && dt != DRIVE_REMOVABLE && dt != DRIVE_REMOTE && dt != DRIVE_RAMDISK) return false;
+    auto desc = tools3000::common::volume_mount::makeDriveVolumeDescriptor(upperDrive);
+    desc.driveType = dt;
+    return mountDynamicVolumeDescriptorAsync(desc);
+}
+
 size_t ensureRequestedDrivesMounted(const std::vector<char>& drives) {
     size_t mounted = 0;
-    for (char d : drives) {
-        if (mountDynamicVolumeAsync(d)) {
-            ++mounted;
+    for (char d : drives) if (mountDynamicVolumeAsync(d)) ++mounted;
+    return mounted;
+}
+
+size_t ensureRequestedVolumeKeysMounted(const std::vector<std::string>& keys) {
+    namespace vm = tools3000::common::volume_mount;
+    size_t mounted = 0;
+    std::vector<vm::VolumeDescriptor> cachedMounts;
+    bool mountsQueried = false;
+    for (const auto& k : keys) {
+        if (vm::isDriveLetterVolumeKey(k)) {
+            if (mountDynamicVolumeAsync(k[0])) ++mounted;
+        } else if (!k.empty()) {
+            if (!mountsQueried) {
+                cachedMounts = vm::enumerateMountPointFixedVolumes(/*populateStats=*/false);
+                mountsQueried = true;
+            }
+            for (const auto& desc : cachedMounts) {
+                if (desc.volumeKey == k && mountDynamicVolumeDescriptorAsync(desc)) {
+                    ++mounted;
+                    break;
+                }
+            }
         }
     }
     return mounted;
 }
 
 size_t pruneRemovedVolumes() {
+    namespace vm = tools3000::common::volume_mount;
     const DWORD currentMask = GetLogicalDrives();
+    std::unordered_set<std::string> liveMountKeys;
+    bool queriedMounts = false;
     std::vector<std::shared_ptr<MftParser>> removed;
     {
         std::unique_lock<std::shared_mutex> lock(g_ParsersMutex);
         auto it = g_MftParsers.begin();
         while (it != g_MftParsers.end()) {
-            const char d = (*it)
-                ? static_cast<char>(std::toupper(static_cast<unsigned char>((*it)->getDriveLetter())))
-                : '\0';
-            if (d >= 'A' && d <= 'Z' && (currentMask & (1u << (d - 'A'))) == 0) {
-                g_VolumeNotifyRegistry.unregisterDrive(d);
+            bool gone = false;
+            if (*it) {
+                const char d = static_cast<char>(std::toupper(static_cast<unsigned char>((*it)->getDriveLetter())));
+                if (d >= 'A' && d <= 'Z') {
+                    gone = ((currentMask & (1u << (d - 'A'))) == 0u);
+                } else if ((*it)->isMountPointVolume()) {
+                    if (!queriedMounts) {
+                        for (const auto& v : vm::enumerateMountPointFixedVolumes(/*populateStats=*/false)) {
+                            liveMountKeys.insert(v.volumeKey);
+                        }
+                        queriedMounts = true;
+                    }
+                    gone = (liveMountKeys.find((*it)->getVolumeKey()) == liveMountKeys.end());
+                }
+            }
+            if (gone) {
+                g_VolumeNotifyRegistry.unregisterVolumeKey((*it)->getVolumeKey());
                 removed.push_back(std::move(*it));
                 it = g_MftParsers.erase(it);
             } else {
@@ -948,42 +960,41 @@ size_t pruneRemovedVolumes() {
 
     for (auto& parser : removed) {
         if (parser) {
-            spdlog::info("Pruning unplugged volume {}: from active index", parser->getDriveLetter());
+            spdlog::info("Pruning unplugged volume {} from active index", parser->getVolumeKey());
             parser->releaseVolumeHandleForRemoval();
             parser->StopListening();
         }
     }
-    if (!removed.empty()) {
-        invalidateContentPlanCache();
-    }
+    if (!removed.empty()) invalidateContentPlanCache();
     return removed.size();
 }
 
 void handleDeviceHotplugChange() {
     if (!g_IsRunning.load(std::memory_order_acquire) ||
-        !g_AcceptBackgroundJobs.load(std::memory_order_acquire)) {
-        return;
-    }
+        !g_AcceptBackgroundJobs.load(std::memory_order_acquire)) return;
 
     pruneRemovedVolumes();
 
     const DWORD currentMask = GetLogicalDrives();
     const DWORD prevMask = g_KnownDriveMask.exchange(currentMask, std::memory_order_acq_rel);
     const DWORD addedMask = currentMask & ~prevMask;
-    if (addedMask == 0) return;
-
     for (char drive = 'A'; drive <= 'Z'; ++drive) {
         if (!(addedMask & (1u << (drive - 'A')))) continue;
         const std::wstring root{static_cast<wchar_t>(drive), L':', L'\\'};
         const UINT driveType = GetDriveTypeW(root.c_str());
         if (driveType != DRIVE_REMOVABLE && driveType != DRIVE_FIXED) continue;
-
         wchar_t fsName[MAX_PATH] = {};
         if (GetVolumeInformationW(root.c_str(), nullptr, 0, nullptr, nullptr, nullptr,
                                   fsName, static_cast<DWORD>(std::size(fsName))) &&
             _wcsicmp(fsName, L"NTFS") == 0) {
             spdlog::info("Detected hotplugged NTFS volume {}:, starting MFT index", drive);
             mountDynamicVolumeAsync(drive);
+        }
+    }
+    // 同步探测新增的无盘符本地固定目录挂载卷（如 mountvol 动态挂载新卷）
+    for (const auto& desc : tools3000::common::volume_mount::enumerateMountPointFixedVolumes(/*populateStats=*/false)) {
+        if (!g_IndexExcludeStore.isExcludedVolume(desc.volumeKey, desc.driveLetter)) {
+            (void)mountDynamicVolumeDescriptorAsync(desc);
         }
     }
 }
@@ -1144,43 +1155,6 @@ struct ScopedBackgroundIoMode {
     ScopedBackgroundIoMode& operator=(const ScopedBackgroundIoMode&) = delete;
 };
 
-// 按介质分组待扫描卷：同一块物理机械硬盘上的多个分区（例如同盘 C/D/E）
-// 必须严格排队串行扫描，避免多分区线程并发争夺磁头把磁盘占满 100%；
-// SSD 卷（含同一块 NVMe 的多个分区）各自独立成组全速并行，绝不被串行拖慢。
-std::vector<std::vector<std::shared_ptr<MftParser>>> groupVolumesByPhysicalDisk(
-    const std::vector<std::shared_ptr<MftParser>>& parsers) {
-    std::vector<std::vector<std::shared_ptr<MftParser>>> groups;
-    std::unordered_map<uint64_t, size_t> groupIndexByKey;
-    constexpr uint64_t kUnknownHddKey = 0xFFFFFFFF00000001ULL;
-
-    for (const auto& parser : parsers) {
-        if (!parser) continue;
-        if (!tools3000::service::ServiceStoragePolicy::shouldSerializeVolumesByPhysicalDisk(
-                parser->isRotationalDisk())) {
-            groups.push_back({parser});
-            continue;
-        }
-        const uint64_t key = parser->hasPhysicalDiskNumber()
-            ? static_cast<uint64_t>(parser->getPhysicalDiskNumber())
-            : kUnknownHddKey;
-        auto it = groupIndexByKey.find(key);
-        if (it == groupIndexByKey.end()) {
-            groupIndexByKey.emplace(key, groups.size());
-            groups.push_back({parser});
-        } else {
-            groups[it->second].push_back(parser);
-        }
-    }
-    return groups;
-}
-
-bool groupContainsRotationalDisk(const std::vector<std::shared_ptr<MftParser>>& group) noexcept {
-    for (const auto& p : group) {
-        if (p && p->isRotationalDisk()) return true;
-    }
-    return false;
-}
-
 bool isSystemOrDbOnRotationalHdd() noexcept {
     static std::once_flag s_once;
     static bool s_onHdd = false;
@@ -1209,36 +1183,7 @@ bool isSystemOrDbOnRotationalHdd() noexcept {
 
 std::atomic<uint64_t> g_LastAutoCompactSnapshotTick{0};
 std::atomic<uint64_t> g_LastSnapshotSavedTick{0};
-
-struct ParserMemoryBreakdown {
-    bool allPopulatedVolumesMapped = false;
-    bool anyUnmappedPopulatedVolume = false;
-    uint64_t totalPrivateIndexBytes = 0;
-    uint64_t totalMappedBaselineBytes = 0;
-    size_t totalDeltaRecords = 0;
-    size_t populatedVolumes = 0;
-};
-
-ParserMemoryBreakdown collectParserMemoryBreakdown(const std::vector<std::shared_ptr<MftParser>>& parsers) {
-    ParserMemoryBreakdown stats{};
-    bool allMapped = true;
-    for (const auto& parser : parsers) {
-        if (!parser) continue;
-        const size_t files = parser->getFileCount();
-        if (files == 0 && !parser->isInitialScanDone()) continue;
-        ++stats.populatedVolumes;
-        const bool mapped = parser->isMappedBaselineActive();
-        if (!mapped && files > 0) {
-            allMapped = false;
-            stats.anyUnmappedPopulatedVolume = true;
-        }
-        stats.totalPrivateIndexBytes += parser->getPrivateIndexBytes();
-        stats.totalMappedBaselineBytes += parser->getMappedBaselineBytes();
-        stats.totalDeltaRecords += parser->getDeltaRecordCount();
-    }
-    stats.allPopulatedVolumesMapped = (stats.populatedVolumes > 0) && allMapped;
-    return stats;
-}
+std::atomic<uint64_t> g_LastFullCompactTick{0};
 
 void PerformGentlePostWorkTrim(const char* reason) {
     if (!g_IsRunning.load(std::memory_order_acquire) ||
@@ -1352,8 +1297,10 @@ void scheduleSnapshot(std::vector<std::shared_ptr<MftParser>> parsers, std::stri
                     }
                     const bool ok = tools3000::service::db::DatabaseManager::instance().saveSnapshot(rawParsers);
                     if (ok) {
+                        const uint64_t savedTick = GetTickCount64();
                         recordPersistedUsns(rawParsers);
-                        g_LastSnapshotSavedTick.store(GetTickCount64(), std::memory_order_release);
+                        g_LastSnapshotSavedTick.store(savedTick, std::memory_order_release);
+                        g_LastFullCompactTick.store(savedTick, std::memory_order_release);
                     }
                     spdlog::info("{} database snapshot {}", reason, ok ? "saved" : "failed");
                 }
@@ -1366,6 +1313,42 @@ void scheduleSnapshot(std::vector<std::shared_ptr<MftParser>> parsers, std::stri
             if (!stop.stop_requested()) {
                 PerformGentlePostWorkTrim("snapshot");
             }
+        });
+}
+
+void scheduleDeltaSidecar(std::vector<std::shared_ptr<MftParser>> parsers, std::string_view reason) {
+    if (!g_AcceptBackgroundJobs.load(std::memory_order_acquire) || parsers.empty()) return;
+    std::lock_guard lock(g_BackgroundJobMutex);
+    if (g_SnapshotInProgress.exchange(true, std::memory_order_acq_rel)) return;
+    if (g_SnapshotJob.joinable()) g_SnapshotJob.join();
+
+    g_SnapshotJob = std::jthread(
+        [parsers = std::move(parsers), reason = std::string(reason)](std::stop_token stop) {
+            ScopedBackgroundIoMode bgIo;
+            try {
+                if (!stop.stop_requested()) {
+                    const auto liveOwners = snapshotParsers();
+                    const auto rawParsers = toRawParserPointers(liveOwners);
+                    for (auto* p : rawParsers) {
+                        if (p && p->isReadyForQuery()) p->flushPendingUsnChanges();
+                    }
+                    uint64_t writtenBytes = 0;
+                    const bool ok = tools3000::service::db::DatabaseManager::instance().saveDeltaSidecar(
+                        rawParsers, &writtenBytes);
+                    if (ok) {
+                        recordPersistedUsns(rawParsers);
+                        g_LastSnapshotSavedTick.store(GetTickCount64(), std::memory_order_release);
+                        spdlog::info("{} delta sidecar saved ({} KB)", reason, (writtenBytes + 1023ULL) / 1024ULL);
+                    } else {
+                        spdlog::warn("{} delta sidecar skipped/failed", reason);
+                    }
+                }
+            } catch (const std::exception& e) {
+                spdlog::error("{} delta sidecar failed: {}", reason, e.what());
+            } catch (...) {
+                spdlog::error("{} delta sidecar failed with unknown exception", reason);
+            }
+            g_SnapshotInProgress.store(false, std::memory_order_release);
         });
 }
 
@@ -1416,9 +1399,15 @@ bool scheduleRebuild() {
             if (!stop.stop_requested()) {
                 ScopedBackgroundIoMode bgIo;
                 const auto rawParsers = toRawParserPointers(parsers);
-                if (tools3000::service::db::DatabaseManager::instance().saveSnapshot(rawParsers)) {
+                const bool anyRebuildFailed = std::any_of(rawParsers.begin(), rawParsers.end(),
+                    [](const MftParser* p) { return p && p->lastEnumerateFailed(); });
+                if (anyRebuildFailed) {
+                    spdlog::warn("Rebuild snapshot skipped: one or more volumes failed enumeration; preserving existing healthy snapshot");
+                } else if (tools3000::service::db::DatabaseManager::instance().saveSnapshot(rawParsers)) {
+                    const uint64_t savedTick = GetTickCount64();
                     recordPersistedUsns(rawParsers);
-                    g_LastSnapshotSavedTick.store(GetTickCount64(), std::memory_order_release);
+                    g_LastSnapshotSavedTick.store(savedTick, std::memory_order_release);
+                    g_LastFullCompactTick.store(savedTick, std::memory_order_release);
                 }
             }
         } catch (const std::exception& e) {
@@ -1564,14 +1553,42 @@ void flushHistoryAndSaveSnapshotIfNeeded(bool forceSave) {
         }
     }
 
-    if (forceSave || hasAnyUsnAdvancedSincePersist(rawParsers)) {
+    const ParserMemoryBreakdown breakdown = collectParserMemoryBreakdown(owners);
+    const PersistenceDeltaMetrics metrics = computePersistenceDeltaMetrics(rawParsers, /*probeJournalWrapBounds=*/false);
+    const auto dbStats = tools3000::service::db::DatabaseManager::instance().getStats();
+    const uint64_t sidecarBytes = tools3000::service::db::DatabaseManager::instance().getDeltaSidecarSizeBytes();
+    const auto action = tools3000::service::decideShutdownPersistence(
+        forceSave, breakdown.allPopulatedVolumesMapped, breakdown.anyUnmappedPopulatedVolume,
+        breakdown.totalDeltaRecords, breakdown.totalPrivateIndexBytes, metrics, dbStats, sidecarBytes);
+    if (action == tools3000::service::ServiceStoragePolicy::SnapshotPersistenceAction::SaveDeltaSidecar) {
         try {
-            const bool saved = tools3000::service::db::DatabaseManager::instance().saveSnapshot(rawParsers);
+            uint64_t writtenBytes = 0;
+            const bool saved = tools3000::service::db::DatabaseManager::instance().saveDeltaSidecar(
+                rawParsers, &writtenBytes);
             if (saved) {
                 recordPersistedUsns(rawParsers);
                 g_LastSnapshotSavedTick.store(GetTickCount64(), std::memory_order_release);
+                spdlog::info("Pre-shutdown incremental delta sidecar saved ({} KB)", (writtenBytes + 1023ULL) / 1024ULL);
+                return;
             }
-            spdlog::info("Pre-shutdown USN-advance snapshot {}", saved ? "saved" : "skipped/failed");
+            spdlog::warn("Pre-shutdown delta sidecar failed; falling back to full snapshot save");
+        } catch (const std::exception& e) {
+            spdlog::warn("Pre-shutdown delta sidecar threw ({}); falling back to full snapshot save", e.what());
+        } catch (...) {
+            spdlog::warn("Pre-shutdown delta sidecar threw unknown exception; falling back to full snapshot save");
+        }
+    }
+
+    if (action != tools3000::service::ServiceStoragePolicy::SnapshotPersistenceAction::None) {
+        try {
+            const bool saved = tools3000::service::db::DatabaseManager::instance().saveSnapshot(rawParsers);
+            if (saved) {
+                const uint64_t savedTick = GetTickCount64();
+                recordPersistedUsns(rawParsers);
+                g_LastSnapshotSavedTick.store(savedTick, std::memory_order_release);
+                g_LastFullCompactTick.store(savedTick, std::memory_order_release);
+            }
+            spdlog::info("Pre-shutdown full database snapshot {}", saved ? "saved" : "skipped/failed");
         } catch (const std::exception& e) {
             spdlog::error("Pre-shutdown snapshot failed: {}", e.what());
         } catch (...) {
@@ -1607,44 +1624,27 @@ void MemoryPolicyWatchdogThread() {
         const uint64_t lastTick = g_LastUserActivityTick.load(std::memory_order_acquire);
         const uint64_t idleMs = (lastTick > 0 && nowTick > lastTick) ? (nowTick - lastTick) : 0ULL;
 
-        // 运行期 USN 游标定期压实（已从 FullResident 的 early-continue 中解耦，覆盖全部内存策略）：
-        // 当用户无查询闲置 >= 60s 且满足冷却期 (5 分钟) 时，若累计 Delta/待合并 USN >= 5000 条、
-        // 存在未映射卷、或距上次成功写盘 >= 20 分钟且存在未落盘 USN 增量，则温和在后台推进快照游标，
-        // 确保长跑多日或异常断电重启时 USN 永不越界。
-        constexpr uint64_t kAutoCompactCooldownMs = 5ULL * 60ULL * 1000ULL;
+        constexpr uint64_t kPersistenceCheckCooldownMs = 60ULL * 1000ULL;
         constexpr uint64_t kPeriodicUsnCheckpointIdleGuardMs = 60ULL * 1000ULL;
-        constexpr uint64_t kPeriodicUsnCheckpointIntervalMs = 20ULL * 60ULL * 1000ULL;
-        constexpr size_t kPeriodicUsnCheckpointDeltaThreshold = 5000u;
-        const uint64_t lastCompactTick = g_LastAutoCompactSnapshotTick.load(std::memory_order_acquire);
+        const uint64_t lastCheckTick = g_LastAutoCompactSnapshotTick.load(std::memory_order_acquire);
         if (idleMs >= kPeriodicUsnCheckpointIdleGuardMs &&
-            (lastCompactTick == 0 || (nowTick >= lastCompactTick && (nowTick - lastCompactTick) >= kAutoCompactCooldownMs))) {
+            (lastCheckTick == 0 || (nowTick >= lastCheckTick && (nowTick - lastCheckTick) >= kPersistenceCheckCooldownMs))) {
+            g_LastAutoCompactSnapshotTick.store(nowTick, std::memory_order_release);
             const auto parsers = snapshotParsers();
             const auto rawParsers = toRawParserPointers(parsers);
             const ParserMemoryBreakdown breakdown = collectParserMemoryBreakdown(parsers);
-            size_t totalPendingUsn = 0;
-            for (const auto& parser : parsers) {
-                if (parser) {
-                    totalPendingUsn += parser->pendingUsnChangeCount();
-                }
-            }
-            const size_t totalPendingOrDelta = breakdown.totalDeltaRecords + totalPendingUsn;
-            const bool usnAdvanced = hasAnyUsnAdvancedSincePersist(rawParsers);
-            const uint64_t lastSavedTick = g_LastSnapshotSavedTick.load(std::memory_order_acquire);
-            const bool saveIntervalElapsed =
-                (lastSavedTick == 0) ||
-                (nowTick >= lastSavedTick && (nowTick - lastSavedTick) >= kPeriodicUsnCheckpointIntervalMs);
-
-            const bool compactForDelta = tools3000::service::ServiceStoragePolicy::shouldCompactDeltaSnapshot(
-                breakdown.totalDeltaRecords, breakdown.anyUnmappedPopulatedVolume);
-            const bool compactForChangeCount = (totalPendingOrDelta >= kPeriodicUsnCheckpointDeltaThreshold);
-            const bool compactForTimeWindow = saveIntervalElapsed && (usnAdvanced || totalPendingOrDelta > 0);
-
-            if (compactForDelta || compactForChangeCount || compactForTimeWindow) {
-                g_LastAutoCompactSnapshotTick.store(nowTick, std::memory_order_release);
-                const char* compactReason = compactForDelta
-                    ? "Idle Delta compact"
-                    : (compactForChangeCount ? "Periodic USN threshold checkpoint" : "Periodic USN interval checkpoint");
-                scheduleSnapshot(parsers, compactReason);
+            const PersistenceDeltaMetrics metrics = computePersistenceDeltaMetrics(rawParsers, /*probeJournalWrapBounds=*/true);
+            const auto dbStats = tools3000::service::db::DatabaseManager::instance().getStats();
+            const uint64_t sidecarBytes = tools3000::service::db::DatabaseManager::instance().getDeltaSidecarSizeBytes();
+            const auto action = tools3000::service::decidePeriodicPersistence(
+                breakdown.allPopulatedVolumesMapped, breakdown.anyUnmappedPopulatedVolume,
+                breakdown.totalDeltaRecords, breakdown.totalPrivateIndexBytes, metrics, dbStats, sidecarBytes,
+                nowTick, g_LastSnapshotSavedTick.load(std::memory_order_acquire),
+                g_LastFullCompactTick.load(std::memory_order_acquire));
+            if (action == tools3000::service::ServiceStoragePolicy::SnapshotPersistenceAction::CompactFullSnapshot) {
+                scheduleSnapshot(parsers, "Adaptive full compaction");
+            } else if (action == tools3000::service::ServiceStoragePolicy::SnapshotPersistenceAction::SaveDeltaSidecar) {
+                scheduleDeltaSidecar(parsers, tools3000::service::selectPeriodicDeltaReason(metrics));
             }
         }
 
@@ -1963,9 +1963,9 @@ nlohmann::json ProcessSearchQuery(
 
                     namespace vp = tools3000::service::volume_policy;
                     const auto parsers = snapshotParsers();
-                    const auto excludedDrives = g_IndexExcludeStore.getExcludedDrives();
+                    const auto excludedKeys = g_IndexExcludeStore.getExcludedVolumeKeys();
                     auto volTelemetry = collectAggregatedVolumeTelemetry(
-                        parsers, excludedDrives, g_SearchIndexReady.load(std::memory_order_acquire));
+                        parsers, excludedKeys, g_SearchIndexReady.load(std::memory_order_acquire));
                     const bool isScm = g_RunningAsWindowsService.load(std::memory_order_acquire);
                     const bool isIndexingNow = !g_ParsersAssembled.load(std::memory_order_acquire) ||
                         g_InitialIndexWorkers.load(std::memory_order_acquire) > 0 ||
@@ -1984,24 +1984,24 @@ nlohmann::json ProcessSearchQuery(
                         {"indexBackend", volTelemetry.indexBackend()},
                         {"mftDriveCount", volTelemetry.mftDriveCount},
                         {"fallbackDriveCount", volTelemetry.fallbackDriveCount},
-                        {"excludedDrives", vp::drivesToJsonArray(excludedDrives)},
+                        {"excludedDrives", vp::volumeKeysToJsonArray(excludedKeys)},
                         {"volumes", std::move(volTelemetry.volumesJson)}
                     };
                 }
                 if (act == "updateIndexExcludeDrives") {
                     namespace vp = tools3000::service::volume_policy;
                     const auto nextExcluded = reqJson.contains("excludeDrives")
-                        ? vp::normalizeDriveJson(reqJson["excludeDrives"])
-                        : (reqJson.contains("drives") ? vp::normalizeDriveJson(reqJson["drives"]) : std::vector<char>{});
-                    const auto diff = g_IndexExcludeStore.update(nextExcluded);
-                    unloadDrivesAsync(diff.added, "excluded via updateIndexExcludeDrives");
-                    const size_t remounted = ensureRequestedDrivesMounted(diff.removed);
-                    spdlog::info("Updated excluded index drives: count={}, unloaded={}, remounted={}",
-                                 diff.current.size(), diff.added.size(), remounted);
+                        ? vp::normalizeVolumeTokensJson(reqJson["excludeDrives"])
+                        : (reqJson.contains("drives") ? vp::normalizeVolumeTokensJson(reqJson["drives"]) : std::vector<std::string>{});
+                    const auto diff = g_IndexExcludeStore.updateVolumeKeys(nextExcluded);
+                    unloadVolumeKeysAsync(diff.addedKeys, "excluded via updateIndexExcludeDrives");
+                    const size_t remounted = ensureRequestedVolumeKeysMounted(diff.removedKeys);
+                    spdlog::info("Updated excluded index volumes: count={}, unloaded={}, remounted={}",
+                                 diff.currentKeys.size(), diff.addedKeys.size(), remounted);
                     return {{"success", true}, {"persisted", diff.persisted},
-                            {"excludedDrives", vp::drivesToJsonArray(diff.current)},
-                            {"unloaded", vp::drivesToJsonArray(diff.added)},
-                            {"mounted", vp::drivesToJsonArray(diff.removed)}};
+                            {"excludedDrives", vp::volumeKeysToJsonArray(diff.currentKeys)},
+                            {"unloaded", vp::volumeKeysToJsonArray(diff.addedKeys)},
+                            {"mounted", vp::volumeKeysToJsonArray(diff.removedKeys)}};
                 }
                 if (act == "updateMemoryPolicy") {
                     if (reqJson.contains("memoryMode") && reqJson["memoryMode"].is_string()) {
@@ -2168,8 +2168,8 @@ nlohmann::json ProcessSearchQuery(
                     namespace vp = tools3000::service::volume_policy;
                     const auto stats = tools3000::service::db::DatabaseManager::instance().getStats();
                     const bool searchIndexReady = g_SearchIndexReady.load(std::memory_order_acquire);
-                    const auto excludedDrives = g_IndexExcludeStore.getExcludedDrives();
-                    auto volTel = collectAggregatedVolumeTelemetry(snapshotParsers(), excludedDrives, searchIndexReady);
+                    const auto excludedKeys = g_IndexExcludeStore.getExcludedVolumeKeys();
+                    auto volTel = collectAggregatedVolumeTelemetry(snapshotParsers(), excludedKeys, searchIndexReady);
                     const uint64_t effectiveRecords = volTel.totalMemRecords > 0 ? volTel.totalMemRecords : stats.totalRecords;
                     const uint32_t effectiveVolumes = volTel.totalVolumes > 0 ? volTel.totalVolumes : stats.volumeCount;
                     const int initialWorkers = g_InitialIndexWorkers.load(std::memory_order_acquire);
@@ -2178,7 +2178,7 @@ nlohmann::json ProcessSearchQuery(
                     const bool snapshotInProgress = g_SnapshotInProgress.load(std::memory_order_acquire);
                     const bool isIndexing = !searchIndexReady || initialWorkers > 0 || dynamicWorkers > 0 ||
                                             rebuildInProgress || (volTel.indexedVolumes < volTel.totalVolumes);
-                    const bool partialIndex = (volTel.indexedVolumes > 0) && !volTel.indexingDrives.empty();
+                    const bool partialIndex = (volTel.indexedVolumes > 0) && !volTel.indexingVolumeKeys.empty();
                     if (volTel.activePhase == "idle" && snapshotInProgress) volTel.activePhase = "saving";
                     return {
                         {"success", true}, {"dbPath", WStringToString(stats.dbPath)},
@@ -2188,7 +2188,7 @@ nlohmann::json ProcessSearchQuery(
                         {"exists", stats.exists || volTel.totalMemRecords > 0},
                         {"indexing", isIndexing}, {"partialIndex", partialIndex},
                         {"indexingDrives", vp::drivesToJsonArray(volTel.indexingDrives)},
-                        {"excludedDrives", vp::drivesToJsonArray(excludedDrives)},
+                        {"excludedDrives", vp::volumeKeysToJsonArray(excludedKeys)},
                         {"phase", volTel.activePhase}, {"activeDrive", volTel.activeDrive},
                         {"activeVolumeLabel", volTel.activeVolumeLabel},
                         {"scannedRecords", volTel.activeScanned}, {"estimatedRecords", volTel.activeEstimated},
@@ -2210,8 +2210,10 @@ nlohmann::json ProcessSearchQuery(
                     const auto allParsers = toRawParserPointers(owners);
                     bool ok = tools3000::service::db::DatabaseManager::instance().saveSnapshot(allParsers);
                     if (ok) {
+                        const uint64_t savedTick = GetTickCount64();
                         recordPersistedUsns(allParsers);
-                        g_LastSnapshotSavedTick.store(GetTickCount64(), std::memory_order_release);
+                        g_LastSnapshotSavedTick.store(savedTick, std::memory_order_release);
+                        g_LastFullCompactTick.store(savedTick, std::memory_order_release);
                     }
                     return {{"success", ok}};
                 }
@@ -2322,6 +2324,7 @@ nlohmann::json ProcessSearchQuery(
                     vpExcludeOpts.excludeSystem = reqJson.value("excludeSystem", false);
                     vpExcludeOpts.excludeFolders = reqJson.value("excludeFolders", false);
                     vpExcludeOpts.excludeFiles = reqJson.value("excludeFiles", false);
+                    vpExcludeOpts.excludeShortcuts = reqJson.value("excludeShortcuts", false);
 
                     size_t vpMaxResults = 0;
                     if (const auto mrIt = reqJson.find("maxResults"); mrIt != reqJson.end() && !mrIt->is_null()) {
@@ -2407,18 +2410,18 @@ nlohmann::json ProcessSearchQuery(
                     size_t totalIndexed = 0;
                     uint64_t combinedGen = 0;
                     for (const auto& p : allParsers) {
-                        if (p && driveMatch(p->getDriveLetter())) {
+                        if (p && driveMatch(p->getHostDriveLetter())) {
                             if (p->isReadyForQuery()) {
                                 totalIndexed += p->getFileCount();
                                 combinedGen += p->getIndexGeneration();
                                 activeVolumes.push_back(p);
-                            } else {
+                            } else if (p->getDriveLetter() != 0) {
                                 vpIndexingDrives.push_back(p->getDriveLetter());
                             }
                         }
                     }
 
-                    if (vpExcludeOpts.excludeFolders && vpExcludeOpts.excludeFiles) {
+                    if (vpExcludeOpts.excludeFolders && vpExcludeOpts.excludeFiles && vpExcludeOpts.excludeShortcuts) {
                         tools3000::service::viewport::ViewportSessionStore::instance().closeSession(
                             0, effectiveClientSid);
                         const auto vpElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2848,10 +2851,10 @@ nlohmann::json ProcessSearchQuery(
     size_t totalIndexedFiles = 0;
     std::vector<char> queryIndexingDrives;
     for (const auto& parser : currentParsers) {
-        if (parser && isDriveEnabled(parser->getDriveLetter())) {
+        if (parser && isDriveEnabled(parser->getHostDriveLetter())) {
             if (parser->isReadyForQuery()) {
                 totalIndexedFiles += parser->getFileCount();
-            } else {
+            } else if (parser->getDriveLetter() != 0) {
                 queryIndexingDrives.push_back(parser->getDriveLetter());
             }
         }
@@ -2937,7 +2940,7 @@ nlohmann::json ProcessSearchQuery(
         std::vector<std::shared_ptr<MftParser>> activeParsers;
         activeParsers.reserve(parserOwners.size());
         for (const auto& parser : parserOwners) {
-            if (parser && parser->isReadyForQuery() && isDriveEnabled(parser->getDriveLetter())) {
+            if (parser && parser->isReadyForQuery() && isDriveEnabled(parser->getHostDriveLetter())) {
                 activeParsers.push_back(parser);
             }
         }
@@ -3058,7 +3061,7 @@ nlohmann::json ProcessSearchQuery(
 
             auto freshCandidates = std::make_shared<std::vector<ContentCandidate>>();
             for (const auto& parser : snapshotParsers()) {
-                if (!parser || !parser->isReadyForQuery() || !isDriveEnabled(parser->getDriveLetter())) continue;
+                if (!parser || !parser->isReadyForQuery() || !isDriveEnabled(parser->getHostDriveLetter())) continue;
                 if (isCancelled()) return outcome;
                 auto volumeCandidates = parser->CollectContentCandidates(
                     plan.fileFilterExpr, candidateOpts, isCancelled);
@@ -4050,40 +4053,25 @@ void IPCServerThread() {
 
     g_AcceptBackgroundJobs.store(true, std::memory_order_release);
 
-    // 扫描所有本地固定驱动器（启动期严格仅索引 DRIVE_FIXED，热插拔与非固定卷走运行期动态接入）
-    const DWORD driveMask = GetLogicalDrives();
-    g_KnownDriveMask.store(driveMask, std::memory_order_release);
+    // 扫描全部本地固定卷（传统盘符卷 + 无盘符目录挂载卷，统一由 VolumeMountPolicy 按 Everything 1.5 去重策略发现）
+    g_KnownDriveMask.store(GetLogicalDrives(), std::memory_order_release);
     char isolatedOnlyDrive = '\0';
     if (!g_IsolatedPortableToken.empty()) {
         wchar_t envBuf[8]{};
         if (GetEnvironmentVariableW(L"TOOLS3000_TEST_ONLY_DRIVE", envBuf, 8) > 0 && envBuf[0] != L'\0') {
-            const wchar_t ch = envBuf[0];
-            if (ch >= L'a' && ch <= L'z') isolatedOnlyDrive = static_cast<char>(ch - (L'a' - L'A'));
-            else if (ch >= L'A' && ch <= L'Z') isolatedOnlyDrive = static_cast<char>(ch);
+            isolatedOnlyDrive = tools3000::common::volume_mount::toUpperAsciiDrive(envBuf[0]);
         }
     }
     std::vector<std::shared_ptr<MftParser>> initialParsers;
-    for (char drive = 'A'; drive <= 'Z' && g_IsRunning.load(); ++drive) {
-        if (isolatedOnlyDrive != '\0' && drive != isolatedOnlyDrive) continue;
-        if (!(driveMask & (1u << (drive - 'A')))) continue;
-        if (g_IndexExcludeStore.isExcluded(drive)) {
-            spdlog::info("Skipping excluded drive {}: during automatic indexing", drive);
+    for (const auto& desc : tools3000::common::volume_mount::enumerateLocalFixedVolumes(isolatedOnlyDrive)) {
+        if (!g_IsRunning.load()) break;
+        if (g_IndexExcludeStore.isExcludedVolume(desc.volumeKey, desc.driveLetter)) {
+            spdlog::info("Skipping excluded volume {} during automatic indexing", desc.volumeKey);
             continue;
         }
-        const std::wstring root{static_cast<wchar_t>(drive), L':', L'\\'};
-        UINT driveType = GetDriveTypeW(root.c_str());
-        // 后台服务只自动索引本地固定卷。远程盘/可移动盘可能离线、休眠或在目录枚举
-        // 中无限期阻塞，不能拖慢登录和服务关停；后续由 WM_DEVICECHANGE 热插拔与按需索引接入。
-        if (driveType != DRIVE_FIXED) {
-            if (driveType == DRIVE_REMOTE || driveType == DRIVE_REMOVABLE) {
-                spdlog::info("Skipping non-fixed drive {}: during automatic indexing", drive);
-            }
-            continue;
-        }
-
         auto parser = std::make_shared<MftParser>();
         parser->setRealTimeValidation(true);
-        if (parser->Initialize(drive)) {
+        if (parser->Initialize(desc)) {
             registerVolumeDeviceNotify(parser);
             initialParsers.push_back(std::move(parser));
         }
@@ -4095,11 +4083,13 @@ void IPCServerThread() {
     }
     g_ParsersAssembled.store(true, std::memory_order_release);
 
-    // 按需唤醒时零拷贝挂载 EASYDB03（毫秒级）或兼容加载旧版 V2 快照，保障用户显式打开搜索窗口后秒级就绪
+    // 按需唤醒时零拷贝挂载 EASYDB03（毫秒级）+ 校验重放 EASYDL01 轻量侧车，或兼容加载旧版 V2 快照
     std::vector<MftParser*> rawParsers = toRawParserPointers(initialParsers);
     bool needsV3Upgrade = false;
+    bool deltaSidecarLoaded = false;
     const auto loadStart = std::chrono::steady_clock::now();
-    bool snapshotLoaded = tools3000::service::db::DatabaseManager::instance().loadSnapshot(rawParsers, &needsV3Upgrade);
+    bool snapshotLoaded = tools3000::service::db::DatabaseManager::instance().loadSnapshot(
+        rawParsers, &needsV3Upgrade, &deltaSidecarLoaded);
     const auto loadElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - loadStart).count();
     std::vector<std::thread> indexThreads;
@@ -4114,17 +4104,17 @@ void IPCServerThread() {
                         groupContainsRotationalDisk(group)));
                 for (const auto& pShared : group) {
                     if (!pShared || !g_IsRunning.load(std::memory_order_acquire)) break;
-                    const char drive = pShared->getDriveLetter();
+                    const std::string volKey = pShared->getVolumeKey();
                     try {
                         pShared->EnumerateFiles();
                         if (g_IsRunning.load(std::memory_order_acquire) && !pShared->isVolumeRemoved()) {
                             pShared->StartListening();
                         }
-                        spdlog::info("Indexed drive {}: ({})", drive, tag);
+                        spdlog::info("Indexed volume {} ({})", volKey, tag);
                     } catch (const std::exception& e) {
-                        spdlog::error("Initial indexing failed on drive {}: {}", drive, e.what());
+                        spdlog::error("Initial indexing failed on volume {}: {}", volKey, e.what());
                     } catch (...) {
-                        spdlog::error("Initial indexing failed on drive {} with unknown exception", drive);
+                        spdlog::error("Initial indexing failed on volume {} with unknown exception", volKey);
                     }
                 }
                 g_InitialIndexWorkers.fetch_sub(1, std::memory_order_release);
@@ -4133,37 +4123,22 @@ void IPCServerThread() {
     };
 
     if (snapshotLoaded) {
-        g_LastSnapshotSavedTick.store(GetTickCount64(), std::memory_order_release);
-        const ParserMemoryBreakdown loadStats = collectParserMemoryBreakdown(initialParsers);
-        std::vector<std::shared_ptr<MftParser>> missingParsers;
-        std::vector<MftParser*> unchangedPersistedParsers;
-        unchangedPersistedParsers.reserve(initialParsers.size());
-        bool anyCatchUpRescanned = false;
-        uint64_t maxCatchUpUsnSpanBytes = 0;
-        for (const auto& pShared : initialParsers) {
-            if (!pShared) continue;
-            const bool rescanned = pShared->consumeRescannedDuringCatchUp();
-            const uint64_t catchUpSpanBytes = pShared->consumeLastCatchUpUsnSpanBytes();
-            anyCatchUpRescanned = anyCatchUpRescanned || rescanned;
-            maxCatchUpUsnSpanBytes = (std::max)(maxCatchUpUsnSpanBytes, catchUpSpanBytes);
-            if (!rescanned && catchUpSpanBytes == 0 && pShared->getDeltaRecordCount() == 0) unchangedPersistedParsers.push_back(pShared.get());
-            if (pShared->getFileCount() == 0 && !pShared->isInitialScanDone()) missingParsers.push_back(pShared);
-            else pShared->StartListening();
-        }
-        // 仅将零增量卷登记为游标已同步，保留小幅增量卷待正常关机或周期检查点顺带落盘。
-        if (!unchangedPersistedParsers.empty()) recordPersistedUsns(unchangedPersistedParsers);
-        const bool shouldCompactAfterCatchUp = tools3000::service::ServiceStoragePolicy::shouldCompactAfterStartupCatchUp(
-            anyCatchUpRescanned, maxCatchUpUsnSpanBytes, loadStats.totalDeltaRecords, loadStats.anyUnmappedPopulatedVolume);
+        const uint64_t loadedTick = GetTickCount64();
+        g_LastSnapshotSavedTick.store(loadedTick, std::memory_order_release);
+        g_LastFullCompactTick.store(loadedTick, std::memory_order_release);
+        const auto startup = tools3000::service::summarizeStartupSnapshotLoad(
+            initialParsers, deltaSidecarLoaded, needsV3Upgrade);
+        // 将与磁盘快照/侧车游标严格同步的卷登记为已持久化，避免启动后无意义的重复落盘。
+        if (!startup.unchangedPersistedParsers.empty()) recordPersistedUsns(startup.unchangedPersistedParsers);
         spdlog::info(
-            "Loaded database snapshot from Tools3000.db in {} ms (mapped={} MB, privateIndex={} MB, deltaRecs={}, catchUpSpan={} MB, rescanned={}, compactNow={}, allMapped={}, needsV3Upgrade={})",
-            loadElapsedMs, loadStats.totalMappedBaselineBytes / (1024ULL * 1024ULL), loadStats.totalPrivateIndexBytes / (1024ULL * 1024ULL),
-            loadStats.totalDeltaRecords, maxCatchUpUsnSpanBytes / (1024ULL * 1024ULL), anyCatchUpRescanned ? "true" : "false",
-            shouldCompactAfterCatchUp ? "true" : "false", loadStats.allPopulatedVolumesMapped ? "true" : "false", needsV3Upgrade ? "true" : "false");
-        if (!missingParsers.empty()) launchGroupedInitialScans(missingParsers, "volume was unpopulated in snapshot");
-        if (!missingParsers.empty() || shouldCompactAfterCatchUp || needsV3Upgrade) {
-            const char* snapshotReason = anyCatchUpRescanned ? "USN catchup rescan"
-                : (needsV3Upgrade ? "Upgrade EASYDB02->EASYDB03 mmap" : (!missingParsers.empty() ? "Updated complete" : "USN catchup delta compact"));
-            scheduleSnapshot(initialParsers, snapshotReason);
+            "Loaded database snapshot from Tools3000.db in {} ms (mapped={} MB, privateIndex={} MB, deltaRecs={}, deltaLoaded={}, catchUpSpan={} MB, rescanned={}, compactNow={}, allMapped={}, needsV3Upgrade={})",
+            loadElapsedMs, startup.loadStats.totalMappedBaselineBytes / (1024ULL * 1024ULL), startup.loadStats.totalPrivateIndexBytes / (1024ULL * 1024ULL),
+            startup.loadStats.totalDeltaRecords, deltaSidecarLoaded ? "true" : "false",
+            startup.maxCatchUpUsnSpanBytes / (1024ULL * 1024ULL), startup.anyCatchUpRescanned ? "true" : "false",
+            startup.shouldCompactAfterCatchUp ? "true" : "false", startup.loadStats.allPopulatedVolumesMapped ? "true" : "false", needsV3Upgrade ? "true" : "false");
+        if (!startup.missingParsers.empty()) launchGroupedInitialScans(startup.missingParsers, "volume was unpopulated in snapshot");
+        if (startup.snapshotReason != nullptr) {
+            scheduleSnapshot(initialParsers, startup.snapshotReason);
         } else {
             HeapCompact(GetProcessHeap(), 0);
         }

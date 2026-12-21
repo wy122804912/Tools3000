@@ -8,6 +8,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "capture/PinWindowInternal.h"
+#include "capture/PinFoldThumbnailPolicy.h"
 #include "core/i18n/UiI18n.h"
 #include "capture/CaptureVectorIcons.h"
 #include "capture/FloatingGlassBar.h"
@@ -16,6 +17,8 @@
 #include "capture/PinGroupManager.h"
 #include "capture/PinInputController.h"
 #include "capture/PinFloatingBarWindow.h"
+#include "capture/PinNotePopup.h"
+#include "capture/PinNoteCaptionWindow.h"
 #include "capture/PinBorderChromeWindow.h"
 #include "capture/TextAnnotationHelper.h"
 #include "capture/TextReplaceEngine.h"
@@ -129,17 +132,6 @@ float PinWindow::measureUiTextWidth(const std::wstring& text, float dpiScale) {
     return std::ceil(static_cast<float>(text.size()) * 12.0f * safeScale);
 }
 
-SIZE PinWindow::computeFoldCapsuleSize(float dpiScale) {
-    const float safeScale = (dpiScale > 0.0f) ? dpiScale : 1.0f;
-    const bool isZh = tools3000::core::isUiLanguageChinese();
-    const wchar_t* txt = tools3000::core::trWCstrFor(isZh, L"贴图 (双击展开)", L"Pinned (Folded)");
-    const float textW = measureUiTextWidth(txt, safeScale);
-    const int foldW = static_cast<int>(std::ceil(
-        (std::max)(148.0f * safeScale, 34.0f * safeScale + textW + 14.0f * safeScale)));
-    const int foldH = static_cast<int>(std::lround(38.0f * safeScale));
-    return SIZE{foldW, foldH};
-}
-
 void PinWindow::updateHoverAnimation() {
     bool needsRender = false;
     float dt = (GetTickCount64() - m_hoverTime) / 150.0f;
@@ -173,47 +165,13 @@ bool PinWindow::createRenderResources(const cv::Mat& image) {
     invalidateZoomStageTexture();
     HRESULT hr;
 
-    if (!m_d2dFactory) {
-        hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, m_d2dFactory.GetAddressOf());
-        if (FAILED(hr)) return false;
-    }
-
     RECT rc{};
     GetClientRect(m_hwnd, &rc);
     const UINT targetW = static_cast<UINT>((std::max)(1L, rc.right - rc.left));
     const UINT targetH = static_cast<UINT>((std::max)(1L, rc.bottom - rc.top));
 
-    if (!m_renderTarget) {
-        auto rtProps = D2D1::RenderTargetProperties(
-            D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-            96.0f, 96.0f
-        );
-        // DXGI 硬件交换链单边上限为 16384；若超长贴图窗口超过硬件交换链上限则钳制后备缓冲或回退软件渲染目标
-        constexpr UINT kSafeInitMaxRtDim = 16384u;
-        auto hwndProps = D2D1::HwndRenderTargetProperties(
-            m_hwnd,
-            D2D1::SizeU((std::min)(targetW, kSafeInitMaxRtDim), (std::min)(targetH, kSafeInitMaxRtDim)),
-            D2D1_PRESENT_OPTIONS_IMMEDIATELY
-        );
-
-        hr = m_d2dFactory->CreateHwndRenderTarget(rtProps, hwndProps, m_renderTarget.GetAddressOf());
-        if (FAILED(hr)) {
-            auto swProps = D2D1::RenderTargetProperties(
-                D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-                96.0f, 96.0f
-            );
-            hr = m_d2dFactory->CreateHwndRenderTarget(swProps, hwndProps, m_renderTarget.GetAddressOf());
-            if (FAILED(hr)) return false;
-        }
-
-        // 禁用 D2D 的自动 DPI 缩放
-        m_renderTarget->SetDpi(96.0f, 96.0f);
-    } else {
-        m_renderTarget->SetDpi(96.0f, 96.0f);
-        const UINT32 maxRt = (std::max)(256u, m_renderTarget->GetMaximumBitmapSize());
-        m_renderTarget->Resize(D2D1::SizeU((std::min)(targetW, maxRt), (std::min)(targetH, maxRt)));
+    if (!ensurePrimaryRenderTarget(targetW, targetH)) {
+        return false;
     }
 
     // 针对被大幅缩小的巨幅参考贴图（如 4K 大图缩至 <=65% 挂在角落），自动上传匹配窗口物理分辨率的高质量抗锯齿 LOD 纹理，
@@ -335,21 +293,7 @@ void PinWindow::render() {
             GetClientRect(m_hwnd, &rc);
             const UINT targetW = static_cast<UINT>((std::max)(1L, rc.right - rc.left));
             const UINT targetH = static_cast<UINT>((std::max)(1L, rc.bottom - rc.top));
-            if (!m_d2dFactory) {
-                (void)D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, m_d2dFactory.GetAddressOf());
-            }
-            if (m_d2dFactory) {
-                auto rtProps = D2D1::RenderTargetProperties(
-                    D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-                    96.0f, 96.0f);
-                auto hwndProps = D2D1::HwndRenderTargetProperties(
-                    m_hwnd, D2D1::SizeU(targetW, targetH), D2D1_PRESENT_OPTIONS_IMMEDIATELY);
-                if (SUCCEEDED(m_d2dFactory->CreateHwndRenderTarget(rtProps, hwndProps, m_renderTarget.GetAddressOf())) &&
-                    m_renderTarget) {
-                    m_renderTarget->SetDpi(96.0f, 96.0f);
-                }
-            }
+            (void)ensurePrimaryRenderTarget(targetW, targetH);
         }
         if (!m_renderTarget) return;
     } else {
@@ -358,6 +302,18 @@ void PinWindow::render() {
             createRenderResources(activeDisplayImage());
         }
         if (!m_renderTarget || (!m_bitmap && m_bitmapTiles.empty())) return;
+    }
+
+    if (m_usePerPixelAlpha) {
+        if (!m_dcRenderTarget || !m_hwnd || !IsWindow(m_hwnd)) return;
+        RECT rc{};
+        GetClientRect(m_hwnd, &rc);
+        const UINT bindW = static_cast<UINT>((std::max)(1L, rc.right - rc.left));
+        const UINT bindH = static_cast<UINT>((std::max)(1L, rc.bottom - rc.top));
+        if (!ensureLayeredSurface(bindW, bindH)) return;
+        std::memset(m_layeredBits, 0, static_cast<size_t>(bindW) * static_cast<size_t>(bindH) * 4u);
+        RECT bindRc{0, 0, static_cast<LONG>(bindW), static_cast<LONG>(bindH)};
+        if (FAILED(m_dcRenderTarget->BindDC(m_layeredMemDc, &bindRc))) return;
     }
 
     PinFloatingBarShowRequest externalBarReq{};
@@ -370,45 +326,21 @@ void PinWindow::render() {
     m_lastChromeIsDark = pal.isDark;
     auto size = m_renderTarget->GetSize();
     if (m_folded) {
-        const float dpiScale = m_hwnd ? tools3000::core::dpi::scaleForWindow(m_hwnd) : m_dpiScale;
-        m_dpiScale = dpiScale;
-        const tools3000::core::AccentColorRGB themeRgb = FloatingGlassBar::effectiveAccentRGB();
-
-        ComPtr<ID2D1SolidColorBrush> bgBrush, textBrush, accentBrush;
-        m_renderTarget->CreateSolidColorBrush(pal.panelBg, bgBrush.GetAddressOf());
-        m_renderTarget->CreateSolidColorBrush(pal.textPrimary, textBrush.GetAddressOf());
-        const D2D1_COLOR_F foldAccent = (m_groupId >= PinGroupConstants::kMinGroupId)
-            ? PinGroupPalette::accentColor(m_groupId, 0.96f)
-            : D2D1::ColorF(themeRgb.r, themeRgb.g, themeRgb.b, 0.95f);
-        m_renderTarget->CreateSolidColorBrush(foldAccent, accentBrush.GetAddressOf());
-
-        const float foldStroke = 1.5f * dpiScale;
-        const float foldInset = 0.75f * dpiScale;
-        const float capsuleR = (std::max)(1.0f, 8.0f * dpiScale - foldInset);
-        D2D1_ROUNDED_RECT capsule = D2D1::RoundedRect(
-            D2D1::RectF(foldInset, foldInset,
-                        (std::max)(foldInset, size.width - foldInset),
-                        (std::max)(foldInset, size.height - foldInset)),
-            capsuleR, capsuleR);
-        if (bgBrush) m_renderTarget->FillRoundedRectangle(&capsule, bgBrush.Get());
-        if (accentBrush) m_renderTarget->DrawRoundedRectangle(&capsule, accentBrush.Get(), foldStroke);
-
-        // Fold 图标居左
-        auto iconRect = D2D1::RectF(6.0f * dpiScale, 6.0f * dpiScale, 30.0f * dpiScale, size.height - 6.0f * dpiScale);
-        CaptureVectorIcons::renderIcon(m_renderTarget.Get(), m_d2dFactory.Get(), CaptureIconId::ActionFold, iconRect, textBrush.Get(), dpiScale);
-
-        // 文字居右（复用缓存 DWrite 12px 格式，强制 NO_WRAP）
-        if (ensureTextResources(dpiScale) && m_uiLeadTextFormat && textBrush) {
+        renderFoldedThumbnail(size, pal.isDark, pal.textPrimary);
+        if (m_isHovering && !m_noteUtf8.empty() && !m_isDragging) {
             const bool isZh = tools3000::core::isUiLanguageChinese();
-            const wchar_t* txt = tools3000::core::trWCstrFor(isZh, L"贴图 (双击展开)", L"Pinned (Folded)");
-            const D2D1_RECT_F textRect = D2D1::RectF(
-                34.0f * dpiScale, 0.0f,
-                (std::max)(34.0f * dpiScale, size.width - 6.0f * dpiScale),
-                size.height);
-            m_renderTarget->DrawTextW(
-                txt, static_cast<UINT32>(wcslen(txt)),
-                m_uiLeadTextFormat.Get(), textRect, textBrush.Get(),
-                D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            std::wstring noteW = tools3000::core::WinUtils::utf8ToWstring(m_noteUtf8);
+            if (noteW.size() > 22) noteW = noteW.substr(0, 22) + L"…";
+            externalBarReq.kind = PinFloatingBarKind::HoverToolbar;
+            externalBarReq.sticky = false;
+            externalBarReq.preferAbove = true;
+            PinFloatingBarItem noteChip{};
+            noteChip.commandId = kPinBtnNote;
+            noteChip.icon = CaptureIconId::ToolPen;
+            noteChip.hasIcon = true;
+            noteChip.label = std::move(noteW);
+            noteChip.tooltip = tools3000::core::trWCstrFor(isZh, L"点击编辑贴图备注 (F2)", L"Click to edit pin note (F2)");
+            externalBarReq.items.push_back(std::move(noteChip));
         }
     } else {
         // 利用 Direct2D SetTransform 硬件矩阵直接缩放绘制源纹理（或二维瓦片），
@@ -531,7 +463,7 @@ void PinWindow::render() {
         clearTextReplaceToolbarRects();
         if (m_ocrReady) {
             std::lock_guard<std::mutex> lock(m_ocrMutex);
-            m_dpiScale = m_hwnd ? tools3000::core::dpi::scaleForWindow(m_hwnd) : m_dpiScale;
+            m_dpiScale = m_hwnd ? tools3000::core::WinUtils::getUiScale(m_hwnd) : m_dpiScale;
             const float dpiScale = m_hwnd ? tools3000::core::WinUtils::getUiScale(m_hwnd) : m_dpiScale;
             const tools3000::core::AccentColorRGB themeRgb = FloatingGlassBar::effectiveAccentRGB();
 
@@ -929,10 +861,13 @@ void PinWindow::render() {
                     }
                 } else {
                 const D2D1_RECT_F barRect = D2D1::RectF(barX, barY, barX + totalBarW, barY + totalBarH);
-                FloatingGlassBar::drawGlassPanel(m_renderTarget.Get(), barRect, 9.5f * dpiScale, pal.isDark);
+                FloatingGlassBar::drawGlassPanel(m_renderTarget.Get(), barRect, 11.5f * dpiScale, pal.isDark);
 
-                ComPtr<ID2D1SolidColorBrush> pillTextBrush, activeAccentBrush;
+                ComPtr<ID2D1SolidColorBrush> pillTextBrush, pillIconDefBrush, pillIconHovBrush, pillAccentTextBrush, activeAccentBrush;
                 m_renderTarget->CreateSolidColorBrush(pal.textPrimary, pillTextBrush.GetAddressOf());
+                m_renderTarget->CreateSolidColorBrush(pal.iconDefault, pillIconDefBrush.GetAddressOf());
+                m_renderTarget->CreateSolidColorBrush(pal.iconHover, pillIconHovBrush.GetAddressOf());
+                m_renderTarget->CreateSolidColorBrush(pal.accentText, pillAccentTextBrush.GetAddressOf());
                 const MarkupColor activeColor = currentTextMarkupColor();
                 m_renderTarget->CreateSolidColorBrush(
                     D2D1::ColorF(activeColor.r / 255.0f, activeColor.g / 255.0f, activeColor.b / 255.0f, 1.0f),
@@ -947,7 +882,7 @@ void PinWindow::render() {
                 auto drawCapsuleAction = [&](const D2D1_RECT_F& rc, CaptureIconId iconId, const wchar_t* txt,
                                              bool hovered, bool toggled = false, ID2D1Brush* customAccent = nullptr,
                                              bool segmentedElevated = false) {
-                    const float pillR = 6.2f * dpiScale;
+                    const float pillR = 7.0f * dpiScale;
                     if (segmentedElevated && toggled) {
                         // 高定立体浮起微晶滑块卡片（告别生硬警示红框）
                         ComPtr<ID2D1SolidColorBrush> shBrush, bodyBrush, rimBrush;
@@ -994,9 +929,13 @@ void PinWindow::render() {
                                       rc.right - 2.8f * dpiScale, rc.bottom - 2.2f * dpiScale)
                         : D2D1::RectF(rc.left + 4.5f * dpiScale, rc.top + 2.4f * dpiScale,
                                       rc.left + 22.0f * dpiScale, rc.bottom - 2.4f * dpiScale);
+                    ID2D1Brush* glyphBrush = (toggled && !segmentedElevated && pillAccentTextBrush)
+                        ? pillAccentTextBrush.Get()
+                        : (hovered && pillIconHovBrush ? pillIconHovBrush.Get()
+                            : (pillIconDefBrush ? pillIconDefBrush.Get() : pillTextBrush.Get()));
                     CaptureVectorIcons::renderIconWithAccent(
                         m_renderTarget.Get(), m_d2dFactory.Get(), iconId, icRc,
-                        pillTextBrush.Get(), customAccent ? customAccent : pillTextBrush.Get(), dpiScale);
+                        glyphBrush, customAccent ? customAccent : glyphBrush, dpiScale);
                     if (!iconOnly && ensureTextResources(dpiScale) && m_uiLeadTextFormat && pillTextBrush) {
                         const D2D1_RECT_F lblRc = D2D1::RectF(
                             rc.left + 23.0f * dpiScale, rc.top,
@@ -1483,14 +1422,14 @@ void PinWindow::render() {
                     pushTr(kPinBtnTrDone, doneLbl, 48.0f, true);
                 } else {
                 const D2D1_RECT_F trBarRc = D2D1::RectF(bx, by, bx + totalW, by + barH);
-                FloatingGlassBar::drawGlassPanel(m_renderTarget.Get(), trBarRc, 9.5f * dpiScale, pal.isDark);
+                FloatingGlassBar::drawGlassPanel(m_renderTarget.Get(), trBarRc, 11.5f * dpiScale, pal.isDark);
 
-                ComPtr<ID2D1SolidColorBrush> txtBr, subBr, accentBr, accentSoftBr, whiteBr;
+                ComPtr<ID2D1SolidColorBrush> txtBr, subBr, accentBr, accentTextBr, onAccentBr;
                 m_renderTarget->CreateSolidColorBrush(pal.textPrimary, txtBr.GetAddressOf());
                 m_renderTarget->CreateSolidColorBrush(pal.textSecondary, subBr.GetAddressOf());
                 m_renderTarget->CreateSolidColorBrush(D2D1::ColorF(themeRgb.r, themeRgb.g, themeRgb.b, 0.96f), accentBr.GetAddressOf());
-                m_renderTarget->CreateSolidColorBrush(D2D1::ColorF(themeRgb.r, themeRgb.g, themeRgb.b, pal.isDark ? 0.28f : 0.16f), accentSoftBr.GetAddressOf());
-                m_renderTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.98f), whiteBr.GetAddressOf());
+                m_renderTarget->CreateSolidColorBrush(pal.accentText, accentTextBr.GetAddressOf());
+                m_renderTarget->CreateSolidColorBrush(pal.onAccent, onAccentBr.GetAddressOf());
 
                 const float iTop = by + 3.5f * dpiScale;
                 const float iBot = by + barH - 3.5f * dpiScale;
@@ -1500,19 +1439,17 @@ void PinWindow::render() {
                                      bool isPrimary = false, bool isActive = false) {
                     outRc = D2D1::RectF(cx, iTop, cx + w, iBot);
                     const bool hov = (m_hoveredTrBtnId == btnId);
-                    if (isPrimary && accentBr) {
-                        m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(outRc, 6.5f * dpiScale, 6.5f * dpiScale), accentBr.Get());
-                        if (whiteBr) {
+                    if (isPrimary) {
+                        FloatingGlassBar::drawButtonPill(m_renderTarget.Get(), outRc, 7.0f * dpiScale,
+                                                         hov, false, false, true, 1.0f, pal.isDark);
+                        if (onAccentBr) {
                             m_renderTarget->DrawTextW(label, static_cast<UINT32>(wcslen(label)),
-                                                      m_uiCenterTextFormat.Get(), outRc, whiteBr.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                                      m_uiCenterTextFormat.Get(), outRc, onAccentBr.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
                         }
                     } else {
-                        if (isActive && accentSoftBr) {
-                            m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(outRc, 6.0f * dpiScale, 6.0f * dpiScale), accentSoftBr.Get());
-                        }
-                        FloatingGlassBar::drawButtonPill(m_renderTarget.Get(), outRc, 6.0f * dpiScale,
-                                                         hov, false, false, false, 0.96f, pal.isDark);
-                        ID2D1SolidColorBrush* useTxt = (isActive && accentBr && !pal.isDark) ? accentBr.Get() : txtBr.Get();
+                        FloatingGlassBar::drawButtonPill(m_renderTarget.Get(), outRc, 7.0f * dpiScale,
+                                                         hov, isActive, false, false, 1.0f, pal.isDark);
+                        ID2D1SolidColorBrush* useTxt = (isActive && accentTextBr) ? accentTextBr.Get() : txtBr.Get();
                         if (useTxt) {
                             m_renderTarget->DrawTextW(label, static_cast<UINT32>(wcslen(label)),
                                                       m_uiCenterTextFormat.Get(), outRc, useTxt, D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -1610,7 +1547,7 @@ void PinWindow::render() {
             }
         }
 
-        const float curDpiScale = m_hwnd ? tools3000::core::dpi::scaleForWindow(m_hwnd) : m_dpiScale;
+        const float curDpiScale = m_hwnd ? tools3000::core::WinUtils::getUiScale(m_hwnd) : m_dpiScale;
         // 统一净空策略：无论大/小贴图，顶部工具栏与分组快捷入口均物理剥离至外置无焦点微晶浮条
         // (PinFloatingBarWindow)，彻底杜绝压住图片首行文字与日常截屏污染；
         // 且外置浮条故意不加 WDA_EXCLUDEFROMCAPTURE，需要演示/反馈截图时拉大框选即可完整截下。
@@ -1618,6 +1555,7 @@ void PinWindow::render() {
         m_btnGroupBadgeRect = {};
         m_btnCardQuickCopyRect = {};
         m_btnCardSelectTextRect = {};
+
         if (externalBarReq.kind == PinFloatingBarKind::Hidden &&
             m_isHovering && m_hoverAlpha > 0.05f && !m_isSelectingText && !m_isDragging &&
             !m_cropMode && !m_resizeDrag.active() && m_editingTextReplaceIdx < 0) {
@@ -1657,6 +1595,24 @@ void PinWindow::render() {
                 PinFloatingBarItem div{};
                 div.isDivider = true;
                 externalBarReq.items.push_back(std::move(div));
+            }
+
+            // 0.5 自定义备注快捷按钮（永远保持纯图标紧凑对称，绝不把长备注文字塞进顶部工具条；备注内容独立展示于贴图正下方）
+            {
+                PinFloatingBarItem noteItem{};
+                noteItem.commandId = kPinBtnNote;
+                noteItem.icon = CaptureIconId::ToolPen;
+                noteItem.hasIcon = true;
+                if (!m_noteUtf8.empty()) {
+                    std::wstring notePreview = tools3000::core::WinUtils::utf8ToWstring(m_noteUtf8);
+                    if (notePreview.size() > 36) notePreview = notePreview.substr(0, 36) + L"…";
+                    noteItem.isActive = true;
+                    noteItem.tooltip = std::wstring(tools3000::core::trWCstrFor(isZh, L"编辑备注 (F2)", L"Edit Note (F2)")) +
+                                       L" · " + notePreview;
+                } else {
+                    noteItem.tooltip = tools3000::core::trWCstrFor(isZh, L"添加备注 (F2)", L"Add Note (F2)");
+                }
+                externalBarReq.items.push_back(std::move(noteItem));
             }
 
             auto pushTb = [&](int cmdId, CaptureIconId iconId, std::wstring tip,
@@ -1760,7 +1716,8 @@ void PinWindow::render() {
         const bool isSourceTextCard = !m_pinnedSourceText.empty();
         const bool hasGroup = (m_groupId >= PinGroupConstants::kMinGroupId);
         const bool isActiveHighlight = (m_focused || m_isHovering);
-        if (!m_zoomStageActive && !m_folded && (m_clickThrough || showPinBorder || showPinShadow)) {
+        const bool allowBorderChrome = !m_usePerPixelAlpha || isActiveHighlight || m_clickThrough;
+        if (allowBorderChrome && !m_zoomStageActive && !m_folded && (m_clickThrough || showPinBorder || showPinShadow)) {
             wantBorderChrome = true;
             borderChromeReq.dpiScale = curDpiScale;
             borderChromeReq.cornerRadiusPx = scaledCardR;
@@ -2377,18 +2334,32 @@ void PinWindow::render() {
     if (hrEnd == D2DERR_RECREATE_TARGET ||
         hrEnd == DXGI_ERROR_DEVICE_REMOVED ||
         hrEnd == DXGI_ERROR_DEVICE_RESET) {
-        m_renderTarget.Reset();
+        resetRenderTargets();
         m_bitmap.Reset();
+        m_foldPreviewBitmap.Reset();
         m_bitmapTiles.clear();
         if (m_hwnd && IsWindow(m_hwnd)) {
             InvalidateRect(m_hwnd, nullptr, FALSE);
         }
+    } else if (SUCCEEDED(hrEnd) && m_usePerPixelAlpha && m_layeredBits) {
+        if (!m_folded && !m_clickThrough) {
+            applyTransparentHitTestAlphaFloor(
+                static_cast<uint32_t*>(m_layeredBits),
+                static_cast<size_t>(m_layeredWidth) * static_cast<size_t>(m_layeredHeight));
+        }
+        m_layeredSurfaceReady = true;
+        presentLayeredSurface();
     }
 
     RECT currentWinRc{};
     const bool hasVisibleWinRc = (m_hwnd && IsWindow(m_hwnd) && IsWindowVisible(m_hwnd) && GetWindowRect(m_hwnd, &currentWinRc));
 
     if (wantBorderChrome && hasVisibleWinRc) {
+        if (m_usePerPixelAlpha) {
+            // 透明 PNG 贴图绝不在透明像素背后投影实心矩形灰底，悬停/聚焦仅保留轻盈边界线
+            borderChromeReq.shadowIntensity = 0.0f;
+            borderChromeReq.shadowRadiusPx = 0.0f;
+        }
         borderChromeReq.ownerHwnd = m_hwnd;
         borderChromeReq.pinScreenRect = currentWinRc;
         PinBorderChromeWindow::instance().setLowestPinAnchor(PinWindow::findLowestVisiblePinHwnd());
@@ -2397,7 +2368,8 @@ void PinWindow::render() {
         PinBorderChromeWindow::instance().hideIfOwnedBy(m_hwnd);
     }
 
-    if (externalBarReq.kind != PinFloatingBarKind::Hidden && hasVisibleWinRc) {
+    const bool notePopupOwned = (m_hwnd && PinNotePopup::instance().isOwnedBy(m_hwnd));
+    if (externalBarReq.kind != PinFloatingBarKind::Hidden && hasVisibleWinRc && !notePopupOwned) {
         externalBarReq.ownerHwnd = m_hwnd;
         externalBarReq.pinScreenRect = currentWinRc;
         externalBarReq.dpiScale = tools3000::core::WinUtils::getUiScale(m_hwnd);
@@ -2444,6 +2416,33 @@ void PinWindow::render() {
         PinFloatingBarWindow::instance().showOrUpdate(externalBarReq);
     } else if (m_hwnd) {
         PinFloatingBarWindow::instance().hideIfOwnedBy(m_hwnd);
+    }
+
+    // 贴图正下方独立微晶备注字幕胶囊（零遮挡图像、不撑胖顶部工具栏、点击原地编辑、截屏自动隐身）
+    if (m_hwnd && hasVisibleWinRc && !m_folded && !m_noteUtf8.empty() && !notePopupOwned && !m_cropMode) {
+        PinNoteCaptionRequest capReq{};
+        capReq.ownerHwnd = m_hwnd;
+        capReq.pinScreenRect = currentWinRc;
+        capReq.noteUtf8 = m_noteUtf8;
+        capReq.dpiScale = tools3000::core::WinUtils::getUiScale(m_hwnd);
+        capReq.isDarkTheme = pal.isDark;
+        if (PinFloatingBarWindow::instance().isVisibleFor(m_hwnd)) {
+            capReq.hasFloatingBarAvoid = true;
+            capReq.floatingBarScreenRect = PinFloatingBarWindow::instance().panelScreenRect();
+        }
+        std::weak_ptr<PinWindow> capWeakSelf;
+        try {
+            capWeakSelf = weak_from_this();
+        } catch (const std::bad_weak_ptr&) {
+        }
+        capReq.onClickEdit = [capWeakSelf]() {
+            if (auto p = capWeakSelf.lock(); p && p->isAlive()) {
+                p->openNoteEditor();
+            }
+        };
+        PinNoteCaptionWindow::instance().showOrUpdate(capReq);
+    } else if (m_hwnd) {
+        PinNoteCaptionWindow::instance().hideIfOwnedBy(m_hwnd);
     }
 }
 

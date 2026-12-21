@@ -577,14 +577,20 @@ TEST(GestureInputPolicyTest, Tools3000UiAndOverlayClassNames) {
     EXPECT_FALSE(keyStrokeShouldDismissTools3000Ui(MOD_CONTROL, 'T'));
     EXPECT_TRUE(keyStrokeIsCtrlW(MOD_CONTROL, 'W'));
     EXPECT_FALSE(keyStrokeIsCtrlW(MOD_CONTROL | MOD_SHIFT, 'W'));
-    EXPECT_TRUE(classNameStartsWith(L"Chrome_WidgetWin_1", L"Chrome_WidgetWin"));
-    EXPECT_FALSE(classNameStartsWith(L"OrpheusBrowserHost", L"Chrome_WidgetWin"));
-    EXPECT_TRUE(isTabbedBrowserClassName(L"Chrome_WidgetWin_1"));
-    EXPECT_TRUE(isTabbedBrowserClassName(L"Chrome_WidgetWin_0"));
-    EXPECT_TRUE(isTabbedBrowserClassName(L"MozillaWindowClass"));
-    EXPECT_TRUE(isTabbedBrowserClassName(L"CabinetWClass"));
-    EXPECT_FALSE(isTabbedBrowserClassName(L"OrpheusBrowserHost"));
-    EXPECT_FALSE(isTabbedBrowserClassName(L"Qt51514QWindowIcon"));
+    EXPECT_TRUE(isNonTabbedSingleWindowHostClassName(L"OrpheusBrowserHost"));
+    EXPECT_TRUE(isNonTabbedSingleWindowHostClassName(L"WeChatMainWndForPC"));
+    EXPECT_FALSE(isNonTabbedSingleWindowHostClassName(L"Chrome_WidgetWin_1"));
+    EXPECT_FALSE(isNonTabbedSingleWindowHostClassName(L"MozillaWindowClass"));
+    EXPECT_FALSE(isNonTabbedSingleWindowHostClassName(L"CabinetWClass"));
+    EXPECT_FALSE(isNonTabbedSingleWindowHostClassName(L"PX_WINDOW_CLASS"));
+    EXPECT_FALSE(isNonTabbedSingleWindowHostClassName(L"SUMATRA_PDF_FRAME"));
+    EXPECT_FALSE(isNonTabbedSingleWindowHostClassName(L"AcrobatSDIWindow"));
+    EXPECT_FALSE(isNonTabbedSingleWindowHostClassName(L"Notepad++"));
+    EXPECT_FALSE(isNonTabbedSingleWindowHostClassName(L"CASCADIA_HOSTING_WINDOW_CLASS"));
+    EXPECT_FALSE(isNonTabbedSingleWindowHostClassName(L"SunAwtFrame"));
+    EXPECT_FALSE(isNonTabbedSingleWindowHostClassName(L"Qt51514QWindowIcon"));
+    EXPECT_FALSE(isNonTabbedSingleWindowHostClassName(L"ApplicationFrameWindow"));
+    EXPECT_FALSE(isNonTabbedSingleWindowHostClassName(L""));
     EXPECT_TRUE(isProductivityToolkitClassName(L"Chrome_WidgetWin_1"));
     EXPECT_TRUE(isProductivityToolkitClassName(L"OrpheusBrowserHost"));
     EXPECT_TRUE(isProductivityToolkitClassName(L"CefBrowserWindow"));
@@ -652,7 +658,8 @@ TEST(GestureInputPolicyTest, Tools3000UiAndOverlayClassNames) {
     EXPECT_TRUE(keyStrokeShouldCloseWindow(MOD_ALT, VK_F4, L"Chrome_WidgetWin_1"));
     EXPECT_FALSE(keyStrokeShouldCloseWindow(MOD_CONTROL, 'W', L"Chrome_WidgetWin_1"));
     EXPECT_TRUE(keyStrokeShouldCloseWindow(MOD_CONTROL, 'W', L"OrpheusBrowserHost"));
-    EXPECT_TRUE(keyStrokeShouldCloseWindow(MOD_CONTROL, 'W', L"Qt51514QWindowIcon"));
+    EXPECT_TRUE(keyStrokeShouldCloseWindow(MOD_CONTROL, 'W', L"WeChatMainWndForPC"));
+    EXPECT_FALSE(keyStrokeShouldCloseWindow(MOD_CONTROL, 'W', L"Qt51514QWindowIcon"));
     EXPECT_TRUE(keyStrokeShouldCloseWindow(MOD_CONTROL, 'W', L"Tools3000_StudioPreviewWindow"));
     EXPECT_FALSE(keyStrokeShouldCloseWindow(MOD_CONTROL, 'T', L"OrpheusBrowserHost"));
     EXPECT_EQ(resolveCloseableWindow(nullptr), nullptr);
@@ -663,6 +670,65 @@ TEST(GestureInputPolicyTest, Tools3000UiAndOverlayClassNames) {
     EXPECT_TRUE(closeShouldSendKeyFallback(true, true));
     EXPECT_FALSE(closeShouldSendKeyFallback(false, true));
     EXPECT_GT(kCloseObserveTimeoutMs, 0u);
+}
+
+TEST(GestureInputPolicyTest, CtrlWPassthroughForNonBrowserTabbedAppsIssue341) {
+    // 非浏览器多标签软件、传统浏览器、资源管理器及通用框架宿主：
+    // 画 D-R (Ctrl+W) 必须忠实透传 Ctrl+W 给目标应用关闭当前标签/文档，严禁升格 WM_CLOSE 关掉整个窗口
+    constexpr std::wstring_view kPassthroughClasses[] = {
+        L"PX_WINDOW_CLASS",                 // Sublime Text
+        L"SUMATRA_PDF_FRAME",               // SumatraPDF
+        L"AcrobatSDIWindow",                // Adobe Acrobat
+        L"Notepad++",                       // Notepad++
+        L"CASCADIA_HOSTING_WINDOW_CLASS",   // Windows Terminal
+        L"SunAwtFrame",                     // JetBrains IDE
+        L"OpusApp",                         // Microsoft Word
+        L"XLMAIN",                          // Microsoft Excel
+        L"classFoxitReader",                // Foxit PDF Reader
+        L"Chrome_WidgetWin_1",              // Chrome / Edge / Electron
+        L"Chrome_WidgetWin_0",              // Chromium / Electron
+        L"MozillaWindowClass",              // Firefox
+        L"CabinetWClass",                   // Windows Explorer
+        L"Qt51514QWindowIcon",              // 通用 Qt 框架（避免误伤多标签 Qt 编辑器/阅读器）
+        L"ApplicationFrameWindow",          // UWP 容器（避免误伤 UWP 多标签应用）
+        L"UnknownThirdPartyTabbedEditor",   // 未知第三方窗口默认忠实透传
+        L"",                                // 空类名严禁升格关窗
+    };
+    for (const auto cls : kPassthroughClasses) {
+        EXPECT_FALSE(keyStrokeShouldCloseWindow(MOD_CONTROL, 'W', cls));
+        EXPECT_FALSE(keyStrokeShouldCloseWindow(MOD_CONTROL | MOD_SHIFT, 'W', cls));
+        EXPECT_TRUE(keyStrokeShouldCloseWindow(MOD_ALT, VK_F4, cls));
+    }
+
+    // Tools3000 自身无标签原生 UI 窗口与显式单窗黑名单宿主保留 Ctrl+W 升格关窗
+    constexpr std::wstring_view kSingleWindowCloseClasses[] = {
+        L"Tools3000_StudioPreviewWindow",
+        L"Tools3000_ClipboardWindow",
+        L"Tools3000_SearchWindow",
+        L"OrpheusBrowserHost",
+        L"WeChatMainWndForPC",
+    };
+    for (const auto cls : kSingleWindowCloseClasses) {
+        EXPECT_TRUE(keyStrokeShouldCloseWindow(MOD_CONTROL, 'W', cls));
+        EXPECT_TRUE(keyStrokeShouldCloseWindow(MOD_ALT, VK_F4, cls));
+        EXPECT_FALSE(keyStrokeShouldCloseWindow(MOD_CONTROL | MOD_SHIFT, 'W', cls));
+        EXPECT_FALSE(keyStrokeShouldCloseWindow(MOD_CONTROL | MOD_ALT, 'W', cls));
+        EXPECT_FALSE(keyStrokeShouldCloseWindow(MOD_CONTROL, 'T', cls));
+    }
+
+    // 系统桌面、任务栏与系统弹出菜单：无论 Ctrl+W 还是 Alt+F4 始终严格拦截
+    constexpr std::wstring_view kProtectedShellClasses[] = {
+        L"Progman",
+        L"WorkerW",
+        L"Shell_TrayWnd",
+        L"Shell_SecondaryTrayWnd",
+        L"SHELLDLL_DefView",
+        L"#32768",
+    };
+    for (const auto cls : kProtectedShellClasses) {
+        EXPECT_FALSE(keyStrokeShouldCloseWindow(MOD_CONTROL, 'W', cls));
+        EXPECT_FALSE(keyStrokeShouldCloseWindow(MOD_ALT, VK_F4, cls));
+    }
 }
 
 TEST(GestureInputPolicyTest, ResultToastRequiresRecognitionOrExcessive) {
@@ -3240,10 +3306,11 @@ TEST(GestureTrailOverlayTest, ExpandingDirtyRectAndZOrderTopmostRecovery) {
     EXPECT_EQ(winRect.bottom - winRect.top, expectedH);
 
     // 模拟第一轮手势：从小包围盒扩展到大包围盒，验证按需建合成器与 D2D1.1 DeviceContext 局部脏矩形渲染
+    // （7 域测试进程并发执行时冷建 D3D11/DComp 可能超过 600ms，放宽早退轮询上限消除高负载偶发超时）
     overlay.beginTrail();
     overlay.addPoint(120.0f, 120.0f);
     overlay.addPoint(140.0f, 140.0f);
-    for (int i = 0; i < 60 && !overlay.isCompositorReady(); ++i) {
+    for (int i = 0; i < 250 && !overlay.isCompositorReady(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     EXPECT_TRUE(overlay.isCompositorReady());
@@ -3251,7 +3318,9 @@ TEST(GestureTrailOverlayTest, ExpandingDirtyRectAndZOrderTopmostRecovery) {
     overlay.setRecognized(true);
     overlay.setLiveAction("→ [前进]");
     overlay.addPoint(620.0f, 420.0f);
-    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    for (int i = 0; i < 50 && !overlay.isVisible(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
     EXPECT_TRUE(overlay.isVisible());
     overlay.endTrail("→ [前进]");
 
@@ -3280,33 +3349,78 @@ TEST(GestureTrailOverlayTest, ExpandingDirtyRectAndZOrderTopmostRecovery) {
     overlay.shutdown();
 }
 
+TEST(GestureInputPolicyTest, GestureDeviceReuseRespectsMemoryPressure) {
+    using tools3000::gesture::gestureDeviceIdleBudgetMs;
+    EXPECT_EQ(gestureDeviceIdleBudgetMs(15'000, true, false), 180'000u);
+    EXPECT_EQ(gestureDeviceIdleBudgetMs(25'000, true, false), 300'000u);
+    EXPECT_EQ(gestureDeviceIdleBudgetMs(45'000, true, false), 540'000u);
+    EXPECT_EQ(gestureDeviceIdleBudgetMs(45'000, false, false), 45'000u);
+    EXPECT_EQ(gestureDeviceIdleBudgetMs(45'000, true, true), 0u);
+}
+
+// 手工计时回归，仅在有桌面且内存充足时运行。跨过旧版最长的 45 秒回收期限。
+TEST(GestureTrailOverlayTest, DISABLED_ReuseDeviceAfterFiftySecondsIdle) {
+    using namespace tools3000::gesture;
+    using Clock = std::chrono::steady_clock;
+    auto& overlay = GestureTrailOverlay::instance();
+    ASSERT_TRUE(overlay.initialize(GetModuleHandleW(nullptr)));
+    auto draw = [&]() {
+        const auto start = Clock::now();
+        overlay.beginTrail();
+        overlay.addPoint(160.0f, 160.0f);
+        overlay.addPoint(320.0f, 240.0f);
+        while ((!overlay.hasAllocatedSurfaces() || !overlay.isVisible()) &&
+               Clock::now() - start < std::chrono::seconds(3)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start);
+        EXPECT_TRUE(overlay.hasAllocatedSurfaces());
+        EXPECT_TRUE(overlay.isVisible());
+        overlay.hide();
+        return elapsed.count();
+    };
+    const auto coldUs = draw();
+    if (!overlay.isCompositorReady()) {
+        overlay.shutdown();
+        GTEST_SKIP() << "DirectComposition unavailable";
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(50));
+    EXPECT_FALSE(overlay.hasAllocatedSurfaces());
+    EXPECT_TRUE(overlay.isCompositorReady());
+    const auto reusedUs = draw();
+    overlay.shutdown();
+    std::cout << "Trail ready (us): cold=" << coldUs << " after50s=" << reusedUs << std::endl;
+}
+
 TEST(GestureTrailOverlayTest, IdleSurfaceReleaseFreesAndLazilyRecreatesOnNextGesture) {
     using namespace tools3000::gesture;
     auto& overlay = GestureTrailOverlay::instance();
     ASSERT_TRUE(overlay.initialize(GetModuleHandleW(nullptr)));
-    // 冷启动后合成器热就绪但尚未预占 4K 全屏显存表面（0MB 空载起点）
+    // 冷启动按需创建合成器，不预占全屏表面。
     EXPECT_FALSE(overlay.hasAllocatedSurfaces());
 
-    // 1. 首次手势按需懒分配全屏硬件/软件轨迹表面（惰性建 D3D11/DComp 在并发高负载下可能耗时 >40ms，采用条件等待消除竞态）
+    // 1. 首次手势按需懒分配全屏硬件/软件轨迹表面（惰性建 D3D11/DComp 在并发高负载下可能耗时 >600ms，采用条件等待消除竞态）
     overlay.beginTrail();
     overlay.addPoint(160.0f, 160.0f);
     overlay.addPoint(320.0f, 240.0f);
-    for (int i = 0; i < 60 && (!overlay.hasAllocatedSurfaces() || !overlay.isVisible()); ++i) {
+    for (int i = 0; i < 200 && (!overlay.hasAllocatedSurfaces() || !overlay.isVisible()); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     EXPECT_TRUE(overlay.hasAllocatedSurfaces());
     EXPECT_TRUE(overlay.isVisible());
     overlay.hide();
 
+    const bool hardwareReady = overlay.isCompositorReady();
     // 2. 闲置表面回收释放全部大尺寸表面与 DXGI 显存缓存，但保持合成器热就绪
     overlay.releaseIdleSurfacesNow();
     EXPECT_FALSE(overlay.hasAllocatedSurfaces());
+    EXPECT_EQ(overlay.isCompositorReady(), hardwareReady);
 
     // 3. 下一笔手势无缝按需懒重建表面并正常呈现
     overlay.beginTrail();
     overlay.addPoint(200.0f, 200.0f);
     overlay.addPoint(380.0f, 280.0f);
-    for (int i = 0; i < 60 && (!overlay.hasAllocatedSurfaces() || !overlay.isVisible()); ++i) {
+    for (int i = 0; i < 200 && (!overlay.hasAllocatedSurfaces() || !overlay.isVisible()); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     EXPECT_TRUE(overlay.hasAllocatedSurfaces());
@@ -3663,7 +3777,7 @@ TEST(GestureAuditRegressionTest, B1_KeyStrokeOemPunctuationRoundTripAndModifierO
 }
 
 TEST(GestureAuditRegressionTest, B2_BuiltinCommandFullRangeValidation0To43) {
-    EXPECT_EQ(static_cast<int>(kMaxBuiltinCommand), 57);
+    EXPECT_EQ(static_cast<int>(kMaxBuiltinCommand), 58);
     EXPECT_EQ(BuiltinCommand::PrevDesktop, BuiltinCommand::PrevVirtualDesktop);
     EXPECT_EQ(BuiltinCommand::NextDesktop, BuiltinCommand::NextVirtualDesktop);
     EXPECT_EQ(static_cast<int>(BuiltinCommand::WindowKitNextZone), 32);
@@ -3692,13 +3806,14 @@ TEST(GestureAuditRegressionTest, B2_BuiltinCommandFullRangeValidation0To43) {
     EXPECT_EQ(static_cast<int>(BuiltinCommand::ExecuteWorkflow), 55);
     EXPECT_EQ(static_cast<int>(BuiltinCommand::OpenTodo), 56);
     EXPECT_EQ(static_cast<int>(BuiltinCommand::ToggleScreenAnnotator), 57);
+    EXPECT_EQ(static_cast<int>(BuiltinCommand::ConvertChineseScript), 58);
 
-    for (int idx = 0; idx <= 57; ++idx) {
+    for (int idx = 0; idx <= 58; ++idx) {
         EXPECT_TRUE(isValidBuiltinCommandIndex(idx)) << "Expected valid index: " << idx;
         EXPECT_TRUE(isValidBuiltinCommandValue(idx)) << "Expected valid value: " << idx;
     }
     EXPECT_FALSE(isValidBuiltinCommandIndex(-1));
-    EXPECT_FALSE(isValidBuiltinCommandIndex(58));
+    EXPECT_FALSE(isValidBuiltinCommandIndex(59));
     EXPECT_FALSE(isValidBuiltinCommandValue(100));
 }
 
@@ -4097,7 +4212,8 @@ TEST(GestureAuditRegressionTest, TrailFadeActionHintAndNewBuiltinCommands) {
     EXPECT_TRUE(isValidBuiltinCommandIndex(55));
     EXPECT_TRUE(isValidBuiltinCommandIndex(56));
     EXPECT_TRUE(isValidBuiltinCommandIndex(57));
-    EXPECT_FALSE(isValidBuiltinCommandIndex(58));
+    EXPECT_TRUE(isValidBuiltinCommandIndex(58));
+    EXPECT_FALSE(isValidBuiltinCommandIndex(59));
 
     // 1.1 验证窗口管理布局与工作区扩展内置命令（38..43）及 builtinParam 序列化/透传
     EXPECT_EQ(static_cast<int>(BuiltinCommand::WindowKitOpenLayoutEditor), 38);
@@ -10443,4 +10559,622 @@ TEST(GestureEngineRegressionTest, AppProfileAndScopeRulePersistAcrossConfigReloa
     const auto evalAfterReload = engine.scopeRules().evaluateWindow(nullptr, L"msedge.exe", L"Chrome_WidgetWin_1");
     ASSERT_TRUE(evalAfterReload.has_value());
     EXPECT_EQ(*evalAfterReload, "app_msedge_test.exe");
+}
+
+TEST(GestureAuditRegressionTest, Issue332StaleLeftHoldSelfHealAndDesktopZeroMsBypass) {
+    using namespace tools3000::gesture;
+    using tools3000::core::BuiltinCommand;
+
+    // 1. 纯策略真值表：过期左键锚点自愈 & 摇杆未消费输入守恒
+    EXPECT_TRUE(shouldClearStaleLeftHold(true, true, false));
+    EXPECT_FALSE(shouldClearStaleLeftHold(true, true, true));
+    EXPECT_FALSE(shouldClearStaleLeftHold(true, false, false));
+    EXPECT_FALSE(shouldClearStaleLeftHold(false, true, false));
+
+    EXPECT_TRUE(shouldReinjectSuppressedRockerMiss(true, false));
+    EXPECT_FALSE(shouldReinjectSuppressedRockerMiss(false, false));
+    EXPECT_FALSE(shouldReinjectSuppressedRockerMiss(true, true));
+    EXPECT_FALSE(shouldReinjectSuppressedRockerMiss(false, true));
+
+    // 2. 桌面 0ms 原生直通纯策略（对称于任务栏，保持旧 7 参数调用兼容）
+    EXPECT_TRUE(shouldBypassHookForTargetWindow(
+        false, false, false, WM_RBUTTONDOWN, false, false, false, true, true, false, false));
+    EXPECT_FALSE(shouldBypassHookForTargetWindow(
+        false, false, false, WM_MBUTTONDOWN, false, false, false, true, true, false, false));
+    EXPECT_FALSE(shouldBypassHookForTargetWindow(
+        false, false, false, WM_MOUSEWHEEL, false, false, false, true, true, false, false));
+    EXPECT_TRUE(shouldBypassHookForTargetWindow(
+        false, false, false, WM_MBUTTONDOWN, false, false, false, true, false, true, false));
+    EXPECT_TRUE(shouldBypassHookForTargetWindow(
+        false, false, false, WM_MOUSEWHEEL, false, false, false, true, false, false, true));
+    EXPECT_FALSE(shouldBypassHookForTargetWindow(
+        false, false, false, WM_RBUTTONDOWN, false, false, false, false, true, true, true));
+
+    // 3. 端到端闭环：LeftDown 入队后 LeftUp 命中 shouldBypassAtPoint 早退，仍必须推入 WM_LBUTTONUP 同步包，
+    //    随后 RightDown 正常进入手势追踪而非黑洞；同时验证脏 m_leftHoldActive 通过权威快照自愈
+    auto& engine = GestureEngine::instance();
+    auto& hook = tools3000::gesture::MouseHook::instance();
+    auto& cmdDisp = BuiltinCommandDispatcher::instance();
+    auto& dispatcher = tools3000::core::MainThreadDispatcher::instance();
+
+    const bool prevEnabled = engine.isEnabled();
+    const bool prevPaused = engine.isPaused();
+    const bool prevTrail = engine.trailVisible();
+    const bool prevHint = engine.showActionHint();
+    const bool prevBypass = engine.autoBypassFullscreen();
+    const bool prevRocker = engine.enableRockerGestures();
+    const int prevMinSeg = engine.minSegmentDistance();
+    const std::string prevTrigger = engine.triggerButton();
+    const std::string prevTargetMode = engine.targetMode();
+    const auto prevProfiles = engine.getProfiles();
+    const auto prevRules = engine.scopeRules().getRules();
+
+    std::atomic<int> rightSwipeHits{0};
+    cmdDisp.registerHandler(BuiltinCommand::MediaPlayPause, [&]() { rightSwipeHits.fetch_add(1); });
+
+    struct ScopedRestore {
+        GestureEngine& eng;
+        tools3000::gesture::MouseHook& hk;
+        BuiltinCommandDispatcher& cd;
+        std::vector<GestureProfile> profiles;
+        std::vector<ScopeRule> rules;
+        bool enabled, paused, trail, hint, bypass, rocker;
+        int minSeg;
+        std::string trigger, targetMode;
+        ~ScopedRestore() {
+            cd.unregisterHandler(BuiltinCommand::MediaPlayPause);
+            eng.cancelActiveGesture();
+            hk.drainEvents(512);
+            hk.setBypassHook(false);
+            hk.setReinjectBlockedButtonMask(0);
+            hk.resetTriggerState();
+            hk.resetRockerStateForTesting();
+            const auto pkg = GestureEngine::buildProfileExportPackage(profiles, rules);
+            (void)eng.importProfilePackageJson(pkg, "replace", false);
+            eng.setTargetMode(targetMode);
+            eng.setEnableRockerGestures(rocker);
+            eng.setSuppressReinjectForTesting(false);
+            eng.setDpiScaleForTesting(0.0);
+            eng.setMinSegmentDistance(minSeg);
+            eng.setAutoBypassFullscreen(bypass);
+            eng.setTrailVisible(trail);
+            eng.setShowActionHint(hint);
+            eng.setPaused(paused);
+            eng.setEnabled(enabled, false);
+            eng.setTriggerButton(trigger);
+            eng.syncTriggerMask();
+        }
+    } restore{engine, hook, cmdDisp, prevProfiles, prevRules, prevEnabled, prevPaused,
+              prevTrail, prevHint, prevBypass, prevRocker, prevMinSeg, prevTrigger, prevTargetMode};
+
+    engine.cancelActiveGesture();
+    engine.setEnabled(true, false);
+    engine.setPaused(false);
+    engine.setTrailVisible(false);
+    engine.setShowActionHint(false);
+    engine.setAutoBypassFullscreen(false);
+    engine.setSuppressReinjectForTesting(true);
+    engine.setDpiScaleForTesting(1.0);
+    engine.setMinSegmentDistance(24);
+    engine.setTriggerButton("right");
+    engine.setTargetMode("active_window");
+    engine.scopeRules().clearRules();
+
+    GestureProfile prof("default");
+    prof.setTriggerState("right", TriggerModeState::Enabled);
+    {
+        GestureMapping swipeR{};
+        swipeR.gestureCode = "R";
+        swipeR.enabled = true;
+        swipeR.silentToast = true;
+        swipeR.action.type = ActionType::BuiltinCommand;
+        swipeR.action.builtinCmd = BuiltinCommand::MediaPlayPause;
+        swipeR.action.name = "Swipe Right Test";
+        prof.addMapping(swipeR);
+
+        GestureMapping lr{};
+        lr.gestureCode = kRockerCodeLeftRight;
+        lr.enabled = true;
+        lr.silentToast = true;
+        lr.action.type = ActionType::SendKeys;
+        lr.action.keyStroke = KeyStroke::fromString("Alt+Right");
+        lr.action.name = "LR Rocker";
+        prof.addMapping(lr);
+    }
+    engine.setProfile("default", prof);
+    engine.setEnableRockerGestures(true);
+    engine.syncTriggerMask();
+
+    hook.setEventCallback(nullptr);
+    hook.setPaused(false);
+    hook.setBypassHook(false);
+    hook.setReinjectBlockedButtonMask(0);
+    hook.setTaskbarBypassState(false, false, false);
+    hook.setDesktopBypassState(false, false, false);
+    hook.setScreenRecordActive(false);
+    hook.resetTriggerState();
+    hook.resetRockerStateForTesting();
+    hook.drainEvents(512);
+
+    // 3a. 模拟 #332 核心复现：LeftDown 入队后进入绕行态，LeftUp 命中 shouldBypassAtPoint 早退
+    MSLLHOOKSTRUCT raw{};
+    raw.pt = {400, 400};
+    EXPECT_FALSE(hook.handleRawMouseEvent(HC_ACTION, WM_LBUTTONDOWN, raw));
+    auto drainedDown = hook.drainEvents(16);
+    ASSERT_EQ(drainedDown.size(), 1u);
+    EXPECT_EQ(drainedDown[0].type, MouseEventType::LeftDown);
+    EXPECT_TRUE(drainedDown[0].hasLeftHoldTruth);
+    EXPECT_TRUE(drainedDown[0].leftHoldTruth);
+    EXPECT_FALSE(engine.handleMouseEventForTesting(drainedDown[0]));
+
+    // 切换绕行态后松开左键：物理事件必须 0ms 放行，但队列仍须收到带权威快照的 WM_LBUTTONUP 同步包
+    hook.setBypassHook(true);
+    raw.pt = {450, 400};
+    EXPECT_FALSE(hook.handleRawMouseEvent(HC_ACTION, WM_LBUTTONUP, raw));
+    auto drainedUp = hook.drainEvents(16);
+    ASSERT_EQ(drainedUp.size(), 1u);
+    EXPECT_EQ(drainedUp[0].type, MouseEventType::LeftUp);
+    EXPECT_FALSE(drainedUp[0].downWasSuppressed);
+    EXPECT_TRUE(drainedUp[0].hasLeftHoldTruth);
+    EXPECT_FALSE(drainedUp[0].leftHoldTruth);
+    EXPECT_FALSE(engine.handleMouseEventForTesting(drainedUp[0]));
+
+    // 解除绕行后按右键向右划动：必须正常进入追踪并触发手势（绝不黑洞）
+    hook.setBypassHook(false);
+    raw.pt = {460, 400};
+    EXPECT_TRUE(hook.handleRawMouseEvent(HC_ACTION, WM_RBUTTONDOWN, raw));
+    for (int x = 480; x <= 560; x += 20) {
+        raw.pt = {x, 400};
+        EXPECT_FALSE(hook.handleRawMouseEvent(HC_ACTION, WM_MOUSEMOVE, raw));
+    }
+    raw.pt = {560, 400};
+    EXPECT_TRUE(hook.handleRawMouseEvent(HC_ACTION, WM_RBUTTONUP, raw));
+    auto swipeEvents = hook.drainEvents(64);
+    ASSERT_GE(swipeEvents.size(), 3u);
+    for (const auto& ev : swipeEvents) {
+        engine.handleMouseEventForTesting(ev);
+    }
+    dispatcher.drain();
+    EXPECT_EQ(engine.state(), GestureState::Idle);
+    EXPECT_EQ(rightSwipeHits.load(), 1);
+
+    // 3b. 权威快照第二防线：人为在引擎遗留过期脏 m_leftHoldActive=true（仅喂 LeftDown，不喂 LeftUp），
+    //     随后喂入带 hasLeftHoldTruth=true, leftHoldTruth=false, downWasSuppressed=true 的 RightDown
+    MouseEvent staleLeft{};
+    staleLeft.type = MouseEventType::LeftDown;
+    staleLeft.position = {300, 300};
+    staleLeft.timestamp = std::chrono::steady_clock::now();
+    staleLeft.downWasSuppressed = false;
+    EXPECT_FALSE(engine.handleMouseEventForTesting(staleLeft));
+
+    MouseEvent healedRightDown{};
+    healedRightDown.type = MouseEventType::RightDown;
+    healedRightDown.position = {600, 400}; // 距左键起点 > 6px，若未自愈必进黑洞
+    healedRightDown.timestamp = std::chrono::steady_clock::now();
+    healedRightDown.downWasSuppressed = true;
+    healedRightDown.hasLeftHoldTruth = true;
+    healedRightDown.leftHoldTruth = false;
+    EXPECT_TRUE(engine.handleMouseEventForTesting(healedRightDown));
+    EXPECT_EQ(engine.state(), GestureState::Tracking);
+    for (int x = 620; x <= 700; x += 20) {
+        MouseEvent mv = healedRightDown;
+        mv.type = MouseEventType::Move;
+        mv.position = {x, 400};
+        engine.handleMouseEventForTesting(mv);
+    }
+    MouseEvent healedRightUp = healedRightDown;
+    healedRightUp.type = MouseEventType::RightUp;
+    healedRightUp.position = {700, 400};
+    EXPECT_TRUE(engine.handleMouseEventForTesting(healedRightUp));
+    dispatcher.drain();
+    EXPECT_EQ(engine.state(), GestureState::Idle);
+    EXPECT_EQ(rightSwipeHits.load(), 2);
+
+    // 3c. 验证 clearSwallowUpForTrigger 清理摇杆配对 UP 吞噬位，确保物理 RightUp 原样放行
+    hook.resetTriggerState();
+    hook.resetRockerStateForTesting();
+    raw.pt = {500, 500};
+    EXPECT_FALSE(hook.handleRawMouseEvent(HC_ACTION, WM_LBUTTONDOWN, raw));
+    raw.pt = {501, 500};
+    EXPECT_TRUE(hook.handleRawMouseEvent(HC_ACTION, WM_RBUTTONDOWN, raw));
+    hook.clearSwallowUpForTrigger(MouseEventType::RightDown);
+    EXPECT_FALSE(hook.handleRawMouseEvent(HC_ACTION, WM_RBUTTONUP, raw));
+    EXPECT_FALSE(hook.handleRawMouseEvent(HC_ACTION, WM_LBUTTONUP, raw));
+
+    // 3d. 验证 special_desktop 禁用右键后 syncTaskbarBypass 自动同步桌面 0ms 直通
+    GestureProfile desktopProf = GestureProfile::createDesktopProfile();
+    desktopProf.setTriggerState("right", TriggerModeState::Disabled);
+    engine.setProfile("special_desktop", desktopProf);
+    EXPECT_TRUE(hook.isDesktopRightClickBypassed());
+    EXPECT_FALSE(hook.isDesktopMiddleClickBypassed());
+    desktopProf.setTriggerState("right", TriggerModeState::Enabled);
+    engine.setProfile("special_desktop", desktopProf);
+    EXPECT_FALSE(hook.isDesktopRightClickBypassed());
+}
+
+TEST(GestureAuditRegressionTest, Issue331ReinjectFailureCircuitBreakerAndAutoBypass) {
+    using namespace tools3000::gesture;
+
+    // 1. 触发键掩码映射与非阻塞光标窗口诊断纯 ASCII 格式
+    EXPECT_EQ(triggerMaskBitForEvent(MouseEventType::RightDown), GestureTriggerMask::Right);
+    EXPECT_EQ(triggerMaskBitForEvent(MouseEventType::MiddleDown), GestureTriggerMask::Middle);
+    EXPECT_EQ(triggerMaskBitForEvent(MouseEventType::X1Down), GestureTriggerMask::X1);
+    EXPECT_EQ(triggerMaskBitForEvent(MouseEventType::X2Down), GestureTriggerMask::X2);
+    EXPECT_EQ(triggerMaskBitForEvent(MouseEventType::LeftDown), GestureTriggerMask::None);
+    EXPECT_EQ(triggerMaskBitForEvent(MouseEventType::Move), GestureTriggerMask::None);
+
+    const std::string diag = formatCursorWindowDiagnostics(POINT{10, 10});
+    EXPECT_NE(diag.find("hwnd="), std::string::npos);
+    EXPECT_NE(diag.find("class="), std::string::npos);
+    EXPECT_NE(diag.find("exe="), std::string::npos);
+    EXPECT_NE(diag.find("elevated="), std::string::npos);
+    for (unsigned char ch : diag) {
+        EXPECT_GE(ch, 0x20u);
+        EXPECT_LE(ch, 0x7Eu);
+    }
+
+    // 2. ReinjectFailureGuard 15s 滑窗连续 2 次熔断、成功归零、60s Toast 防刷屏与 clearAll 复位
+    ReinjectFailureGuard guard;
+    EXPECT_EQ(guard.trippedButtonMask(), 0u);
+
+    auto r1 = guard.recordFailure(MouseEventType::RightDown, 1000);
+    EXPECT_EQ(r1.consecutiveFailures, 1u);
+    EXPECT_FALSE(r1.trippedNow);
+    EXPECT_FALSE(r1.shouldNotifyToast);
+    EXPECT_EQ(r1.trippedMask, 0u);
+
+    // 超过 15s 窗口后再次失败重新计为 1，不误熔断
+    auto rWindowExpired = guard.recordFailure(MouseEventType::RightDown, 1000 + ReinjectFailureGuard::kFailureWindowMs + 1);
+    EXPECT_EQ(rWindowExpired.consecutiveFailures, 1u);
+    EXPECT_FALSE(rWindowExpired.trippedNow);
+    EXPECT_EQ(rWindowExpired.trippedMask, 0u);
+
+    // 成功后归零
+    guard.recordSuccess(MouseEventType::RightDown);
+    auto rAfterSuccess = guard.recordFailure(MouseEventType::RightDown, 20000);
+    EXPECT_EQ(rAfterSuccess.consecutiveFailures, 1u);
+    EXPECT_FALSE(rAfterSuccess.trippedNow);
+
+    // 15s 滑窗内第 2 次失败：立即熔断 Right 并弹出首次 Toast
+    auto rTripped = guard.recordFailure(MouseEventType::RightDown, 25000);
+    EXPECT_EQ(rTripped.consecutiveFailures, 2u);
+    EXPECT_TRUE(rTripped.trippedNow);
+    EXPECT_TRUE(rTripped.shouldNotifyToast);
+    EXPECT_EQ(rTripped.trippedMask, GestureTriggerMask::Right);
+    EXPECT_EQ(guard.trippedButtonMask(), GestureTriggerMask::Right);
+
+    // 已熔断键重复失败：不重复触发 trippedNow/Toast
+    auto rAlreadyTripped = guard.recordFailure(MouseEventType::RightDown, 26000);
+    EXPECT_FALSE(rAlreadyTripped.trippedNow);
+    EXPECT_FALSE(rAlreadyTripped.shouldNotifyToast);
+
+    // 60s 冷却期内另一键 Middle 连续 2 次失败：熔断 Middle，但抑制 Toast 刷屏
+    auto m1 = guard.recordFailure(MouseEventType::MiddleDown, 40000);
+    EXPECT_FALSE(m1.trippedNow);
+    auto m2 = guard.recordFailure(MouseEventType::MiddleDown, 41000);
+    EXPECT_TRUE(m2.trippedNow);
+    EXPECT_FALSE(m2.shouldNotifyToast);
+    EXPECT_EQ(m2.trippedMask, GestureTriggerMask::Right | GestureTriggerMask::Middle);
+
+    // 超过 60s 冷却期后 X1 连续 2 次失败：熔断 X1 且允许再次提示 Toast
+    auto x1 = guard.recordFailure(MouseEventType::X1Down, 25000 + ReinjectFailureGuard::kToastCooldownMs + 500);
+    EXPECT_FALSE(x1.trippedNow);
+    auto x2 = guard.recordFailure(MouseEventType::X1Down, 25000 + ReinjectFailureGuard::kToastCooldownMs + 1000);
+    EXPECT_TRUE(x2.trippedNow);
+    EXPECT_TRUE(x2.shouldNotifyToast);
+    EXPECT_EQ(x2.trippedMask, GestureTriggerMask::Right | GestureTriggerMask::Middle | GestureTriggerMask::X1);
+
+    // clearAll 清除全部熔断位与连续失败计数
+    guard.clearAll();
+    EXPECT_EQ(guard.trippedButtonMask(), 0u);
+    auto rAfterClear = guard.recordFailure(MouseEventType::RightDown, 100000);
+    EXPECT_EQ(rAfterClear.consecutiveFailures, 1u);
+    EXPECT_FALSE(rAfterClear.trippedNow);
+
+    // 3. MouseHook::setReinjectBlockedButtonMask 0ms 全局直通（不受 restrictToRect 限制）及引擎恢复清零
+    auto& engine = GestureEngine::instance();
+    auto& hook = tools3000::gesture::MouseHook::instance();
+    const bool prevPaused = hook.isPaused();
+    const bool prevBypass = hook.isBypassHook();
+    const TriggerMode prevMode = hook.triggerMode();
+    const uint32_t prevMask = hook.activeTriggerMask();
+    const uint32_t prevBlocked = hook.reinjectBlockedButtonMask();
+    const bool prevEngEnabled = engine.isEnabled();
+    const bool prevEngPaused = engine.isPaused();
+
+    hook.setEventCallback(nullptr);
+    hook.setPaused(false);
+    hook.setScreenRecordActive(false);
+    hook.setTaskbarBypassState(false, false, false);
+    hook.setDesktopBypassState(false, false, false);
+    hook.setBypassStateMask(false, 0u, true, RECT{0, 0, 50, 50});
+    hook.setTriggerMode(TriggerMode::All);
+    hook.setActiveTriggerMask(GestureTriggerMask::Right | GestureTriggerMask::Middle);
+    hook.resetTriggerState();
+    hook.resetRockerStateForTesting();
+    hook.drainRawPackets(256);
+
+    // 置位 Right 熔断掩码：即使光标位于 bypassRect 之外，WM_RBUTTONDOWN/UP 仍须 0ms 原生放行
+    hook.setReinjectBlockedButtonMask(GestureTriggerMask::Right);
+    EXPECT_EQ(hook.reinjectBlockedButtonMask(), GestureTriggerMask::Right);
+    MSLLHOOKSTRUCT raw{};
+    raw.pt = {600, 600};
+    EXPECT_TRUE(hook.shouldBypassAtPoint(raw.pt, WM_RBUTTONDOWN, 0));
+    EXPECT_FALSE(hook.handleRawMouseEvent(HC_ACTION, WM_RBUTTONDOWN, raw));
+    EXPECT_FALSE(hook.handleRawMouseEvent(HC_ACTION, WM_RBUTTONUP, raw));
+
+    // 未熔断的 Middle 键依然正常拦截
+    EXPECT_FALSE(hook.shouldBypassAtPoint(raw.pt, WM_MBUTTONDOWN, 0));
+    EXPECT_TRUE(hook.handleRawMouseEvent(HC_ACTION, WM_MBUTTONDOWN, raw));
+    EXPECT_TRUE(hook.handleRawMouseEvent(HC_ACTION, WM_MBUTTONUP, raw));
+
+    // setPaused(false) / setEnabled(true) / syncTriggerMask 显式恢复后自动清零熔断直通位
+    engine.setEnabled(true, false);
+    EXPECT_EQ(hook.reinjectBlockedButtonMask(), 0u);
+
+    hook.setReinjectBlockedButtonMask(GestureTriggerMask::Right);
+    engine.setPaused(false);
+    EXPECT_EQ(hook.reinjectBlockedButtonMask(), 0u);
+
+    hook.setReinjectBlockedButtonMask(GestureTriggerMask::Right);
+    engine.syncTriggerMask();
+    EXPECT_EQ(hook.reinjectBlockedButtonMask(), 0u);
+
+    // 清理恢复
+    hook.drainRawPackets(256);
+    hook.setReinjectBlockedButtonMask(prevBlocked);
+    hook.setBypassHook(prevBypass);
+    hook.setTriggerMode(prevMode);
+    hook.setActiveTriggerMask(prevMask);
+    hook.setPaused(prevPaused);
+    hook.resetTriggerState();
+    hook.resetRockerStateForTesting();
+    engine.setPaused(prevEngPaused);
+    engine.setEnabled(prevEngEnabled, false);
+    engine.syncTriggerMask();
+}
+
+TEST(GestureAuditRegressionTest, Issue337RecentBypassedGameWindowCrossWindowZeroMsPassThrough) {
+    using namespace tools3000::gesture;
+
+    // 1. 纯策略断言：命中最近识别的游戏根窗口时，任意鼠标触发键（含右键/中键/侧键）均 0ms 原生放行
+    EXPECT_TRUE(shouldBypassHookForTargetWindow(
+        false, false, false, WM_RBUTTONDOWN, false, false, false, false, false, false, false, true));
+    EXPECT_TRUE(shouldBypassHookForTargetWindow(
+        false, false, false, WM_MBUTTONDOWN, false, false, false, false, false, false, false, true));
+    EXPECT_TRUE(shouldBypassHookForTargetWindow(
+        false, false, false, WM_XBUTTONDOWN, false, false, false, false, false, false, false, true));
+    EXPECT_FALSE(shouldBypassHookForTargetWindow(
+        false, false, false, WM_RBUTTONDOWN, false, false, false, false, false, false, false, false));
+
+    // 2. Hook 原子缓存读写与 setAutoBypassFullscreen(false) 自动清零契约
+    auto& hook = tools3000::gesture::MouseHook::instance();
+    auto& engine = GestureEngine::instance();
+    const HWND prevGame = hook.recentBypassedGameWindow();
+    const bool prevAutoBypass = engine.autoBypassFullscreen();
+
+    const HWND fakeGameHwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x13370000));
+    hook.setRecentBypassedGameWindow(fakeGameHwnd);
+    EXPECT_EQ(hook.recentBypassedGameWindow(), fakeGameHwnd);
+
+    engine.setAutoBypassFullscreen(false);
+    EXPECT_EQ(hook.recentBypassedGameWindow(), nullptr);
+
+    engine.setAutoBypassFullscreen(prevAutoBypass);
+    hook.setRecentBypassedGameWindow(prevGame);
+}
+
+TEST(GestureAuditRegressionTest, Issue359EdgeGesturePreservesForegroundInsteadOfRaisingBehindFullscreen) {
+    using namespace tools3000::gesture;
+
+    // 1. 屏幕边缘触发 + UnderPointer 模式 + 前台小窗有效 + 边缘点命中背后全屏窗：必须锁定前台 (slot=2)，绝不抢焦
+    EXPECT_EQ(pickEffectiveGestureTargetSlot(GestureTargetMode::UnderPointer, true, true, true, true), 2);
+    EXPECT_EQ(pickEffectiveGestureTargetSlot(GestureTargetMode::Foreground, true, true, true, true), 2);
+
+    // 2. 边缘触发但无前台窗口时优雅回退到指针下窗口
+    EXPECT_EQ(pickEffectiveGestureTargetSlot(GestureTargetMode::UnderPointer, true, true, false, false), 0);
+    EXPECT_EQ(pickEffectiveGestureTargetSlot(GestureTargetMode::UnderPointer, true, false, true, false), 1);
+    EXPECT_EQ(pickEffectiveGestureTargetSlot(GestureTargetMode::UnderPointer, true, false, false, false), -1);
+
+    // 3. 非边缘普通手势 100% 保持原 UnderPointer / Foreground 语义不变
+    EXPECT_EQ(pickEffectiveGestureTargetSlot(GestureTargetMode::UnderPointer, false, true, true, true), 0);
+    EXPECT_EQ(pickEffectiveGestureTargetSlot(GestureTargetMode::UnderPointer, false, false, true, true), 1);
+    EXPECT_EQ(pickEffectiveGestureTargetSlot(GestureTargetMode::UnderPointer, false, false, false, true), -1);
+    EXPECT_EQ(pickEffectiveGestureTargetSlot(GestureTargetMode::Foreground, false, true, true, true), 2);
+}
+
+#include "gesture/HotCornerGeometry.h"
+#include "gesture/HotCornerConfigCodec.h"
+
+TEST(HotCornerEightZonesAndEdgesTest, Issue359And360GeometrySharedBoundaryTriStateAndIntercept) {
+    using namespace tools3000::gesture;
+
+    // 1. 双屏横向拼接拓扑：左屏 [0,0,1920,1080] + 右屏 [1920,0,3840,1080]
+    MonitorRectInfo monL{};
+    monL.id = "MON_L";
+    monL.rcMonitor = {0, 0, 1920, 1080};
+    monL.isPrimary = true;
+    monL.dpiScale = 1.0;
+
+    MonitorRectInfo monR{};
+    monR.id = "MON_R";
+    monR.rcMonitor = {1920, 0, 3840, 1080};
+    monR.isPrimary = false;
+    monR.dpiScale = 1.0;
+    const std::vector<MonitorRectInfo> dual = {monL, monR};
+
+    // 1a. 8 热区精准命中：左屏外侧左边缘 & 右屏外侧右边缘 & 角落优先于贴边
+    EXPECT_EQ(detectHotZoneInMonitor({0, 540}, monL), HotZone::LeftEdge);
+    EXPECT_EQ(detectHotZoneInMonitor({3839, 540}, monR), HotZone::RightEdge);
+    EXPECT_EQ(detectHotZoneInMonitor({0, 0}, monL), HotZone::TopLeft);
+    EXPECT_EQ(detectHotZoneInMonitor({960, 0}, monL), HotZone::TopEdge);
+    EXPECT_EQ(detectHotZoneInMonitor({960, 1079}, monL), HotZone::BottomEdge);
+
+    // 1b. 共享拼接边界屏蔽：左屏右边缘/右上角与右屏左边缘/左上角紧贴相接，必须被识别为共享边界并静音；外边缘不屏蔽
+    EXPECT_TRUE(isSharedMonitorBoundary({1919, 540}, HotZone::RightEdge, monL, dual));
+    EXPECT_TRUE(isSharedMonitorBoundary({1919, 0}, HotZone::TopRight, monL, dual));
+    EXPECT_TRUE(isSharedMonitorBoundary({1920, 540}, HotZone::LeftEdge, monR, dual));
+    EXPECT_FALSE(isSharedMonitorBoundary({0, 540}, HotZone::LeftEdge, monL, dual));
+    EXPECT_FALSE(isSharedMonitorBoundary({3839, 540}, HotZone::RightEdge, monR, dual));
+
+    // 1c. 微光承接条永远是极小局部包围盒（绝不变成全屏窗触发专注助手）
+    const RECT indEdge = computeZoneIndicatorRect(monR, HotZone::RightEdge);
+    EXPECT_GT(indEdge.right - indEdge.left, 0);
+    EXPECT_LE(indEdge.right - indEdge.left, 16);
+    EXPECT_LT(indEdge.bottom - indEdge.top, 600);
+
+    // 2. 三态多屏路由（Inherit / Custom / Disabled）
+    HotZoneProfile shared{};
+    shared.set(HotZone::RightEdge, HotZoneTrigger::LeftClick, HotCornerConfig{"builtin:10", ""});
+    shared.set(HotZone::RightEdge, HotZoneTrigger::WheelUp, HotCornerConfig{"keys:VolumeUp", ""});
+    shared.set(HotZone::RightEdge, HotZoneTrigger::WheelDown, HotCornerConfig{"keys:VolumeDown", ""});
+
+    std::unordered_map<std::string, MonitorHotZoneOverride> overrides;
+    MonitorHotZoneOverride ovR{};
+    ovR.mode = MonitorScopeMode::Custom;
+    ovR.profile.set(HotZone::RightEdge, HotZoneTrigger::LeftClick, HotCornerConfig{"builtin:16", ""});
+    overrides["MON_R"] = ovR;
+    MonitorHotZoneOverride ovOff{};
+    ovOff.mode = MonitorScopeMode::Disabled;
+    overrides["MON_OFF"] = ovOff;
+
+    EXPECT_EQ(resolveEffectiveSlot(shared, overrides, "MON_L", HotZone::RightEdge, HotZoneTrigger::LeftClick).action, "builtin:10");
+    EXPECT_EQ(resolveEffectiveSlot(shared, overrides, "MON_R", HotZone::RightEdge, HotZoneTrigger::LeftClick).action, "builtin:16");
+    EXPECT_TRUE(resolveEffectiveSlot(shared, overrides, "MON_OFF", HotZone::RightEdge, HotZoneTrigger::LeftClick).action.empty());
+
+    // 3. HotCornerEngine 拦截点击 + 配对 WM_LBUTTONUP 吞噬 + 滚轮触发 + 不改变前景焦点
+    auto& engine = HotCornerEngine::instance();
+    const bool prevEnabled = engine.isEnabled();
+    const bool prevBypass = engine.autoBypassFullscreen();
+    const bool prevIgnore = engine.ignoreSharedEdges();
+    const auto prevShared = engine.getSharedProfile();
+    const auto prevOverrides = engine.getMonitorOverrides();
+
+    std::vector<HotCornerEngine::DispatchRecord> dispatched;
+    engine.setEnabled(true);
+    engine.setAutoBypassFullscreen(false);
+    engine.setIgnoreSharedEdges(true);
+    engine.setMonitorsOverrideForTesting(dual);
+    engine.setSharedProfile(shared);
+    engine.setMonitorOverrides(overrides);
+    const HWND fakeFg = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x24680000));
+    engine.setForegroundWindowOverrideForTesting(fakeFg, true);
+    engine.setActionExecutorForTesting([&](const HotCornerEngine::DispatchRecord& rec) {
+        dispatched.push_back(rec);
+        return true;
+    });
+
+    // 右屏最右边缘左键点击：命中 MON_R 的 Custom 覆写 builtin:16，且消费 DOWN + 配对 UP，前景句柄纹丝不动
+    engine.setActiveZoneForTesting("MON_R", HotZone::RightEdge);
+    MSLLHOOKSTRUCT ev{};
+    ev.pt = {3839, 540};
+    EXPECT_TRUE(engine.injectRawMouseEventForTesting(WM_LBUTTONDOWN, ev, true));
+    EXPECT_TRUE(engine.injectRawMouseEventForTesting(WM_LBUTTONUP, ev, true));
+    ASSERT_EQ(dispatched.size(), 1u);
+    EXPECT_EQ(dispatched[0].monitorId, "MON_R");
+    EXPECT_EQ(dispatched[0].zone, HotZone::RightEdge);
+    EXPECT_EQ(dispatched[0].trigger, HotZoneTrigger::LeftClick);
+    EXPECT_EQ(dispatched[0].config.action, "builtin:16");
+    EXPECT_EQ(dispatched[0].foregroundWindow, fakeFg);
+
+    // 共享内边点击绝不拦截（自由跨屏）
+    engine.setActiveZoneForTesting("MON_L", HotZone::None);
+    ev.pt = {1919, 540};
+    EXPECT_FALSE(engine.injectRawMouseEventForTesting(WM_LBUTTONDOWN, ev, true));
+
+    // 左屏左边缘滚轮上滚（未配动作 -> 不拦截，交还业务窗口滚动）
+    ev.pt = {0, 540};
+    ev.mouseData = MAKELONG(0, WHEEL_DELTA);
+    EXPECT_FALSE(engine.injectRawMouseEventForTesting(WM_MOUSEWHEEL, ev, true));
+
+    // 还原测试夹具
+    engine.setActionExecutorForTesting(nullptr);
+    engine.setForegroundWindowOverrideForTesting(nullptr, false);
+    engine.setMonitorsOverrideForTesting({});
+    engine.setMonitorOverrides(prevOverrides);
+    engine.setSharedProfile(prevShared);
+    engine.setIgnoreSharedEdges(prevIgnore);
+    engine.setAutoBypassFullscreen(prevBypass);
+    engine.setEnabled(prevEnabled);
+}
+
+TEST(HotCornerConfigPersistenceTest, Issue399DeleteDefaultAndClearAllSurvivesDiskReload) {
+    using namespace tools3000::gesture;
+    auto& config = tools3000::core::ConfigManager::instance();
+
+    const auto tempRoot = std::filesystem::temp_directory_path() /
+        (L"Tools3000HotCornerPersist_" + std::to_wstring(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(tempRoot, ec);
+    std::filesystem::create_directories(tempRoot, ec);
+
+    struct ScopedCleanup {
+        tools3000::core::ConfigManager& cfg;
+        std::filesystem::path dir;
+        ~ScopedCleanup() {
+            cfg.shutdown();
+            std::error_code rmEc;
+            std::filesystem::remove_all(dir, rmEc);
+        }
+    } cleanup{config, tempRoot};
+
+    config.shutdown();
+    ASSERT_TRUE(config.initialize(tempRoot));
+
+    auto saveSection = [&](const HotZoneProfile& shared,
+                           const std::unordered_map<std::string, MonitorHotZoneOverride>& monitors,
+                           bool enabled) {
+        const auto storage = hotcorner_codec::buildStorageSectionJson(
+            shared, monitors, enabled, true, 300, true, true);
+        ASSERT_TRUE(config.set<nlohmann::json>("/gesture/hotCorners", storage));
+        ASSERT_TRUE(config.flush());
+    };
+    auto reloadSection = [&](HotZoneProfile& outShared,
+                             std::unordered_map<std::string, MonitorHotZoneOverride>& outMonitors) {
+        config.shutdown();
+        ASSERT_TRUE(config.initialize(tempRoot));
+        const auto sec = config.get<nlohmann::json>("/gesture/hotCorners", nlohmann::json::object());
+        bool enabled = false;
+        bool bypass = true;
+        int delay = 300;
+        bool showInd = true;
+        bool ignoreEdges = true;
+        hotcorner_codec::loadHotCornerSectionFromJson(
+            sec, outShared, outMonitors, enabled, bypass, delay, showInd, ignoreEdges);
+    };
+
+    // 1. 写入初始默认右上/右下 + 多显示器独立覆写
+    HotZoneProfile initialShared{};
+    initialShared.set(HotZone::TopRight, HotZoneTrigger::Hover, HotCornerConfig{"capture", ""});
+    initialShared.set(HotZone::BottomRight, HotZoneTrigger::Hover, HotCornerConfig{"search", ""});
+    std::unordered_map<std::string, MonitorHotZoneOverride> initialMonitors;
+    MonitorHotZoneOverride ovR{};
+    ovR.mode = MonitorScopeMode::Custom;
+    ovR.profile.set(HotZone::RightEdge, HotZoneTrigger::LeftClick, HotCornerConfig{"builtin:16", ""});
+    initialMonitors["MON_R"] = ovR;
+    saveSection(initialShared, initialMonitors, true);
+
+    // 2. 删除默认右上/右下并改为左上/左下，同时把 MON_R 切回继承共用（从 monitors 移除）
+    HotZoneProfile updatedShared{};
+    updatedShared.set(HotZone::TopLeft, HotZoneTrigger::LeftClick, HotCornerConfig{"capture", ""});
+    updatedShared.set(HotZone::BottomLeft, HotZoneTrigger::Hover, HotCornerConfig{"search", ""});
+    std::unordered_map<std::string, MonitorHotZoneOverride> emptyMonitors;
+    saveSection(updatedShared, emptyMonitors, true);
+
+    HotZoneProfile loadedShared{};
+    std::unordered_map<std::string, MonitorHotZoneOverride> loadedMonitors;
+    reloadSection(loadedShared, loadedMonitors);
+    EXPECT_TRUE(loadedShared.get(HotZone::TopRight, HotZoneTrigger::Hover).empty());
+    EXPECT_TRUE(loadedShared.get(HotZone::BottomRight, HotZoneTrigger::Hover).empty());
+    EXPECT_EQ(loadedShared.get(HotZone::TopLeft, HotZoneTrigger::LeftClick).action, "capture");
+    EXPECT_EQ(loadedShared.get(HotZone::BottomLeft, HotZoneTrigger::Hover).action, "search");
+    EXPECT_TRUE(loadedMonitors.empty());
+
+    // 3. 全部 8 热区彻底清空后冷重载：必须保持全空，绝不复活默认右上/右下
+    HotZoneProfile clearedShared{};
+    saveSection(clearedShared, emptyMonitors, true);
+    reloadSection(loadedShared, loadedMonitors);
+    EXPECT_FALSE(loadedShared.hasAnyAction());
+    EXPECT_TRUE(loadedShared.get(HotZone::TopRight, HotZoneTrigger::Hover).empty());
+    EXPECT_TRUE(loadedShared.get(HotZone::BottomRight, HotZoneTrigger::Hover).empty());
 }

@@ -6,6 +6,7 @@
 #include "ui/InPlaceTextReplacer.h"
 #include "ui/NativeUiHostClient.h"
 #include "ui/QuickTranslatePopupWindow.h"
+#include "ui/QuickTranslateZhConvertHelper.h"
 #include "clipboard/ClipboardManager.h"
 #include "core/commands/BuiltinCommandBus.h"
 #include "core/config/ConfigManager.h"
@@ -286,20 +287,8 @@ void NativeSuperPanelHost::ensureSubscriptions() {
             }
         });
 
-    m_themeSubId = tools3000::core::EventBus::instance().subscribe<tools3000::core::ThemeChangedEvent>(
-        [](const tools3000::core::ThemeChangedEvent&) {
-            auto& cfg = tools3000::core::ConfigManager::instance();
-            const json appearance{
-                {"dark", tools3000::core::NativeThemePalette::isEffectiveDarkMode()},
-                {"accentColor", cfg.get<std::string>("/general/accentColor", "blue")},
-                {"surfaceMaterial", cfg.get<std::string>("/general/surfaceMaterial", "mica")},
-                {"languageTag", cfg.get<std::string>("/general/language", "zh")},
-                {"fontFamily", cfg.get<std::string>("/general/fontFamily", "bundled")},
-            };
-            if (NativeUiHostClient::gpuiInstance().isConnected()) {
-                (void)NativeUiHostClient::gpuiInstance().sendCommand("superpanel", "setAppearance", appearance);
-            }
-        });
+    // 系统深浅色与外观变更由主进程统一的完整 appearance:changed 广播同步至 GPUI 全窗，
+    // 不在此处向 superpanel 单独推送缺少解析语种字段的残缺 setAppearance。
 }
 
 tools3000::core::DetectedContextSnapshot NativeSuperPanelHost::captureContextSnapshot(
@@ -371,13 +360,13 @@ void NativeSuperPanelHost::toggleAtCursor(POINT cursorPt, HWND preferredHwnd) {
             }
 
             auto& cfg = tools3000::core::ConfigManager::instance();
-            const std::string lang = cfg.get<std::string>("/general/language", "zh");
+            const std::string lang = cfg.get<std::string>("/general/language", "auto");
             const bool isZh = tools3000::core::isUiLanguageChinese();
             auto payload = tools3000::core::ActionPipelineEngine::instance().buildSuperPanelPayload(snap, isZh);
             payload["dark"] = tools3000::core::NativeThemePalette::isEffectiveDarkMode();
             payload["accentColor"] = cfg.get<std::string>("/general/accentColor", "blue");
             payload["languageTag"] = lang;
-            payload["fontFamily"] = cfg.get<std::string>("/general/fontFamily", "bundled");
+            payload["fontFamily"] = cfg.get<std::string>("/general/fontFamily", "auto");
             payload["anchorX"] = static_cast<int>(cursorPt.x);
             payload["anchorY"] = static_cast<int>(cursorPt.y);
 
@@ -507,6 +496,9 @@ void NativeSuperPanelHost::executeWorkflowWithContext(
             if (savedExternalHwnd && IsWindow(savedExternalHwnd) && GetForegroundWindow() != savedExternalHwnd) {
                 SetForegroundWindow(savedExternalHwnd);
                 Sleep(50);
+            }
+            if (QuickTranslateZhConvertHelper::dispatchPresetIfMatched(wf.id, pt, savedExternalHwnd)) {
+                return;
             }
             InPlaceTextReplacer::instance().runTransformAndReplaceAsync(
                 [wf](const std::string& selectedUtf8) {

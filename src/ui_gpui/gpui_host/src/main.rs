@@ -20,6 +20,7 @@ mod host_router;
 mod i18n;
 mod ipc_errors;
 mod memory_governor;
+mod power_monitor;
 mod theme_bridge;
 mod typography;
 mod ui_primitives;
@@ -70,10 +71,11 @@ use crate::views::tray_view::{
     TrayMenuView, TRAY_DEFAULT_HEIGHT_DIP, TRAY_DEFAULT_WIDTH_DIP, TRAY_WINDOW_TITLE,
 };
 use crate::window_shell::{
-    build_app_window_options, build_floating_popup_options, build_material_popup_options_at,
-    build_search_window_options, build_settings_window_options,
-    cleanup_own_window_backdrop_cache_by_title, configure_gpu_fallback_before_app_start,
-    configure_gpu_fallback_fast_before_app_start, current_working_set_mb, find_own_window_hwnd_u64,
+    build_app_window_options, build_floating_popup_options,
+    build_material_popup_options_for_anchor, build_search_window_options,
+    build_settings_window_options, cleanup_own_window_backdrop_cache_by_title,
+    configure_gpu_fallback_before_app_start, configure_gpu_fallback_fast_before_app_start,
+    current_working_set_mb, cursor_or_point_monitor_work_and_scale, find_own_window_hwnd_u64,
     hide_own_window_by_title, is_own_window_visible, is_search_window_foreground_on_current_desktop,
     place_and_focus_popup_window, place_bottom_right_toast_window, predict_popup_origin_dip,
     restore_search_window_placement_and_check_maximized,
@@ -537,6 +539,17 @@ fn run_explicit_memory_trim(wins: &Rc<RefCell<OpenWindows>>, cfg: GpuiMemoryConf
     let _ = trim_own_working_set(true, cfg.is_hdd);
 }
 
+/// 息屏期间允许无损暂停 DWM 合成、亮屏后自动恢复的自有可见窗口标题集合
+pub(crate) fn managed_suspendable_titles() -> &'static [&'static str] {
+    &[
+        TITLE_SETTINGS,
+        TITLE_SEARCH,
+        TODO_WINDOW_TITLE,
+        QUICKLOOK_WINDOW_TITLE,
+        TRANSLATOR_WINDOW_TITLE,
+    ]
+}
+
 /// 后台 5 秒周期巡检：执行 L1 隐藏浮窗 SwapChain 精准销毁 + L2 全窗归零自动退场 / 空壳热待命修剪
 fn run_memory_governance_tick(
     wins: &Rc<RefCell<OpenWindows>>,
@@ -545,10 +558,13 @@ fn run_memory_governance_tick(
     cx: &mut App,
 ) -> bool {
     let now = Instant::now();
-    let popup_delay = cfg.popup_idle_destroy_delay();
-    let quicklook_delay = cfg.quicklook_idle_destroy_delay();
-    let search_delay = cfg.search_idle_destroy_delay();
-    let reminder_delay = Duration::from_secs(REMINDER_IDLE_DESTROY_SECS);
+    let display_off = power_monitor::is_display_power_off();
+    let _ = power_monitor::take_display_power_transition();
+    // 息屏期间不等 45s/120s，立即销毁所有隐藏浮窗/次级窗口的 D3D11 SwapChain，杜绝无 vblank 下的 DWM 单核满载 (#367)
+    let popup_delay = if display_off { Duration::ZERO } else { cfg.popup_idle_destroy_delay() };
+    let quicklook_delay = if display_off { Duration::ZERO } else { cfg.quicklook_idle_destroy_delay() };
+    let search_delay = if display_off { Some(Duration::ZERO) } else { cfg.search_idle_destroy_delay() };
+    let reminder_delay = if display_off { Duration::ZERO } else { Duration::from_secs(REMINDER_IDLE_DESTROY_SECS) };
 
     // 探测设置窗是否持有外部交互租约（屏幕准星抓窗 / 全屏画手势 / 快捷键录制 / 二级模态窗 / 反馈提交中），
     // 有活跃租约时绝不意外触发退场或抢断工作集。
@@ -683,17 +699,21 @@ fn run_memory_governance_tick(
         // 6. L2 全窗归零治理（仅托管 IPC 模式且无外部交互租约时生效，绝不影响独立预览调试窗或抓窗/录手势任务）
         if ipc_managed && !settings_has_lease && !g.has_any_window_or_opening() && handles_to_destroy.is_empty() {
             let gone_since = *g.all_windows_gone_since.get_or_insert(now);
-            match cfg.zero_window_exit_delay() {
-                Some(exit_delay) => {
-                    if now.duration_since(gone_since) >= exit_delay {
-                        should_graceful_exit = true;
+            if display_off && !power_monitor::has_suspended_visible_windows() {
+                should_graceful_exit = true;
+            } else {
+                match cfg.zero_window_exit_delay() {
+                    Some(exit_delay) => {
+                        if now.duration_since(gone_since) >= exit_delay {
+                            should_graceful_exit = true;
+                        }
                     }
-                }
-                None => {
-                    // WarmStandby 极速热待命：空壳达 5 秒后执行一次工作集软修剪，压至 ~12-18 MB
-                    if !g.standby_trimmed_once && now.duration_since(gone_since) >= Duration::from_secs(5) {
-                        g.standby_trimmed_once = true;
-                        should_soft_trim = true;
+                    None => {
+                        // WarmStandby 极速热待命：空壳达 5 秒后执行一次工作集软修剪，压至 ~12-18 MB
+                        if !g.standby_trimmed_once && now.duration_since(gone_since) >= Duration::from_secs(5) {
+                            g.standby_trimmed_once = true;
+                            should_soft_trim = true;
+                        }
                     }
                 }
             }
@@ -779,6 +799,7 @@ fn open_or_focus_settings(
     let accent_in_view = live_accent.clone();
     let accent_after = live_accent;
     let task = gpui_kit::open_window(opts, cx, move |window, cx| {
+        theme_bridge::register_main_window_id(window.window_handle().window_id());
         // 趁 HWND 鲜活时在窗口关闭前持久化最终位置与最大化态，并清空 DWM 句柄缓存防止句柄复用污染
         window.on_window_should_close(cx, move |_window, _cx| {
             save_settings_window_placement(TITLE_SETTINGS);
@@ -817,6 +838,9 @@ fn open_or_focus_settings(
             let reveal_on_frame_once = revealed_once.clone();
             let _ = cx.update(|cx| {
                 let _ = handle.update(cx, |_, window, _cx| {
+                    if power_monitor::is_display_power_off() {
+                        return;
+                    }
                     window.refresh();
                     window.on_next_frame(move |_window, cx| {
                         if reveal_on_frame_once.swap(true, Ordering::AcqRel) {
@@ -993,6 +1017,7 @@ fn open_or_focus_search(
     let opts = build_search_window_options(TITLE_SEARCH, 980.0, 640.0, cx);
     let gate_for_view = search_gate.clone();
     let task = gpui_kit::open_window(opts, cx, move |window, cx| {
+        theme_bridge::register_main_window_id(window.window_handle().window_id());
         apply_gpui_theme(dark, &accent, Some(window), cx);
         cx.new(|cx| {
             let mut v =
@@ -1053,6 +1078,9 @@ fn open_or_focus_search(
             let view_frame = view.clone();
             let _ = cx.update(|cx| {
                 let _ = handle.update(cx, |_, window, _cx| {
+                    if power_monitor::is_display_power_off() {
+                        return;
+                    }
                     window.refresh();
                     window.on_next_frame(move |_window, cx| {
                         if reveal_on_frame_once.swap(true, Ordering::AcqRel) {
@@ -1182,6 +1210,7 @@ fn open_or_focus_quicklook(
     let accent_in_view = live_accent.clone();
     let accent_after = live_accent;
     let task = gpui_kit::open_window(opts, cx, move |window, cx| {
+        theme_bridge::register_main_window_id(window.window_handle().window_id());
         window.on_window_should_close(cx, move |_window, _cx| {
             cleanup_own_window_backdrop_cache_by_title(QUICKLOOK_WINDOW_TITLE);
             true
@@ -1290,6 +1319,7 @@ fn open_or_focus_translator(
     let accent_in_view = live_accent.clone();
     let accent_after = live_accent;
     let task = gpui_kit::open_window(opts, cx, move |window, cx| {
+        theme_bridge::register_main_window_id(window.window_handle().window_id());
         window.on_window_should_close(cx, move |_window, _cx| {
             cleanup_own_window_backdrop_cache_by_title(TRANSLATOR_WINDOW_TITLE);
             true
@@ -1394,6 +1424,7 @@ fn open_or_focus_todo(
     let live_accent = current_effective_accent_id(&accent);
     let opts = build_app_window_options(TITLE_TODO, 1120.0, 720.0, 330.0, 420.0, cx);
     let task = gpui_kit::open_window(opts, cx, move |window, cx| {
+        theme_bridge::register_main_window_id(window.window_handle().window_id());
         window.on_window_should_close(cx, move |_window, _cx| {
             cleanup_own_window_backdrop_cache_by_title(TITLE_TODO);
             true
@@ -1473,8 +1504,9 @@ fn open_or_focus_todo_quick_add(
         if ok {
             let _ = sync_own_popup_backdrop_by_title(QUICK_ADD_WINDOW_TITLE, live_dark, cur_mat);
             let _ = place_and_focus_quick_add_centered(QUICK_ADD_WIDTH_DIP, QUICK_ADD_HEIGHT_DIP);
+            // PopUp 显窗与前台聚焦已由 place_and_focus_quick_add_centered 完成，禁止调 activate_window()
+            // 避免 GPUI 异步消费 initial_placement 覆写尺寸/位置或注入假 Alt 键
             let _ = handle.update(cx, |_, window, cx| {
-                window.activate_window();
                 view.update(cx, |v, cx| v.focus_input(window, cx));
             });
             return;
@@ -1487,10 +1519,12 @@ fn open_or_focus_todo_quick_add(
     wins.borrow_mut().opening_todo_quick_add = true;
 
     let initial_origin = predict_quick_add_origin_dip(QUICK_ADD_WIDTH_DIP, QUICK_ADD_HEIGHT_DIP);
-    let opts = build_material_popup_options_at(
+    let opts = build_material_popup_options_for_anchor(
         QUICK_ADD_WINDOW_TITLE,
         QUICK_ADD_WIDTH_DIP,
         QUICK_ADD_HEIGHT_DIP,
+        0,
+        0,
         initial_origin,
         cx,
     );
@@ -1518,7 +1552,6 @@ fn open_or_focus_todo_quick_add(
             let _ = place_and_focus_quick_add_centered(QUICK_ADD_WIDTH_DIP, QUICK_ADD_HEIGHT_DIP);
             let _ = cx.update(|cx| {
                 let _ = handle.update(cx, |_, window, cx| {
-                    window.activate_window();
                     view.update(cx, |v, cx| v.focus_input(window, cx));
                 });
             });
@@ -1618,6 +1651,7 @@ fn toggle_tray_window(
                 current_surface_material(),
             );
             // 先在隐藏态精确落位到新锚点坐标，再一次性显窗获焦，杜绝跨屏/任务栏换位复弹时在旧坐标闪现 1 帧
+            // 且不再调用 window.activate_window()，防止 GPUI 异步 SetWindowPlacement 覆写位置/尺寸
             let _ = place_and_focus_popup_window(
                 TRAY_WINDOW_TITLE,
                 anchor.anchor_x,
@@ -1631,9 +1665,6 @@ fn toggle_tray_window(
                 anchor.scale,
                 true,
             );
-            let _ = handle.update(cx, |_, window, _| {
-                window.activate_window();
-            });
             return;
         }
         wins.borrow_mut().tray = None;
@@ -1656,10 +1687,12 @@ fn toggle_tray_window(
         anchor.scale,
         true,
     );
-    let opts = build_material_popup_options_at(
+    let opts = build_material_popup_options_for_anchor(
         TRAY_WINDOW_TITLE,
         TRAY_WIDTH_DIP,
         TRAY_HEIGHT_DIP,
+        anchor.anchor_x,
+        anchor.anchor_y,
         initial_origin,
         cx,
     );
@@ -1723,6 +1756,8 @@ fn show_superpanel_window(
     accent: String,
     cx: &mut App,
 ) {
+    let (mon_wl, mon_wt, mon_wr, mon_wb, mon_scale) =
+        cursor_or_point_monitor_work_and_scale(anchor_x, anchor_y);
     let existing = wins.borrow().superpanel.clone();
     if let Some((handle, view)) = existing {
         let p_clone = payload.clone();
@@ -1737,23 +1772,21 @@ fn show_superpanel_window(
                 dark,
                 current_surface_material(),
             );
-            // 先隐藏态落位再激活，杜绝跨屏复弹在旧坐标闪 1 帧
+            // 先隐藏态落位再激活，杜绝跨屏复弹在旧坐标闪 1 帧；
+            // 不调用 window.activate_window()，防止 GPUI 异步消费 initial_placement 把窗口覆写回巨型默认矩形或模拟假 Alt
             let _ = place_and_focus_popup_window(
                 SUPERPANEL_WINDOW_TITLE,
                 anchor_x,
                 anchor_y,
-                0,
-                0,
-                0,
-                0,
+                mon_wl,
+                mon_wt,
+                mon_wr,
+                mon_wb,
                 SUPERPANEL_WIDTH_DIP,
                 SUPERPANEL_HEIGHT_DIP,
-                1.0,
+                mon_scale,
                 false,
             );
-            let _ = handle.update(cx, |_, window, _| {
-                window.activate_window();
-            });
             return;
         }
         wins.borrow_mut().superpanel = None;
@@ -1766,19 +1799,21 @@ fn show_superpanel_window(
     let initial_origin = predict_popup_origin_dip(
         anchor_x,
         anchor_y,
-        0,
-        0,
-        0,
-        0,
+        mon_wl,
+        mon_wt,
+        mon_wr,
+        mon_wb,
         SUPERPANEL_WIDTH_DIP,
         SUPERPANEL_HEIGHT_DIP,
-        1.0,
+        mon_scale,
         false,
     );
-    let opts = build_material_popup_options_at(
+    let opts = build_material_popup_options_for_anchor(
         SUPERPANEL_WINDOW_TITLE,
         SUPERPANEL_WIDTH_DIP,
         SUPERPANEL_HEIGHT_DIP,
+        anchor_x,
+        anchor_y,
         initial_origin,
         cx,
     );
@@ -1804,17 +1839,19 @@ fn show_superpanel_window(
                 current_effective_dark_mode(live_dark),
                 current_surface_material(),
             );
+            let (live_wl, live_wt, live_wr, live_wb, live_scale) =
+                cursor_or_point_monitor_work_and_scale(anchor_x, anchor_y);
             let _ = place_and_focus_popup_window(
                 SUPERPANEL_WINDOW_TITLE,
                 anchor_x,
                 anchor_y,
-                0,
-                0,
-                0,
-                0,
+                live_wl,
+                live_wt,
+                live_wr,
+                live_wb,
                 SUPERPANEL_WIDTH_DIP,
                 SUPERPANEL_HEIGHT_DIP,
-                1.0,
+                live_scale,
                 false,
             );
         }
@@ -1885,6 +1922,7 @@ fn execute_quick_add_todo_json(payload: &Value) -> Result<(), String> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
+        ..Default::default()
     };
     let mut store =
         tools3000_todo_engine::TodoStore::open(tools3000_todo_engine::TodoStore::default_data_dir())?;
@@ -2085,7 +2123,7 @@ fn main() {
                             work_top: 0,
                             work_right: 0,
                             work_bottom: 0,
-                            scale: 1.0,
+                            scale: 0.0,
                             invoker_dock_hwnd: 0,
                         },
                         initial_dark,
@@ -2163,6 +2201,9 @@ fn main() {
             let mut cur_dark = initial_dark;
             let mut cur_accent = initial_accent.clone();
             let mem_cfg = Rc::new(RefCell::new(GpuiMemoryConfig::default()));
+
+            // 启动后台零开销显示器息屏监听线程 (#367)
+            power_monitor::start_display_power_monitor();
 
             // 后台 5 秒周期四级内存治理巡检协程（极零 CPU 开销）
             {

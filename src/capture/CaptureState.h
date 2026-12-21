@@ -3,8 +3,10 @@
 #define TOOLS3000_CAPTURE_CAPTURE_STATE_H
 
 #include "capture/ScreenCapture.h"
+#include "capture/CaptureCollage.h"
 #include "capture/MarkupEngine.h"
 #include "capture/BeautyShell.h"
+#include "capture/CaptureToolbarCustomizer.h"
 #include "capture/ScreenRecorder.h"
 
 #include <windows.h>
@@ -37,7 +39,7 @@ enum class ToolbarCommand {
     StartRecord,
     ToggleBeautyShell,       // 一键切换美化外壳导出模式 (CleanShot X / PixPin 风格)
     Copy,                    // 复制到剪贴板 (Ctrl+C)
-    QuickSave,               // 一键快速保存到默认截图目录 (Ctrl+Shift+S，右键另存为)
+    QuickSave,               // 保留原命令 ID，左键另存为，右键快速保存
     Confirm,
     Cancel,
     // 二级属性栏专属命令
@@ -102,6 +104,9 @@ enum class ToolbarCommand {
     SideCycleAspectRatio,    // 侧边快速锁定/切换选区固定比例 (自由/16:9/4:3/1:1/黄金比例)
     ScanQrCode,              // 主动识别选区内二维码（Ctrl+Q 可自定义，弹出多码微晶结果浮窗）
     ToggleEffectBrushMode,   // 切换马赛克/模糊/智能消除绘制形态（0=矩形框, 1=自由涂抹画笔）
+    ToggleToolbarCustomizer, // 打开/关闭截图工具栏现场就地自定义浮卡（永久锁定不可隐藏）
+    ToggleCaptureWatermark,  // 截屏现场一键开关全局截图水印 (#377-6)
+    StartCollage,
 };
 
 enum class AspectRatioPreset {
@@ -171,6 +176,7 @@ enum class DropdownType {
     TextFontFamily,      // 截图标注文字字体选择（精选置顶 + 底部懒加载更多系统字体）
     TextStylePanel,      // 截图标注文字样式与 6 套一键预设面板（粗斜下划线/对齐/描边粗细/圆角/线型/投影/曲线底线）
     ArrowAppearancePanel,// 箭头外观微面板（柔和投影 / 箭头外描边开关 + 描边粗细与颜色，默认全关）
+    ScrollCaptureMode,   // 长截图按钮悬停方向直选子菜单（纵向自动 / 纵向手动 / 横向 / 全向）(#377-2a)
 };
 
 /// 截图标注工具参数隔离族（彻底杜绝跨工具线宽与颜色串台污染）
@@ -330,6 +336,8 @@ struct CaptureCompletion {
     ImageFormat format = ImageFormat::PNG;
     std::string sourceApp;
     std::string windowTitle;
+    /// 可选的幂等收尾回调：供交付管线在写入剪贴板之后、执行慢速磁盘落盘之前，即时隐藏覆盖层并归还前台焦点
+    std::function<void()> onReadyToHideOverlay;
 };
 
 /// 截图完成交付决策单一事实源（供 ScreenCapture 与防回退单测复用）
@@ -595,7 +603,7 @@ struct CaptureToolbarPressState {
     }
 };
 
-/// 将主工具栏按钮映射回 CaptureToolbarConfig.h 中的 20 项可定制工具 ID（cancel/confirm 及二级按钮返回空串）
+/// 将主工具栏按钮映射回 CaptureToolbarConfig.h 中的 23 项可定制工具 ID（customize/cancel/confirm 及二级按钮返回空串）
 inline std::string_view resolveCaptureToolbarCustomId(const ToolbarButton& btn) noexcept {
     if (btn.isSecondary) {
         return {};
@@ -604,10 +612,13 @@ inline std::string_view resolveCaptureToolbarCustomId(const ToolbarButton& btn) 
         case ToolbarCommand::SelectTool:
             switch (btn.tool) {
                 case MarkupTool::Rectangle:
+                    return "rect";
                 case MarkupTool::Ellipse:
+                    return "ellipse";
                 case MarkupTool::Line:
+                    return "line";
                 case MarkupTool::Spotlight:
-                    return btn.hasDropdown ? std::string_view{"shape"} : std::string_view{};
+                    return "spotlight";
                 case MarkupTool::Pen:
                 case MarkupTool::Highlight:
                     return "pen";
@@ -647,6 +658,8 @@ inline std::string_view resolveCaptureToolbarCustomId(const ToolbarButton& btn) 
             return "record";
         case ToolbarCommand::ToggleBeautyShell:
             return "beauty";
+        case ToolbarCommand::ToggleCaptureWatermark:
+            return "watermark";
         case ToolbarCommand::Copy:
             return "copy";
         case ToolbarCommand::QuickSave:
@@ -727,6 +740,7 @@ public:
     std::atomic<OverlayState> state{OverlayState::Idle};
     OverlayMode mode = OverlayMode::Screenshot;
     CaptureOptions options;
+    CaptureCollage collage;
 
     POINT dragStart{};
     POINT dragEnd{};
@@ -750,6 +764,24 @@ public:
     std::wstring hierarchyBadgeText;
 
     cv::Mat frozenScreen;
+
+    // 贴图非模态二次标注态（透明分层窗，0 暗幕、不冻结桌面、透明区穿透交互，100% 复用 F1 工具栏与样式引擎）
+    bool modelessPinEdit = false;
+    POINT pinEditOrigin{0, 0};
+    cv::Mat pinEditBaseImage;
+    bool isDraggingModelessPin = false;
+    POINT modelessPinDragLast{0, 0};
+
+    bool isModelessPinEditMode() const noexcept { return modelessPinEdit; }
+    const cv::Mat& activeBaseImage() const noexcept {
+        return (modelessPinEdit && !pinEditBaseImage.empty()) ? pinEditBaseImage : frozenScreen;
+    }
+    POINT activeBaseOrigin() const noexcept {
+        return modelessPinEdit ? pinEditOrigin : POINT{0, 0};
+    }
+    bool hasActiveBaseImage() const noexcept {
+        return !activeBaseImage().empty();
+    }
 
     MarkupEngine markup;
     MarkupTool currentTool = MarkupTool::Rectangle;
@@ -795,8 +827,8 @@ public:
     int textMarkupAnchorBlock = -1;
     size_t textMarkupAnchorChar = 0;
     std::vector<cv::Rect> liveTextMarkupPreviewSpans;
-    bool currentTextOutline = false; // 文字是否描边 (初始默认不开启，保持清爽通透)
-    MarkupColor currentTextOutlineColor = MarkupColor::Auto(); // 文字描边颜色: Auto / Black / White / 自定义
+    bool currentTextOutline = true; // 文字是否描边 (初始默认高反差预设：白字黑描边 + 柔和投影，用户可随时修改)
+    MarkupColor currentTextOutlineColor{15, 23, 42, 255}; // 文字描边颜色: 默认深邃曜石黑 #0F172A，支持 Auto / 自定义
     int currentOutlineWidth = 2; // 文字描边线粗细 (0~12px，默认 2px)
     bool isEditingOutlineColor = false; // true: 调色板靶向修改几何边框色/箭头描边色; false: 修改主色/填充色
     // 几何图形平等双通道（边框 + 填充独立共存，唯一 currentStrokeWidth 管边框粗细，绝无双线宽打架与色槽劫持）
@@ -817,7 +849,7 @@ public:
     ToolFamilyProfile familyShapeLine{MarkupColor::Red(), 4};
     ToolFamilyProfile familyHighlight{MarkupColor{250, 204, 21, 255}, 3};
     ToolFamilyProfile familyPrivacyBrush{MarkupColor::Red(), 16};
-    ToolFamilyProfile familyText{MarkupColor::Red(), 18};
+    ToolFamilyProfile familyText{MarkupColor::White(), 18};
     ToolFamilyProfile familyMagnifier{MarkupColor::White(), 3};
     // 文字四通道高定样式与曲线文字状态（完全独立，不与矩形/椭圆边框串味）
     std::string currentTextFontFamily;                             // UTF-8 字体名，空串为默认思源/微软雅黑回退栈
@@ -832,7 +864,7 @@ public:
     float currentTextBoxCornerRadius = 6.0f;                       // 文字外框圆角半径 (0/4/8/12)
     bool currentTextBoxFill = false;                               // 文字自定义背景底色开关
     MarkupColor currentTextBoxFillColor = MarkupColor::White();    // 文字背景填充底色
-    bool currentTextShadow = false;                                // 文字柔和微投影开关
+    bool currentTextShadow = true;                                 // 文字柔和微投影开关（随高反差初始预设开启）
     TextColorTarget currentTextColorTarget = TextColorTarget::Text;// 当前右侧调色板作用的文字通道
     bool currentCurvedTextMode = false;                            // false=普通文本框, true=曲线文字
     bool currentCurvedTextShowPath = true;                         // 曲线文字显示/隐藏底线
@@ -853,6 +885,8 @@ public:
     POINT markupStart{};
     POINT markupEnd{};
     std::vector<cv::Point> penPoints;
+    size_t toolbarOverflowCount = 0;
+    uint64_t toolbarConfigVersion = 0;
     std::vector<ToolbarButton> toolbarButtons;
     std::vector<ToolbarButton> secondaryToolbarButtons;
     std::vector<ToolbarButton> selectionSideButtons;
@@ -878,6 +912,8 @@ public:
     bool toolbarLayoutValid = false;
     // 多屏物理显示器在当前覆盖层画布坐标系 ([0..vw, 0..vh]) 下的可见矩形拓扑快照（空表示单屏/全画布）
     std::vector<D2D1_RECT_F> monitorCanvasRects;
+    // Effective DPI plus global automatic/manual scale, sampled alongside the canvas bounds.
+    std::vector<float> monitorUiScales;
     // 仅供无头自动化回归测试注入快捷键提示卡在画布坐标系中的位置（生产态恒为 false）
     bool hasOverrideShortcutHintBounds = false;
     D2D1_RECT_F overrideShortcutHintBounds{};
@@ -944,9 +980,11 @@ public:
     RECT savedSelectionBeforeInvert{0, 0, 0, 0};
     bool hasSavedSelectionBeforeInvert = false;
 
-    // 序号标号形状与编号制式 (圆形/圆角微晶胶囊 + 1,2,3 / ABC / abc / I,II,III / 一,二,三)
+    // 序号标号形状、编号制式、隐藏编号（仅显示纯色圆点）开关与精细缩放系数
     NumberBadgeShape currentNumberShape = NumberBadgeShape::Circle;
     NumberFormat currentNumberFormat = NumberFormat::Arabic;
+    bool currentNumberHideLabel = false;
+    float currentNumberSizeScale = 0.0f;
 
     // 聚光灯 (Spotlight) 多区域联合弱化属性
     bool currentSpotlightEllipse = false;
@@ -1020,6 +1058,9 @@ public:
     /// 多项二级菜单悬停自动展开与安全走廊自动收起控制器状态
     HoverMenuControllerState hoverMenu{};
 
+    /// 截图工具栏「现场就地自定义」浮卡与栏内 Alt+拖拽排序状态
+    ToolbarCustomizerState toolbarCustomizer{};
+
     /// 判断点是否被任意展开的悬浮弹出层遮挡（避免底层工具栏误收穿透点击）
     [[nodiscard]] bool isPointBlockedByCapturePopup(POINT pt) const noexcept {
         const auto inRect = [&](const D2D1_RECT_F& rc) noexcept {
@@ -1027,7 +1068,8 @@ public:
                    static_cast<float>(pt.x) >= rc.left && static_cast<float>(pt.x) <= rc.right &&
                    static_cast<float>(pt.y) >= rc.top && static_cast<float>(pt.y) <= rc.bottom;
         };
-        return (stylePopover.type != StylePopoverType::None && inRect(stylePopover.popupRect)) ||
+        return (toolbarCustomizer.visible && inRect(toolbarCustomizer.panelRect)) ||
+               (stylePopover.type != StylePopoverType::None && inRect(stylePopover.popupRect)) ||
                (dropdownMenu.type != DropdownType::None &&
                 (inRect(dropdownMenu.menuRect) || inRect(dropdownMenu.childMenuRect))) ||
                (sliderPopup.type != SliderPopupType::None && inRect(sliderPopup.popupRect)) ||
@@ -1146,6 +1188,14 @@ public:
     };
 
     LongCanvasViewState longCanvas{};
+
+    bool canStartCollage() const noexcept {
+        const auto current = state.load();
+        return collage.enabled && !collage.active() && mode == OverlayMode::Screenshot &&
+               !historyMode && !isLongImageMode() && !isMarking && !isDrawingMultiPointLine &&
+               (current == OverlayState::Selected || current == OverlayState::Marking) &&
+               markup.elementCount() == 0 && !activeElement;
+    }
 
     bool isLongImageMode() const noexcept {
         return longCanvas.active && longCanvas.docWidth > 0 && longCanvas.docHeight > 0;

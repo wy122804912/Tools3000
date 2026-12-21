@@ -7,7 +7,9 @@
 //   +--------------------------------------------------+
 // ─────────────────────────────────────────────────────────────────────────────
 
+#include "capture/CaptureBindings.h"
 #include "capture/RecordingIndicator.h"
+#include "capture/RecordingIndicatorMetrics.h"
 #include "capture/PinGifDecoder.h"
 #include "capture/RecordingEnvironmentGuard.h"
 #include "core/i18n/UiI18n.h"
@@ -45,41 +47,7 @@ static constexpr int INDICATOR_COMPLETED_WIDTH = 448;
 static constexpr int INDICATOR_HEIGHT = 40;
 static constexpr int BTN_SIZE = 28;
 static constexpr int INDICATOR_CORNER_RADIUS = 12;
-static constexpr float INDICATOR_BTN_RADIUS = 6.5f;
-
-static const wchar_t* resolveIndicatorFontFamily(IDWriteFactory* dwriteFactory) {
-    if (dwriteFactory) {
-        ComPtr<IDWriteFontCollection> fontCollection;
-        if (SUCCEEDED(dwriteFactory->GetSystemFontCollection(fontCollection.GetAddressOf(), FALSE)) && fontCollection) {
-            static constexpr const wchar_t* kCandidates[] = {
-                L"Noto Sans SC",
-                L"Source Han Sans SC",
-                L"Microsoft YaHei UI",
-                L"Segoe UI"
-            };
-            for (const wchar_t* candidate : kCandidates) {
-                UINT32 index = 0;
-                BOOL exists = FALSE;
-                if (SUCCEEDED(fontCollection->FindFamilyName(candidate, &index, &exists)) && exists) {
-                    return candidate;
-                }
-            }
-        }
-    }
-    return L"Microsoft YaHei UI";
-}
-
-static float indicatorDpiScale(HMONITOR monitor) {
-    return tools3000::core::WinUtils::getUiScaleForMonitor(monitor);
-}
-
-static int scaledIndicatorMetric(int value, float scale) {
-    const float clamped = std::clamp(
-        scale,
-        tools3000::core::dpi::MinUserUiScale,
-        tools3000::core::dpi::MaxEffectiveUiScale);
-    return (std::max)(1, static_cast<int>(std::lround(static_cast<float>(value) * clamped)));
-}
+static constexpr float INDICATOR_BTN_RADIUS = 7.5f;
 
 RecordingIndicator& RecordingIndicator::instance() {
     static RecordingIndicator inst;
@@ -177,9 +145,13 @@ RecordingIndicatorLayout RecordingIndicator::computeRecordingBarLayout(
     const float h = static_cast<float>(INDICATOR_HEIGHT);
     const int btnY = (INDICATOR_HEIGHT - BTN_SIZE) / 2;
 
-    const float statusLeft = 31.0f;
-    const float statusW = std::max(38.0f, measureLogicalTextWidth(statusStr) + 4.0f);
-    out.statusRect = D2D1::RectF(statusLeft, 0.0f, statusLeft + statusW, h);
+    // Pause replaces the live dot, keeping the time and actions stationary.
+    const bool live = statusStr==L"REC" || statusStr==L"PAUSED";
+    const float statusLeft = statusStr==L"PAUSED" ? 12.f : 32.f;
+    const float statusRight = live
+        ? std::max(65.f, 17.f + measureLogicalTextWidth(L"PAUSED"))
+        : statusLeft + measureLogicalTextWidth(statusStr) + 6.f;
+    out.statusRect = D2D1::RectF(statusLeft,0.f,statusRight,h);
 
     const float timeLeft = out.statusRect.right + 6.0f;
     const float timeW = std::max(64.0f, measureLogicalTextWidth(timeStr) + 6.0f);
@@ -232,6 +204,8 @@ RecordingIndicatorLayout RecordingIndicator::computeRecordingBarLayout(
         } else {
             out.sendToBackBtn = {0, 0, 0, 0};
         }
+        out.shortcutsBtn = {nextBtnX, btnY, nextBtnX + BTN_SIZE, btnY + BTN_SIZE};
+        nextBtnX = out.shortcutsBtn.right + 3;
         out.snapshotBtn = {nextBtnX, btnY, nextBtnX + BTN_SIZE, btnY + BTN_SIZE};
         out.pauseBtn = {out.snapshotBtn.right + 5, btnY, out.snapshotBtn.right + 5 + BTN_SIZE, btnY + BTN_SIZE};
         out.stopBtn = {out.pauseBtn.right + 5, btnY, out.pauseBtn.right + 5 + BTN_SIZE, btnY + BTN_SIZE};
@@ -519,6 +493,7 @@ void RecordingIndicator::showSaving() {
     m_completed = false;
     m_countingDown = false;
     m_hoverStop = false;
+    m_hoverShortcuts = false;
     m_hoverPause = false;
     m_hoverSnapshot = false;
     m_hoverSysAudio = false;
@@ -527,11 +502,11 @@ void RecordingIndicator::showSaving() {
     const bool isZh = isChineseLanguagePreferred();
     const std::wstring statusStr = tools3000::core::trWCstrFor(isZh, L"保存中...", L"SAVING...");
     const std::wstring timeStr = formatDuration(m_duration);
-    const std::wstring detailStr = tools3000::core::trWCstrFor(isZh, L"正在封装落盘", L"Finalizing file");
+    const std::wstring detailStr = tools3000::core::trWCstrFor(isZh, L"正在写入文件", L"Finalizing file");
     const int desiredW = std::max(
         268,
-        static_cast<int>(std::ceil(38.0f + measureLogicalTextWidth(statusStr) + 12.0f +
-                                   measureLogicalTextWidth(timeStr) + 22.0f +
+        static_cast<int>(std::ceil(31.0f + measureLogicalTextWidth(statusStr) + 12.0f +
+                                   measureLogicalTextWidth(timeStr) + 20.0f +
                                    measureLogicalTextWidth(detailStr) + 20.0f)));
 
     POINT cursor{};
@@ -611,7 +586,9 @@ void RecordingIndicator::showCompleted(const std::string& filePath, double durat
 
     POINT cursor{};
     GetCursorPos(&cursor);
-    const HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    const HMONITOR monitor = m_hwnd && IsWindowVisible(m_hwnd)
+        ? MonitorFromWindow(m_hwnd,MONITOR_DEFAULTTONEAREST)
+        : MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
     m_dpiScale = indicatorDpiScale(monitor);
 
     if (!m_hwnd) {
@@ -640,8 +617,10 @@ void RecordingIndicator::showCompleted(const std::string& filePath, double durat
     int x = 0;
     int y = 0;
     if (IsWindowVisible(m_hwnd) && GetWindowRect(m_hwnd, &curRect)) {
-        x = curRect.left;
-        y = curRect.top;
+        x = std::clamp<LONG>((curRect.left+curRect.right-width)/2,monitorInfo.rcWork.left,
+            (std::max)(monitorInfo.rcWork.left,monitorInfo.rcWork.right-width));
+        y = std::clamp<LONG>(curRect.top,monitorInfo.rcWork.top,
+            (std::max)(monitorInfo.rcWork.top,monitorInfo.rcWork.bottom-height));
     } else {
         x = monitorInfo.rcWork.left +
             ((monitorInfo.rcWork.right - monitorInfo.rcWork.left) - width) / 2;
@@ -857,13 +836,13 @@ void RecordingIndicator::render() {
         m_systemAudioBtn = barLayout.systemAudioBtn;
         m_microphoneBtn = barLayout.microphoneBtn;
         m_sendToBackBtn = barLayout.sendToBackBtn;
+        m_shortcutsBtn = barLayout.shortcutsBtn;
         m_snapshotBtn = barLayout.snapshotBtn;
         m_pauseBtn = barLayout.pauseBtn;
         m_stopBtn = barLayout.stopBtn;
     }
 
     m_renderTarget->BeginDraw();
-    m_renderTarget->Clear(D2D1::ColorF(0, 0, 0, 0));
     m_renderTarget->SetTransform(D2D1::Matrix3x2F::Scale(m_dpiScale, m_dpiScale));
 
     // 录屏控制灵动岛跟随全局明暗主题（雪瓷高定 / 黑曜石暗房）与用户自定义强调色
@@ -882,10 +861,19 @@ void RecordingIndicator::render() {
     auto size = D2D1::SizeF(physicalSize.width / m_dpiScale,
                             physicalSize.height / m_dpiScale);
 
-    // 绘制通用微晶玻璃浮岛底板（12px 外圆角与内部 6.5px 按钮满足同心圆角几何定律）
-    FloatingGlassBar::drawGlassPanel(m_renderTarget.Get(),
-                                    D2D1::RectF(0, 0, size.width, size.height),
-                                    static_cast<float>(INDICATOR_CORNER_RADIUS), isDark);
+    // 与主截图工具栏同源的双主题微晶垂直渐变 + 顶部 1px 玻璃高光内棱 + 细腻内描边（零黑角）
+    FloatingGlassBar::drawOpaqueGlassSurface(
+        m_renderTarget.Get(), D2D1::RectF(0.0f, 0.0f, size.width, size.height),
+        static_cast<float>(INDICATOR_CORNER_RADIUS), isDark);
+    ComPtr<ID2D1SolidColorBrush> iconDefBrush, iconHovBrush, iconActBrush;
+    m_renderTarget->CreateSolidColorBrush(pal.iconDefault, iconDefBrush.GetAddressOf());
+    m_renderTarget->CreateSolidColorBrush(pal.iconHover, iconHovBrush.GetAddressOf());
+    m_renderTarget->CreateSolidColorBrush(pal.accentText, iconActBrush.GetAddressOf());
+    auto pickIconBrush = [&](bool hov, bool act = false) -> ID2D1Brush* {
+        if (act && iconActBrush) return iconActBrush.Get();
+        if (hov && iconHovBrush) return iconHovBrush.Get();
+        return iconDefBrush ? iconDefBrush.Get() : m_textBrush.Get();
+    };
 
     if (m_saving) {
         const float phase = static_cast<float>((GetTickCount() - m_blinkTick) % 900) / 900.0f;
@@ -924,7 +912,7 @@ void RecordingIndicator::render() {
         const float sepX = timeLeft + timeW + 6.0f;
         FloatingGlassBar::drawSeparator(m_renderTarget.Get(), sepX, 11.0f, size.height - 11.0f, 1.0f, isDark);
 
-        const std::wstring detailLabel = tools3000::core::trWCstrFor(isZh, L"正在封装落盘", L"Finalizing file");
+        const std::wstring detailLabel = tools3000::core::trWCstrFor(isZh, L"正在写入文件", L"Finalizing file");
         m_renderTarget->DrawText(
             detailLabel.c_str(), static_cast<UINT32>(detailLabel.size()),
             secondaryFormat,
@@ -937,10 +925,10 @@ void RecordingIndicator::render() {
         m_renderTarget->CreateSolidColorBrush(D2D1::ColorF(0.06f, 0.72f, 0.44f, 0.24f), doneAuraBrush.GetAddressOf());
         m_renderTarget->CreateSolidColorBrush(D2D1::ColorF(0.06f, 0.72f, 0.44f, 1.0f), doneDotBrush.GetAddressOf());
         if (doneAuraBrush) {
-            m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(18, size.height / 2), 8.5f, 8.5f), doneAuraBrush.Get());
+            m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(16, size.height / 2), 8.5f, 8.5f), doneAuraBrush.Get());
         }
         if (doneDotBrush) {
-            m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(18, size.height / 2), 4.5f, 4.5f), doneDotBrush.Get());
+            m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(16, size.height / 2), 4.5f, 4.5f), doneDotBrush.Get());
         }
 
         std::wstring statusText = tools3000::core::trWCstrFor(isZh, L"已保存", L"SAVED");
@@ -995,7 +983,7 @@ void RecordingIndicator::render() {
             FloatingGlassBar::drawButtonPill(m_renderTarget.Get(), pgRc, INDICATOR_BTN_RADIUS,
                 m_hoverPinGif || m_pressedButton == IndicatorButton::PinGif, true, false, false, 1.0f, isDark);
             D2D1_RECT_F pgIconRc = D2D1::RectF(pgRc.left + 4, pgRc.top + 4, pgRc.right - 4, pgRc.bottom - 4);
-            CaptureVectorIcons::renderIcon(m_renderTarget.Get(), m_d2dFactory.Get(), CaptureIconId::ActionPinWindow, pgIconRc, m_textBrush.Get(), 1.0f);
+            CaptureVectorIcons::renderIcon(m_renderTarget.Get(), m_d2dFactory.Get(), CaptureIconId::ActionPinWindow, pgIconRc, pickIconBrush(m_hoverPinGif, true), 1.0f);
         }
 
         // 按钮1: 打开所在文件夹
@@ -1005,7 +993,7 @@ void RecordingIndicator::render() {
             m_hoverOpenFolder || m_pressedButton == IndicatorButton::OpenFolder,
             m_pressedButton == IndicatorButton::OpenFolder, false, false, 1.0f, isDark);
         D2D1_RECT_F ofIconRc = D2D1::RectF(ofRc.left + 4, ofRc.top + 4, ofRc.right - 4, ofRc.bottom - 4);
-        CaptureVectorIcons::renderIcon(m_renderTarget.Get(), m_d2dFactory.Get(), CaptureIconId::ActionOpenFolder, ofIconRc, m_textBrush.Get(), 1.0f);
+        CaptureVectorIcons::renderIcon(m_renderTarget.Get(), m_d2dFactory.Get(), CaptureIconId::ActionOpenFolder, ofIconRc, pickIconBrush(m_hoverOpenFolder), 1.0f);
 
         // 按钮2: 复制文件到剪贴板
         D2D1_RECT_F cfRc = D2D1::RectF(static_cast<float>(m_copyFileBtn.left), static_cast<float>(m_copyFileBtn.top),
@@ -1014,7 +1002,7 @@ void RecordingIndicator::render() {
             m_hoverCopyFile || m_pressedButton == IndicatorButton::CopyFile,
             m_pressedButton == IndicatorButton::CopyFile, false, false, 1.0f, isDark);
         D2D1_RECT_F cfIconRc = D2D1::RectF(cfRc.left + 4, cfRc.top + 4, cfRc.right - 4, cfRc.bottom - 4);
-        CaptureVectorIcons::renderIcon(m_renderTarget.Get(), m_d2dFactory.Get(), CaptureIconId::ActionCopy, cfIconRc, m_textBrush.Get(), 1.0f);
+        CaptureVectorIcons::renderIcon(m_renderTarget.Get(), m_d2dFactory.Get(), CaptureIconId::ActionCopy, cfIconRc, pickIconBrush(m_hoverCopyFile), 1.0f);
 
         // 按钮3: 关闭浮岛卡片
         D2D1_RECT_F clRc = D2D1::RectF(static_cast<float>(m_closeBtn.left), static_cast<float>(m_closeBtn.top),
@@ -1023,51 +1011,44 @@ void RecordingIndicator::render() {
             m_hoverClose || m_pressedButton == IndicatorButton::Close,
             m_pressedButton == IndicatorButton::Close, false, false, 1.0f, isDark);
         D2D1_RECT_F clIconRc = D2D1::RectF(clRc.left + 5, clRc.top + 5, clRc.right - 5, clRc.bottom - 5);
-        CaptureVectorIcons::renderIcon(m_renderTarget.Get(), m_d2dFactory.Get(), CaptureIconId::ActionCancel, clIconRc, m_textBrush.Get(), 1.0f);
+        CaptureVectorIcons::renderIcon(m_renderTarget.Get(), m_d2dFactory.Get(), CaptureIconId::ActionCancel, clIconRc, pickIconBrush(m_hoverClose), 1.0f);
     } else {
-        // 录制状态指示点（辐射发光光晕 + 核心指示点；暂停时黄光呼吸，录制时红光）
-        bool showDot = !m_paused || ((GetTickCount() - m_blinkTick) / 500 % 2 == 0);
-        if (showDot) {
-            auto* auraBrush = m_paused ? m_pausedAuraBrush.Get() : m_recordingAuraBrush.Get();
-            auto* dotBrush = m_paused ? m_pausedDotBrush.Get() : m_redDotBrush.Get();
+        if (!m_paused) {
+            auto* auraBrush = m_recordingAuraBrush.Get();
+            auto* dotBrush = m_redDotBrush.Get();
             if (auraBrush) {
                 m_renderTarget->FillEllipse(
-                    D2D1::Ellipse(D2D1::Point2F(18, size.height / 2), 9.0f, 9.0f),
+                    D2D1::Ellipse(D2D1::Point2F(16, size.height / 2), 9.0f, 9.0f),
                     auraBrush
                 );
             }
             if (dotBrush) {
                 m_renderTarget->FillEllipse(
-                    D2D1::Ellipse(D2D1::Point2F(18, size.height / 2), 4.2f, 4.2f),
+                    D2D1::Ellipse(D2D1::Point2F(16, size.height / 2), 4.2f, 4.2f),
                     dotBrush
                 );
                 ComPtr<ID2D1SolidColorBrush> dotCoreSpec;
                 m_renderTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.42f), dotCoreSpec.GetAddressOf());
                 if (dotCoreSpec) {
                     m_renderTarget->FillEllipse(
-                        D2D1::Ellipse(D2D1::Point2F(17.1f, size.height / 2 - 1.1f), 1.25f, 1.25f),
+                        D2D1::Ellipse(D2D1::Point2F(15.1f, size.height / 2 - 1.1f), 1.25f, 1.25f),
                         dotCoreSpec.Get());
                 }
             }
         }
 
-        // REC / 暂停 状态徽章胶囊（深浅双态自适应高对比宝石微光衬底，清晰拉开状态与计时器视觉层级）
+        // REC / 暂停 状态徽章胶囊（无边框柔和微光胶囊，清晰拉开状态与计时器视觉层级）
         {
             const float chipPadY = (size.height - 20.0f) * 0.5f;
             const D2D1_RECT_F statusChipRc = D2D1::RectF(
-                barLayout.statusRect.left - 3.0f, chipPadY,
+                barLayout.statusRect.left - 4.0f, chipPadY,
                 barLayout.statusRect.right - 2.0f, chipPadY + 20.0f);
-            ComPtr<ID2D1SolidColorBrush> statusBg, statusRim, statusTxt;
+            ComPtr<ID2D1SolidColorBrush> statusBg, statusTxt;
             const D2D1_COLOR_F stBgCol = m_paused
-                ? D2D1::ColorF(245.0f / 255.0f, 158.0f / 255.0f, 11.0f / 255.0f, isDark ? 0.18f : 0.13f)
+                ? D2D1::ColorF(245.0f / 255.0f, 158.0f / 255.0f, 11.0f / 255.0f, isDark ? 0.18f : 0.12f)
                 : (m_countingDown
-                    ? D2D1::ColorF(pal.accent.r, pal.accent.g, pal.accent.b, isDark ? 0.20f : 0.13f)
-                    : D2D1::ColorF(244.0f / 255.0f, 63.0f / 255.0f, 94.0f / 255.0f, isDark ? 0.18f : 0.11f));
-            const D2D1_COLOR_F stRimCol = m_paused
-                ? D2D1::ColorF(217.0f / 255.0f, 119.0f / 255.0f, 6.0f / 255.0f, isDark ? 0.45f : 0.34f)
-                : (m_countingDown
-                    ? D2D1::ColorF(pal.accentBorder.r, pal.accentBorder.g, pal.accentBorder.b, isDark ? 0.48f : 0.38f)
-                    : D2D1::ColorF(225.0f / 255.0f, 29.0f / 255.0f, 72.0f / 255.0f, isDark ? 0.44f : 0.30f));
+                    ? D2D1::ColorF(pal.accent.r, pal.accent.g, pal.accent.b, isDark ? 0.20f : 0.12f)
+                    : D2D1::ColorF(244.0f / 255.0f, 63.0f / 255.0f, 94.0f / 255.0f, isDark ? 0.18f : 0.10f));
             const D2D1_COLOR_F stTxtCol = m_paused
                 ? (isDark ? D2D1::ColorF(253.0f / 255.0f, 224.0f / 255.0f, 130.0f / 255.0f, 0.98f)
                           : D2D1::ColorF(180.0f / 255.0f, 83.0f / 255.0f, 9.0f / 255.0f, 0.98f))
@@ -1075,13 +1056,9 @@ void RecordingIndicator::render() {
                                   : (isDark ? D2D1::ColorF(254.0f / 255.0f, 195.0f / 255.0f, 205.0f / 255.0f, 0.98f)
                                             : D2D1::ColorF(190.0f / 255.0f, 18.0f / 255.0f, 60.0f / 255.0f, 0.98f)));
             m_renderTarget->CreateSolidColorBrush(stBgCol, statusBg.GetAddressOf());
-            m_renderTarget->CreateSolidColorBrush(stRimCol, statusRim.GetAddressOf());
             m_renderTarget->CreateSolidColorBrush(stTxtCol, statusTxt.GetAddressOf());
             if (statusBg && statusChipRc.right > statusChipRc.left + 8.0f) {
-                m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(statusChipRc, 5.5f, 5.5f), statusBg.Get());
-            }
-            if (statusRim && statusChipRc.right > statusChipRc.left + 8.0f) {
-                m_renderTarget->DrawRoundedRectangle(D2D1::RoundedRect(statusChipRc, 5.5f, 5.5f), statusRim.Get(), 0.85f);
+                m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(statusChipRc, 10.0f, 10.0f), statusBg.Get());
             }
             m_renderTarget->DrawText(recText.c_str(), static_cast<UINT32>(recText.size()),
                                      m_textFormat.Get(),
@@ -1108,6 +1085,8 @@ void RecordingIndicator::render() {
             liveHoverHint = m_microphoneMuted
                 ? (tools3000::core::trWCstrFor(isZh, L"取消麦克风静音", L"Unmute Mic"))
                 : (tools3000::core::trWCstrFor(isZh, L"静音麦克风", L"Mute Mic"));
+        } else if (m_hoverShortcuts && !m_countingDown) {
+            liveHoverHint = isZh ? L"编辑快捷键" : L"Edit shortcuts";
         } else if (m_hoverSnapshot && !m_countingDown) {
             liveHoverHint = tools3000::core::trWCstrFor(isZh, L"抓拍高清截图", L"Take Snapshot");
         } else if (m_hoverPause && !m_countingDown) {
@@ -1163,7 +1142,7 @@ void RecordingIndicator::render() {
             CaptureVectorIcons::renderIcon(
                 m_renderTarget.Get(), m_d2dFactory.Get(),
                 muted ? mutedIconId : activeIconId,
-                iconRect, m_textBrush.Get(), 1.0f);
+                iconRect, pickIconBrush(hovered), 1.0f);
 
             const float normalized = std::clamp(peak, 0.0f, 1.0f);
             if (!muted) {
@@ -1244,11 +1223,17 @@ void RecordingIndicator::render() {
                 m_hoverSnapshot || m_pressedButton == IndicatorButton::Snapshot,
                 m_pressedButton == IndicatorButton::Snapshot, false, false, 1.0f, isDark);
             D2D1_RECT_F snapIconRc = D2D1::RectF(snapRc.left + 4, snapRc.top + 4, snapRc.right - 4, snapRc.bottom - 4);
-            CaptureVectorIcons::renderIcon(m_renderTarget.Get(), m_d2dFactory.Get(), CaptureIconId::ActionSnapshot, snapIconRc, m_textBrush.Get(), 1.0f);
+            CaptureVectorIcons::renderIcon(m_renderTarget.Get(), m_d2dFactory.Get(), CaptureIconId::ActionSnapshot, snapIconRc, pickIconBrush(m_hoverSnapshot), 1.0f);
         }
 
         // 倒计时只能取消，开始写帧后才显示暂停按钮。
         if (!m_countingDown) {
+            auto keyRc = D2D1::RectF(float(m_shortcutsBtn.left),float(m_shortcutsBtn.top),
+                float(m_shortcutsBtn.right),float(m_shortcutsBtn.bottom));
+            FloatingGlassBar::drawButtonPill(m_renderTarget.Get(),keyRc,INDICATOR_BTN_RADIUS,
+                m_hoverShortcuts,m_pressedButton==IndicatorButton::Shortcuts,false,false,1.f,isDark);
+            for (int i=-1;i<=1;++i)
+                m_renderTarget->FillEllipse(D2D1::Ellipse({keyRc.left+14.f+i*5.f,keyRc.top+14.f},1.4f,1.4f),pickIconBrush(m_hoverShortcuts));
             D2D1_RECT_F pauseRc = D2D1::RectF(static_cast<float>(m_pauseBtn.left), static_cast<float>(m_pauseBtn.top),
                                               static_cast<float>(m_pauseBtn.right), static_cast<float>(m_pauseBtn.bottom));
             FloatingGlassBar::drawButtonPill(m_renderTarget.Get(), pauseRc, INDICATOR_BTN_RADIUS,
@@ -1259,7 +1244,7 @@ void RecordingIndicator::render() {
                 static_cast<float>(m_pauseBtn.right - 4), static_cast<float>(m_pauseBtn.bottom - 4));
             CaptureVectorIcons::renderIcon(m_renderTarget.Get(), m_d2dFactory.Get(),
                 m_paused ? CaptureIconId::ActionRecordStart : CaptureIconId::ActionRecordPause,
-                pIconRc, m_textBrush.Get(), 1.0f);
+                pIconRc, pickIconBrush(m_hoverPause, m_paused), 1.0f);
         }
 
         // 停止按钮（与截图完成钮同级的立体珊瑚绯红实心微晶胶囊 + 纯白停止方块芯）
@@ -1301,6 +1286,7 @@ RecordingIndicator::IndicatorButton RecordingIndicator::hitTestButton(POINT logi
         if (PtInRect(&m_closeBtn, logicalPt)) return IndicatorButton::Close;
         return IndicatorButton::None;
     }
+    if (!m_countingDown && PtInRect(&m_shortcutsBtn, logicalPt)) return IndicatorButton::Shortcuts;
     if (!m_countingDown && PtInRect(&m_pauseBtn, logicalPt)) return IndicatorButton::Pause;
     if (PtInRect(&m_stopBtn, logicalPt)) return IndicatorButton::Stop;
     if (!m_countingDown && m_windowCaptureMode && PtInRect(&m_sendToBackBtn, logicalPt)) return IndicatorButton::SendToBack;
@@ -1322,6 +1308,7 @@ RECT RecordingIndicator::buttonRect(IndicatorButton btn) const noexcept {
         }
     }
     switch (btn) {
+        case IndicatorButton::Shortcuts: return !m_countingDown ? m_shortcutsBtn : RECT{};
         case IndicatorButton::Pause: return !m_countingDown ? m_pauseBtn : RECT{};
         case IndicatorButton::Stop: return m_stopBtn;
         case IndicatorButton::SendToBack: return (!m_countingDown && m_windowCaptureMode) ? m_sendToBackBtn : RECT{};
@@ -1378,6 +1365,12 @@ void RecordingIndicator::executeButtonAction(IndicatorButton btn) {
             break;
         }
         case IndicatorButton::Close: hide(); return;
+        case IndicatorButton::Shortcuts: {
+            RECT anchor{};
+            GetWindowRect(m_hwnd,&anchor);
+            bindings::open(m_hwnd,bindings::Scope::Record,anchor);
+            break;
+        }
         case IndicatorButton::Pause: if (m_onPause) m_onPause(); break;
         case IndicatorButton::Stop: if (m_onStop) m_onStop(); break;
         case IndicatorButton::SendToBack:
@@ -1470,6 +1463,7 @@ LRESULT CALLBACK RecordingIndicator::indicatorWndProc(HWND hwnd, UINT msg, WPARA
                 setHover(self->m_hoverClose, IndicatorButton::Close);
             } else {
                 setHover(self->m_hoverStop, IndicatorButton::Stop);
+                setHover(self->m_hoverShortcuts, IndicatorButton::Shortcuts);
                 setHover(self->m_hoverPause, IndicatorButton::Pause);
                 setHover(self->m_hoverSnapshot, IndicatorButton::Snapshot);
                 setHover(self->m_hoverSendToBack, IndicatorButton::SendToBack);
@@ -1482,10 +1476,10 @@ LRESULT CALLBACK RecordingIndicator::indicatorWndProc(HWND hwnd, UINT msg, WPARA
 
         case WM_MOUSELEAVE: {
             if (!self) break;
-            bool changed = self->m_hoverStop || self->m_hoverPause || self->m_hoverSnapshot ||
+            bool changed = self->m_hoverShortcuts || self->m_hoverStop || self->m_hoverPause || self->m_hoverSnapshot ||
                            self->m_hoverSendToBack || self->m_hoverSysAudio || self->m_hoverMic ||
                            self->m_hoverPinGif || self->m_hoverOpenFolder || self->m_hoverCopyFile || self->m_hoverClose;
-            self->m_hoverStop = self->m_hoverPause = self->m_hoverSnapshot = self->m_hoverSendToBack = false;
+            self->m_hoverShortcuts = self->m_hoverStop = self->m_hoverPause = self->m_hoverSnapshot = self->m_hoverSendToBack = false;
             self->m_hoverSysAudio = self->m_hoverMic = self->m_hoverPinGif = false;
             self->m_hoverOpenFolder = self->m_hoverCopyFile = self->m_hoverClose = false;
             if (changed) self->render();
@@ -2394,9 +2388,13 @@ void RecordingIndicator::renderCountdownLayered() {
                 const float pillTop = cy + discR + 13.0f;
                 const float pillBottom = pillTop + pillH;
 
+                const auto pillTheme = FloatingGlassBar::resolveThemePalette();
+                const bool pillDark = pillTheme.isDark;
+
                 // 轻柔悬浮投影
                 ComPtr<ID2D1SolidColorBrush> shBrush;
-                if (SUCCEEDED(m_countdownDCRT->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.24f), &shBrush))) {
+                if (SUCCEEDED(m_countdownDCRT->CreateSolidColorBrush(
+                        D2D1::ColorF(0.0f, 0.0f, 0.0f, pillDark ? 0.24f : 0.12f), &shBrush))) {
                     m_countdownDCRT->FillRoundedRectangle(
                         D2D1::RoundedRect(
                             D2D1::RectF(pillLeft - 1.0f, pillTop + 2.0f, pillRight + 1.0f, pillBottom + 4.0f),
@@ -2404,10 +2402,12 @@ void RecordingIndicator::renderCountdownLayered() {
                         shBrush.Get());
                 }
 
-                // 深邃半透微晶玻璃胶囊底
+                // 明暗自适应微晶玻璃胶囊底（跟随系统雪瓷磨砂 / 黑曜石）
                 D2D1_GRADIENT_STOP capStops[2] = {
-                    {0.0f, D2D1::ColorF(0.11f, 0.15f, 0.24f, 0.86f)},
-                    {1.0f, D2D1::ColorF(0.06f, 0.08f, 0.14f, 0.90f)}
+                    {0.0f, pillDark ? D2D1::ColorF(0.12f, 0.14f, 0.20f, 0.92f)
+                                    : D2D1::ColorF(1.00f, 1.00f, 1.00f, 0.96f)},
+                    {1.0f, pillDark ? D2D1::ColorF(0.07f, 0.09f, 0.14f, 0.95f)
+                                    : D2D1::ColorF(0.96f, 0.97f, 0.99f, 0.95f)}
                 };
                 ComPtr<ID2D1GradientStopCollection> capCol;
                 ComPtr<ID2D1LinearGradientBrush> capBg;
@@ -2423,29 +2423,25 @@ void RecordingIndicator::renderCountdownLayered() {
 
                 // 顶亮底柔微晶边框
                 ComPtr<ID2D1SolidColorBrush> capRim;
-                if (SUCCEEDED(m_countdownDCRT->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.16f), &capRim))) {
+                const D2D1_COLOR_F rimCol = pillDark
+                    ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.16f)
+                    : D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.12f);
+                if (SUCCEEDED(m_countdownDCRT->CreateSolidColorBrush(rimCol, &capRim))) {
                     m_countdownDCRT->DrawRoundedRectangle(
-                        D2D1::RoundedRect(
-                            D2D1::RectF(pillLeft + 0.5f, pillTop + 0.5f, pillRight - 0.5f, pillBottom - 0.5f),
-                            pillR - 0.5f, pillR - 0.5f),
+                        D2D1::RoundedRect(D2D1::RectF(pillLeft + 0.5f, pillTop + 0.5f, pillRight - 0.5f, pillBottom - 0.5f), pillR - 0.5f, pillR - 0.5f),
                         capRim.Get(), 0.9f);
                 }
 
                 // 左侧立体按键微帽 [Space]
-                const float keyX = pillLeft + 8.0f;
-                const float keyTop = pillTop + 4.5f;
-                const float keyBot = pillBottom - 4.5f;
-                const D2D1_ROUNDED_RECT keyCapRc = D2D1::RoundedRect(
-                    D2D1::RectF(keyX, keyTop, keyX + keyW, keyBot), 5.5f, 5.5f);
+                const float keyX = pillLeft + 8.0f, keyTop = pillTop + 4.5f, keyBot = pillBottom - 4.5f;
+                const D2D1_ROUNDED_RECT keyCapRc = D2D1::RoundedRect(D2D1::RectF(keyX, keyTop, keyX + keyW, keyBot), 5.5f, 5.5f);
                 ComPtr<ID2D1SolidColorBrush> keyCapBg, keyCapBorder, keyCapTxt;
-                if (SUCCEEDED(m_countdownDCRT->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.13f), &keyCapBg))) {
-                    m_countdownDCRT->FillRoundedRectangle(keyCapRc, keyCapBg.Get());
-                }
-                if (SUCCEEDED(m_countdownDCRT->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.24f), &keyCapBorder))) {
-                    m_countdownDCRT->DrawRoundedRectangle(keyCapRc, keyCapBorder.Get(), 0.8f);
-                }
+                const D2D1_COLOR_F kcBg = pillDark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f) : D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.06f);
+                const D2D1_COLOR_F kcBr = pillDark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.20f) : D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.12f);
+                if (SUCCEEDED(m_countdownDCRT->CreateSolidColorBrush(kcBg, &keyCapBg))) m_countdownDCRT->FillRoundedRectangle(keyCapRc, keyCapBg.Get());
+                if (SUCCEEDED(m_countdownDCRT->CreateSolidColorBrush(kcBr, &keyCapBorder))) m_countdownDCRT->DrawRoundedRectangle(keyCapRc, keyCapBorder.Get(), 0.8f);
                 pillFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                if (SUCCEEDED(m_countdownDCRT->CreateSolidColorBrush(D2D1::ColorF(0.96f, 0.98f, 1.0f, 0.96f), &keyCapTxt))) {
+                if (SUCCEEDED(m_countdownDCRT->CreateSolidColorBrush(pillTheme.textPrimary, &keyCapTxt))) {
                     m_countdownDCRT->DrawText(
                         keyLabel.c_str(), static_cast<UINT32>(keyLabel.size()),
                         pillFmt.Get(), keyCapRc.rect, keyCapTxt.Get());
@@ -2455,7 +2451,7 @@ void RecordingIndicator::renderCountdownLayered() {
                 pillFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 const float skipX = keyX + keyW + 6.0f;
                 ComPtr<ID2D1SolidColorBrush> skipTxtBrush;
-                if (SUCCEEDED(m_countdownDCRT->CreateSolidColorBrush(D2D1::ColorF(0.84f, 0.89f, 0.96f, 0.92f), &skipTxtBrush))) {
+                if (SUCCEEDED(m_countdownDCRT->CreateSolidColorBrush(pillTheme.textSecondary, &skipTxtBrush))) {
                     m_countdownDCRT->DrawText(
                         skipWord.c_str(), static_cast<UINT32>(skipWord.size()),
                         pillFmt.Get(),
@@ -2467,13 +2463,13 @@ void RecordingIndicator::renderCountdownLayered() {
                 if (hasEffectTip) {
                     const float sepX = skipX + skipW + 8.0f;
                     ComPtr<ID2D1SolidColorBrush> sepBrush, tipTxtBrush;
-                    if (SUCCEEDED(m_countdownDCRT->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.18f), &sepBrush))) {
+                    if (SUCCEEDED(m_countdownDCRT->CreateSolidColorBrush(pillTheme.divider, &sepBrush))) {
                         m_countdownDCRT->DrawLine(
                             D2D1::Point2F(sepX, pillTop + 7.0f),
                             D2D1::Point2F(sepX, pillBottom - 7.0f),
                             sepBrush.Get(), 1.0f);
                     }
-                    if (SUCCEEDED(m_countdownDCRT->CreateSolidColorBrush(D2D1::ColorF(0.80f, 0.86f, 0.94f, 0.82f), &tipTxtBrush))) {
+                    if (SUCCEEDED(m_countdownDCRT->CreateSolidColorBrush(pillTheme.textMuted, &tipTxtBrush))) {
                         m_countdownDCRT->DrawText(
                             effectTip.c_str(), static_cast<UINT32>(effectTip.size()),
                             pillFmt.Get(),

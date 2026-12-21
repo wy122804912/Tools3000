@@ -12,6 +12,7 @@
 #include "capture/TextReplaceEngine.h"
 #include "capture/MarkupInpaintPipeline.h"
 #include "capture/MarkupCurveGeometry.h"
+#include "capture/MarkupPathGeometry.h"
 #include "capture/CaptureInteractionPolicy.h"
 #include "capture/CaptureTextEditor.h"
 #include "capture/CornerRadiusHelper.h"
@@ -409,6 +410,7 @@ bool MarkupEngine::elementEquivalent(const MarkupElement& a, const MarkupElement
         std::abs(a.dpiScale - b.dpiScale) > 1e-3f ||
         a.numberShape != b.numberShape ||
         a.numberFormat != b.numberFormat ||
+        a.hideNumberLabel != b.hideNumberLabel ||
         a.hasLeaderArrow != b.hasLeaderArrow ||
         a.mosaicBlockSize != b.mosaicBlockSize ||
         std::abs(a.magnifierScale - b.magnifierScale) > 1e-3f ||
@@ -1018,6 +1020,31 @@ MarkupElement* MarkupEngine::drawHighlight(cv::Point p1, cv::Point p2, MarkupCol
     return addElement(std::move(elem));
 }
 
+MarkupElement* MarkupEngine::drawFreehandHighlight(const std::vector<cv::Point>& points, MarkupColor color, float thickness) {
+    if (points.empty()) return nullptr;
+    auto elem = std::make_unique<MarkupElement>();
+    elem->tool = MarkupTool::Highlight;
+    if (points.size() >= 3) {
+        elem->penPoints = generateSmoothSpline(points, 6);
+    } else {
+        elem->penPoints = points;
+    }
+    int minX = elem->penPoints.front().x, minY = elem->penPoints.front().y;
+    int maxX = minX, maxY = minY;
+    for (const auto& pt : elem->penPoints) {
+        minX = (std::min)(minX, pt.x);
+        minY = (std::min)(minY, pt.y);
+        maxX = (std::max)(maxX, pt.x);
+        maxY = (std::max)(maxY, pt.y);
+    }
+    elem->startPt = cv::Point(minX, minY);
+    elem->endPt = cv::Point(maxX, maxY);
+    elem->color = color;
+    elem->color.a = 215;
+    elem->thickness = (std::max)(10.0f, thickness);
+    return addElement(std::move(elem));
+}
+
 MarkupElement* MarkupEngine::drawTextHighlightSpans(const std::vector<cv::Rect>& spans, MarkupColor color) {
     std::vector<cv::Rect> valid;
     valid.reserve(spans.size());
@@ -1467,7 +1494,7 @@ MarkupElement* MarkupEngine::addText(cv::Point position, const std::string& text
 }
 
 MarkupElement* MarkupEngine::drawNumberMark(cv::Point position, MarkupColor color, float dpiScale,
-                                            NumberBadgeShape shape, NumberFormat format) {
+                                            NumberBadgeShape shape, NumberFormat format, bool hideLabel) {
     const size_t slot = numberFormatSlot(format);
     const int assigned = m_nextNumbers[slot];
     auto elem = std::make_unique<MarkupElement>();
@@ -1479,6 +1506,7 @@ MarkupElement* MarkupEngine::drawNumberMark(cv::Point position, MarkupColor colo
     elem->dpiScale = dpiScale;
     elem->numberShape = shape;
     elem->numberFormat = format;
+    elem->hideNumberLabel = hideLabel;
     MarkupElement* added = addElement(std::move(elem));
     if (added) {
         m_nextNumbers[slot] = assigned + 1;
@@ -1487,8 +1515,8 @@ MarkupElement* MarkupEngine::drawNumberMark(cv::Point position, MarkupColor colo
 }
 
 int MarkupEngine::addNumberMark(cv::Point position, MarkupColor color, float dpiScale,
-                                NumberBadgeShape shape, NumberFormat format) {
-    auto* elem = drawNumberMark(position, color, dpiScale, shape, format);
+                                NumberBadgeShape shape, NumberFormat format, bool hideLabel) {
+    auto* elem = drawNumberMark(position, color, dpiScale, shape, format, hideLabel);
     return elem ? elem->numberValue : 0;
 }
 
@@ -1898,6 +1926,20 @@ void HandleGeometry::renderBoxHandles(cv::Mat& canvas, const cv::Rect& bbox,
         cv::rectangle(canvas, hrect, cv::Scalar(255, 255, 255), cv::FILLED, cv::LINE_AA);
         cv::rectangle(canvas, hrect, activeColor, 1, cv::LINE_AA);
     }
+}
+
+void HandleGeometry::renderEllipseHandles(cv::Mat& canvas, const cv::Rect& localBox, float rotationDeg,
+                                          const cv::Scalar& activeColor,
+                                          int handleHalfSize, float dpiScale,
+                                          bool enableRotateHandle) {
+    path_geom::renderEllipseHandles(canvas, localBox, rotationDeg, activeColor,
+                                    handleHalfSize, dpiScale, enableRotateHandle);
+}
+
+void HandleGeometry::renderFreehandPathHandles(cv::Mat& canvas, const std::vector<cv::Point>& pts,
+                                               const cv::Scalar& activeColor,
+                                               int handleHalfSize, float dpiScale) {
+    path_geom::renderFreehandPathHandles(canvas, pts, activeColor, handleHalfSize, dpiScale);
 }
 
 void HandleGeometry::renderRotatedBoxHandles(cv::Mat& canvas, const cv::Rect& localBox, float rotationDeg,

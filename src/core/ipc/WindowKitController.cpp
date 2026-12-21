@@ -3,11 +3,12 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "core/ipc/WindowKitController.h"
+#include "core/ipc/WindowKitLayoutSupport.h"
 
 #include "core/config/ConfigManager.h"
 #include "core/events/EventBus.h"
 #include "core/events/MainThreadDispatcher.h"
-#include "core/hotkey/HotkeyManager.h"
+#include "core/hotkey/HotkeyConflictValidator.h"
 #include "core/hotkey/SharedInputCoherence.h"
 #include "core/i18n/UiI18n.h"
 #include "core/ipc/MessageBridge.h"
@@ -325,23 +326,6 @@ std::string sanitizeShortcutFileName(const std::string& rawName) {
     return cleaned;
 }
 
-std::string mapLegacyBuiltinLayoutId(const std::string& id) {
-    if (id == "builtin-columns-2" || id == "preset_columns_2" || id == "preset_columns_3") {
-        return "template_columns";
-    }
-    if (id == "builtin-priority-3" || id == "builtin-focus-split" ||
-        id == "preset_ultrawide_121" || id == "preset_priority_grid") {
-        return "template_priority_grid";
-    }
-    if (id == "builtin-grid-2x2" || id == "preset_quad") {
-        return "template_grid";
-    }
-    if (id == "preset_vertical_3") {
-        return "template_rows";
-    }
-    return id;
-}
-
 nlohmann::json normalizeRectToXywh(const nlohmann::json& r) {
     if (!r.is_object()) {
         return {{"x", 0}, {"y", 0}, {"w", 0}, {"h", 0}};
@@ -470,109 +454,6 @@ std::string readFileUtf8(const std::filesystem::path& p) {
     return oss.str();
 }
 
-nlohmann::json buildBuiltinZoneLayouts() {
-    return nlohmann::json::array({
-        {
-            {"id", "template_none"},
-            {"name", "No layout"},
-            {"type", "none"},
-            {"builtin", true},
-            {"templateKind", "none"},
-            {"zoneCount", 0},
-            {"showSpacing", false},
-            {"gap", 0},
-            {"highlightDistance", 20},
-            {"defaultHorizontal", false},
-            {"defaultVertical", false}
-        },
-        {
-            {"id", "template_focus"},
-            {"name", "Focus"},
-            {"type", "focus"},
-            {"builtin", true},
-            {"templateKind", "focus"},
-            {"zoneCount", 3},
-            {"showSpacing", true},
-            {"gap", 16},
-            {"highlightDistance", 20},
-            {"defaultHorizontal", false},
-            {"defaultVertical", false}
-        },
-        {
-            {"id", "template_columns"},
-            {"name", "Columns"},
-            {"type", "grid"},
-            {"builtin", true},
-            {"templateKind", "columns"},
-            {"zoneCount", 3},
-            {"showSpacing", true},
-            {"gap", 16},
-            {"highlightDistance", 20},
-            {"defaultHorizontal", false},
-            {"defaultVertical", false},
-            {"rows", 1},
-            {"columns", 3},
-            {"rowPercents", {100}},
-            {"colPercents", {33.3, 33.4, 33.3}},
-            {"cellMap", {{0, 1, 2}}}
-        },
-        {
-            {"id", "template_rows"},
-            {"name", "Rows"},
-            {"type", "grid"},
-            {"builtin", true},
-            {"templateKind", "rows"},
-            {"zoneCount", 3},
-            {"showSpacing", true},
-            {"gap", 16},
-            {"highlightDistance", 20},
-            {"defaultHorizontal", false},
-            {"defaultVertical", true},
-            {"rows", 3},
-            {"columns", 1},
-            {"rowPercents", {33.3, 33.4, 33.3}},
-            {"colPercents", {100}},
-            {"cellMap", {{0}, {1}, {2}}}
-        },
-        {
-            {"id", "template_grid"},
-            {"name", "Grid"},
-            {"type", "grid"},
-            {"builtin", true},
-            {"templateKind", "grid"},
-            {"zoneCount", 3},
-            {"showSpacing", true},
-            {"gap", 16},
-            {"highlightDistance", 20},
-            {"defaultHorizontal", false},
-            {"defaultVertical", false},
-            {"rows", 1},
-            {"columns", 3},
-            {"rowPercents", {100}},
-            {"colPercents", {33.3, 33.4, 33.3}},
-            {"cellMap", {{0, 1, 2}}}
-        },
-        {
-            {"id", "template_priority_grid"},
-            {"name", "Priority Grid"},
-            {"type", "grid"},
-            {"builtin", true},
-            {"templateKind", "priority_grid"},
-            {"zoneCount", 3},
-            {"showSpacing", true},
-            {"gap", 16},
-            {"highlightDistance", 20},
-            {"defaultHorizontal", true},
-            {"defaultVertical", false},
-            {"rows", 1},
-            {"columns", 3},
-            {"rowPercents", {100}},
-            {"colPercents", {25, 50, 25}},
-            {"cellMap", {{0, 1, 2}}}
-        }
-    });
-}
-
 void deepMergeJson(nlohmann::json& target, const nlohmann::json& patch) {
     if (!target.is_object() || !patch.is_object()) {
         target = patch;
@@ -597,6 +478,7 @@ nlohmann::json translateLayoutToRust(const nlohmann::json& uiLayout) {
     const std::string kind = uiLayout.value("type", std::string("grid"));
     out["type"] = kind;
     out["builtIn"] = uiLayout.value("builtin", uiLayout.value("builtIn", false));
+    out["wheelSwitchEnabled"] = uiLayout.value("wheelSwitchEnabled", true);
     if (uiLayout.contains("templateKind") && uiLayout["templateKind"].is_string() &&
         !uiLayout["templateKind"].get<std::string>().empty()) {
         out["templateKind"] = uiLayout["templateKind"];
@@ -678,7 +560,8 @@ nlohmann::json translateRustLayoutToUi(const nlohmann::json& rustLayout) {
         {"id", rustLayout.value("id", std::string("imported"))},
         {"name", rustLayout.value("name", std::string("Imported Layout"))},
         {"type", kind},
-        {"builtin", rustLayout.value("builtIn", rustLayout.value("builtin", false))}
+        {"builtin", rustLayout.value("builtIn", rustLayout.value("builtin", false))},
+        {"wheelSwitchEnabled", rustLayout.value("wheelSwitchEnabled", true)}
     };
     if (rustLayout.contains("templateKind") && rustLayout["templateKind"].is_string()) {
         out["templateKind"] = rustLayout["templateKind"];
@@ -783,6 +666,9 @@ std::string resolveAccentHex(const std::string& accentName) {
 }  // namespace
 
 namespace tools3000::core {
+
+using wk_detail::buildBuiltinZoneLayouts;
+using wk_detail::mapLegacyBuiltinLayoutId;
 
 WindowKitController& WindowKitController::instance() {
     static WindowKitController inst;
@@ -1032,6 +918,149 @@ bool WindowKitController::isBinaryInstalled() const {
     return sigValid;
 }
 
+void WindowKitController::normalizeLoadedSnapZonesSettings(nlohmann::json& sz) {
+    if (!sz.is_object()) {
+        sz = nlohmann::json::object();
+    }
+    if (!sz.contains("layouts") || !sz["layouts"].is_array() || sz["layouts"].empty()) {
+        // 系统预制内置模板不可删除：缺失或空列表时恢复默认 6 大参数化模板
+        sz["layouts"] = buildBuiltinZoneLayouts();
+    } else {
+        // 检测到旧版 builtin-/preset- 模板 ID 且尚无 template_ 新模板时执行一次性升级
+        bool hasNewTemplates = false;
+        bool hasLegacyBuiltins = false;
+        for (const auto& l : sz["layouts"]) {
+            if (!l.is_object()) continue;
+            const auto id = l.value("id", std::string{});
+            if (id.rfind("template_", 0) == 0) {
+                hasNewTemplates = true;
+            } else if (id.rfind("builtin-", 0) == 0 || id.rfind("preset_", 0) == 0) {
+                hasLegacyBuiltins = true;
+            }
+        }
+        if (!hasNewTemplates && hasLegacyBuiltins) {
+            nlohmann::json upgraded = buildBuiltinZoneLayouts();
+            for (const auto& l : sz["layouts"]) {
+                if (l.is_object() && !l.value("builtin", l.value("builtIn", false))) {
+                    upgraded.push_back(l);
+                }
+            }
+            sz["layouts"] = std::move(upgraded);
+            if (sz.contains("monitorBindings") && sz["monitorBindings"].is_object()) {
+                for (auto& [_, val] : sz["monitorBindings"].items()) {
+                    if (val.is_string()) {
+                        val = mapLegacyBuiltinLayoutId(val.get<std::string>());
+                    }
+                }
+            }
+            if (sz.contains("activeLayoutId") && sz["activeLayoutId"].is_string()) {
+                sz["activeLayoutId"] = mapLegacyBuiltinLayoutId(sz["activeLayoutId"].get<std::string>());
+            }
+        }
+
+        const auto builtinDefaults = buildBuiltinZoneLayouts();
+        const auto gridDefaultIt = std::find_if(
+            builtinDefaults.begin(),
+            builtinDefaults.end(),
+            [](const nlohmann::json& layout) {
+                return layout.is_object() && layout.value("id", std::string{}) == "template_grid";
+            });
+        for (auto& l : sz["layouts"]) {
+            if (!l.is_object() || l.value("id", std::string{}) != "template_grid" ||
+                gridDefaultIt == builtinDefaults.end()) {
+                continue;
+            }
+            const std::string kind = l.value("type", std::string{});
+            const bool isLegacyGrid =
+                kind == "grid" &&
+                l.value("zoneCount", 0) == 3 &&
+                l.value("rows", 0) == 1 &&
+                l.value("columns", 0) == 3;
+            const bool isLegacyCanvas =
+                kind == "canvas" &&
+                l.value("zoneCount", 0) == 3 &&
+                l.contains("zones") &&
+                l["zones"].is_array() &&
+                l["zones"].size() == 3;
+            if (!isLegacyGrid && !isLegacyCanvas) {
+                continue;
+            }
+            nlohmann::json upgraded = *gridDefaultIt;
+            // 保留用户可能调整过的间距/感应距离/热键/滚轮勾选状态；名称由下方统一恢复为标准内置名
+            for (const auto* key : {
+                     "showSpacing",
+                     "gap",
+                     "highlightDistance",
+                     "hotkeyDigit",
+                     "wheelSwitchEnabled",
+                 }) {
+                if (l.contains(key)) {
+                    upgraded[key] = l[key];
+                }
+            }
+            l = std::move(upgraded);
+        }
+
+        // 兜底补齐所有缺失的系统内置模板（防止旧测试版曾删除内置后无法恢复）
+        std::unordered_set<std::string> existingIds;
+        for (const auto& l : sz["layouts"]) {
+            if (!l.is_object()) continue;
+            const auto id = l.value("id", std::string{});
+            if (!id.empty()) {
+                existingIds.insert(id);
+            }
+        }
+        for (const auto& builtin : builtinDefaults) {
+            const auto id = builtin.value("id", std::string{});
+            if (id.empty()) continue;
+            for (auto& l : sz["layouts"]) {
+                if (l.is_object() && l.value("id", std::string{}) == id) {
+                    l["name"] = builtin["name"];
+                }
+            }
+            if (!existingIds.count(id)) {
+                sz["layouts"].push_back(builtin);
+            }
+        }
+    }
+
+    // 清理指向已删除布局的陈旧显示器/虚拟桌面绑定，并回退失效的 activeLayoutId
+    std::unordered_set<std::string> validLayoutIds;
+    for (const auto& l : sz["layouts"]) {
+        if (!l.is_object()) continue;
+        const auto id = l.value("id", std::string{});
+        if (!id.empty()) validLayoutIds.insert(id);
+    }
+    if (sz.contains("monitorBindings") && sz["monitorBindings"].is_object()) {
+        auto& bindings = sz["monitorBindings"];
+        for (auto it = bindings.begin(); it != bindings.end();) {
+            if (!it.value().is_string() ||
+                !validLayoutIds.count(it.value().get<std::string>())) {
+                it = bindings.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    const auto active = sz.value("activeLayoutId", std::string{});
+    if (validLayoutIds.empty()) {
+        sz["activeLayoutId"] = std::string{};
+    } else if (active.empty() || !validLayoutIds.count(active)) {
+        std::string fallback;
+        for (const auto& l : sz["layouts"]) {
+            if (!l.is_object()) continue;
+            const auto id = l.value("id", std::string{});
+            if (id.empty()) continue;
+            if (fallback.empty()) fallback = id;
+            if (l.value("type", std::string{}) != "none") {
+                fallback = id;
+                break;
+            }
+        }
+        sz["activeLayoutId"] = fallback;
+    }
+}
+
 void WindowKitController::loadFromConfigLocked() {
     m_settings = buildDefaultSettingsJson();
     m_masterEnabled = false;
@@ -1075,49 +1104,19 @@ void WindowKitController::loadFromConfigLocked() {
     if (!m_settings.contains("snapZones") || !m_settings["snapZones"].is_object()) {
         m_settings["snapZones"] = buildDefaultSettingsJson()["snapZones"];
     }
-    auto& sz = m_settings["snapZones"];
-    if (!sz.contains("layouts") || !sz["layouts"].is_array() || sz["layouts"].empty()) {
-        sz["layouts"] = buildBuiltinZoneLayouts();
-    } else {
-        // 无感升级老版本 4 内置布局至 6 大参数化模板，100% 保留用户已有自定义布局与绑定
-        bool hasNewTemplates = false;
-        for (const auto& l : sz["layouts"]) {
-            if (l.is_object() && l.value("id", std::string{}).rfind("template_", 0) == 0) {
-                hasNewTemplates = true;
-                break;
-            }
-        }
-        if (!hasNewTemplates) {
-            nlohmann::json upgraded = buildBuiltinZoneLayouts();
-            for (const auto& l : sz["layouts"]) {
-                if (!l.is_object()) continue;
-                const bool isBuiltin = l.value("builtin", l.value("builtIn", false));
-                if (!isBuiltin) {
-                    upgraded.push_back(l);
-                }
-            }
-            sz["layouts"] = std::move(upgraded);
-            if (sz.contains("monitorBindings") && sz["monitorBindings"].is_object()) {
-                for (auto& [_, val] : sz["monitorBindings"].items()) {
-                    if (val.is_string()) {
-                        val = mapLegacyBuiltinLayoutId(val.get<std::string>());
-                    }
-                }
-            }
-            if (sz.contains("activeLayoutId") && sz["activeLayoutId"].is_string()) {
-                sz["activeLayoutId"] = mapLegacyBuiltinLayoutId(sz["activeLayoutId"].get<std::string>());
-            }
-        }
-    }
+    normalizeLoadedSnapZonesSettings(m_settings["snapZones"]);
 }
 
 void WindowKitController::saveToConfigLocked() const {
     auto& cfg = ConfigManager::instance();
-    nlohmann::json patch = nlohmann::json::object();
-    patch["windowManager"]["enabled"] = m_masterEnabled;
-    patch["windowManager"]["settings"] = m_settings;
-    patch["plugins"]["window_manager"]["enabled"] = m_masterEnabled;
-    cfg.mergePatch(patch, "/windowManager");
+    // /windowManager 下是权威完整快照（含可删除键的 monitorBindings 映射），必须整体替换而非
+    // RFC 7396 mergePatch：mergePatch 只深合并对象，缺失键不会从 config.json 删除，
+    // 会导致「一键清理」后过期绑定残留在磁盘并在下次重启时复活。
+    nlohmann::json wmRoot = nlohmann::json::object();
+    wmRoot["enabled"] = m_masterEnabled;
+    wmRoot["settings"] = m_settings;
+    cfg.set<nlohmann::json>("/windowManager", std::move(wmRoot));
+    cfg.set<nlohmann::json>("/plugins/window_manager", nlohmann::json{{"enabled", m_masterEnabled}});
 }
 
 nlohmann::json WindowKitController::buildRuntimeStatsLocked() const {
@@ -1928,25 +1927,15 @@ nlohmann::json WindowKitController::updateSettings(const nlohmann::json& params)
                 };
             }
             if (HotkeyManager::classifySafety(*parsed) == HotkeySafetyLevel::HardBlocked) {
-                return {
-                    {"success", false},
-                    {"error", "system_reserved_hotkey"},
-                    {"safetyLevel", "hard_blocked"},
-                    {"conflictType", "unsafe"},
-                    {"hotkeyKey", hkKey},
-                    {"hotkey", raw}
-                };
+                return {{"success", false}, {"error", "system_reserved_hotkey"}, {"safetyLevel", "hard_blocked"},
+                        {"conflictType", "unsafe"}, {"hotkeyKey", hkKey}, {"hotkey", raw}};
             }
             const std::string canonical = parsed->toString();
             if (const auto dupIt = batchCanonicalToKey.find(canonical); dupIt != batchCanonicalToKey.end()) {
-                return {
-                    {"success", false},
-                    {"error", UiI18n::trFmtUtf8("与 [{0}] 冲突", "Conflicts with [{0}]", {dupIt->second})},
-                    {"conflictType", "internal"},
-                    {"conflictWith", dupIt->second},
-                    {"hotkeyKey", hkKey},
-                    {"hotkey", canonical}
-                };
+                return {{"success", false},
+                        {"error", UiI18n::trFmtUtf8("与 [{0}] 冲突", "Conflicts with [{0}]", {dupIt->second})},
+                        {"conflictType", "internal"}, {"conflictWith", dupIt->second},
+                        {"hotkeyKey", hkKey}, {"hotkey", canonical}};
             }
             batchCanonicalToKey.emplace(canonical, hkKey);
 
@@ -1954,16 +1943,15 @@ nlohmann::json WindowKitController::updateSettings(const nlohmann::json& params)
             const std::string currentRegName = regNamePtr ? std::string(regNamePtr) : std::string{};
             const auto conflict = hm.checkConflict(*parsed, currentRegName);
             if (conflict.hasConflict) {
-                return {
-                    {"success", false},
-                    {"error", conflict.conflictWith.empty() ? std::string("hotkey conflict") : conflict.conflictWith},
-                    {"conflictType", conflict.conflictType},
-                    {"conflictWith", conflict.conflictWith},
-                    {"hotkeyKey", hkKey},
-                    {"hotkey", canonical}
-                };
+                return {{"success", false},
+                        {"error", conflict.conflictWith.empty() ? std::string("hotkey conflict") : conflict.conflictWith},
+                        {"conflictType", conflict.conflictType}, {"conflictWith", conflict.conflictWith},
+                        {"hotkeyKey", hkKey}, {"hotkey", canonical}};
             }
         }
+    }
+    if (const auto sameAppErr = HotkeyConflictValidator::validateQuickSwitchSameAppHotkey(params)) {
+        return *sameAppErr;
     }
 
     bool shouldWatch = false;
@@ -1978,6 +1966,19 @@ nlohmann::json WindowKitController::updateSettings(const nlohmann::json& params)
         if (params.contains("enabled") && params["enabled"].is_boolean()) {
             m_masterEnabled = params["enabled"].get<bool>();
         }
+        // 仅当本次更新显式提交了完整 layouts 数组（删除/编辑布局）时，才按新布局集清理陈旧绑定；
+        // 普通局部更新（如仅改绑定/开关）不得误清引用其他布局的绑定。
+        const nlohmann::json* submittedSnapZones = nullptr;
+        if (params.contains("settings") && params["settings"].is_object() &&
+            params["settings"].contains("snapZones") && params["settings"]["snapZones"].is_object()) {
+            submittedSnapZones = &params["settings"]["snapZones"];
+        } else if (params.contains("snapZones") && params["snapZones"].is_object()) {
+            submittedSnapZones = &params["snapZones"];
+        }
+        const bool snapLayoutsSubmitted =
+            submittedSnapZones != nullptr && submittedSnapZones->contains("layouts") &&
+            (*submittedSnapZones)["layouts"].is_array();
+
         if (params.contains("settings") && params["settings"].is_object()) {
             deepMergeJson(m_settings, params["settings"]);
         } else {
@@ -1986,6 +1987,27 @@ nlohmann::json WindowKitController::updateSettings(const nlohmann::json& params)
                 if (k == "enabled") continue;
                 if (m_settings.contains(k) && m_settings[k].is_object() && v.is_object()) {
                     deepMergeJson(m_settings[k], v);
+                }
+            }
+        }
+        if (snapLayoutsSubmitted && m_settings.contains("snapZones") &&
+            m_settings["snapZones"].is_object()) {
+            normalizeLoadedSnapZonesSettings(m_settings["snapZones"]);
+        }
+        // 全局「相邻分区窗口间距」：仅提交 zoneGap 而未整批提交 layouts 时，
+        // 同步写入全部开启间距布局的 gap，确保真实吸附与各布局预览统一按新像素值生效
+        if (submittedSnapZones != nullptr && !snapLayoutsSubmitted &&
+            submittedSnapZones->contains("zoneGap") &&
+            (*submittedSnapZones)["zoneGap"].is_number_integer() &&
+            m_settings.contains("snapZones") && m_settings["snapZones"].is_object()) {
+            const int g = (*submittedSnapZones)["zoneGap"].get<int>();
+            if (g >= 0 && g <= 64 && m_settings["snapZones"].contains("layouts") &&
+                m_settings["snapZones"]["layouts"].is_array()) {
+                for (auto& l : m_settings["snapZones"]["layouts"]) {
+                    if (!l.is_object()) continue;
+                    if (l.value("showSpacing", true)) {
+                        l["gap"] = g;
+                    }
                 }
             }
         }
@@ -2628,7 +2650,7 @@ bool WindowKitController::handleLayoutEditorResult(bool saved) {
             if (!sz.is_object()) {
                 sz = buildDefaultSettingsJson()["snapZones"];
             }
-            if (payload.contains("layouts") && payload["layouts"].is_array() && !payload["layouts"].empty()) {
+            if (payload.contains("layouts") && payload["layouts"].is_array()) {
                 nlohmann::json uiLayouts = nlohmann::json::array();
                 for (const auto& l : payload["layouts"]) {
                     auto translated = translateRustLayoutToUi(l);
@@ -2636,9 +2658,8 @@ bool WindowKitController::handleLayoutEditorResult(bool saved) {
                         uiLayouts.push_back(std::move(translated));
                     }
                 }
-                if (!uiLayouts.empty()) {
-                    sz["layouts"] = std::move(uiLayouts);
-                }
+                // hubSync 为布局管理器权威快照：空数组同样落盘，允许用户删除全部布局
+                sz["layouts"] = std::move(uiLayouts);
             }
             if (payload.contains("monitorBindings")) {
                 nlohmann::json bindingsMap = nlohmann::json::object();
@@ -2657,8 +2678,7 @@ bool WindowKitController::handleLayoutEditorResult(bool saved) {
                 }
                 sz["monitorBindings"] = std::move(bindingsMap);
             }
-            if (payload.contains("activeLayoutId") && payload["activeLayoutId"].is_string() &&
-                !payload["activeLayoutId"].get<std::string>().empty()) {
+            if (payload.contains("activeLayoutId") && payload["activeLayoutId"].is_string()) {
                 sz["activeLayoutId"] = payload["activeLayoutId"];
             }
             if (payload.contains("zoneGap") && payload["zoneGap"].is_number_integer()) {
@@ -2667,6 +2687,7 @@ bool WindowKitController::handleLayoutEditorResult(bool saved) {
                     sz["zoneGap"] = g;
                 }
             }
+            normalizeLoadedSnapZonesSettings(sz);
 
             saveToConfigLocked();
             syncHotkeysLocked();
@@ -2728,6 +2749,8 @@ bool WindowKitController::handleLayoutEditorResult(bool saved) {
                 (perDesktop && !desktopId.empty()) ? (monitorId + "@" + desktopId) : monitorId;
             sz["monitorBindings"][bindingKey] = layoutId;
         }
+        // 保存布局后激活当前保存的布局，而不是停留在之前激活的布局
+        sz["activeLayoutId"] = layoutId;
 
         saveToConfigLocked();
         reconcileProcessStateLocked(false);

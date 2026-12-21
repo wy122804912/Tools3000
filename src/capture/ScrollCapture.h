@@ -36,6 +36,8 @@ inline constexpr ULONG_PTR kScrollCaptureWheelExtraTag = 0x54335343u;
 enum class ScrollMode {
     Auto,       // 自动滚动 + 手动滚轮混合接管
     Manual,     // 纯手动逐帧触发
+    Horizontal, // 用户水平滚动，锁定垂直坐标
+    FreePan,    // 用户在二维画布上平移
 };
 
 /// 自动滚动速度三档预设（FastStone / PixPin 标配，支持采集期线程安全实时热切换）
@@ -89,6 +91,8 @@ struct ScrollCaptureOptions {
     // and permission failures deterministic; it is never created implicitly.
     std::filesystem::path stagingDirectory;
     int overlapPercent = 20;        // 兜底默认重叠区域百分比
+    bool manualBackgroundPolling = true; // 纵向手动模式下自动起 30Hz 后台抓帧线程紧跟用户滚轮/方向键（仅纯同步单步 memory 单测跳过）
+    bool forceManualPollForMemoryTest = false; // 仅供单元测试在 memory 后端上验证 Manual 后台抓帧线程
     RECT captureRect{};             // 截图区域（屏幕物理坐标）
     // 判断指定屏幕坐标是否位于悬浮控制台热区（解耦 UI 层，避免反向依赖与光标抢夺）
     std::function<bool(POINT)> isUiHotZone;
@@ -180,6 +184,11 @@ public:
     /// 查询运行状态与实时尺寸统计
     bool isRunning() const { return m_running.load(std::memory_order_acquire); }
     bool isAutoScrolling() const { return m_autoScrolling.load(std::memory_order_acquire); }
+    ScrollMode mode() const { return m_mode.load(std::memory_order_acquire); }
+    bool isPanCapture() const {
+        const auto current = mode();
+        return current == ScrollMode::Horizontal || current == ScrollMode::FreePan;
+    }
     ScrollRuntimeState runtimeState() const { return m_runtimeState.load(std::memory_order_acquire); }
     int currentFrameCount() const { return m_frameCount.load(std::memory_order_acquire); }
     std::uint64_t lastScrollTooFastTickMs() const noexcept { return m_lastTooFastTickMs.load(std::memory_order_acquire); }
@@ -223,6 +232,7 @@ private:
 
     /// 自动滚动 + 手动补截混合工作线程
     void autoScrollLoop();
+    void panCaptureLoop();
 
     /// 截取当前区域
     cv::Mat captureRegion(const RECT& rect);
@@ -293,6 +303,7 @@ private:
     std::atomic<int> m_pendingCropBottomRow{0};
     ScrollProgressCallback m_progressCb;
     std::function<void(const ScrollCaptureResult&)> m_completionCb;
+    std::atomic<ScrollMode> m_mode{ScrollMode::Auto};
 };
 
 }  // namespace tools3000::capture

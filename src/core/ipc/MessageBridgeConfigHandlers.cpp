@@ -5,6 +5,7 @@
 #include "core/ipc/MessageBridgeInternal.h"
 #include "core/ipc/WindowKitController.h"
 #include "core/i18n/UiI18n.h"
+#include "core/i18n/RegionPreferences.h"
 #include "core/logger/Logger.h"
 #include "core/config/ConfigManager.h"
 #include "core/config/DevToolboxSettings.h"
@@ -23,6 +24,7 @@
 #include "core/update/UpdateChecker.h"
 #include "core/events/EventBus.h"
 #include "core/backup/ConfigBackupService.h"
+#include "core/translate/LlmCompletionClient.h"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -176,6 +178,31 @@ std::string canonicalHotkeyName(std::string name) {
     return name;
 }
 
+std::unordered_set<std::string> readFullscreenExemptHotkeysFromConfig() {
+    std::unordered_set<std::string> result;
+    const auto raw = tools3000::core::ConfigManager::instance().get<json>(
+        "/hotkeys/fullscreenExempt", json::array());
+    if (!raw.is_array()) {
+        return result;
+    }
+    for (const auto& item : raw) {
+        if (!item.is_string()) {
+            continue;
+        }
+        std::string name = canonicalHotkeyName(item.get<std::string>());
+        if (!name.empty()) {
+            result.insert(std::move(name));
+        }
+    }
+    return result;
+}
+
+std::vector<std::string> sortedStringList(const std::unordered_set<std::string>& items) {
+    std::vector<std::string> sorted(items.begin(), items.end());
+    std::sort(sorted.begin(), sorted.end());
+    return sorted;
+}
+
 }  // namespace
 
 void syncRuntimeSettingsFromConfig(const char* source) {
@@ -202,6 +229,7 @@ void syncRuntimeSettingsFromConfig(const char* source) {
     hotkeyMgr.setHotkeyFeatureEnabled(toolbox::kHotkeyName, false);
     hotkeyMgr.rebindHotkey(toolbox::kHotkeyName, toolbox::configuredHotkey());
     hotkeyMgr.setHotkeyFeatureEnabled(toolbox::kHotkeyName, toolbox::isEnabled());
+    hotkeyMgr.setUserFullscreenExemptHotkeys(readFullscreenExemptHotkeysFromConfig());
     for (const auto& entry : hotkeyMgr.getAllHotkeys()) {
         if (entry.name == toolbox::kHotkeyName) continue;
         const std::string cfgKey = "/hotkeys/" + entry.name;
@@ -213,6 +241,17 @@ void syncRuntimeSettingsFromConfig(const char* source) {
             hotkeyMgr.clearHotkey(entry.name);
         } else if (const auto parsed = tools3000::core::HotkeyDef::fromString(text)) {
             hotkeyMgr.rebindHotkey(entry.name, *parsed);
+        }
+    }
+    // 同步独立开关 /search/takeoverWinS 对应的辅助接管热键 "Takeover Win+S Search"
+    {
+        const tools3000::core::HotkeyDef kWinSDef{tools3000::core::ModKey::Win, 'S'};
+        const bool takeoverWinS = config.get<bool>("/search/takeoverWinS", false);
+        const auto toggleSearchDef = hotkeyMgr.getHotkeyDef("Toggle Search");
+        if (takeoverWinS && !(toggleSearchDef.has_value() && *toggleSearchDef == kWinSDef)) {
+            (void)hotkeyMgr.rebindHotkey("Takeover Win+S Search", kWinSDef);
+        } else {
+            (void)hotkeyMgr.clearHotkey("Takeover Win+S Search");
         }
     }
 
@@ -570,6 +609,10 @@ void registerConfigHandlers(MessageBridge& bridge) {
     bridge.registerHandler("hotkey.getAll", [](const json&) -> json {
         json hotkeys = json::array();
         for (const auto& entry : HotkeyManager::instance().getAllHotkeys()) {
+            // 独立开关控制的 Win+S 接管热键仅在已绑定非空时展示，避免默认关闭态污染快捷键一览表
+            if (entry.name == "Takeover Win+S Search" && entry.def.isEmpty()) {
+                continue;
+            }
             hotkeys.push_back({
                 {"name", entry.name},
                 {"shortcut", entry.def.toString()},
@@ -578,13 +621,15 @@ void registerConfigHandlers(MessageBridge& bridge) {
                 {"scope", entry.scope},
                 {"suspendedByApp", entry.suspendedByApp},
                 {"excludedApps", entry.excludedApps},
+                {"fullscreenExempt", entry.fullscreenExempt},
+                {"userFullscreenExempt", entry.userFullscreenExempt},
                 {"conflict", entry.conflict},
                 {"conflictType", entry.conflictType},
                 {"conflictWith", entry.conflictWith}
             });
         }
         auto hotkeyPriorityRank = [](std::string_view name) noexcept -> int {
-            static constexpr std::array<std::string_view, 29> kPriorityOrder = {
+            static constexpr std::array<std::string_view, 30> kPriorityOrder = {
                 "Screenshot",
                 "Repeat Last Capture",
                 "Quick Fullscreen Capture",
@@ -592,6 +637,7 @@ void registerConfigHandlers(MessageBridge& bridge) {
                 "Toggle Clipboard",
                 "Toggle Search",
                 "Search In Current Folder",
+                "Takeover Win+S Search",
                 "Paste Queue Next",
                 "Toggle Paste Queue Recording",
                 "Paste Queue Auto-Fill Tab",
@@ -673,9 +719,26 @@ void registerConfigHandlers(MessageBridge& bridge) {
                     {"triggerDoubleCtrl", !shortcutStr.empty()},
                 });
             } else if (hotkeyName == "Toggle Screen Annotator") {
+                const bool annotEnabled = ConfigManager::instance().get<bool>("/screenAnnotator/enabled", true);
+                HotkeyManager::instance().setHotkeyArmed(hotkeyName, annotEnabled && !shortcutStr.empty());
                 MessageBridge::instance().pushEvent("screenAnnotator:stateChanged", {
                     {"triggerHotkey", shortcutStr},
                 });
+            } else if (hotkeyName == "Toggle Search") {
+                const HotkeyDef winSDef{ModKey::Win, 'S'};
+                const auto parsedDef = shortcutStr.empty() ? std::optional<HotkeyDef>{} : HotkeyDef::fromString(shortcutStr);
+                const bool isWinS = parsedDef.has_value() && (*parsedDef == winSDef);
+                const bool takeoverWinS = ConfigManager::instance().get<bool>("/search/takeoverWinS", false);
+                if (takeoverWinS && !isWinS) {
+                    const auto curTakeover = HotkeyManager::instance().getHotkeyDef("Takeover Win+S Search");
+                    if (!curTakeover.has_value() || curTakeover->isEmpty()) {
+                        (void)HotkeyManager::instance().rebindHotkey("Takeover Win+S Search", winSDef);
+                    }
+                }
+                MessageBridge::instance().pushEvent("search:settingsChanged", {{"hotkey", shortcutStr}});
+            } else if (hotkeyName == "Takeover Win+S Search" && shortcutStr.empty()) {
+                ConfigManager::instance().set("/search/takeoverWinS", false);
+                MessageBridge::instance().pushEvent("search:settingsChanged", {{"takeoverWinS", false}});
             } else if (hotkeyName == "Toggle Clipboard") {
                 ClipboardHotkeysChangedEvent ev{};
                 ev.hotkey = shortcutStr;
@@ -742,9 +805,27 @@ void registerConfigHandlers(MessageBridge& bridge) {
             };
         }
 
+        // 若用户将 Toggle Search 重绑为 Win+S 且当前独立接管热键 Takeover Win+S Search 正占用 Win+S，
+        // 自动先释放 Takeover Win+S Search 避免自我撞车；重绑或落盘失败时完整回滚。
+        const HotkeyDef kWinSDef{ModKey::Win, 'S'};
+        bool releasedTakeoverWinSForToggleSearch = false;
+        if (name == "Toggle Search" && (*parsed == kWinSDef)) {
+            const auto curTakeover = manager.getHotkeyDef("Takeover Win+S Search");
+            if (curTakeover.has_value() && (*curTakeover == kWinSDef)) {
+                releasedTakeoverWinSForToggleSearch = manager.clearHotkey("Takeover Win+S Search");
+            }
+        }
+        auto restoreTakeoverWinSIfNeeded = [&]() {
+            if (releasedTakeoverWinSForToggleSearch) {
+                (void)manager.rebindHotkey("Takeover Win+S Search", kWinSDef);
+                releasedTakeoverWinSForToggleSearch = false;
+            }
+        };
+
         // 所有热键统一前置执行内部与外部冲突校验并返回结构化 conflictType / conflictWith
         const auto preConflict = manager.checkConflict(*parsed, name);
         if (preConflict.hasConflict) {
+            restoreTakeoverWinSIfNeeded();
             return {
                 {"success", false},
                 {"error", preConflict.conflictWith},
@@ -757,6 +838,7 @@ void registerConfigHandlers(MessageBridge& bridge) {
         }
         if (!manager.rebindHotkey(name, *parsed)) {
             auto conflictInfo = manager.checkConflict(*parsed, name);
+            restoreTakeoverWinSIfNeeded();
             std::string errMsg = conflictInfo.hasConflict && !conflictInfo.conflictWith.empty()
                 ? conflictInfo.conflictWith
                 : UiI18n::trUtf8("快捷键已被其他程序或系统占用", "Shortcut is occupied by another app or the system");
@@ -770,6 +852,7 @@ void registerConfigHandlers(MessageBridge& bridge) {
             const bool rolledBack = previous->def.isEmpty()
                 ? manager.clearHotkey(name)
                 : manager.rebindHotkey(name, previous->def);
+            restoreTakeoverWinSIfNeeded();
             if (!rolledBack) {
                 LOG_ERROR("快捷键持久化失败且运行时回滚失败: name={}", name);
             }
@@ -824,7 +907,55 @@ void registerConfigHandlers(MessageBridge& bridge) {
         }
         return {
             {"global", manager.getGlobalExcludedApps()},
-            {"perHotkey", perHotkey}
+            {"perHotkey", perHotkey},
+            {"fullscreenExempt", sortedStringList(manager.getUserFullscreenExemptHotkeys())}
+        };
+    });
+    bridge.registerHandler("hotkey.getFullscreenPolicy", [](const json&) -> json {
+        auto& config = ConfigManager::instance();
+        auto& manager = HotkeyManager::instance();
+        const auto mode = WinUtils::parseFullscreenPolicyMode(
+            config.get<std::string>("/general/fullscreenMode", "smart"));
+        WinUtils::setFullscreenPolicyMode(mode);
+        return {
+            {"fullscreenMode", WinUtils::fullscreenPolicyModeToString(mode)},
+            {"suspendScope", static_cast<int>(manager.fullscreenSuspendScope())},
+            {"fullscreenSuspended", manager.isFullscreenSuspended()},
+            {"captureAutoBypassFullscreen", config.get<bool>("/capture/autoBypassFullscreen", true)},
+            {"exemptHotkeys", sortedStringList(manager.getUserFullscreenExemptHotkeys())},
+            {"effectiveExemptHotkeys", sortedStringList(manager.getFullscreenExemptHotkeys())}
+        };
+    });
+    bridge.registerHandler("hotkey.setFullscreenExempt", [](const json& params) -> json {
+        const std::string name = canonicalHotkeyName(params.value("name", ""));
+        if (name.empty()) {
+            return {{"success", false}, {"error", "invalid hotkey"}};
+        }
+        if (!params.contains("exempt") || !params["exempt"].is_boolean()) {
+            return {{"success", false}, {"error", "exempt must be boolean"}};
+        }
+        const bool exempt = params["exempt"].get<bool>();
+        auto& manager = HotkeyManager::instance();
+        const bool previousUserExempt = manager.isHotkeyUserFullscreenExempt(name);
+        manager.setHotkeyUserFullscreenExempt(name, exempt);
+        const auto savedList = sortedStringList(manager.getUserFullscreenExemptHotkeys());
+        if (!ConfigManager::instance().set("/hotkeys/fullscreenExempt", savedList)) {
+            manager.setHotkeyUserFullscreenExempt(name, previousUserExempt);
+            return {{"success", false}, {"error", "failed to persist fullscreen exempt"}};
+        }
+        const bool effectiveExempt = manager.isHotkeyFullscreenExempt(name);
+        MessageBridge::instance().pushEvent("hotkeys:changed", {
+            {"name", name},
+            {"fullscreenExempt", effectiveExempt},
+            {"userFullscreenExempt", exempt},
+            {"exemptHotkeys", savedList}
+        });
+        return {
+            {"success", true},
+            {"name", name},
+            {"fullscreenExempt", effectiveExempt},
+            {"userFullscreenExempt", exempt},
+            {"exemptHotkeys", savedList}
         };
     });
     bridge.registerHandler("hotkey.setGlobalExclusions", [](const json& params) -> json {
@@ -893,8 +1024,13 @@ void registerConfigHandlers(MessageBridge& bridge) {
         const auto parsedFullscreenMode = WinUtils::parseFullscreenPolicyMode(
             config.get<std::string>("/general/fullscreenMode", "smart"));
         WinUtils::setFullscreenPolicyMode(parsedFullscreenMode);
+        const auto region = regions::snapshot(config.get<std::string>("/general/regionPreference", "auto"),
+                                              UiI18n::getEffectiveLanguageTag());
         return {
             {"autoStart", autoStart},
+            {"regionPreference", region.preference},
+            {"automaticRegion", region.automaticRegion},
+            {"resolvedRegion", region.resolved()},
             {"runAsAdmin", config.get<bool>("/general/runAsAdmin", true)},
             {"elevated", WinUtils::isCurrentProcessElevated()},
             {"minimizeToTray", config.get<bool>("/general/minimizeToTray", true)},
@@ -998,7 +1134,7 @@ void registerConfigHandlers(MessageBridge& bridge) {
         };
         static const std::unordered_set<std::string> readOnlyKeys = {
             "elevated", "isPortableMode", "dataDirectory", "activeCustomPackId", "isRtl",
-            "systemLanguage", "rawSystemLanguage", "resolvedLanguage"
+            "systemLanguage", "rawSystemLanguage", "resolvedLanguage", "automaticRegion", "resolvedRegion"
         };
         static const std::unordered_set<std::string> accents = {
             "violet", "cyan", "amber", "blue", "mint", "coral", "emerald", "rose"
@@ -1052,6 +1188,9 @@ void registerConfigHandlers(MessageBridge& bridge) {
             if (key == "logLevel" && (!value.is_string() || !logLevels.contains(value.get<std::string>()))) {
                 return {{"success", false}, {"error", "invalid log level"}};
             }
+            if (key == "regionPreference" && (!value.is_string() || !regions::isPreference(value.get<std::string>()))) {
+                return {{"success", false}, {"error", "invalid region preference"}};
+            }
             if (key == "language" && (!value.is_string() ||
                 value.get<std::string>().empty() ||
                 !UiI18n::isSupportedLanguageSetting(value.get<std::string>()))) {
@@ -1074,7 +1213,7 @@ void registerConfigHandlers(MessageBridge& bridge) {
                     return {{"success", false}, {"error", "invalid log retention days"}};
                 }
             }
-            if (!boolKeys.contains(key) && key != "theme" && key != "accentColor" && key != "surfaceMaterial" && key != "gpuiMemoryPolicy" && key != "logLevel" && key != "language" && key != "fontFamily" && key != "uiScale" && key != "trayIconTheme" && key != "trayLeftClickAction" && key != "trayLeftClickFeature" && key != "logRetentionDays" && key != "fullscreenMode") {
+            if (!boolKeys.contains(key) && key != "theme" && key != "accentColor" && key != "surfaceMaterial" && key != "gpuiMemoryPolicy" && key != "logLevel" && key != "language" && key != "regionPreference" && key != "fontFamily" && key != "uiScale" && key != "trayIconTheme" && key != "trayLeftClickAction" && key != "trayLeftClickFeature" && key != "logRetentionDays" && key != "fullscreenMode") {
                 return {{"success", false}, {"error", "unsupported setting: " + key}};
             }
             if (key == "uiScale" && value.is_string()) {
@@ -1237,6 +1376,26 @@ void registerConfigHandlers(MessageBridge& bridge) {
         const auto selected = choosePath(false, true);
         return selected ? json(WinUtils::wstringToUtf8(selected->wstring())) : json(nullptr);
     });
+    bridge.registerAsyncHostHandler("search.browseLocalLaunchTarget", [](const json&) -> json {
+        const bool zh = isUiLanguageChinese();
+        FileDialogRequest req{};
+        req.mode = FileDialogMode::OpenFile;
+        req.title = trWCstrFor(zh, L"选择本地程序、快捷方式或文件", L"Select Local Program, Shortcut, or File");
+        req.dontAddToRecent = true;
+        // 关键：严禁解引用 .lnk，完整保留快捷方式本身的路径与启动参数 (#215 / #342)
+        req.dereferenceLinks = false;
+        req.filters = {
+            {trWCstrFor(zh, L"程序与快捷方式 (*.exe;*.lnk;*.bat;*.cmd;*.url;*.msc)",
+                        L"Programs & Shortcuts (*.exe;*.lnk;*.bat;*.cmd;*.url;*.msc)"),
+             L"*.exe;*.lnk;*.bat;*.cmd;*.url;*.msc"},
+            {trWCstrFor(zh, L"所有文件 (*.*)", L"All Files (*.*)"), L"*.*"},
+        };
+        const auto res = OutOfProcessFileDialog::show(req);
+        if (!res.accepted || res.selectedPath.empty()) {
+            return json(nullptr);
+        }
+        return json(WinUtils::wstringToUtf8(res.selectedPath.wstring()));
+    });
     bridge.registerAsyncHostHandler("capture.openSaveDirectory", [](const json& params) -> json {
         auto trimWs = [](std::string s) {
             while (!s.empty() && static_cast<unsigned char>(s.front()) <= 0x20) {
@@ -1371,6 +1530,17 @@ void registerConfigHandlers(MessageBridge& bridge) {
         state["success"] = saved;
         return state;
     });
+
+    // 注册待办 AI 通用大模型异步解析/拆解 IPC（复用翻译 DPAPI 槽位，零重复配置）
+    tools3000::core::translate::registerTodoAiIpcHandlers(bridge);
 }
 
 }  // namespace tools3000::core::bridge_detail
+
+namespace tools3000::core {
+
+void MessageBridge::broadcastAppearanceChanged(bool notifyWindowKit) {
+    bridge_detail::broadcastAppearanceChangedEvent(notifyWindowKit);
+}
+
+}  // namespace tools3000::core

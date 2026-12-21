@@ -4,12 +4,14 @@
 
 #include "core/backup/BackupMergeCompat.h"
 #include "core/backup/BackupCrypto.h"
+#include "core/backup/ConfigBackupService.h"
 #include "core/backup/ConfigBackupTypes.h"
 
 #include <windows.h>
 #include <wincrypt.h>
 
 #include <array>
+#include <cstdio>
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -166,12 +168,124 @@ void deepMergeConfigObject(
             }
         }
 
+        // 保护本机已配置的多服务翻译槽位凭据：合并 profiles 数组时按同 id+kind 保留本机 apiKeyEnc/appIdEnc，
+        // 绝不用空串或不可解密的源机 DPAPI 密文覆写，也不放行跨机坏密文
+        if (depth == 1 && sec == "translate" && key == "profiles" && val.is_array()) {
+            const nlohmann::json prevProfiles =
+                (target.contains(key) && target[key].is_array()) ? target[key] : nlohmann::json::array();
+            nlohmann::json mergedProfiles = nlohmann::json::array();
+            for (const auto& item : val) {
+                if (!item.is_object()) continue;
+                nlohmann::json nextItem = item;
+                const std::string itemId = nextItem.value("id", std::string{});
+                const std::string itemKind = nextItem.value("kind", std::string{});
+                const nlohmann::json* prevMatch = nullptr;
+                for (const auto& prev : prevProfiles) {
+                    if (prev.is_object() &&
+                        prev.value("id", std::string{}) == itemId &&
+                        prev.value("kind", std::string{}) == itemKind) {
+                        prevMatch = &prev;
+                        break;
+                    }
+                }
+                for (const auto& [encKey, plainKey] : std::array<std::pair<const char*, const char*>, 2>{{
+                         {"apiKeyEnc", "apiKey"}, {"appIdEnc", "appId"}}}) {
+                    std::string importedPlain;
+                    if (nextItem.contains(plainKey) && nextItem[plainKey].is_string()) {
+                        const std::string cand = nextItem[plainKey].get<std::string>();
+                        if (!cand.empty() && !isLikelyDpapiToken(cand)) {
+                            importedPlain = cand;
+                        }
+                    }
+                    nextItem.erase(plainKey);
+                    if (nextItem.contains(encKey) && nextItem[encKey].is_string()) {
+                        const std::string encCand = nextItem[encKey].get<std::string>();
+                        if (!encCand.empty() && !isLikelyDpapiToken(encCand) && importedPlain.empty()) {
+                            importedPlain = encCand;
+                        }
+                    }
+                    nextItem.erase(encKey);
+                    if (prevMatch && prevMatch->contains(encKey) && (*prevMatch)[encKey].is_string() &&
+                        !(*prevMatch)[encKey].get<std::string>().empty()) {
+                        nextItem[encKey] = (*prevMatch)[encKey];
+                    } else if (!importedPlain.empty()) {
+                        std::string enc;
+                        if (BackupMergeCompat::protectAppSecretDpapi(importedPlain, enc)) {
+                            nextItem[encKey] = std::move(enc);
+                        }
+                    }
+                }
+                mergedProfiles.push_back(std::move(nextItem));
+            }
+            target[key] = std::move(mergedProfiles);
+            continue;
+        }
+
         if (val.is_object() && target.contains(key) && target[key].is_object()) {
             deepMergeConfigObject(target[key], val, sec, depth + 1, preserveLocalPaths, outPreservedPaths);
         } else {
             target[key] = val;
         }
     }
+}
+
+bool parseUtcIsoToFileTime100ns(std::string_view isoUtc, ULONGLONG& outTicks) noexcept {
+    outTicks = 0;
+    if (isoUtc.size() < 19) {
+        return false;
+    }
+    unsigned year = 0;
+    unsigned month = 0;
+    unsigned day = 0;
+    unsigned hour = 0;
+    unsigned minute = 0;
+    unsigned second = 0;
+    const std::string prefix(isoUtc.substr(0, 19));
+    if (std::sscanf(prefix.c_str(), "%4u-%2u-%2uT%2u:%2u:%2u",
+                    &year, &month, &day, &hour, &minute, &second) != 6) {
+        return false;
+    }
+    SYSTEMTIME st{};
+    st.wYear = static_cast<WORD>(year);
+    st.wMonth = static_cast<WORD>(month);
+    st.wDay = static_cast<WORD>(day);
+    st.wHour = static_cast<WORD>(hour);
+    st.wMinute = static_cast<WORD>(minute);
+    st.wSecond = static_cast<WORD>(second);
+    FILETIME ft{};
+    if (!SystemTimeToFileTime(&st, &ft)) {
+        return false;
+    }
+    ULARGE_INTEGER uli{};
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+    outTicks = uli.QuadPart;
+    return true;
+}
+
+bool getRegularFileWriteTime100ns(
+    const std::filesystem::path& filePath,
+    ULONGLONG& outTicks,
+    bool* outNonEmpty = nullptr) noexcept {
+    outTicks = 0;
+    if (outNonEmpty) *outNonEmpty = false;
+    if (filePath.empty()) return false;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(filePath.c_str(), GetFileExInfoStandard, &fad)) {
+        return false;
+    }
+    if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return false;
+    }
+    ULARGE_INTEGER sz{};
+    sz.LowPart = fad.nFileSizeLow;
+    sz.HighPart = fad.nFileSizeHigh;
+    if (outNonEmpty) *outNonEmpty = (sz.QuadPart > 0);
+    ULARGE_INTEGER uli{};
+    uli.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+    uli.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+    outTicks = uli.QuadPart;
+    return true;
 }
 
 }  // namespace
@@ -325,6 +439,36 @@ int BackupMergeCompat::sanitizeAndExtractApiSecrets(
         }
     }
 
+    // 剥离并可选提取 /translate/profiles[*] 中的多槽位密钥（防止跨机坏 DPAPI 密文污染与指纹漂移）
+    if (inOutConfig.contains("translate") && inOutConfig["translate"].is_object()) {
+        auto& trObj = inOutConfig["translate"];
+        if (trObj.contains("profiles") && trObj["profiles"].is_array()) {
+            for (auto& prof : trObj["profiles"]) {
+                if (!prof.is_object()) continue;
+                const std::string profId = prof.value("id", std::string{});
+                for (const auto& [fieldKey, suffix] : std::array<std::pair<const char*, const char*>, 4>{{
+                         {"apiKeyEnc", ".apiKey"},
+                         {"apiKey", ".apiKey"},
+                         {"appIdEnc", ".appId"},
+                         {"appId", ".appId"}}}) {
+                    if (!prof.contains(fieldKey) || !prof[fieldKey].is_string()) continue;
+                    const std::string rawVal = prof[fieldKey].get<std::string>();
+                    prof.erase(fieldKey);
+                    if (allowExtractPlainSecrets && !profId.empty() && !rawVal.empty()) {
+                        const std::string portableId = "translate.profile." + profId + suffix;
+                        if (!outPortableSecrets.contains(portableId)) {
+                            std::string plain;
+                            if (unprotectAppSecretDpapi(rawVal, plain) && !plain.empty()) {
+                                outPortableSecrets[portableId] = std::move(plain);
+                                ++extractedCount;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     return extractedCount;
 }
 
@@ -399,6 +543,30 @@ ConfigMergeResult BackupMergeCompat::mergeRestoredConfigJson(
                 ++result.restoredApiSecrets;
             }
         }
+        // 恢复多服务翻译槽位的可移植密钥（translate.profile.<id>.apiKey / .appId）
+        if (base.contains("translate") && base["translate"].is_object() &&
+            base["translate"].contains("profiles") && base["translate"]["profiles"].is_array()) {
+            static constexpr std::string_view kProfPrefix = "translate.profile.";
+            for (auto& prof : base["translate"]["profiles"]) {
+                if (!prof.is_object()) continue;
+                const std::string profId = prof.value("id", std::string{});
+                if (profId.empty()) continue;
+                for (const auto& [suffix, encKey] : std::array<std::pair<const char*, const char*>, 2>{{
+                         {".apiKey", "apiKeyEnc"}, {".appId", "appIdEnc"}}}) {
+                    const std::string portableId = std::string(kProfPrefix) + profId + suffix;
+                    if (!portableSecrets.contains(portableId) || !portableSecrets[portableId].is_string()) {
+                        continue;
+                    }
+                    const std::string plain = trimAscii(portableSecrets[portableId].get<std::string>());
+                    if (plain.empty()) continue;
+                    std::string reencrypted;
+                    if (protectAppSecretDpapi(plain, reencrypted) && !reencrypted.empty()) {
+                        prof[encKey] = std::move(reencrypted);
+                        ++result.restoredApiSecrets;
+                    }
+                }
+            }
+        }
     }
 
     // 永远保护本机云备份凭据子树，杜绝恢复远端快照后破坏本机同步配置
@@ -409,6 +577,204 @@ ConfigMergeResult BackupMergeCompat::mergeRestoredConfigJson(
 
     result.mergedConfig = std::move(base);
     return result;
+}
+
+void BackupMergeCompat::applySettingsUpdateParams(
+    const CloudBackupSettings& current,
+    const nlohmann::json& params,
+    CloudBackupSettings& outNext,
+    CloudBackupSecretUpdates& outSecrets) {
+    outNext = current;
+    outSecrets = {};
+    if (!params.is_object()) {
+        return;
+    }
+
+    const bool preserveEmpty =
+        params.value("preserveEmptyConnectionFields", false) ||
+        params.value("fromSyncAction", false);
+
+    auto applyConnStr = [&](const char* key, const char* clearKey, std::string& target) {
+        if (clearKey && params.value(clearKey, false)) {
+            target.clear();
+            return;
+        }
+        if (!params.contains(key) || !params[key].is_string()) {
+            return;
+        }
+        const std::string incoming = params[key].get<std::string>();
+        if (preserveEmpty && trimAscii(incoming).empty() && !trimAscii(target).empty()) {
+            return;
+        }
+        target = incoming;
+    };
+
+    if (params.contains("enabled") && params["enabled"].is_boolean()) {
+        outNext.enabled = params["enabled"].get<bool>();
+    }
+    if (params.contains("provider") && params["provider"].is_string()) {
+        const auto p = ConfigBackupService::providerFromString(params["provider"].get<std::string>());
+        if (p != BackupProviderType::None) {
+            outNext.provider = p;
+        }
+    }
+    if (params.contains("autoBackupOnExit") && params["autoBackupOnExit"].is_boolean()) {
+        outNext.autoBackupOnExit = params["autoBackupOnExit"].get<bool>();
+    }
+    if (params.contains("keepCount") && params["keepCount"].is_number_integer()) {
+        outNext.keepCount = params["keepCount"].get<int>();
+    }
+    if (params.contains("encryptionEnabled") && params["encryptionEnabled"].is_boolean()) {
+        outNext.encryptionEnabled = params["encryptionEnabled"].get<bool>();
+    }
+    if (params.contains("scope") && params["scope"].is_object()) {
+        outNext.scope = ConfigBackupService::scopeFromJson(params["scope"], outNext.scope);
+    }
+
+    applyConnStr("folderPath", "clearFolderPath", outNext.folderPath);
+    applyConnStr("webdavUrl", "clearWebdavUrl", outNext.webdavUrl);
+    applyConnStr("webdavUsername", "clearWebdavUsername", outNext.webdavUsername);
+    if (params.value("clearWebdavPassword", false)) {
+        outSecrets.updateWebdavPassword = true;
+        outSecrets.webdavPassword.clear();
+    } else if (params.contains("webdavPassword") && params["webdavPassword"].is_string() &&
+               !params["webdavPassword"].get<std::string>().empty()) {
+        outSecrets.updateWebdavPassword = true;
+        outSecrets.webdavPassword = params["webdavPassword"].get<std::string>();
+    }
+
+    applyConnStr("s3Endpoint", "clearS3Endpoint", outNext.s3Endpoint);
+    applyConnStr("s3Region", "clearS3Region", outNext.s3Region);
+    applyConnStr("s3Bucket", "clearS3Bucket", outNext.s3Bucket);
+    applyConnStr("s3Prefix", "clearS3Prefix", outNext.s3Prefix);
+    applyConnStr("s3AccessKeyId", "clearS3AccessKeyId", outNext.s3AccessKeyId);
+    if (params.contains("s3ForcePathStyle") && params["s3ForcePathStyle"].is_boolean()) {
+        outNext.s3ForcePathStyle = params["s3ForcePathStyle"].get<bool>();
+    }
+    if (params.value("clearS3SecretKey", false)) {
+        outSecrets.updateS3SecretKey = true;
+        outSecrets.s3SecretKey.clear();
+    } else if (params.contains("s3SecretKey") && params["s3SecretKey"].is_string() &&
+               !params["s3SecretKey"].get<std::string>().empty()) {
+        outSecrets.updateS3SecretKey = true;
+        outSecrets.s3SecretKey = params["s3SecretKey"].get<std::string>();
+    }
+    if (params.value("clearEncryptionPassphrase", false)) {
+        outSecrets.updateEncryptionPassphrase = true;
+        outSecrets.encryptionPassphrase.clear();
+    } else if (params.contains("encryptionPassphrase") && params["encryptionPassphrase"].is_string() &&
+               !params["encryptionPassphrase"].get<std::string>().empty()) {
+        outSecrets.updateEncryptionPassphrase = true;
+        outSecrets.encryptionPassphrase = params["encryptionPassphrase"].get<std::string>();
+    }
+}
+
+bool BackupMergeCompat::hasScopeDataModifiedAfterSync(
+    const BackupScope& scope,
+    const std::filesystem::path& dataDir,
+    std::string_view lastSyncedAtIso) {
+    if (dataDir.empty()) {
+        return false;
+    }
+
+    // ISO 时间精度到整秒（舍去毫秒），加 1 秒容差避免同一秒内刚同步完被误判为新变更
+    constexpr ULONGLONG kIsoSecondTolerance100ns = 10'000'000ULL;
+    ULONGLONG syncedTicks = 0;
+    const bool hasSyncTime = parseUtcIsoToFileTime100ns(lastSyncedAtIso, syncedTicks);
+    const ULONGLONG thresholdTicks = hasSyncTime ? (syncedTicks + kIsoSecondTolerance100ns) : 0;
+
+    auto checkFile = [&](const std::filesystem::path& p, bool requireNonEmpty) -> bool {
+        ULONGLONG writeTicks = 0;
+        bool nonEmpty = false;
+        if (!getRegularFileWriteTime100ns(p, writeTicks, &nonEmpty)) {
+            return false;
+        }
+        if (requireNonEmpty && !nonEmpty) {
+            return false;
+        }
+        if (!hasSyncTime) {
+            return true;
+        }
+        return writeTicks >= thresholdTicks;
+    };
+
+    if (scope.includeSettings) {
+        if (checkFile(dataDir / L"config" / L"text_expander_rules.json", false) ||
+            checkFile(dataDir / L"translate" / L"history.json", false) ||
+            checkFile(dataDir / L"translate" / L"vocab.json", false)) {
+            return true;
+        }
+    }
+
+    if (scope.includeTodo) {
+        if (checkFile(dataDir / L"todo" / L"todo.db.json", false) ||
+            checkFile(dataDir / L"todo" / L"todo.wal.jsonl", true)) {
+            return true;
+        }
+    }
+
+    if (scope.includeGestureScripts) {
+        std::error_code ec;
+        const std::filesystem::path scriptsDir = dataDir / L"gestures" / L"scripts";
+        if (std::filesystem::is_directory(scriptsDir, ec) && !ec) {
+            for (const auto& entry : std::filesystem::directory_iterator(scriptsDir, ec)) {
+                if (ec) break;
+                if (entry.path().extension() == L".lua" && checkFile(entry.path(), false)) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if (scope.includeClipboard) {
+        std::error_code ec;
+        const std::filesystem::path clipDir = dataDir / L"clipboard";
+        if (std::filesystem::is_directory(clipDir, ec) && !ec) {
+            for (const auto& entry : std::filesystem::directory_iterator(clipDir, ec)) {
+                if (ec) break;
+                if (checkFile(entry.path(), false)) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
+bool BackupMergeCompat::checkAutoBackupExitLocalGuard(
+    const ResolvedBackupConfig& resolved,
+    const nlohmann::json& fullConfigJson,
+    const std::filesystem::path& dataDir,
+    AutoBackupExitEvaluation& outDecision) {
+    const auto& s = resolved.settings;
+    if (!s.enabled || !s.autoBackupOnExit) {
+        outDecision = {AutoBackupExitAction::SkipDisabledOrIncomplete, "disabled", {}};
+        return false;
+    }
+    if (s.provider == BackupProviderType::Folder && trimAscii(s.folderPath).empty()) {
+        outDecision = {AutoBackupExitAction::SkipDisabledOrIncomplete, "missing_folder_path", {}};
+        return false;
+    }
+    if (s.provider == BackupProviderType::WebDav && trimAscii(s.webdavUrl).empty()) {
+        outDecision = {AutoBackupExitAction::SkipDisabledOrIncomplete, "missing_webdav_url", {}};
+        return false;
+    }
+    if (s.provider == BackupProviderType::S3 &&
+        (trimAscii(s.s3Endpoint).empty() || trimAscii(s.s3Bucket).empty() ||
+         trimAscii(s.s3AccessKeyId).empty() || resolved.s3SecretKey.empty())) {
+        outDecision = {AutoBackupExitAction::SkipDisabledOrIncomplete, "incomplete_s3_config", {}};
+        return false;
+    }
+    if (!s.lastSyncedConfigSha256.empty()) {
+        const std::string localFp = computeNormalizedConfigFingerprint(fullConfigJson);
+        if (localFp == s.lastSyncedConfigSha256 &&
+            !hasScopeDataModifiedAfterSync(s.scope, dataDir, s.lastSyncedAtIso)) {
+            outDecision = {AutoBackupExitAction::SkipNoLocalChanges, "no_local_changes", {}};
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace tools3000::core::backup

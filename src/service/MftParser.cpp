@@ -1,4 +1,5 @@
 #include "MftParser.h"
+#include "MftEnumerationPolicy.h"
 #include "PinyinEngine.h"
 #include "QueryThreadPool.h"
 #include "SensitivePathGuard.h"
@@ -22,6 +23,19 @@ uint64_t fileTimeToUint64(const FILETIME& value) noexcept {
     raw.LowPart = value.dwLowDateTime;
     raw.HighPart = value.dwHighDateTime;
     return raw.QuadPart;
+}
+
+HANDLE openVolumeDeviceHandle(const std::wstring& devicePath) noexcept {
+    if (devicePath.empty()) return INVALID_HANDLE_VALUE;
+    HANDLE h = CreateFileW(devicePath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        h = CreateFileW(devicePath.c_str(), GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    return h;
 }
 
 struct ScopedBackgroundIoPriority {
@@ -50,11 +64,9 @@ struct VolumeStorageTopology {
     uint32_t diskNumber = 0;
 };
 
-VolumeStorageTopology detectVolumeStorageTopology(char driveLetter) noexcept {
+VolumeStorageTopology detectVolumeStorageTopology(const std::wstring& volPath) noexcept {
     VolumeStorageTopology topo{};
-    std::wstring volPath = L"\\\\.\\";
-    volPath += static_cast<wchar_t>(driveLetter);
-    volPath += L":";
+    if (volPath.empty()) return topo;
 
     // 使用 0 访问权限（仅查询元数据）即可读取驱动器拓扑与寻道惩罚属性，非管理员也能工作
     HANDLE hVol = CreateFileW(
@@ -213,6 +225,10 @@ uint64_t getMftParserUsnJournalId(const MftParser* parser) noexcept {
     const auto it = g_ParserJournalIds.find(parser);
     if (it == g_ParserJournalIds.end()) return 0ULL;
     return (it->second.liveJournalId != 0ULL) ? it->second.liveJournalId : it->second.snapshotJournalId;
+}
+
+void setMftParserSnapshotUsnJournalId(const MftParser* parser, uint64_t journalId) noexcept {
+    setParserSnapshotJournalId(parser, journalId);
 }
 
 bool parseUsnRecord(const BYTE* pBytes, DWORD remainingBytes, ParsedUsnRecord& out) noexcept {
@@ -582,6 +598,7 @@ size_t MftParser::applyUsnEventBatchLocked(const std::vector<tools3000::service:
     std::vector<std::pair<uint64_t, std::wstring>> pendingStatRefresh;
     std::unordered_set<uint64_t> queuedFrns;
     std::unordered_set<uint64_t> deletedInBatch;
+    std::unordered_set<uint64_t> mutatedFrnsInBatch;
     const bool needPathFallback =
         (m_RawVolumeHandleForCancel.load(std::memory_order_acquire) == INVALID_HANDLE_VALUE ||
          m_IsFallbackDirectoryWalk);
@@ -593,7 +610,11 @@ size_t MftParser::applyUsnEventBatchLocked(const std::vector<tools3000::service:
         for (const auto& ev : events) {
             const uint64_t frn = ev.fileReferenceNumber;
             if (ev.reason & USN_REASON_FILE_DELETE) {
-                changed = m_Store.erase(frn) || changed;
+                const bool erased = m_Store.erase(frn);
+                changed = erased || changed;
+                if (erased) {
+                    mutatedFrnsInBatch.insert(frn);
+                }
                 deletedInBatch.insert(frn);
             } else if ((ev.reason & USN_REASON_FILE_CREATE) ||
                        (ev.reason & USN_REASON_RENAME_NEW_NAME)) {
@@ -624,6 +645,7 @@ size_t MftParser::applyUsnEventBatchLocked(const std::vector<tools3000::service:
 
                     m_Store.upsert(record);
                     changed = true;
+                    mutatedFrnsInBatch.insert(frn);
 
                     if (!isDir &&
                         ((ev.reason & USN_REASON_RENAME_NEW_NAME) != 0 ||
@@ -658,6 +680,7 @@ size_t MftParser::applyUsnEventBatchLocked(const std::vector<tools3000::service:
 
                     m_Store.upsert(record);
                     changed = true;
+                    mutatedFrnsInBatch.insert(frn);
 
                     if (!oldRec.isDirectory &&
                         ((ev.reason & USN_REASON_CLOSE) != 0 ||
@@ -679,6 +702,9 @@ size_t MftParser::applyUsnEventBatchLocked(const std::vector<tools3000::service:
             m_Store.compactIfSparse();
             m_FileCount.store(m_Store.size(), std::memory_order_release);
             m_IndexGeneration.fetch_add(1, std::memory_order_release);
+            if (!mutatedFrnsInBatch.empty()) {
+                m_MeaningfulUsnMutationCount.fetch_add(mutatedFrnsInBatch.size(), std::memory_order_release);
+            }
             std::lock_guard<std::mutex> cacheLock(m_SearchCacheMutex);
             m_CachedQuery.clear();
             m_CachedCandidates.clear();
@@ -872,50 +898,87 @@ void MftParser::UsnListenerLoop() {
 
     std::vector<BYTE> buffer(BUF_LEN);
     DWORD bytesReturned = 0;
+    uint32_t consecutiveHandleRecoveries = 0;
+    auto isListenerActive = [this]() noexcept -> bool {
+        return m_IsListening.load(std::memory_order_acquire) &&
+               !m_VolumeRemoved.load(std::memory_order_acquire) &&
+               !m_StopRequested.load(std::memory_order_acquire);
+    };
+    auto sleepInterruptible = [&](uint32_t totalMs) noexcept -> bool {
+        for (uint32_t elapsed = 0; elapsed < totalMs; elapsed += 100u) {
+            if (!isListenerActive()) return false;
+            Sleep((std::min)(100u, totalMs - elapsed));
+        }
+        return isListenerActive();
+    };
 
-    while (m_IsListening.load(std::memory_order_acquire) &&
-           !m_VolumeRemoved.load(std::memory_order_acquire) &&
-           !m_StopRequested.load(std::memory_order_acquire)) {
+    while (isListenerActive()) {
         BOOL ioOk = FALSE;
         DWORD err = ERROR_SUCCESS;
         {
             std::shared_lock<std::shared_mutex> hLock(m_VolumeHandleMutex);
             if (m_hVolume == INVALID_HANDLE_VALUE || m_VolumeRemoved.load(std::memory_order_acquire)) {
-                break;
-            }
-            ioOk = DeviceIoControl(
-                m_hVolume, FSCTL_READ_USN_JOURNAL, &rujd, sizeof(rujd),
-                buffer.data(), BUF_LEN, &bytesReturned, NULL);
-            if (!ioOk) {
-                err = GetLastError();
+                err = ERROR_INVALID_HANDLE;
+            } else {
+                ioOk = DeviceIoControl(
+                    m_hVolume, FSCTL_READ_USN_JOURNAL, &rujd, sizeof(rujd),
+                    buffer.data(), BUF_LEN, &bytesReturned, NULL);
+                if (!ioOk) err = GetLastError();
             }
         }
         if (!ioOk) {
-            if (!m_IsListening.load(std::memory_order_acquire) ||
-                m_VolumeRemoved.load(std::memory_order_acquire) ||
-                m_StopRequested.load(std::memory_order_acquire) ||
-                err == ERROR_OPERATION_ABORTED ||
-                err == ERROR_INVALID_HANDLE ||
-                err == ERROR_DEVICE_NOT_CONNECTED ||
-                err == ERROR_NOT_READY ||
-                err == ERROR_NO_SUCH_DEVICE) {
-                break;
-            }
+            if (!isListenerActive()) break;
             if (err == ERROR_JOURNAL_ENTRY_DELETED || err == ERROR_JOURNAL_NOT_ACTIVE) {
-                if (QueryUsnJournal()) {
+                if (QueryUsnJournal() || reopenVolumeHandleForScan()) {
                     {
                         std::lock_guard<std::mutex> usnLock(m_UsnMutex);
                         rujd.UsnJournalID = m_UsnJournalData.UsnJournalID;
                         rujd.StartUsn = m_UsnJournalData.NextUsn;
                     }
                     m_CurrentUsn.store(static_cast<uint64_t>(rujd.StartUsn), std::memory_order_release);
+                    consecutiveHandleRecoveries = 0;
                     EnumerateFiles();
+                    flushPendingUsnChangesIfExpired();
+                    Sleep(100);
+                    continue;
                 }
             }
-            flushPendingUsnChangesIfExpired();
-            Sleep(100);
-            continue;
+            if (tools3000::service::isRecoverableVolumeHandleError(err)) {
+                bool recovered = false;
+                while (consecutiveHandleRecoveries < tools3000::service::kUsnListenerMaxHandleRecoveries &&
+                       isListenerActive()) {
+                    const uint32_t backoffMs =
+                        tools3000::service::kUsnListenerRecoveryBackoffMs[consecutiveHandleRecoveries++];
+                    spdlog::warn(
+                        "Drive {}: USN listener DeviceIoControl failed (err={}), attempting volume handle recovery {}/{} after {}ms",
+                        m_DriveLetter, err, consecutiveHandleRecoveries,
+                        tools3000::service::kUsnListenerMaxHandleRecoveries, backoffMs);
+                    if (!sleepInterruptible(backoffMs)) break;
+                    if (reopenVolumeHandleForScan()) {
+                        {
+                            std::lock_guard<std::mutex> usnLock(m_UsnMutex);
+                            if (rujd.UsnJournalID != m_UsnJournalData.UsnJournalID) {
+                                rujd.UsnJournalID = m_UsnJournalData.UsnJournalID;
+                                rujd.StartUsn = m_UsnJournalData.NextUsn;
+                                m_CurrentUsn.store(static_cast<uint64_t>(rujd.StartUsn), std::memory_order_release);
+                            }
+                        }
+                        spdlog::info("Drive {}: USN listener recovered volume handle on attempt {}/{}",
+                                     m_DriveLetter, consecutiveHandleRecoveries,
+                                     tools3000::service::kUsnListenerMaxHandleRecoveries);
+                        recovered = true;
+                        break;
+                    }
+                }
+                if (recovered) continue;
+            }
+            if (isListenerActive()) {
+                spdlog::warn("Drive {}: USN listener stopped due to DeviceIoControl error (err={})",
+                             m_DriveLetter, err);
+            }
+            break;
         }
+        consecutiveHandleRecoveries = 0;
 
         if (bytesReturned >= sizeof(USN)) {
             rujd.StartUsn = *reinterpret_cast<const USN*>(buffer.data());
@@ -1081,7 +1144,9 @@ void MftParser::BackgroundHydrateLoop() {
     };
 
     if (hydrateDriveRoot && !shouldAbort()) {
-        const std::wstring rootDir{static_cast<wchar_t>(m_DriveLetter), L':', L'\\'};
+        const std::wstring rootDir = !m_RootPath.empty()
+            ? m_RootPath
+            : std::wstring{static_cast<wchar_t>(getHostDriveLetter()), L':', L'\\'};
         HANDLE hRoot = CreateFileW(
             rootDir.c_str(),
             FILE_LIST_DIRECTORY | SYNCHRONIZE,
@@ -1215,55 +1280,16 @@ HANDLE MftParser::getVolumeHandle() const noexcept {
 
 bool MftParser::reopenVolumeHandleAndResume() {
     StopListening();
-    if (m_DriveLetter == 0) return false;
-
-    std::wstring volumePath = L"\\\\.\\";
-    volumePath += static_cast<wchar_t>(m_DriveLetter);
-    volumePath += L":";
-
-    HANDLE hNew = CreateFileW(
-        volumePath.c_str(),
-        GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        NULL,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        NULL);
-    if (hNew == INVALID_HANDLE_VALUE) {
-        hNew = CreateFileW(
-            volumePath.c_str(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            NULL,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            NULL);
-    }
-    if (hNew == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-
-    {
-        std::unique_lock<std::shared_mutex> hLock(m_VolumeHandleMutex);
-        if (m_hVolume != INVALID_HANDLE_VALUE) {
-            CloseHandle(m_hVolume);
-        }
-        m_hVolume = hNew;
-        m_RawVolumeHandleForCancel.store(hNew, std::memory_order_release);
-    }
+    if (m_DriveLetter == 0 && m_DevicePath.empty()) return false;
     m_VolumeRemoved.store(false, std::memory_order_release);
     resetStopRequest();
-
-    if (!QueryUsnJournal()) {
+    if (!reopenVolumeHandleForScan()) {
         releaseVolumeHandleForRemoval();
         return false;
     }
-    m_IsFallbackDirectoryWalk = false;
     if (m_InitialScanDone.load(std::memory_order_acquire)) {
         const uint64_t lastUsn = getCurrentUsn();
-        if (lastUsn != 0) {
-            (void)catchUpUsnJournal(lastUsn);
-        }
+        if (lastUsn != 0) (void)catchUpUsnJournal(lastUsn);
         StartListening();
     }
     return true;
@@ -1276,10 +1302,23 @@ bool MftParser::isDriveRotationalDisk(char driveLetter) noexcept {
     const char upperDrive = (driveLetter >= 'a' && driveLetter <= 'z')
         ? static_cast<char>(driveLetter - 'a' + 'A')
         : driveLetter;
-    return detectVolumeStorageTopology(upperDrive).isRotational;
+    const std::wstring volPath = std::wstring(L"\\\\.\\") + static_cast<wchar_t>(upperDrive) + L":";
+    return detectVolumeStorageTopology(volPath).isRotational;
 }
 
 bool MftParser::Initialize(char driveLetter) {
+    auto desc = tools3000::common::volume_mount::makeDriveVolumeDescriptor(driveLetter);
+    if (desc.mountRoot.empty()) {
+        desc.driveLetter = driveLetter;
+        desc.hostDriveLetter = driveLetter;
+        desc.mountRoot = {static_cast<wchar_t>(driveLetter), L':', L'\\'};
+        desc.devicePath = std::wstring(L"\\\\.\\") + static_cast<wchar_t>(driveLetter) + L":";
+        desc.volumeKey = (driveLetter != 0) ? std::string(1, driveLetter) : std::string();
+    }
+    return Initialize(desc);
+}
+
+bool MftParser::Initialize(const tools3000::common::volume_mount::VolumeDescriptor& desc) {
     StopListening();
     {
         std::unique_lock<std::shared_mutex> hLock(m_VolumeHandleMutex);
@@ -1293,55 +1332,55 @@ bool MftParser::Initialize(char driveLetter) {
     resetStopRequest();
     resetParserJournalIdState(this);
     m_InitialScanDone.store(false, std::memory_order_release);
+    m_LastEnumerateFailed.store(false, std::memory_order_release);
     m_ScanStartTickMs.store(0, std::memory_order_release);
-    m_DriveLetter = driveLetter;
-    m_Store.setDriveLetter(driveLetter);
+    m_DriveLetter = desc.driveLetter;
+    m_RootPath = !desc.mountRoot.empty()
+        ? tools3000::common::volume_mount::normalizeMountRoot(desc.mountRoot)
+        : std::wstring{static_cast<wchar_t>(desc.driveLetter), L':', L'\\'};
+    m_HostDriveLetter = (desc.hostDriveLetter != 0)
+        ? desc.hostDriveLetter
+        : ((!m_RootPath.empty()) ? tools3000::common::volume_mount::toUpperAsciiDrive(m_RootPath[0]) : m_DriveLetter);
+    m_VolumeGuid = desc.volumeGuid;
+    m_DevicePath = !desc.devicePath.empty()
+        ? desc.devicePath
+        : ((!m_VolumeGuid.empty()) ? tools3000::common::volume_mount::volumeGuidToDevicePath(m_VolumeGuid)
+                                   : (std::wstring(L"\\\\.\\") + static_cast<wchar_t>(m_DriveLetter) + L":"));
+    m_VolumeKey = !desc.volumeKey.empty()
+        ? desc.volumeKey
+        : tools3000::common::volume_mount::makeVolumeKey(m_DriveLetter, m_RootPath);
+    m_VolumeGuidBytes = desc.guidBytes;
+    m_HasVolumeGuidBytes = desc.hasGuidBytes;
+    m_Store.setDriveLetter(m_DriveLetter);
+    m_Store.setMountRoot(m_RootPath);
     m_VolumeSerial = getVolumeSerialNumber();
     m_Initialized = true;
-    const std::wstring root{static_cast<wchar_t>(driveLetter), L':', L'\\'};
-    m_DriveType = GetDriveTypeW(root.c_str());
+    const std::wstring queryRoot = !m_VolumeGuid.empty() ? m_VolumeGuid : m_RootPath;
+    m_DriveType = GetDriveTypeW(queryRoot.c_str());
+    if (m_DriveType == DRIVE_UNKNOWN || m_DriveType == DRIVE_NO_ROOT_DIR) {
+        m_DriveType = GetDriveTypeW(m_RootPath.c_str());
+    }
     {
-        const auto topo = detectVolumeStorageTopology(driveLetter);
+        const auto topo = detectVolumeStorageTopology(m_DevicePath);
         m_IsRotationalDisk = topo.isRotational;
         m_HasPhysicalDiskNumber = topo.hasDiskNumber;
         m_PhysicalDiskNumber = topo.diskNumber;
-        spdlog::info("Drive {}: storage topology detected (rotationalHdd={}, physicalDisk={})",
-                     driveLetter,
+        spdlog::info("Volume {} storage topology detected (rotationalHdd={}, physicalDisk={})",
+                     m_VolumeKey,
                      m_IsRotationalDisk ? "true" : "false",
                      m_HasPhysicalDiskNumber ? std::to_string(m_PhysicalDiskNumber) : "unknown");
     }
     {
         wchar_t labelBuf[MAX_PATH + 1]{};
-        if (GetVolumeInformationW(root.c_str(), labelBuf, MAX_PATH, nullptr, nullptr, nullptr, nullptr, 0)) {
+        if (GetVolumeInformationW(queryRoot.c_str(), labelBuf, MAX_PATH, nullptr, nullptr, nullptr, nullptr, 0)) {
             m_VolumeLabel.assign(labelBuf);
         } else {
             m_VolumeLabel.clear();
         }
     }
 
-    std::wstring volumePath = L"\\\\.\\";
-    volumePath += static_cast<wchar_t>(driveLetter);
-    volumePath += L":";
-
-    // 优先尝试以直接 NTFS 卷设备句柄打开以实现 100ms 级 MFT 全盘枚举
-    HANDLE hOpened = CreateFileW(volumePath.c_str(),
-                                 GENERIC_READ | GENERIC_WRITE,
-                                 FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                 NULL,
-                                 OPEN_EXISTING,
-                                 FILE_ATTRIBUTE_NORMAL,
-                                 NULL);
-
-    if (hOpened == INVALID_HANDLE_VALUE) {
-        hOpened = CreateFileW(volumePath.c_str(),
-                              GENERIC_READ,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE,
-                              NULL,
-                              OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL,
-                              NULL);
-    }
-
+    // 优先尝试以直接 NTFS 卷设备句柄打开以实现 100ms 级 MFT 全盘枚举（无盘符卷直连 \\?\Volume{GUID}）
+    HANDLE hOpened = openVolumeDeviceHandle(m_DevicePath);
     {
         std::unique_lock<std::shared_mutex> hLock(m_VolumeHandleMutex);
         m_hVolume = hOpened;
@@ -1357,10 +1396,10 @@ bool MftParser::Initialize(char driveLetter) {
             }
             m_RawVolumeHandleForCancel.store(INVALID_HANDLE_VALUE, std::memory_order_release);
         }
-        // 当以非管理员或便携模式运行时，自动启用极速目录树遍历作为优雅回退
+        // 当以非管理员或便携模式运行时，自动启用极速目录树遍历作为优雅回退（独立以挂载根 m_RootPath 启动）
         m_IsFallbackDirectoryWalk = true;
-        spdlog::warn("Volume handle unavailable (Error: {}). Enabled DirectoryWalk fallback mode for drive {}:",
-                     GetLastError(), driveLetter);
+        spdlog::warn("Volume handle unavailable (Error: {}). Enabled DirectoryWalk fallback mode for volume {}",
+                     GetLastError(), m_VolumeKey);
         return true;
     }
 
@@ -1368,29 +1407,93 @@ bool MftParser::Initialize(char driveLetter) {
     return true;
 }
 
+bool MftParser::reopenVolumeHandleForScan() {
+    if ((m_DriveLetter == 0 && m_DevicePath.empty()) ||
+        m_StopRequested.load(std::memory_order_acquire) ||
+        m_VolumeRemoved.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const std::wstring devPath = !m_DevicePath.empty()
+        ? m_DevicePath
+        : (std::wstring(L"\\\\.\\") + static_cast<wchar_t>(m_DriveLetter) + L":");
+    HANDLE hNew = openVolumeDeviceHandle(devPath);
+    if (hNew == INVALID_HANDLE_VALUE) {
+        const DWORD openErr = GetLastError();
+        spdlog::warn("Volume {}: reopenVolumeHandleForScan CreateFileW failed (err={})",
+                     m_VolumeKey, openErr);
+        SetLastError(openErr);
+        return false;
+    }
+
+    HANDLE hOld = INVALID_HANDLE_VALUE;
+    {
+        std::unique_lock<std::shared_mutex> hLock(m_VolumeHandleMutex);
+        if (m_StopRequested.load(std::memory_order_acquire) ||
+            m_VolumeRemoved.load(std::memory_order_acquire)) {
+            CloseHandle(hNew);
+            return false;
+        }
+        hOld = m_hVolume;
+        m_hVolume = hNew;
+        m_RawVolumeHandleForCancel.store(hNew, std::memory_order_release);
+    }
+    if (hOld != INVALID_HANDLE_VALUE && hOld != nullptr) CloseHandle(hOld);
+
+    if (!QueryUsnJournal()) {
+        const DWORD journalErr = GetLastError();
+        spdlog::warn("Drive {}: reopenVolumeHandleForScan QueryUsnJournal failed (err={})",
+                     m_DriveLetter, journalErr);
+        HANDLE hToClose = INVALID_HANDLE_VALUE;
+        {
+            std::unique_lock<std::shared_mutex> hLock(m_VolumeHandleMutex);
+            if (m_hVolume == hNew) {
+                hToClose = m_hVolume;
+                m_hVolume = INVALID_HANDLE_VALUE;
+                m_RawVolumeHandleForCancel.store(INVALID_HANDLE_VALUE, std::memory_order_release);
+            }
+        }
+        if (hToClose != INVALID_HANDLE_VALUE && hToClose != nullptr) CloseHandle(hToClose);
+        SetLastError(journalErr);
+        return false;
+    }
+
+    m_IsFallbackDirectoryWalk = false;
+    spdlog::info("Drive {}: reopened volume handle for scan/USN monitoring", m_DriveLetter);
+    return true;
+}
+
 bool MftParser::QueryUsnJournal() {
     DWORD br = 0;
     USN_JOURNAL_DATA_V0 localData{};
     BOOL ok = FALSE;
+    DWORD lastErr = ERROR_SUCCESS;
     {
         std::shared_lock<std::shared_mutex> hLock(m_VolumeHandleMutex);
         if (m_hVolume == INVALID_HANDLE_VALUE || m_VolumeRemoved.load(std::memory_order_acquire)) {
+            SetLastError(ERROR_INVALID_HANDLE);
             return false;
         }
         ok = DeviceIoControl(m_hVolume, FSCTL_QUERY_USN_JOURNAL, NULL, 0, &localData, sizeof(localData), &br, NULL);
         if (!ok) {
+            lastErr = GetLastError();
             // Try creating it
             CREATE_USN_JOURNAL_DATA cujd;
             cujd.MaximumSize = 0; // default
             cujd.AllocationDelta = 0; // default
             if (!DeviceIoControl(m_hVolume, FSCTL_CREATE_USN_JOURNAL, &cujd, sizeof(cujd), NULL, 0, &br, NULL)) {
+                const DWORD createErr = GetLastError();
+                SetLastError(lastErr != ERROR_SUCCESS ? lastErr : createErr);
                 return false;
             }
             // Try query again
             ok = DeviceIoControl(m_hVolume, FSCTL_QUERY_USN_JOURNAL, NULL, 0, &localData, sizeof(localData), &br, NULL);
+            if (!ok) {
+                lastErr = GetLastError();
+            }
         }
     }
     if (!ok) {
+        SetLastError(lastErr);
         return false;
     }
     std::lock_guard<std::mutex> usnLock(m_UsnMutex);
@@ -1409,10 +1512,10 @@ void MftParser::EnumerateFilesViaDirectoryWalk(char driveLetter) {
     m_ScanStartTickMs.store(GetTickCount64(), std::memory_order_release);
     m_ScannedRecords.store(0, std::memory_order_release);
     m_EstimatedRecords.store(0, std::memory_order_release);
-    spdlog::info("Starting high-speed directory walk enumeration for drive {}: ...", driveLetter);
-    std::wstring rootPath;
-    rootPath += static_cast<wchar_t>(driveLetter);
-    rootPath += L":\\";
+    spdlog::info("Starting high-speed directory walk enumeration for volume {} ...", m_VolumeKey);
+    std::wstring rootPath = !m_RootPath.empty()
+        ? m_RootPath
+        : std::wstring{static_cast<wchar_t>(driveLetter), L':', L'\\'};
 
     uint64_t nextId = 1;
     {
@@ -1508,7 +1611,7 @@ void MftParser::EnumerateFilesViaDirectoryWalk(char driveLetter) {
 
     flushBatch();
     if (m_StopRequested.load(std::memory_order_acquire)) {
-        spdlog::info("Directory walk enumeration cancelled on drive {}:", driveLetter);
+        spdlog::info("Directory walk enumeration cancelled on volume {}", m_VolumeKey);
         return;
     }
     m_ScanPhase.store(static_cast<uint8_t>(ScanPhase::BuildingHierarchy), std::memory_order_release);
@@ -1518,142 +1621,263 @@ void MftParser::EnumerateFilesViaDirectoryWalk(char driveLetter) {
         m_Store.releaseBuildScratch();
         m_Store.shrinkExcessCapacity();
     }
-    spdlog::info("Directory walk enumeration completed. Indexed {} files on drive {}:", count, driveLetter);
+    spdlog::info("Directory walk enumeration completed. Indexed {} files on volume {}", count, m_VolumeKey);
 }
 
 void MftParser::EnumerateFiles() {
-    if (m_StopRequested.load(std::memory_order_acquire) ||
-        m_VolumeRemoved.load(std::memory_order_acquire)) {
-        return;
-    }
-    m_InitialScanDone.store(false, std::memory_order_release);
-    clearPendingUsnQueue();
-    {
+    auto isAborted = [this]() noexcept -> bool {
+        return m_StopRequested.load(std::memory_order_acquire) ||
+               m_VolumeRemoved.load(std::memory_order_acquire);
+    };
+    if (isAborted()) return;
+
+    const size_t previousFileCount = m_FileCount.load(std::memory_order_acquire);
+    const bool hadHealthyIndex =
+        m_InitialScanDone.load(std::memory_order_acquire) && previousFileCount > 0;
+    auto isRootAccessible = [this]() noexcept -> bool {
+        if (!m_RootPath.empty()) return GetFileAttributesW(m_RootPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+        if (m_DriveLetter == 0) return false;
+        const std::wstring root{static_cast<wchar_t>(m_DriveLetter), L':', L'\\'};
+        return GetFileAttributesW(root.c_str()) != INVALID_FILE_ATTRIBUTES;
+    };
+    auto resetStore = [this](size_t reserveCount, bool clearPending, bool clearReadyFlag) {
+        if (clearPending) clearPendingUsnQueue();
         std::unique_lock lock(m_MapMutex);
+        if (clearReadyFlag) m_InitialScanDone.store(false, std::memory_order_release);
         m_Store.clear();
         m_Store.setDriveLetter(m_DriveLetter);
+        m_Store.setMountRoot(m_RootPath);
+        if (reserveCount > 0) m_Store.reserve(reserveCount);
         m_FileCount.store(0, std::memory_order_release);
-    }
-    if (m_IsFallbackDirectoryWalk ||
-        m_RawVolumeHandleForCancel.load(std::memory_order_acquire) == INVALID_HANDLE_VALUE) {
-        EnumerateFilesViaDirectoryWalk(m_DriveLetter);
-        if (!m_StopRequested.load(std::memory_order_acquire) &&
-            !m_VolumeRemoved.load(std::memory_order_acquire)) {
-            m_InitialScanDone.store(true, std::memory_order_release);
+    };
+    auto runDirectoryWalkRebuild = [&](bool allowEmptyWhenPreviouslyPopulated) -> bool {
+        if (!isRootAccessible()) {
+            spdlog::error("Drive {}: directory walk aborted because volume root is inaccessible (prevCount={})",
+                          m_DriveLetter, previousFileCount);
+            m_LastEnumerateFailed.store(true, std::memory_order_release);
+            return false;
         }
+        resetStore(0, /*clearPending=*/true, /*clearReadyFlag=*/true);
+        EnumerateFilesViaDirectoryWalk(m_DriveLetter);
+        if (isAborted()) return false;
+        const size_t walkCount = m_FileCount.load(std::memory_order_acquire);
+        const bool accepted = tools3000::service::shouldAcceptRebuiltVolumeResult(
+            /*enumFinishedNormally=*/true, previousFileCount, walkCount, allowEmptyWhenPreviouslyPopulated);
+        if (accepted) {
+            m_LastEnumerateFailed.store(false, std::memory_order_release);
+            m_InitialScanDone.store(true, std::memory_order_release);
+            return true;
+        }
+        m_LastEnumerateFailed.store(true, std::memory_order_release);
+        return false;
+    };
+
+    // 在清空已有健康 m_Store 之前，先预检卷句柄健康度并尝试无损自愈重开
+    if (!m_IsFallbackDirectoryWalk) {
+        const bool handleMissing =
+            (m_RawVolumeHandleForCancel.load(std::memory_order_acquire) == INVALID_HANDLE_VALUE);
+        if (handleMissing || !QueryUsnJournal()) {
+            const DWORD probeErr = handleMissing ? ERROR_INVALID_HANDLE : GetLastError();
+            spdlog::warn("Drive {}: volume handle pre-check failed before MFT rebuild (err={}, prevCount={}), reopening volume handle...",
+                         m_DriveLetter, probeErr, previousFileCount);
+            if (!reopenVolumeHandleForScan()) {
+                if (isAborted()) {
+                    spdlog::info("Drive {}: MFT rebuild cancelled during handle reopen.", m_DriveLetter);
+                    return;
+                }
+                if (hadHealthyIndex) {
+                    spdlog::error("Drive {}: volume handle reopen failed; preserving existing healthy index ({} files) and aborting rebuild",
+                                  m_DriveLetter, previousFileCount);
+                    m_LastEnumerateFailed.store(true, std::memory_order_release);
+                    return;
+                }
+                (void)runDirectoryWalkRebuild(/*allowEmptyWhenPreviouslyPopulated=*/true);
+                return;
+            }
+        }
+    } else {
+        (void)runDirectoryWalkRebuild(/*allowEmptyWhenPreviouslyPopulated=*/true);
         return;
     }
 
     ScopedScanPhaseGuard phaseGuard(m_ScanPhase, ScanPhase::Scanning);
     m_ScanStartTickMs.store(GetTickCount64(), std::memory_order_release);
     m_ScannedRecords.store(0, std::memory_order_release);
-    spdlog::info("Starting MFT enumeration...");
-    {
-        NTFS_VOLUME_DATA_BUFFER ntfsVolData{};
-        DWORD volBytesReturned = 0;
-        size_t estimatedRecords = 131072;
-        BOOL volInfoOk = FALSE;
-        {
-            std::shared_lock<std::shared_mutex> hLock(m_VolumeHandleMutex);
-            if (m_hVolume != INVALID_HANDLE_VALUE && !m_VolumeRemoved.load(std::memory_order_acquire)) {
-                volInfoOk = DeviceIoControl(
-                    m_hVolume,
-                    FSCTL_GET_NTFS_VOLUME_DATA,
-                    nullptr,
-                    0,
-                    &ntfsVolData,
-                    sizeof(ntfsVolData),
-                    &volBytesReturned,
-                    nullptr);
-            }
-        }
-        if (volInfoOk &&
-            ntfsVolData.BytesPerFileRecordSegment > 0 &&
-            ntfsVolData.MftValidDataLength.QuadPart > 0) {
-            const uint64_t rawSlots =
-                static_cast<uint64_t>(ntfsVolData.MftValidDataLength.QuadPart) /
-                static_cast<uint64_t>(ntfsVolData.BytesPerFileRecordSegment);
-            estimatedRecords = static_cast<size_t>(
-                std::clamp<uint64_t>(rawSlots, 65536ULL, 8000000ULL));
-        }
-        m_EstimatedRecords.store(static_cast<uint64_t>(estimatedRecords), std::memory_order_release);
-        std::unique_lock lock(m_MapMutex);
-        m_Store.reserve(estimatedRecords);
-    }
-    QueryUsnJournal();
+    spdlog::info("Drive {}: starting MFT enumeration...", m_DriveLetter);
+
+    bool storeCleared = false;
+    bool mftAccepted = false;
+    DWORD finalEnumErr = ERROR_SUCCESS;
     USN enumHighUsn = 0;
     uint64_t enumJournalId = 0;
-    {
-        std::lock_guard<std::mutex> usnLock(m_UsnMutex);
-        enumHighUsn = m_UsnJournalData.NextUsn;
-        enumJournalId = static_cast<uint64_t>(m_UsnJournalData.UsnJournalID);
-    }
-    MFT_ENUM_DATA_V0 med;
-    med.StartFileReferenceNumber = 0;
-    med.LowUsn = 0;
-    med.HighUsn = enumHighUsn;
-
+    int lastEnumCount = 0;
     std::vector<BYTE> buffer(BUF_LEN);
-    DWORD bytesReturned = 0;
-    int count = 0;
     FileRecordInit reusableRecord;
     reusableRecord.fileName.reserve(128);
 
-    while (!m_StopRequested.load(std::memory_order_acquire) &&
-           !m_VolumeRemoved.load(std::memory_order_acquire)) {
-        BOOL enumOk = FALSE;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (isAborted()) {
+            spdlog::info("Drive {}: MFT enumeration interrupted by stop/removal request.", m_DriveLetter);
+            return;
+        }
+
+        size_t estimatedRecords = 131072;
         {
-            std::shared_lock<std::shared_mutex> hLock(m_VolumeHandleMutex);
-            if (m_hVolume == INVALID_HANDLE_VALUE || m_VolumeRemoved.load(std::memory_order_acquire)) {
+            NTFS_VOLUME_DATA_BUFFER ntfsVolData{};
+            DWORD volBytesReturned = 0;
+            BOOL volInfoOk = FALSE;
+            DWORD volInfoErr = ERROR_SUCCESS;
+            {
+                std::shared_lock<std::shared_mutex> hLock(m_VolumeHandleMutex);
+                if (m_hVolume != INVALID_HANDLE_VALUE && !m_VolumeRemoved.load(std::memory_order_acquire)) {
+                    volInfoOk = DeviceIoControl(
+                        m_hVolume, FSCTL_GET_NTFS_VOLUME_DATA, nullptr, 0,
+                        &ntfsVolData, sizeof(ntfsVolData), &volBytesReturned, nullptr);
+                    if (!volInfoOk) volInfoErr = GetLastError();
+                } else {
+                    volInfoErr = ERROR_INVALID_HANDLE;
+                }
+            }
+            if (volInfoOk && ntfsVolData.BytesPerFileRecordSegment > 0 &&
+                ntfsVolData.MftValidDataLength.QuadPart > 0) {
+                const uint64_t rawSlots =
+                    static_cast<uint64_t>(ntfsVolData.MftValidDataLength.QuadPart) /
+                    static_cast<uint64_t>(ntfsVolData.BytesPerFileRecordSegment);
+                estimatedRecords = static_cast<size_t>(std::clamp<uint64_t>(rawSlots, 65536ULL, 8000000ULL));
+            } else if (!volInfoOk) {
+                spdlog::warn("Drive {}: FSCTL_GET_NTFS_VOLUME_DATA failed (err={}), using default estimate",
+                             m_DriveLetter, volInfoErr);
+            }
+            m_EstimatedRecords.store(static_cast<uint64_t>(estimatedRecords), std::memory_order_release);
+        }
+
+        if (!QueryUsnJournal()) {
+            finalEnumErr = GetLastError();
+            if (attempt == 0) {
+                spdlog::warn("Drive {}: QueryUsnJournal failed during MFT enumeration (err={}), reopening volume handle and retrying...",
+                             m_DriveLetter, finalEnumErr);
+                if (reopenVolumeHandleForScan()) continue;
+            }
+            break;
+        }
+        {
+            std::lock_guard<std::mutex> usnLock(m_UsnMutex);
+            enumHighUsn = m_UsnJournalData.NextUsn;
+            enumJournalId = static_cast<uint64_t>(m_UsnJournalData.UsnJournalID);
+        }
+        if (storeCleared) resetStore(estimatedRecords, /*clearPending=*/false, /*clearReadyFlag=*/false);
+
+        MFT_ENUM_DATA_V0 med{0, 0, enumHighUsn};
+        DWORD bytesReturned = 0;
+        DWORD enumBreakErr = ERROR_SUCCESS;
+        int count = 0;
+
+        while (!isAborted()) {
+            BOOL enumOk = FALSE;
+            {
+                std::shared_lock<std::shared_mutex> hLock(m_VolumeHandleMutex);
+                if (m_hVolume == INVALID_HANDLE_VALUE || m_VolumeRemoved.load(std::memory_order_acquire)) {
+                    enumBreakErr = ERROR_INVALID_HANDLE;
+                    break;
+                }
+                enumOk = DeviceIoControl(
+                    m_hVolume, FSCTL_ENUM_USN_DATA, &med, sizeof(med),
+                    buffer.data(), BUF_LEN, &bytesReturned, NULL);
+                if (!enumOk) enumBreakErr = GetLastError();
+            }
+            if (!enumOk) break;
+            if (bytesReturned < sizeof(USN)) {
+                enumBreakErr = ERROR_INVALID_DATA;
                 break;
             }
-            enumOk = DeviceIoControl(
-                m_hVolume, FSCTL_ENUM_USN_DATA, &med, sizeof(med),
-                buffer.data(), BUF_LEN, &bytesReturned, NULL);
-        }
-        if (!enumOk) break;
-        if (bytesReturned <= sizeof(USN)) break;
-        DWORD dwRetBytes = bytesReturned - sizeof(USN);
-        USN* pUsn = reinterpret_cast<USN*>(buffer.data());
-        const BYTE* pRecordBytes = buffer.data() + sizeof(USN);
-        
-        std::unique_lock lock(m_MapMutex);
-        tools3000::service::ParsedUsnRecord parsed{};
-        while (!m_StopRequested.load(std::memory_order_relaxed) &&
-               !m_VolumeRemoved.load(std::memory_order_relaxed) &&
-               dwRetBytes > 0 &&
-               tools3000::service::parseUsnRecord(pRecordBytes, dwRetBytes, parsed)) {
-            if (parsed.isValid && !parsed.fileName.empty()) {
-                reusableRecord.fileReferenceNumber = parsed.fileReferenceNumber;
-                reusableRecord.parentFileReferenceNumber = parsed.parentFileReferenceNumber;
-                reusableRecord.isDirectory = (parsed.fileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                reusableRecord.fileAttributes = parsed.fileAttributes;
-                reusableRecord.fileSize = 0;
-                reusableRecord.creationTime = 0;
-                reusableRecord.lastWriteTime = parsed.timeStamp;
-                reusableRecord.fileName.assign(parsed.fileName.data(), parsed.fileName.size());
-
-                // 冷扫描结束后统一运行 recomputeHierarchyMetadata()，此处走 bulkImport=true 跳过冗余逐条层级计算
-                m_Store.upsert(reusableRecord, /*metadataHydrated=*/false, /*bulkImport=*/true);
-                count++;
-            }
-
-            if (parsed.recordLength == 0 || parsed.recordLength > dwRetBytes) {
+            USN* pUsn = reinterpret_cast<USN*>(buffer.data());
+            if (bytesReturned == sizeof(USN)) {
+                if (*pUsn > 0 && static_cast<DWORDLONG>(*pUsn) > med.StartFileReferenceNumber) {
+                    med.StartFileReferenceNumber = static_cast<DWORDLONG>(*pUsn);
+                    continue;
+                }
+                enumBreakErr = (count > 0) ? ERROR_HANDLE_EOF : ERROR_NO_MORE_FILES;
                 break;
             }
-            dwRetBytes -= parsed.recordLength;
-            pRecordBytes += parsed.recordLength;
+
+            // 首笔有效 MFT 数据落库前才清空旧健康索引，确保首调用句柄失效时原健康库 0 损伤
+            if (!storeCleared) {
+                resetStore(estimatedRecords, /*clearPending=*/true, /*clearReadyFlag=*/true);
+                storeCleared = true;
+            }
+
+            DWORD dwRetBytes = bytesReturned - sizeof(USN);
+            const BYTE* pRecordBytes = buffer.data() + sizeof(USN);
+
+            std::unique_lock lock(m_MapMutex);
+            tools3000::service::ParsedUsnRecord parsed{};
+            while (!m_StopRequested.load(std::memory_order_relaxed) &&
+                   !m_VolumeRemoved.load(std::memory_order_relaxed) &&
+                   dwRetBytes > 0 &&
+                   tools3000::service::parseUsnRecord(pRecordBytes, dwRetBytes, parsed)) {
+                if (parsed.isValid && !parsed.fileName.empty()) {
+                    reusableRecord.fileReferenceNumber = parsed.fileReferenceNumber;
+                    reusableRecord.parentFileReferenceNumber = parsed.parentFileReferenceNumber;
+                    reusableRecord.isDirectory = (parsed.fileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    reusableRecord.fileAttributes = parsed.fileAttributes;
+                    reusableRecord.fileSize = 0;
+                    reusableRecord.creationTime = 0;
+                    reusableRecord.lastWriteTime = parsed.timeStamp;
+                    reusableRecord.fileName.assign(parsed.fileName.data(), parsed.fileName.size());
+                    m_Store.upsert(reusableRecord, /*metadataHydrated=*/false, /*bulkImport=*/true);
+                    count++;
+                }
+                if (parsed.recordLength == 0 || parsed.recordLength > dwRetBytes) break;
+                dwRetBytes -= parsed.recordLength;
+                pRecordBytes += parsed.recordLength;
+            }
+            m_FileCount.store(m_Store.size(), std::memory_order_release);
+            m_ScannedRecords.store(static_cast<uint64_t>(count), std::memory_order_release);
+            med.StartFileReferenceNumber = *pUsn;
         }
-        m_FileCount.store(m_Store.size(), std::memory_order_release);
-        m_ScannedRecords.store(static_cast<uint64_t>(count), std::memory_order_release);
-        med.StartFileReferenceNumber = *pUsn;
+
+        if (isAborted()) {
+            spdlog::info("Drive {}: MFT enumeration interrupted by stop/removal request.", m_DriveLetter);
+            return;
+        }
+
+        lastEnumCount = count;
+        finalEnumErr = enumBreakErr;
+        if (tools3000::service::shouldAcceptRebuiltVolumeResult(
+                tools3000::service::isNormalMftEnumTermination(enumBreakErr),
+                previousFileCount, static_cast<size_t>(count), /*usedDirectoryWalkFallback=*/false)) {
+            if (!storeCleared) {
+                resetStore(0, /*clearPending=*/true, /*clearReadyFlag=*/false);
+                storeCleared = true;
+            }
+            mftAccepted = true;
+            break;
+        }
+
+        if (attempt == 0) {
+            spdlog::warn("Drive {}: FSCTL_ENUM_USN_DATA failed (err={}, count={}), reopening volume handle and retrying...",
+                         m_DriveLetter, enumBreakErr, count);
+            if (reopenVolumeHandleForScan()) continue;
+        }
+        break;
     }
 
-    const bool completedFullScan =
-        !m_StopRequested.load(std::memory_order_acquire) &&
-        !m_VolumeRemoved.load(std::memory_order_acquire);
-    if (!completedFullScan) {
-        spdlog::info("Drive {}: MFT enumeration interrupted by stop/removal request.", m_DriveLetter);
+    if (!mftAccepted) {
+        if (!storeCleared && hadHealthyIndex) {
+            spdlog::error("Drive {}: MFT enumeration failed (err={}, prevCount={}); preserving existing healthy index and marking rebuild failed",
+                          m_DriveLetter, finalEnumErr, previousFileCount);
+            m_LastEnumerateFailed.store(true, std::memory_order_release);
+            return;
+        }
+        if (isRootAccessible() && !isAborted()) {
+            spdlog::warn("Drive {}: MFT enumeration failed (err={}, count={}), falling back to directory walk enumeration",
+                         m_DriveLetter, finalEnumErr, lastEnumCount);
+            if (runDirectoryWalkRebuild(/*allowEmptyWhenPreviouslyPopulated=*/false)) return;
+        }
+        spdlog::error("Drive {}: MFT enumeration failed and could not recover (err={}, prevCount={}, newCount={}); blocking snapshot overwrite",
+                      m_DriveLetter, finalEnumErr, previousFileCount, lastEnumCount);
+        resetStore(0, /*clearPending=*/false, /*clearReadyFlag=*/true);
+        m_LastEnumerateFailed.store(true, std::memory_order_release);
         return;
     }
 
@@ -1676,6 +1900,7 @@ void MftParser::EnumerateFiles() {
         storeBytes = m_Store.approximateBytes();
         m_InitialScanDone.store(true, std::memory_order_release);
     }
+    m_LastEnumerateFailed.store(false, std::memory_order_release);
     m_CurrentUsn.store(static_cast<uint64_t>(enumHighUsn), std::memory_order_release);
     setParserSnapshotJournalId(this, enumJournalId);
     m_IndexGeneration.fetch_add(1, std::memory_order_release);
@@ -1720,16 +1945,19 @@ std::wstring MftParser::buildFullPath(DWORDLONG fileReferenceNumber) const {
     }
     if (chainLen == 0) return L"";
 
-    size_t estimatedLen = 3;
+    const std::wstring prefix = !m_RootPath.empty()
+        ? m_RootPath
+        : std::wstring{static_cast<wchar_t>(getHostDriveLetter()), L':', L'\\'};
+    size_t estimatedLen = prefix.size();
     for (size_t i = 0; i < chainLen; ++i) {
         estimatedLen += chain[i]->nameLength() + 1;
     }
     std::wstring path;
     path.reserve(estimatedLen);
-    path += static_cast<wchar_t>(m_DriveLetter);
-    path += L":\\";
+    path.append(prefix);
+    const size_t baseLen = path.size();
     for (size_t i = chainLen; i > 0; --i) {
-        if (path.size() > 3 && path.back() != L'\\') path += L'\\';
+        if (path.size() > baseLen && path.back() != L'\\') path += L'\\';
         m_Store.appendNameTo(*chain[i - 1], path);
     }
     return path;
@@ -1745,11 +1973,11 @@ uint64_t MftParser::getCurrentUsn() const {
 }
 
 uint32_t MftParser::getVolumeSerialNumber() const {
-    std::wstring root;
-    root += static_cast<wchar_t>(m_DriveLetter);
-    root += L":\\";
+    const std::wstring queryRoot = !m_VolumeGuid.empty()
+        ? m_VolumeGuid
+        : (!m_RootPath.empty() ? m_RootPath : std::wstring{static_cast<wchar_t>(m_DriveLetter), L':', L'\\'});
     DWORD serial = 0;
-    GetVolumeInformationW(root.c_str(), nullptr, 0, &serial, nullptr, nullptr, nullptr, 0);
+    GetVolumeInformationW(queryRoot.c_str(), nullptr, 0, &serial, nullptr, nullptr, nullptr, 0);
     return serial;
 }
 
@@ -1827,6 +2055,7 @@ bool MftParser::importSnapshot(const SnapshotProducer& next, size_t expectedReco
         m_UsnJournalData.NextUsn = static_cast<USN>(lastUsn);
     }
     setParserSnapshotJournalId(this, 0ULL);
+    m_LastEnumerateFailed.store(false, std::memory_order_release);
     m_CurrentUsn.store(lastUsn, std::memory_order_release);
     m_IndexGeneration.fetch_add(1, std::memory_order_release);
     return true;
@@ -1885,6 +2114,7 @@ bool MftParser::attachMappedBaseline(tools3000::service::MappedVolumeBaseline ba
         m_UsnJournalData.NextUsn = static_cast<USN>(lastUsn);
     }
     setParserSnapshotJournalId(this, savedJournalId);
+    m_LastEnumerateFailed.store(false, std::memory_order_release);
     m_CurrentUsn.store(lastUsn, std::memory_order_release);
     m_IndexGeneration.fetch_add(1, std::memory_order_release);
     return true;
@@ -2241,6 +2471,9 @@ bool MftParser::catchUpUsnJournal(uint64_t fromUsn) {
         std::unique_lock lock(m_MapMutex);
         m_Store.compactIfSparse();
         m_IndexGeneration.fetch_add(1, std::memory_order_release);
+        m_MeaningfulUsnMutationCount.fetch_add(
+            (std::max<size_t>)(1u, deletedInCatchUp.size() + pendingStatRefresh.size()),
+            std::memory_order_release);
         std::lock_guard<std::mutex> cacheLock(m_SearchCacheMutex);
         m_CachedQuery.clear();
         m_CachedCandidates.clear();

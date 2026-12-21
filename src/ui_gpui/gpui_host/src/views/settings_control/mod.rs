@@ -87,9 +87,12 @@ mod remote_boost;
 mod search;
 mod spotlight;
 mod trigger_corners;
+mod trigger_corners_model;
 mod window_manager;
+mod wm_layout_preview;
+mod wm_layout_support;
 
-pub(super) use window_manager::friendly_snap_layout_name;
+pub(super) use wm_layout_support::friendly_snap_layout_name;
 
 pub(in self) use builtin_commands::{
     builtin_command_label, resolve_builtin_param_display, MAX_BUILTIN_COMMAND_ID,
@@ -104,7 +107,7 @@ use trigger_corners::{
     format_hotcorner_action_label, parse_hotcorner_action, HotCornerActionKind,
 };
 #[cfg(test)]
-use window_manager::friendly_wm_scope_summary;
+use wm_layout_support::friendly_wm_scope_summary;
 
 /// 支持动态多语言 Tooltip 的扁平删除按钮
 fn ctrl_flat_trash_button(
@@ -584,7 +587,7 @@ mod control_page_tests {
             active_cmds.len(),
             "active builtin command count must match non-deprecated filtered commands"
         );
-        assert_eq!(active_cmds.len(), 56);
+        assert_eq!(active_cmds.len(), 57);
 
         // 锁定屏幕、区域截图、切换虚拟桌面及新增 #51~#57 扩展命令必须使用语义图标而非硬编码闪电 zap
         assert_eq!(SettingsAppView::builtin_command_icon(8), "lock");
@@ -597,6 +600,7 @@ mod control_page_tests {
         assert_eq!(SettingsAppView::builtin_command_icon(55), "play");
         assert_eq!(SettingsAppView::builtin_command_icon(56), "square-check");
         assert_eq!(SettingsAppView::builtin_command_icon(57), "pencil");
+        assert_eq!(SettingsAppView::builtin_command_icon(58), "globe");
 
         let mut distinct_icons = std::collections::HashSet::new();
         for cmd in &active_cmds {
@@ -1168,5 +1172,16 @@ mod control_page_tests {
         assert_eq!(gesture_required_trigger_key("BottomEdge+WheelUp"), "edge_bottom_wheel");
         assert_eq!(gesture_required_trigger_key("TopEdge+WheelUp"), "edge_top_wheel");
         assert_eq!(gesture_required_trigger_key("Middle+U"), "middle");
+    }
+
+    #[test]
+    fn normalize_prog_run_mode_handles_all_three_states_and_defaults() {
+        use super::keyboard_remapper::normalize_prog_run_mode;
+        assert_eq!(normalize_prog_run_mode(None), "activate_or_run");
+        assert_eq!(normalize_prog_run_mode(Some("")), "activate_or_run");
+        assert_eq!(normalize_prog_run_mode(Some("unknown")), "activate_or_run");
+        assert_eq!(normalize_prog_run_mode(Some("activate_or_run")), "activate_or_run");
+        assert_eq!(normalize_prog_run_mode(Some("toggle_or_run")), "toggle_or_run");
+        assert_eq!(normalize_prog_run_mode(Some("always_new")), "always_new");
     }
 }

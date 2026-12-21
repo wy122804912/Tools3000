@@ -1,3 +1,4 @@
+#include "capture/CaptureBindings.h"
 #include "capture/ShortcutHintOverlay.h"
 #include "core/i18n/UiI18n.h"
 #include "core/accessibility/OverlayAnnouncement.h"
@@ -34,24 +35,24 @@ constexpr UINT_PTR kWatchdogTimerId = 1;
 constexpr UINT_PTR kAnimTimerId = 2;
 constexpr UINT kAnimIntervalMs = 16;
 
-// Compact 默认极简单行黑曜石胶囊度量（96-DPI 逻辑像素，总高 36px，面积比旧面板缩小 85%+）
-constexpr float kCompactKeyFont = 12.5f;
-constexpr float kCompactLabelFont = 13.0f;
-constexpr float kCompactKeyHeight = 22.0f;
-constexpr float kCompactKeyMinWidth = 22.0f;
-constexpr float kCompactKeyPadX = 6.5f;
-constexpr float kCompactKeyCornerRadius = 5.5f;
-constexpr float kCompactPadX = 14.0f;
-constexpr float kCompactPadY = 7.0f;
-constexpr float kCompactCornerRadius = 11.0f;
-constexpr float kCompactLabelGap = 6.0f;
-constexpr float kCompactItemGap = 15.0f;
-constexpr float kCompactDotRadius = 1.5f;
-constexpr float kCompactToggleGap = 10.0f;
-constexpr float kCompactChipPadX = 7.0f;
-constexpr float kCompactChipHeight = 22.0f;
-constexpr float kCompactChipCornerRadius = 6.5f;
-constexpr float kCompactShadowPadding = 8.0f;
+// Compact 默认单行黑曜石胶囊度量（统一引用 ShortcutHintStyle SSOT，96-DPI 逻辑高 42px）
+constexpr float kCompactKeyFont = ShortcutHintStyle::CompactKeyFont;
+constexpr float kCompactLabelFont = ShortcutHintStyle::CompactLabelFont;
+constexpr float kCompactKeyHeight = ShortcutHintStyle::CompactKeyHeight;
+constexpr float kCompactKeyMinWidth = ShortcutHintStyle::CompactKeyMinWidth;
+constexpr float kCompactKeyPadX = ShortcutHintStyle::CompactKeyPadX;
+constexpr float kCompactKeyCornerRadius = ShortcutHintStyle::CompactKeyCornerRadius;
+constexpr float kCompactPadX = ShortcutHintStyle::CompactPadX;
+constexpr float kCompactPadY = ShortcutHintStyle::CompactPadY;
+constexpr float kCompactCornerRadius = ShortcutHintStyle::CompactCornerRadius;
+constexpr float kCompactLabelGap = ShortcutHintStyle::CompactLabelGap;
+constexpr float kCompactItemGap = ShortcutHintStyle::CompactItemGap;
+constexpr float kCompactDotRadius = ShortcutHintStyle::CompactDotRadius;
+constexpr float kCompactToggleGap = ShortcutHintStyle::CompactToggleGap;
+constexpr float kCompactChipPadX = ShortcutHintStyle::CompactChipPadX;
+constexpr float kCompactChipHeight = ShortcutHintStyle::CompactChipHeight;
+constexpr float kCompactChipCornerRadius = ShortcutHintStyle::CompactChipCornerRadius;
+constexpr float kCompactShadowPadding = ShortcutHintStyle::CompactShadowPadding;
 
 // Expanded 展开态底部「? 收起为极简条」页脚度量
 constexpr float kExpandedFooterGap = 10.0f;
@@ -248,39 +249,49 @@ ShortcutHintOverlay::itemsFor(ShortcutHintContext context) const {
             const auto actionShortcuts = loadCaptureActionShortcutsFromConfig();
             std::vector<ShortcutHintItem> items;
             items.reserve(14);
-            items.push_back({L"Enter", enterActionLabel});
-            if (const auto kOcr = actionShortcuts.ocr.toWString(); !kOcr.empty()) {
+            if (auto key = bindings::label("confirm",zh); !key.empty()) items.push_back({key, enterActionLabel});
+            items.push_back(zh ? ShortcutHintItem{L"Ctrl+框外拖动", L"多区拼图"}
+                               : ShortcutHintItem{L"Ctrl+Drag outside", L"Collage"});
+            if (const auto kOcr = actionShortcuts.ocr.toDisplayWString(zh); !kOcr.empty()) {
                 items.push_back({kOcr, tools3000::core::trWCstrFor(zh, L"提取文字 (OCR)", L"Extract text (OCR)")});
             }
-            if (const auto kTr = actionShortcuts.translate.toWString(); !kTr.empty()) {
+            if (const auto kTr = actionShortcuts.translate.toDisplayWString(zh); !kTr.empty()) {
                 items.push_back({kTr, tools3000::core::trWCstrFor(zh, L"原位翻译", L"Translate in-place")});
             }
-            if (const auto kQr = actionShortcuts.qrCode.toWString(); !kQr.empty()) {
+            if (const auto kQr = actionShortcuts.qrCode.toDisplayWString(zh); !kQr.empty()) {
                 items.push_back({kQr, tools3000::core::trWCstrFor(zh, L"识别二维码", L"Scan QR code")});
             }
-            if (const auto kPin = actionShortcuts.pin.toWString(); !kPin.empty()) {
+            if (const auto kPin = actionShortcuts.pin.toDisplayWString(zh); !kPin.empty()) {
                 items.push_back({kPin, tools3000::core::trWCstrFor(zh, L"贴图置顶", L"Pin to screen")});
             }
-            if (const auto kScroll = actionShortcuts.scrollCapture.toWString(); !kScroll.empty()) {
+            if (const auto kScroll = actionShortcuts.scrollCapture.toDisplayWString(zh); !kScroll.empty()) {
                 items.push_back({kScroll, tools3000::core::trWCstrFor(zh, L"开始长截图", L"Scrolling capture")});
             }
+            for (auto id : {"save","quick","copy","record"}) {
+                if (auto key = bindings::label(id,zh); !key.empty())
+                    items.push_back({key,bindings::command(id)->title(zh)});
+            }
+            std::wstring tools, labels;
+            for (auto id : {"ellipse","arrow","text","number"}) {
+                if (auto key = bindings::label(id,zh); !key.empty()) {
+                    if (!tools.empty()) { tools+=L" / "; labels+=L"/"; }
+                    tools+=key;
+                    labels+=bindings::command(id)->title(zh);
+                }
+            }
             if (zh) {
-                items.push_back({L"Ctrl+S", L"另存 (+Shift 快存)"});
-                items.push_back({L"Ctrl+C", L"复制选区"});
                 items.push_back({L"WASD", L"1px 微调移动"});
                 items.push_back({L"Shift+WASD", L"尺寸微调"});
                 items.push_back({L"[ / ]", L"圆角调节"});
                 items.push_back({L"C / K", L"吸取像素色"});
-                items.push_back({L"O / Q / T / N", L"椭圆/箭头/字/号"});
+                if (!tools.empty()) items.push_back({tools,labels});
                 items.push_back({L"右键 / Esc", L"重选 / 退出"});
             } else {
-                items.push_back({L"Ctrl+S", L"Save (+Shift quick)"});
-                items.push_back({L"Ctrl+C", L"Copy region"});
                 items.push_back({L"WASD", L"1px nudge"});
                 items.push_back({L"Shift+WASD", L"Resize"});
                 items.push_back({L"[ / ]", L"Corner radius"});
                 items.push_back({L"C / K", L"Pick pixel color"});
-                items.push_back({L"O / Q / T / N", L"Oval/Arrow/Text/Step"});
+                if (!tools.empty()) items.push_back({tools,labels});
                 items.push_back({L"R-Click / Esc", L"Reselect / Exit"});
             }
             insertRegionHintAfter(items, 5);
@@ -292,14 +303,14 @@ ShortcutHintOverlay::itemsFor(ShortcutHintContext context) const {
                       {L"滚轮 / + -", L"调节笔触粗细"},
                       {L"Shift", L"约束正圆 / 45°"},
                       {L"1 ~ 7", L"切换预设画笔色"},
-                      {L"Ctrl+Z / Y", L"撤销 / 重做"},
+                      {bindings::label("undo",zh) + L" / " + bindings::label("redo",zh), L"撤销 / 重做"},
                       {L"Delete", L"删除选中标注"},
                       {L"Esc", L"退出当前工具"}}
                 : std::vector<ShortcutHintItem>{
                       {L"Wheel / + -", L"Stroke width"},
                       {L"Shift", L"Snap 0°/45°/90°"},
                       {L"1 ~ 7", L"Preset colors"},
-                      {L"Ctrl+Z / Y", L"Undo / Redo"},
+                      {bindings::label("undo",zh) + L" / " + bindings::label("redo",zh), L"Undo / Redo"},
                       {L"Delete", L"Delete element"},
                       {L"Esc", L"Exit current tool"}};
         case ShortcutHintContext::CaptureMarkingNumber:
@@ -309,14 +320,14 @@ ShortcutHintOverlay::itemsFor(ShortcutHintContext context) const {
                       {L"按住拖拽", L"引出指示箭头"},
                       {L"[ / ]", L"递减 / 递增序号"},
                       {L"+ / -", L"缩放序号尺寸"},
-                      {L"Ctrl+Z", L"撤销上一步"},
+                      {bindings::label("undo",zh), L"撤销上一步"},
                       {L"Esc", L"退出序号模式"}}
                 : std::vector<ShortcutHintItem>{
                       {L"Click", L"Place badge"},
                       {L"Drag", L"Leader arrow"},
                       {L"[ / ]", L"Number - / +"},
                       {L"+ / -", L"Scale badge"},
-                      {L"Ctrl+Z", L"Undo"},
+                      {bindings::label("undo",zh), L"Undo"},
                       {L"Esc", L"Exit step mode"}};
         case ShortcutHintContext::CaptureEditingText:
             return zh
@@ -356,16 +367,18 @@ ShortcutHintOverlay::itemsFor(ShortcutHintContext context) const {
             return items;
         }
         case ShortcutHintContext::ScrollCapture: {
-            const auto kPin = loadCaptureActionShortcutsFromConfig().pin.toWString();
+            const auto pinSc = bindings::get("long.pin");
+            const auto kPin = pinSc.isMouseButton() ? std::wstring{} : pinSc.toDisplayWString(zh);
             std::vector<ShortcutHintItem> items;
             items.reserve(6);
-            items.push_back({L"Space", tools3000::core::trWCstrFor(zh, L"暂停自动滚动", L"Pause auto-scroll")});
+            if (auto key=bindings::label("long.pause",zh); !key.empty()) items.push_back({key, tools3000::core::trWCstrFor(zh, L"暂停自动滚动", L"Pause auto-scroll")});
+            items.push_back({L"↑↓←→", tools3000::core::trWCstrFor(zh, L"方向键平移抓帧", L"Arrow keys pan & capture")});
             if (!kPin.empty()) {
                 items.push_back({kPin, tools3000::core::trWCstrFor(zh, L"完成并贴图", L"Finish and pin")});
             }
-            items.push_back({L"Ctrl+S", tools3000::core::trWCstrFor(zh, L"完成并另存为", L"Finish and save as")});
-            items.push_back({L"Ctrl+C", tools3000::core::trWCstrFor(zh, L"完成并复制", L"Finish and copy")});
-            items.push_back({L"Enter", tools3000::core::trWCstrFor(zh, L"完成长截图", L"Finish capture")});
+            if (auto key=bindings::label("long.save",zh); !key.empty()) items.push_back({key, tools3000::core::trWCstrFor(zh, L"完成并另存为", L"Finish and save as")});
+            if (auto key=bindings::label("long.copy",zh); !key.empty()) items.push_back({key, tools3000::core::trWCstrFor(zh, L"完成并复制", L"Finish and copy")});
+            if (auto key=bindings::label("long.done",zh); !key.empty()) items.push_back({key, tools3000::core::trWCstrFor(zh, L"完成长截图", L"Finish capture")});
             items.push_back({L"Esc", tools3000::core::trWCstrFor(zh, L"取消", L"Cancel")});
             return items;
         }
@@ -435,17 +448,13 @@ ShortcutHintOverlay::compactItemsFor(ShortcutHintContext context) const {
                         : confirmDecision.shouldCopyToClipboard
                             ? tools3000::core::trWCstrFor(zh, L"完成并复制", L"Copy & finish")
                             : tools3000::core::trWCstrFor(zh, L"完成", L"Done");
-            const auto actionShortcuts = loadCaptureActionShortcutsFromConfig();
             std::vector<ShortcutHintItem> items;
             items.reserve(5);
-            items.push_back({L"Enter", enterActionLabel});
-            items.push_back({L"Ctrl+S", tools3000::core::trWCstrFor(zh, L"保存", L"Save")});
-            if (const auto kPin = actionShortcuts.pin.toWString(); !kPin.empty()) {
-                items.push_back({kPin, tools3000::core::trWCstrFor(zh, L"贴图", L"Pin")});
-            }
-            if (const auto kOcr = actionShortcuts.ocr.toWString(); !kOcr.empty()) {
-                items.push_back({kOcr, L"OCR"});
-            }
+            if (auto key = bindings::label("confirm",zh); !key.empty()) items.push_back({key, enterActionLabel});
+            items.push_back({L"WASD", tools3000::core::trWCstrFor(zh, L"1px 微调", L"1px nudge")});
+            items.push_back({tools3000::core::trWCstrFor(zh, L"Ctrl+框外拖", L"Ctrl+Drag"),
+                             tools3000::core::trWCstrFor(zh, L"拼图", L"Collage")});
+            items.push_back({L"[ / ]", tools3000::core::trWCstrFor(zh, L"圆角", L"Radius")});
             items.push_back({L"Esc", tools3000::core::trWCstrFor(zh, L"退出", L"Exit")});
             return items;
         }
@@ -455,7 +464,7 @@ ShortcutHintOverlay::compactItemsFor(ShortcutHintContext context) const {
                  tools3000::core::trWCstrFor(zh, L"粗细", L"Size")},
                 {L"Shift",
                  tools3000::core::trWCstrFor(zh, L"正圆/45°", L"Snap 45°")},
-                {L"Ctrl+Z",
+                {bindings::label("undo",zh),
                  tools3000::core::trWCstrFor(zh, L"撤销", L"Undo")},
                 {L"Esc",
                  tools3000::core::trWCstrFor(zh, L"退出工具", L"Exit tool")},
@@ -495,8 +504,8 @@ ShortcutHintOverlay::compactItemsFor(ShortcutHintContext context) const {
             return {
                 {L"Space",
                  tools3000::core::trWCstrFor(zh, L"暂停", L"Pause")},
-                {L"Ctrl+C",
-                 tools3000::core::trWCstrFor(zh, L"复制", L"Copy")},
+                {L"↑↓←→",
+                 tools3000::core::trWCstrFor(zh, L"平移抓帧", L"Pan")},
                 {L"Enter",
                  tools3000::core::trWCstrFor(zh, L"完成", L"Done")},
                 {L"Esc",
@@ -1466,6 +1475,16 @@ void ShortcutHintOverlay::setExpanded(bool expanded) {
 
     const bool prev = m_expanded.exchange(expanded, std::memory_order_acq_rel);
     if (prev == expanded) return;
+    refreshBindings();
+}
+
+void ShortcutHintOverlay::refreshBindings() {
+    auto& dispatcher = core::MainThreadDispatcher::instance();
+    if (dispatcher.isInitialized() && !dispatcher.isOwnerThread()) {
+        dispatcher.post([]{ ShortcutHintOverlay::instance().refreshBindings(); });
+        return;
+    }
+    const bool expanded = isExpanded();
     if (!isVisible() || !m_hasContext.load(std::memory_order_acquire)) return;
 
     const auto items = getVisibleItemsForContext(m_context, expanded);
@@ -1556,8 +1575,7 @@ void ShortcutHintOverlay::show(ShortcutHintContext context, POINT anchor,
     if (!GetMonitorInfoW(monitor, &monitorInfo)) return;
     m_workArea = monitorInfo.rcWork;
 
-    const UINT dpiX = tools3000::core::dpi::effectiveDpiForMonitor(monitor);
-    const float scale = ShortcutHintStyle::scaleForDpi(dpiX);
+    const float scale = tools3000::core::WinUtils::getUiScaleForMonitor(monitor);
     if (!isContextSwitchOnly) {
         {
             std::lock_guard<std::mutex> lock(m_avoidMutex);

@@ -827,9 +827,15 @@ impl SearchAppView {
         self.settings.density = "standard";
         self.settings.icon_style = "native".into();
         self.settings.empty_query_show_all = true;
+        self.local_empty_query_override = Some((true, Instant::now()));
         self.settings.show_inline_snippets = true;
+        self.settings.show_pinned_items_on_empty = true;
         self.settings.show_pinned_on_empty = false;
         self.settings.show_history_on_empty = false;
+        self.settings.home_section_order = DEFAULT_HOME_SECTIONS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
         self.settings.exclude_git_and_modules = true;
         self.settings.exclude_hidden = false;
         self.settings.exclude_system = false;
@@ -837,6 +843,7 @@ impl SearchAppView {
         self.settings.case_sensitive = false;
         self.settings.match_path = false;
         self.settings.auto_scope_active_folder = false;
+        self.settings.explorer_type_to_search = false;
         self.settings.hide_on_open = false;
         self.settings.enable_apps_and_commands = true;
         self.settings.include_bookmarks = true;
@@ -860,6 +867,7 @@ impl SearchAppView {
             "caseSensitive": false,
             "matchPath": false,
             "autoScopeActiveFolder": false,
+            "explorerTypeToSearch": false,
             "hideOnOpen": false,
             "enableAppsAndCommands": true,
             "includeBookmarks": true,
@@ -882,6 +890,36 @@ impl SearchAppView {
             "已恢复全部视图、列布局与检索偏好至出厂默认",
         ));
         self.trigger_search(cx);
+    }
+
+    pub(super) fn open_prefs_drawer(&mut self, tab: Option<&'static str>, cx: &mut Context<Self>) {
+        if let Some(t) = tab {
+            self.prefs_active_tab = t;
+            self.prefs_scroll_handle
+                .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+        }
+        self.prefs_drawer_open = true;
+        self.syntax_help_open = false;
+        self.history_dropdown_open = false;
+        self.pinned_popover_open = false;
+        self.column_menu = None;
+        if !self.settings.prefs_hint_seen {
+            self.settings.prefs_hint_seen = true;
+            self.save_settings_patch(json!({ "uiPreferences": { "prefsHintSeen": true } }));
+        }
+        self.fetch_remote_settings(false, cx);
+        self.fetch_system_drives(cx);
+        self.fetch_db_stats(cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_prefs_drawer(&mut self, cx: &mut Context<Self>) {
+        if self.prefs_drawer_open {
+            self.prefs_drawer_open = false;
+            cx.notify();
+        } else {
+            self.open_prefs_drawer(None, cx);
+        }
     }
 
     pub(super) fn toggle_drive_filter(&mut self, letter: &str, cx: &mut Context<Self>) {
@@ -1023,21 +1061,39 @@ impl SearchAppView {
             } else {
                 "search.openFile"
             };
-            call_rpc_fire_and_forget(
+            let q = self.async_queue.clone();
+            let hit_name = hit.name.clone();
+            self.ensure_async_pump(cx);
+            call_rpc(
                 "search",
                 method,
                 json!({
                     "path": hit.path,
                     "filepath": hit.path,
                     "resultType": hit.result_type,
+                    "launchArgs": hit.launch_args.clone().unwrap_or_default(),
                 }),
+                move |resp| {
+                    let ok = resp
+                        .get("success")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let not_found = resp
+                        .get("errorCode")
+                        .or_else(|| resp.get("error"))
+                        .and_then(Value::as_str)
+                        == Some("FILE_NOT_FOUND");
+                    Self::push_async(
+                        &q,
+                        AsyncUiUpdate::OpenHitFinished {
+                            name: hit_name,
+                            reveal: reveal_in_folder,
+                            ok,
+                            not_found,
+                        },
+                    );
+                },
             );
-            self.action_notice = Some(if reveal_in_folder {
-                i18n::tr_zh_fmt_str("已在资源管理器定位：{{name}}", &[("name", hit.name.as_str())])
-            } else {
-                i18n::tr_zh_fmt_str("已打开：{{name}}", &[("name", hit.name.as_str())])
-            });
-            self.maybe_hide_after_open(window, cx);
             cx.notify();
             return;
         }
@@ -1072,6 +1128,25 @@ impl SearchAppView {
             return;
         };
         self.open_hit(hit, reveal_in_folder, window, cx);
+    }
+
+    pub(super) fn finish_open_hit(&mut self, name: String, reveal: bool, ok: bool, not_found: bool) {
+        if ok {
+            self.action_notice = Some(if reveal {
+                i18n::tr_zh_fmt_str("已在资源管理器定位：{{name}}", &[("name", name.as_str())])
+            } else {
+                i18n::tr_zh_fmt_str("已打开：{{name}}", &[("name", name.as_str())])
+            });
+            self.pending_hide_after_open = true;
+        } else if not_found {
+            self.action_notice = Some(i18n::tr_zh_fmt_str("文件不存在或已被移动：{{name}}", &[("name", name.as_str())]));
+        } else {
+            self.action_notice = Some(if reveal {
+                i18n::tr_zh_fmt_str("定位文件失败：{{name}}", &[("name", name.as_str())])
+            } else {
+                i18n::tr_zh_fmt_str("打开文件失败：{{name}}", &[("name", name.as_str())])
+            });
+        }
     }
 
     pub(super) fn copy_hit_path(&mut self, hit: &SearchHit, cx: &mut Context<Self>) {
@@ -1293,7 +1368,7 @@ impl SearchAppView {
     }
 
     pub(super) fn resolve_hit_scope_folder(hit: &SearchHit) -> Option<String> {
-        if hit.result_type != "file" && hit.result_type != "app" {
+        if hit.result_type != "file" && hit.result_type != "app" && hit.result_type != "shortcut" {
             return None;
         }
         let raw = if hit.is_dir {
@@ -1426,24 +1501,60 @@ impl SearchAppView {
         self.pin_hit_image(&hit, cx);
     }
 
+    fn recycle_selected(&mut self, cx: &mut Context<Self>) {
+        if self.recycling { return; }
+        let paths = if self.selection.len() > 0 {
+            self.selection.verified_paths(self)
+        } else {
+            self.selected_idx.and_then(|idx| self.hit_at(idx))
+                .filter(|hit| hit.result_type == "file" || hit.result_type == "shortcut")
+                .map(|hit| vec![hit.path.clone()])
+        };
+        let Some(paths) = paths else {
+            self.action_notice = Some(i18n::t_str("search.recycleFailed"));
+            cx.notify();
+            return;
+        };
+        let owner = crate::window_shell::find_own_window_hwnd_u64(SEARCH_WINDOW_TITLE);
+        let prompt = i18n::t_str("search.confirmRecycle");
+        let queue = self.async_queue.clone();
+        self.action_notice = None;
+        self.recycling = true;
+        if std::thread::Builder::new().name("search-recycle".into()).spawn(move || {
+            let result = recycle::confirm_and_recycle(owner, &paths, &prompt);
+            Self::push_async(&queue, AsyncUiUpdate::RecycleFinished(paths.len(), result));
+        }).is_err() {
+            self.recycling = false;
+            self.action_notice = Some(i18n::t_str("search.recycleFailed"));
+        } else {
+            self.ensure_async_pump(cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn start_rename_hit(&mut self, hit: SearchHit, window: &mut Window, cx: &mut Context<Self>) {
-        if hit.result_type != "file" {
+        if self.selection.len() > 1 {
+            self.begin_batch(window, cx);
+            return;
+        }
+        if hit.result_type != "file" && hit.result_type != "shortcut" {
             self.action_notice = Some(i18n::tr_zh_str("仅磁盘文件或文件夹支持重命名"));
             cx.notify();
             return;
         }
         self.context_menu = None;
+        let Some(row) = self.effective_action_idx() else { return };
+        if self.inline_rename.is_some() || hit.path.is_empty()
+            || self.hit_at(row).is_none_or(|current| current.path != hit.path)
+        {
+            return;
+        }
+        self.selected_idx = Some(row);
+        self.ensure_row_visible_vscroll(row);
+        self.action_notice = None;
         let orig_name = hit.name.clone();
-        // 对齐资源管理器 F2 体验：文件仅选中主文件名（不含后缀），文件夹全选
-        let stem_end = if !hit.is_dir {
-            orig_name
-                .rfind('.')
-                .filter(|&dot| dot > 0)
-                .unwrap_or(orig_name.len())
-        } else {
-            orig_name.len()
-        };
-        self.rename_modal = Some(RenameModalState { hit });
+        let stem_end = rename_stem_end(&orig_name, hit.is_dir);
+        self.inline_rename = Some(InlineRename { hit, row, saving: false });
         self.rename_input.update(cx, |st, cx| {
             st.set_value(orig_name, window, cx);
             st.focus(window, cx);
@@ -1465,29 +1576,29 @@ impl SearchAppView {
     }
 
     pub(super) fn confirm_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(modal) = self.rename_modal.clone() else {
+        let Some(edit) = self.inline_rename.clone() else {
             return;
         };
-        let new_name = self.rename_input.read(cx).value().trim().to_string();
-        if new_name.is_empty() || new_name == modal.hit.name {
-            self.rename_modal = None;
+        if edit.saving || self.hit_at(edit.row).is_none_or(|hit| hit.path != edit.hit.path) {
+            return;
+        }
+        let new_name = self.rename_input.read(cx).value().to_string();
+        if new_name.trim().is_empty() || new_name == edit.hit.name {
+            self.inline_rename = None;
             self.query_input.update(cx, |st, cx| st.focus(window, cx));
             cx.notify();
             return;
         }
-        if new_name
-            .chars()
-            .any(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-        {
+        if !batch::valid_leaf(&new_name) {
             self.action_notice = Some(i18n::tr_zh_str("文件名不能包含 \\ / : * ? \" < > |"));
             cx.notify();
             return;
         }
-        self.rename_modal = None;
-        self.query_input.update(cx, |st, cx| st.focus(window, cx));
-
-        let old_path = modal.hit.path.clone();
+        let old_path = edit.hit.path;
         if is_ipc_connected() {
+            if let Some(state) = &mut self.inline_rename {
+                state.saving = true;
+            }
             let q = self.async_queue.clone();
             let nn_clone = new_name.clone();
             self.ensure_async_pump(cx);
@@ -1522,8 +1633,10 @@ impl SearchAppView {
             let pb = PathBuf::from(&old_path);
             if let Some(parent) = pb.parent() {
                 let target = parent.join(&new_name);
-                match std::fs::rename(&pb, &target) {
+                match rename_without_overwrite(&pb, &target) {
                     Ok(()) => {
+                        self.inline_rename = None;
+                        self.query_input.update(cx, |st, cx| st.focus(window, cx));
                         let np = target.to_string_lossy().to_string();
                         for hit in &mut self.results {
                             if hit.path == old_path {
@@ -1632,7 +1745,11 @@ impl SearchAppView {
         self.selected_idx = Some(idx);
         self.context_menu_active_idx = 0;
         // Shift+右键 直呼 Windows 原生 Shell 右键菜单
-        if ev.modifiers.shift && (hit.result_type == "file" || hit.result_type == "app") {
+        if ev.modifiers.shift
+            && (hit.result_type == "file"
+                || hit.result_type == "app"
+                || hit.result_type == "shortcut")
+        {
             self.context_menu = None;
             self.show_hit_shell_context_menu(&hit, true, cx);
             cx.notify();
@@ -1677,6 +1794,32 @@ impl SearchAppView {
 
         let query_focused = self.query_input.read(cx).focus_handle(cx).is_focused(window);
 
+        if let Some(batch) = &self.batch {
+            if self.batch_input.read(cx).is_composing() { return false; }
+            if batch.busy { return true; }
+            if should_dismiss_on_escape(key, ctrl, alt, platform) {
+                self.close_batch(window, cx);
+                return true;
+            }
+            return false;
+        }
+        if let Some(edit) = &self.inline_rename {
+            if self.rename_input.read(cx).is_composing() {
+                return false;
+            }
+            if edit.saving {
+                return true;
+            }
+            if should_dismiss_on_escape(key, ctrl, alt, platform) {
+                self.inline_rename = None;
+                self.action_notice = None;
+                self.query_input.update(cx, |st, cx| st.focus(window, cx));
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
+
         // 1. Escape 最高优先级逐层退栈（覆盖所有模态窗、拖拽、右键菜单、抽屉与芯片）
         if should_dismiss_on_escape(key, ctrl, alt, platform) {
             if self.vscroll_drag.is_some() || self.hscroll_drag.is_some() {
@@ -1691,6 +1834,26 @@ impl SearchAppView {
             }
             if self.column_manager_modal.is_some() {
                 self.column_manager_modal = None;
+                cx.notify();
+                return true;
+            }
+            if self.pinned_item_editor_modal.is_some() {
+                self.pinned_item_editor_modal = None;
+                self.query_input.update(cx, |st, cx| st.focus(window, cx));
+                cx.notify();
+                return true;
+            }
+            if self.pinned_item_ctx_menu.is_some() {
+                self.pinned_item_ctx_menu = None;
+                cx.notify();
+                return true;
+            }
+            if self.home_section_drag.is_some() {
+                self.cancel_home_section_drag(cx);
+                return true;
+            }
+            if self.pinned_item_card_drag.is_some() {
+                self.pinned_item_card_drag = None;
                 cx.notify();
                 return true;
             }
@@ -1774,25 +1937,13 @@ impl SearchAppView {
                 cx.notify();
                 return true;
             }
-            if self.rename_modal.is_some() {
-                self.rename_modal = None;
-                self.query_input.update(cx, |st, cx| st.focus(window, cx));
-                cx.notify();
-                return true;
-            }
             if self.active_syntax_completion().is_some() {
                 self.syntax_completion_dismissed_query = self.query.clone();
                 cx.notify();
                 return true;
             }
             if !self.query.is_empty() {
-                self.query.clear();
-                self.selected_idx = None;
-                self.query_input.update(cx, |st, cx| {
-                    st.set_value(String::new(), window, cx);
-                    st.focus(window, cx);
-                });
-                self.trigger_search(cx);
+                self.clear_query_and_focus(window, cx);
                 return true;
             }
             if self.active_web_engine_id.is_some() {
@@ -1812,8 +1963,7 @@ impl SearchAppView {
         }
 
         // 模态弹窗打开时屏蔽主列表快捷键（Esc 已在上方处理）
-        if self.rename_modal.is_some()
-            || self.column_manager_modal.is_some()
+        if self.column_manager_modal.is_some()
             || self.property_picker_modal.is_some()
             || self.pinned_editor_modal.is_some()
         {
@@ -1829,6 +1979,12 @@ impl SearchAppView {
         // F11 切换工作区铺满最大化 / 还原并记住窗口状态
         if !ctrl && !alt && !shift && !platform && key.eq_ignore_ascii_case("f11") {
             self.toggle_window_maximize(cx);
+            return true;
+        }
+
+        // Ctrl+, 一键开关搜索设置抽屉（与 VS Code / Raycast / Windows Terminal 通用快捷键习惯一致）
+        if ctrl && !alt && !shift && !platform && key == "," {
+            self.toggle_prefs_drawer(cx);
             return true;
         }
 
@@ -1878,8 +2034,39 @@ impl SearchAppView {
             return true;
         }
 
+        // 2b. 空态快捷启动页 Alt+1~9 零鼠标秒启「常用固定」前 9 项
+        if alt
+            && !ctrl
+            && !shift
+            && !platform
+            && self.query.trim().is_empty()
+            && self.folder_scope.is_none()
+            && !self.settings.empty_query_show_all
+            && self.settings.show_pinned_items_on_empty
+            && key.len() == 1
+        {
+            if let Some(digit) = key.chars().next().and_then(|c| c.to_digit(10)) {
+                if (1..=9).contains(&digit) {
+                    let target_idx = (digit - 1) as usize;
+                    if let Some(item) = self
+                        .settings
+                        .pinned_items
+                        .iter()
+                        .filter(|p| p.show_on_home)
+                        .nth(target_idx)
+                        .cloned()
+                    {
+                        self.open_pinned_launch_item(&item, false, window, cx);
+                        return true;
+                    }
+                }
+            }
+        }
+
         // 右键菜单、列选择菜单、固定浮卡或抽屉打开时屏蔽后台列表热键穿透
         if self.context_menu.is_some()
+            || self.pinned_item_ctx_menu.is_some()
+            || self.pinned_item_editor_modal.is_some()
             || self.column_menu.is_some()
             || self.cat_context_menu.is_some()
             || self.pinned_popover_open
@@ -1989,9 +2176,31 @@ impl SearchAppView {
             return true;
         }
 
+        let list_focused = self.results_focus.is_focused(window);
+        if list_focused && key.eq_ignore_ascii_case("delete") {
+            if !ctrl && !shift && !alt && !platform && self.context_menu.is_none()
+                && !self.prefs_drawer_open && !self.history_dropdown_open
+            {
+                self.recycle_selected(cx);
+            }
+            return true;
+        }
+        if list_focused && !ctrl && !alt && !platform && !shift && key.eq_ignore_ascii_case("enter") {
+            self.handle_enter_primary(false, window, cx);
+            return true;
+        }
+        if list_focused && !alt && !platform && (key.eq_ignore_ascii_case("backspace")
+            || (!ctrl && key.chars().count() == 1 && key != " ")
+            || (ctrl && key.eq_ignore_ascii_case("v"))) {
+            self.query_input.update(cx, |st, cx| st.focus(window, cx));
+            return false;
+        }
+
         // 8. F2 重命名选中项
         if !ctrl && !alt && !shift && key.eq_ignore_ascii_case("f2") {
-            self.start_rename_selected(window, cx);
+            if !self.query_input.read(cx).is_composing() {
+                self.start_rename_selected(window, cx);
+            }
             return true;
         }
 
@@ -2054,41 +2263,39 @@ impl SearchAppView {
             }
         }
 
-        // 12. 列表导航：ArrowDown 从无选中态进入第 0 行，ArrowUp 在第 0 行退回无选中态；PageUp/Down/Home/End 支持千万级行
-        if !ctrl && !alt && !shift {
-            let total_rows = self.total_row_count();
-            if key.eq_ignore_ascii_case("down") {
-                if total_rows > 0 {
-                    self.move_selection_wrapped(1, cx);
-                    return true;
+        if list_focused && shift && !ctrl && !alt && !platform &&
+            (key.eq_ignore_ascii_case("up") || key.eq_ignore_ascii_case("down")) {
+            if let Some(row) = self.selected_idx {
+                let next = if key.eq_ignore_ascii_case("up") { row.saturating_sub(1) } else { row.saturating_add(1) };
+                if next < self.total_row_count() {
+                    self.select_file_row(next, false, true);
+                    self.ensure_row_visible_vscroll(next);
+                    cx.notify();
                 }
-            } else if key.eq_ignore_ascii_case("up") {
-                if total_rows > 0 {
-                    self.move_selection_wrapped(-1, cx);
-                    return true;
-                }
-            } else if key.eq_ignore_ascii_case("pagedown") {
-                if total_rows > 0 {
-                    let target = self.selected_idx.unwrap_or(0).saturating_add(10);
-                    self.move_selection_clamped(target, cx);
-                    return true;
-                }
-            } else if key.eq_ignore_ascii_case("pageup") {
-                if total_rows > 0 {
-                    let target = self.selected_idx.unwrap_or(0).saturating_sub(10);
-                    self.move_selection_clamped(target, cx);
-                    return true;
-                }
-            } else if key.eq_ignore_ascii_case("home") && (!query_focused || self.query.is_empty())
-            {
-                if total_rows > 0 {
-                    self.move_selection_clamped(0, cx);
-                    return true;
-                }
-            } else if key.eq_ignore_ascii_case("end") && (!query_focused || self.query.is_empty())
-            {
-                if total_rows > 0 {
-                    self.move_selection_clamped(total_rows - 1, cx);
+            }
+            return true;
+        }
+        // Restore query focus when navigating up past the first result.
+        if !ctrl && !alt && !shift && !platform && !self.query_input.read(cx).is_composing() {
+            let total = self.total_row_count();
+            if total > 0 {
+                let current = self.selected_idx.unwrap_or(0);
+                let navigated = match key.to_ascii_lowercase().as_str() {
+                    "down" => { self.move_selection_wrapped(1, cx); true }
+                    "up" => { self.move_selection_wrapped(-1, cx); true }
+                    "pagedown" => { self.move_selection_clamped(current.saturating_add(10), cx); true }
+                    "pageup" => { self.move_selection_clamped(current.saturating_sub(10), cx); true }
+                    "home" if !query_focused || self.query.is_empty() => { self.move_selection_clamped(0, cx); true }
+                    "end" if !query_focused || self.query.is_empty() => { self.move_selection_clamped(total - 1, cx); true }
+                    _ => false,
+                };
+                if navigated {
+                    self.selection = batch::Selection::default();
+                    if self.selected_idx.is_some() {
+                        window.focus(&self.results_focus, cx);
+                    } else {
+                        self.query_input.update(cx, |st, cx| st.focus(window, cx));
+                    }
                     return true;
                 }
             }
@@ -2140,6 +2347,27 @@ impl SearchAppView {
         }
 
         false
+    }
+
+    /// 一键清空搜索关键词并 0ms 立即清空旧结果与旧虚拟视口，避免全盘重载等待期内滞留上次结果
+    pub(super) fn clear_query_and_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.query.clear();
+        self.highlight_keywords.clear();
+        self.syntax_completion_dismissed_query.clear();
+        self.query_input.update(cx, |st, cx| {
+            st.set_value(String::new(), window, cx);
+            st.focus(window, cx);
+        });
+        self.close_active_viewport_session();
+        self.results.clear();
+        self.calc_result = None;
+        self.selected_idx = None;
+        self.vscroll_row_pos = 0.0;
+        self.var_vscroll_px = 0.0;
+        self.elapsed_ms = 0;
+        self.error_banner = None;
+        self.selection = batch::Selection::default();
+        self.trigger_search(cx);
     }
 
     pub(super) fn handle_key_down(&mut self, _ev: &KeyDownEvent, _window: &mut Window, _cx: &mut Context<Self>) {

@@ -31,7 +31,7 @@ void CaptureVectorIcons::renderIconWithAccent(ID2D1RenderTarget* rt, ID2D1Factor
 
     // 黄金光学留白视口：收敛至 0.63 占比，在 32px 按钮中留出约 6~7px 通透负空间呼吸感
     const float s = (std::min)(btnW, btnH) / 24.0f * 0.63f;
-    const float stroke = std::clamp(s * 2.12f, 1.42f * scale, 1.82f * scale);
+    const float stroke = std::clamp(s * 1.85f, 1.20f * scale, 1.62f * scale);
 
     auto p = [&](float x, float y) -> D2D1_POINT_2F {
         return D2D1::Point2F(cx + (x - 12.0f) * s, cy + (y - 12.0f) * s);
@@ -623,6 +623,13 @@ void CaptureVectorIcons::renderIconWithAccent(ID2D1RenderTarget* rt, ID2D1Factor
             break;
         }
 
+        // ── 19.0b 自定义工具栏 (精密三联横向微调滑块 / Sliders-Horizontal) ────────
+        case CaptureIconId::ActionCustomizeToolbar: {
+            for (float x : {5.0f, 12.0f, 19.0f})
+                rt->FillEllipse(D2D1::Ellipse(p(x, 12.0f), 1.65f * s, 1.65f * s), brush);
+            break;
+        }
+
         // ── 19.0 录屏摄影机 ────────────────────────────────────────────────────────
         case CaptureIconId::ActionRecordVideo: {
             auto body = D2D1::RectF(p(3.0f, 6.6f).x, p(3.0f, 6.6f).y, p(14.8f, 17.4f).x, p(14.8f, 17.4f).y);
@@ -1183,6 +1190,31 @@ void CaptureVectorIcons::renderIconWithAccent(ID2D1RenderTarget* rt, ID2D1Factor
             if (star) {
                 rt->FillGeometry(star.Get(), brush);
             }
+            break;
+        }
+
+        // ── 31b. 截图水印开关 (水滴印记 + 对角双微斜线，清晰直观零 Emoji) ────
+        case CaptureIconId::ToolWatermark: {
+            auto drop = createPath({
+                p(12.0f, 3.2f),
+                p(17.6f, 11.2f),
+                p(18.2f, 14.2f),
+                p(17.2f, 17.4f),
+                p(14.8f, 19.6f),
+                p(12.0f, 20.4f),
+                p(9.2f, 19.6f),
+                p(6.8f, 17.4f),
+                p(5.8f, 14.2f),
+                p(6.4f, 11.2f)
+            }, true);
+            if (drop) {
+                if (auto subFill = makeSubBrush(0.18f)) {
+                    rt->FillGeometry(drop.Get(), subFill.Get());
+                }
+                rt->DrawGeometry(drop.Get(), brush, stroke * 0.92f, roundStroke.Get());
+            }
+            rt->DrawLine(p(9.3f, 15.6f), p(14.7f, 11.8f), brush, stroke * 0.85f, roundStroke.Get());
+            rt->DrawLine(p(11.4f, 17.4f), p(15.2f, 14.8f), brush, stroke * 0.80f, roundStroke.Get());
             break;
         }
 

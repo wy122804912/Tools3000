@@ -2,12 +2,15 @@
 // test_search.inc — SEARCH 模块化单元测试集
 // ─────────────────────────────────────────────────────────────────────────────
 
+#include "service/MftEnumerationPolicy.h"
 #include "service/StringArena.h"
 #include "service/PathExclusionMatcher.h"
 #include "service/SearchHistoryProtocol.h"
 #include "service/SearchPathPrefixCoalescer.h"
 #include "service/SensitivePathGuard.h"
 #include "service/VolumeIndexPolicy.h"
+#include "search/SearchPinnedItems.h"
+#include "common/search_protocol/ExplorerTypeToSearchPolicy.h"
 
 TEST(StringArenaTest, OversizedSideBlockPreservesActiveBlockCapacity) {
     tools3000::service::StringArena arena;
@@ -4178,13 +4181,25 @@ TEST(SearchPluginInteractionAndSettingsSyncTest, ReturnsFileNotFoundCodeAndPersi
     EXPECT_EQ(migrated["uiPreferences"].value("searchMode", ""), "name");
     EXPECT_TRUE(cfg.get<bool>("/search/explicitContentOnlyV1Migrated", false));
 
-    // 5. 验证 env 与 环境变量 0ms 瞬搜必将「编辑系统环境变量」置顶（topHitPinned=true）
-    for (const char* q : {"env", "环境变量"}) {
-        const auto instant = callSync("search.queryLocalInstant", {{"query", q}});
-        ASSERT_TRUE(instant.contains("results") && instant["results"].is_array()) << q;
-        ASSERT_FALSE(instant["results"].empty()) << q;
-        EXPECT_EQ(instant["results"][0].value("name", ""), "编辑系统环境变量") << q;
-        EXPECT_TRUE(instant["results"][0].value("topHitPinned", false)) << q;
+    // 5. 验证 env 与 环境变量 0ms 瞬搜在中英文界面语种下均必将「编辑系统环境变量 / Edit System Environment Variables」置顶（topHitPinned=true）
+    struct ScopedUiLangOverride {
+        ~ScopedUiLangOverride() { tools3000::core::UiI18n::setLanguageOverrideForTest(""); }
+    } langGuard;
+    const std::array<std::pair<const char*, const char*>, 2> langCases = {{
+        {"zh-CN", "编辑系统环境变量"},
+        {"en-US", "Edit System Environment Variables"},
+    }};
+    for (const auto& [langTag, expectedName] : langCases) {
+        tools3000::core::UiI18n::setLanguageOverrideForTest(langTag);
+        for (const char* q : {"env", "环境变量"}) {
+            const auto instant = callSync("search.queryLocalInstant", {{"query", q}});
+            ASSERT_TRUE(instant.contains("results") && instant["results"].is_array()) << langTag << ":" << q;
+            ASSERT_FALSE(instant["results"].empty()) << langTag << ":" << q;
+            EXPECT_EQ(instant["results"][0].value("commandId", ""), "env") << langTag << ":" << q;
+            EXPECT_EQ(instant["results"][0].value("titleKey", ""), "search.cmd.env") << langTag << ":" << q;
+            EXPECT_EQ(instant["results"][0].value("name", ""), expectedName) << langTag << ":" << q;
+            EXPECT_TRUE(instant["results"][0].value("topHitPinned", false)) << langTag << ":" << q;
+        }
     }
 }
 
@@ -5262,11 +5277,11 @@ TEST(SearchRankingFusionTest, EnforcesThreeRankingProfilesCapAndFrecencyBoost) {
         EXPECT_EQ(fused[3].value("resultType", ""), "file");
     }
 
-    // 5. 自定义 6 类结果优先级序列（resultTypeOrder）与单类禁用（disabledTypes）：
-    //    - 默认顺序 app -> command -> folder -> file -> bookmark -> web
-    //    - 调序为 file -> folder -> bookmark -> app -> command -> web 时文件稳居顶部、应用/命令不抢置顶
-    //    - 调序为 bookmark -> command -> app -> folder -> file 时书签置顶第一
-    //    - 禁用 bookmark/folder 时对应类型彻底不混入结果
+    // 5. 自定义 7 类结果优先级序列（resultTypeOrder）与单类禁用（disabledTypes）：
+    //    - 默认顺序 app -> command -> shortcut -> folder -> file -> bookmark -> web
+    //    - 调序为 file -> folder -> bookmark -> app -> command -> shortcut -> web 时文件稳居顶部、应用/命令不抢置顶
+    //    - 调序为 shortcut -> file -> ... 时快捷方式置顶且与同路径 MFT 条目无重复
+    //    - 禁用 bookmark/folder/shortcut 时对应类型彻底不混入结果
     {
         nlohmann::json mixedFiles = nlohmann::json::array({
             {
@@ -5285,13 +5300,25 @@ TEST(SearchRankingFusionTest, EnforcesThreeRankingProfilesCapAndFrecencyBoost) {
             }
         });
 
-        // 5a. 脏配置规范化自动去重并补齐 6 类
+        nlohmann::json shortcutsJson = nlohmann::json::array({
+            {
+                {"name", "env_launcher.lnk"},
+                {"path", "C:\\Users\\Demo\\Desktop\\env_launcher.lnk"},
+                {"isDirectory", false},
+                {"resultType", "shortcut"},
+                {"launcherScore", 900},
+                {"frecencyScore", 0.0}
+            }
+        });
+
+        // 5a. 脏配置规范化自动去重并补齐 7 类（兼容旧版 6 类自动补全 shortcut）
         const auto norm = normalizeResultTypeOrder(nlohmann::json::array({"file", "BOGUS", "file", "bookmark"}));
-        ASSERT_EQ(norm.size(), 6u);
+        ASSERT_EQ(norm.size(), 7u);
         EXPECT_EQ(norm[0], "file");
         EXPECT_EQ(norm[1], "bookmark");
+        EXPECT_NE(std::find(norm.begin(), norm.end(), "shortcut"), norm.end());
 
-        // 5b. 默认 6 类顺序：精确别名直达置顶，同非精确级下严格遵循 应用 -> 命令 -> 文件夹 -> 文件 -> 书签
+        // 5b. 默认 7 类顺序：精确别名直达置顶，同非精确级下严格遵循 应用 -> 命令 -> 快捷方式 -> 文件夹 -> 文件 -> 书签
         nlohmann::json nonExactCommands = nlohmann::json::array({
             {
                 {"name", "编辑系统环境变量"},
@@ -5306,11 +5333,10 @@ TEST(SearchRankingFusionTest, EnforcesThreeRankingProfilesCapAndFrecencyBoost) {
         FusionOptions defOpts;
         defOpts.profile = RankingProfile::BalancedFrecency;
         defOpts.resultTypeOrder = defaultResultTypeOrder();
-        const auto defFused = fuseSearchResults(mixedFiles, appsJson, nonExactCommands, bookmarksJson, defOpts);
-        ASSERT_GE(defFused.size(), 6u);
+        const auto defFused = fuseSearchResults(mixedFiles, appsJson, nonExactCommands, bookmarksJson, defOpts, shortcutsJson);
+        ASSERT_GE(defFused.size(), 7u);
         EXPECT_EQ(defFused[0].value("resultType", ""), "app");
         EXPECT_TRUE(defFused[0].value("topHitPinned", false));
-        // 命令排在应用之后、文件夹之前
         auto firstIdxOf = [&](const std::string& kind) -> size_t {
             for (size_t i = 0; i < defFused.size(); ++i) {
                 const std::string rt = defFused[i].value("resultType", "");
@@ -5322,12 +5348,13 @@ TEST(SearchRankingFusionTest, EnforcesThreeRankingProfilesCapAndFrecencyBoost) {
             return defFused.size();
         };
         EXPECT_LT(firstIdxOf("app"), firstIdxOf("command"));
-        EXPECT_LT(firstIdxOf("command"), firstIdxOf("folder"));
+        EXPECT_LT(firstIdxOf("command"), firstIdxOf("shortcut"));
+        EXPECT_LT(firstIdxOf("shortcut"), firstIdxOf("folder"));
         EXPECT_LT(firstIdxOf("folder"), firstIdxOf("file"));
         EXPECT_LT(firstIdxOf("file"), firstIdxOf("bookmark"));
 
         // 5b-exact: 当命令存在精确别名全匹配（如敲 `env`）时，即使 `app` 排在前面，精确命令仍直达首行
-        const auto exactFused = fuseSearchResults(mixedFiles, appsJson, commandsJson, bookmarksJson, defOpts);
+        const auto exactFused = fuseSearchResults(mixedFiles, appsJson, commandsJson, bookmarksJson, defOpts, shortcutsJson);
         ASSERT_GE(exactFused.size(), 2u);
         EXPECT_EQ(exactFused[0].value("path", ""), "cmd://env");
         EXPECT_TRUE(exactFused[0].value("topHitPinned", false));
@@ -5335,9 +5362,9 @@ TEST(SearchRankingFusionTest, EnforcesThreeRankingProfilesCapAndFrecencyBoost) {
         // 5c. 用户将「文件」和「文件夹」拖到最前：文件第 0、文件夹第 1，应用与命令不再抢 topHitPinned
         FusionOptions fileFirstOpts;
         fileFirstOpts.profile = RankingProfile::BalancedFrecency;
-        fileFirstOpts.resultTypeOrder = {"file", "folder", "bookmark", "app", "command", "web"};
-        const auto ffFused = fuseSearchResults(mixedFiles, appsJson, commandsJson, bookmarksJson, fileFirstOpts);
-        ASSERT_GE(ffFused.size(), 5u);
+        fileFirstOpts.resultTypeOrder = {"file", "folder", "bookmark", "app", "command", "shortcut", "web"};
+        const auto ffFused = fuseSearchResults(mixedFiles, appsJson, commandsJson, bookmarksJson, fileFirstOpts, shortcutsJson);
+        ASSERT_GE(ffFused.size(), 6u);
         EXPECT_EQ(ffFused[0].value("name", ""), "env_notes.txt");
         EXPECT_FALSE(ffFused[0].value("isDirectory", false));
         EXPECT_EQ(ffFused[1].value("name", ""), "env_workspace");
@@ -5345,13 +5372,14 @@ TEST(SearchRankingFusionTest, EnforcesThreeRankingProfilesCapAndFrecencyBoost) {
         EXPECT_EQ(ffFused[2].value("resultType", ""), "bookmark");
         EXPECT_FALSE(ffFused[2].value("topHitPinned", false));
 
-        // 5d. 禁用 bookmark 与 folder 后彻底不混入结果
+        // 5d. 禁用 bookmark、folder 与 shortcut 后彻底不混入结果
         FusionOptions disOpts;
         disOpts.resultTypeOrder = defaultResultTypeOrder();
-        disOpts.disabledTypes = {"bookmark", "folder"};
-        const auto disFused = fuseSearchResults(mixedFiles, appsJson, commandsJson, bookmarksJson, disOpts);
+        disOpts.disabledTypes = {"bookmark", "folder", "shortcut"};
+        const auto disFused = fuseSearchResults(mixedFiles, appsJson, commandsJson, bookmarksJson, disOpts, shortcutsJson);
         for (const auto& item : disFused) {
             EXPECT_NE(item.value("resultType", ""), "bookmark");
+            EXPECT_NE(item.value("resultType", ""), "shortcut");
             EXPECT_FALSE(item.value("isDirectory", false));
         }
     }
@@ -5832,6 +5860,49 @@ TEST(PathExclusionMatcherTest, EnforcesExactPathBoundariesAndMultiPatternSemanti
     // 单段目录名回退匹配
     EXPECT_TRUE(matchRaw(L"C:\\repo\\node_modules\\react\\index.js"));
     EXPECT_FALSE(matchRaw(L"C:\\repo\\src\\index.js"));
+}
+
+TEST(PathExclusionMatcherTest, FileExtensionsWildcardsAndExactFileNamesNeverPruneDirs) {
+    using tools3000::service::PathExclusionMatcher;
+    PathExclusionMatcher matcher;
+    matcher.compile({
+        L"*.tmp",
+        L"*.d.ts",
+        L"~$*",
+        L"file:Thumbs.db",
+        L"file:desktop.ini",
+        L"bak?.log",
+    });
+
+    ASSERT_FALSE(matcher.empty());
+    EXPECT_TRUE(matcher.hasOnlySingleSegmentPatterns());
+
+    // 精确扩展名匹配：命中 `foo.tmp` / `FOO.TMP`，绝不误伤 `a.tmp.docx` 或同名目录
+    EXPECT_TRUE(matcher.matchesSingleSegmentName(L"foo.tmp", false));
+    EXPECT_TRUE(matcher.matchesSingleSegmentName(L"FOO.TMP", false));
+    EXPECT_FALSE(matcher.matchesSingleSegmentName(L"a.tmp.docx", false));
+    EXPECT_FALSE(matcher.matchesSingleSegmentName(L"cache.tmp", true));
+    EXPECT_TRUE(matcher.matchesSingleSegmentName(L"types.d.ts", false));
+    EXPECT_FALSE(matcher.matchesSingleSegmentName(L"types.ts", false));
+
+    // 通配符规则：`~$*` 与 `bak?.log`
+    EXPECT_TRUE(matcher.matchesSingleSegmentName(L"~$Report2026.docx", false));
+    EXPECT_FALSE(matcher.matchesSingleSegmentName(L"Report2026.docx", false));
+    EXPECT_FALSE(matcher.matchesSingleSegmentName(L"~$Folder", true));
+    EXPECT_TRUE(matcher.matchesSingleSegmentName(L"bak1.log", false));
+    EXPECT_FALSE(matcher.matchesSingleSegmentName(L"bak12.log", false));
+
+    // `file:` 精确文件名匹配：命中 `Thumbs.db` / `desktop.ini`，不误伤包含子串或同名目录
+    EXPECT_TRUE(matcher.matchesSingleSegmentName(L"Thumbs.db", false));
+    EXPECT_TRUE(matcher.matchesSingleSegmentName(L"desktop.ini", false));
+    EXPECT_FALSE(matcher.matchesSingleSegmentName(L"my_thumbs.db.bak", false));
+    EXPECT_FALSE(matcher.matchesSingleSegmentName(L"Thumbs.db", true));
+
+    // 全路径匹配：文件命中，目录放行
+    EXPECT_TRUE(matcher.matchesNormalizedFullPath(
+        PathExclusionMatcher::normalizePathForMatch(L"D:\\work\\~$lock.xlsx"), true, false));
+    EXPECT_FALSE(matcher.matchesNormalizedFullPath(
+        PathExclusionMatcher::normalizePathForMatch(L"D:\\work\\~$lock.xlsx"), true, true));
 }
 
 TEST(MftParserExclusionTest, CustomMultiPathExclusionsApplyToBothNameAndContentCandidates) {
@@ -8079,9 +8150,9 @@ TEST(SearchSettingsSyncTest, RankingProfileMapsOneToOneWithResultTypeOrder) {
     using tools3000::search::defaultResultTypeOrderForProfile;
     using tools3000::search::parseRankingProfile;
 
-    const std::vector<std::string> expectedBalanced = {"app", "command", "folder", "file", "bookmark", "web"};
-    const std::vector<std::string> expectedFilesFirst = {"folder", "file", "app", "command", "bookmark", "web"};
-    const std::vector<std::string> expectedLauncherFirst = {"app", "command", "bookmark", "file", "folder", "web"};
+    const std::vector<std::string> expectedBalanced = {"app", "command", "shortcut", "folder", "file", "bookmark", "web"};
+    const std::vector<std::string> expectedFilesFirst = {"folder", "file", "shortcut", "app", "command", "bookmark", "web"};
+    const std::vector<std::string> expectedLauncherFirst = {"app", "command", "shortcut", "bookmark", "file", "folder", "web"};
 
     EXPECT_EQ(defaultResultTypeOrderForProfile(parseRankingProfile("balanced_frecency")), expectedBalanced);
     EXPECT_EQ(defaultResultTypeOrderForProfile(parseRankingProfile("files_first")), expectedFilesFirst);
@@ -8838,6 +8909,31 @@ TEST(SearchPluginIndexExcludeDrivesTest, PersistsViaSettingsAndSetIndexExcludeDr
     // 离线态 search.getServiceStatus 透传 excludedDrives（严禁拉起服务）
     const auto stRes = callSync("search.getServiceStatus", nlohmann::json::object());
     EXPECT_EQ(stRes["excludedDrives"], nlohmann::json::array({"C", "F"}));
+
+    // 防回退：IndexExcludeStore::update() 在集合未变且文件已存在时不重复落盘
+    const auto tmpDir = std::filesystem::temp_directory_path() /
+        (L"Tools3000_PolicyTest_" + std::to_wstring(GetCurrentProcessId()));
+    std::error_code policyEc;
+    std::filesystem::remove_all(tmpDir, policyEc);
+    std::filesystem::create_directories(tmpDir, policyEc);
+    const std::wstring fakeDb = (tmpDir / L"Tools3000.db").wstring();
+    tools3000::service::volume_policy::IndexExcludeStore store;
+    ASSERT_TRUE(store.initAndLoad(fakeDb));
+    const auto firstDiff = store.update({'C', 'F'});
+    EXPECT_TRUE(firstDiff.persisted);
+    EXPECT_EQ(firstDiff.added, (std::vector<char>{'C', 'F'}));
+    const auto policyPath = tools3000::service::volume_policy::IndexExcludeStore::resolvePolicyPath(fakeDb);
+    const auto secondDiff = store.update({'C', 'F'});
+    EXPECT_TRUE(secondDiff.persisted);
+    EXPECT_TRUE(secondDiff.added.empty());
+    EXPECT_TRUE(secondDiff.removed.empty());
+    // 模拟 config.json 未配置 indexExcludeDrives（语义 []）覆盖服务侧残留 ["C", "F"]
+    const auto clearDiff = store.update({});
+    EXPECT_TRUE(clearDiff.persisted);
+    EXPECT_TRUE(clearDiff.current.empty());
+    EXPECT_EQ(clearDiff.removed, (std::vector<char>{'C', 'F'}));
+    EXPECT_TRUE(tools3000::service::volume_policy::IndexExcludeStore::loadFromFile(policyPath).empty());
+    std::filesystem::remove_all(tmpDir, policyEc);
 }
 
 TEST(SearchExpressionTest, UnquotedSpacePathPrefixCoalescingDiskAndOfflineFallback) {
@@ -9200,6 +9296,1037 @@ TEST(InstalledAppIndexTest, MatchesUwpAppsByFullPinyinPolyphoneAndMixedSyllables
     EXPECT_EQ(shHits[0].value("name", ""), "时钟助手");
     EXPECT_EQ(shHits[1].value("name", ""), "四海云盘");
 }
+
+// -----------------------------------------------------------------------------
+// MFT 枚举终结校验、卷句柄自愈、快照防归零与孤儿临时文件清扫测试套件
+// -----------------------------------------------------------------------------
+TEST(MftEnumerationPolicyTest, ValidatesTerminationRecoveryRebuildAndOrphanGuards) {
+    using namespace tools3000::service;
+
+    // 1. 仅 ERROR_HANDLE_EOF (38) 视为正常 MFT 枚举终结
+    const std::pair<DWORD, bool> termCases[] = {
+        {ERROR_HANDLE_EOF, true},
+        {ERROR_SUCCESS, false},
+        {ERROR_INVALID_HANDLE, false},
+        {ERROR_ACCESS_DENIED, false},
+        {ERROR_OPERATION_ABORTED, false},
+        {ERROR_NOT_READY, false},
+        {ERROR_DEVICE_NOT_CONNECTED, false},
+    };
+    for (const auto& [code, expected] : termCases) {
+        EXPECT_EQ(isNormalMftEnumTermination(code), expected) << "code=" << code;
+    }
+
+    // 2. 可自愈重开的卷句柄 / USN 错误识别与非可恢复错误隔离
+    const std::pair<DWORD, bool> recoverableCases[] = {
+        {ERROR_INVALID_HANDLE, true},
+        {ERROR_OPERATION_ABORTED, true},
+        {ERROR_ACCESS_DENIED, true},
+        {ERROR_NOT_READY, true},
+        {ERROR_GEN_FAILURE, true},
+        {ERROR_IO_DEVICE, true},
+        {ERROR_INVALID_FUNCTION, true},
+        {ERROR_JOURNAL_NOT_ACTIVE, true},
+        {ERROR_JOURNAL_DELETE_IN_PROGRESS, true},
+        {ERROR_JOURNAL_ENTRY_DELETED, true},
+        {ERROR_BAD_COMMAND, true},
+        {ERROR_SUCCESS, false},
+        {ERROR_HANDLE_EOF, false},
+        {ERROR_DEVICE_NOT_CONNECTED, false},
+        {ERROR_NO_SUCH_DEVICE, false},
+        {ERROR_FILE_NOT_FOUND, false},
+        {ERROR_NOT_ENOUGH_MEMORY, false},
+    };
+    for (const auto& [code, expected] : recoverableCases) {
+        EXPECT_EQ(isRecoverableVolumeHandleError(code), expected) << "code=" << code;
+    }
+
+    // 3. 重建扫描结果采纳裁决（防非正常中断与非空 NTFS 卷归零）
+    struct RebuildCase { bool finished; size_t prev; size_t cur; bool fallback; bool accept; };
+    const RebuildCase rebuildCases[] = {
+        {false, 497000u, 497000u, false, false},
+        {false, 0u, 100u, false, false},
+        {false, 0u, 100u, true, false},
+        {true, 497000u, 0u, false, false},
+        {true, 497000u, 497000u, false, true},
+        {true, 0u, 0u, false, true},
+        {true, 0u, 128u, false, true},
+        {true, 100u, 0u, true, true},
+    };
+    for (const auto& c : rebuildCases) {
+        EXPECT_EQ(shouldAcceptRebuiltVolumeResult(c.finished, c.prev, c.cur, c.fallback), c.accept);
+    }
+
+    // 4. 磁盘快照防归零空壳覆写守卫
+    struct SnapshotGuardCase { size_t records; uint64_t existingBytes; bool failed; bool block; };
+    const SnapshotGuardCase guardCases[] = {
+        {0u, 0ULL, true, true},
+        {500000u, 33ULL * 1024ULL * 1024ULL, true, true},
+        {0u, 0ULL, false, false},
+        {0u, kHealthySnapshotMinBytes, false, false},
+        {0u, kHealthySnapshotMinBytes + 1ULL, false, true},
+        {0u, 33ULL * 1024ULL * 1024ULL, false, true},
+        {1u, 33ULL * 1024ULL * 1024ULL, false, false},
+    };
+    for (const auto& c : guardCases) {
+        EXPECT_EQ(shouldBlockEmptySnapshotOverwrite(c.records, c.existingBytes, c.failed), c.block);
+    }
+
+    // 5. 孤儿临时文件 (<dbName>.*.tmp) 匹配与 300s 安全年龄门槛
+    struct OrphanCase { const wchar_t* name; const wchar_t* db; uint64_t age; bool purge; };
+    const OrphanCase orphanCases[] = {
+        {L"Tools3000.db.1234_567890_1.tmp", L"Tools3000.db", 300ULL, true},
+        {L"tools3000.db.9999_12345_2.TMP", L"Tools3000.db", 600ULL, true},
+        {L"Tools3000.db.1234_567890_1.tmp", L"Tools3000.db", 0ULL, false},
+        {L"Tools3000.db.1234_567890_1.tmp", L"Tools3000.db", 299ULL, false},
+        {L"Tools3000.db", L"Tools3000.db", 9999ULL, false},
+        {L"Tools3000.db.tmp", L"Tools3000.db", 9999ULL, false},
+        {L"Tools3000.db..tmp", L"Tools3000.db", 9999ULL, false},
+        {L"Tools3000.db.old.1234", L"Tools3000.db", 9999ULL, false},
+        {L"Other.db.1234_1_1.tmp", L"Tools3000.db", 9999ULL, false},
+        {L"Tools3000.db_copy.1234_1_1.tmp", L"Tools3000.db", 9999ULL, false},
+        {L"sub\\Tools3000.db.1234_1_1.tmp", L"Tools3000.db", 9999ULL, false},
+        {L"", L"Tools3000.db", 9999ULL, false},
+        {L"Tools3000.db.1234.tmp", L"", 9999ULL, false},
+    };
+    for (const auto& c : orphanCases) {
+        EXPECT_EQ(shouldPurgeOrphanSnapshotTempFile(c.name, c.db, c.age), c.purge);
+    }
+}
+
+TEST(DatabaseSnapshotTest, PurgesOldOrphanTempFilesAndBlocksEmptyOverwrite) {
+    namespace fs = std::filesystem;
+    const fs::path testDir = fs::temp_directory_path() /
+        (L"Tools3000_OrphanTmpGuard_" + std::to_wstring(GetCurrentProcessId()) +
+         L"_" + std::to_wstring(GetTickCount64()));
+    std::error_code ec;
+    fs::remove_all(testDir, ec);
+    ASSERT_TRUE(fs::create_directories(testDir, ec));
+
+    const std::wstring dbFile = (testDir / L"Tools3000.db").wstring();
+    auto& dbMgr = tools3000::service::db::DatabaseManager::instance();
+    dbMgr.init(dbFile);
+
+    auto writeDummy = [](const fs::path& p, size_t bytes, uint64_t ageSec) {
+        {
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            ASSERT_TRUE(ofs.is_open());
+            std::string payload(bytes, 'Z');
+            ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        }
+        if (ageSec > 0) {
+            HANDLE h = CreateFileW(p.c_str(), FILE_WRITE_ATTRIBUTES,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            ASSERT_NE(h, INVALID_HANDLE_VALUE);
+            FILETIME nowFt{};
+            GetSystemTimeAsFileTime(&nowFt);
+            ULARGE_INTEGER uli{nowFt.dwLowDateTime, nowFt.dwHighDateTime};
+            uli.QuadPart -= ageSec * 10000000ULL;
+            FILETIME backFt{uli.LowPart, uli.HighPart};
+            ASSERT_TRUE(SetFileTime(h, nullptr, nullptr, &backFt));
+            CloseHandle(h);
+        }
+    };
+
+    {
+        auto healthyParser = std::make_unique<MftParser>();
+        std::vector<FileRecordInit> seed;
+        seed.reserve(200);
+        for (uint64_t i = 1; i <= 200; ++i) {
+            FileRecordInit r{};
+            r.fileReferenceNumber = i;
+            r.fileName = L"healthy_indexed_report_" + std::to_wstring(i) + L".docx";
+            r.fileSize = 4096ULL + i;
+            r.lastWriteTime = 134000000000000000ULL + i;
+            seed.push_back(std::move(r));
+        }
+        ASSERT_TRUE(healthyParser->importSnapshot(std::move(seed), 9001ULL, 0u));
+        ASSERT_TRUE(dbMgr.saveSnapshot({healthyParser.get()}));
+        const uint64_t healthyDbSize = fs::file_size(dbFile, ec);
+        ASSERT_GT(healthyDbSize, tools3000::service::kHealthySnapshotMinBytes);
+
+        const fs::path oldOrphan1 = testDir / L"Tools3000.db.1001_1000_1.tmp";
+        const fs::path oldOrphan2 = testDir / L"Tools3000.db.1002_2000_2.tmp";
+        const fs::path freshActiveTmp = testDir / L"Tools3000.db.9999_now_1.tmp";
+        const fs::path unrelatedOldTmp = testDir / L"OtherSnapshot.db.1001_1000_1.tmp";
+
+        writeDummy(oldOrphan1, 2048u, 600ULL);
+        writeDummy(oldOrphan2, 4096u, 900ULL);
+        writeDummy(freshActiveTmp, 1024u, 0ULL);
+        writeDummy(unrelatedOldTmp, 1024u, 600ULL);
+
+        uint64_t reclaimedBytes = 0;
+        const size_t purgedCount =
+            tools3000::service::db::DatabaseManager::cleanupOrphanSnapshotTempFiles(
+                dbFile, 300ULL, &reclaimedBytes);
+        EXPECT_EQ(purgedCount, 2u);
+        EXPECT_EQ(reclaimedBytes, 6144ULL);
+        EXPECT_TRUE(!fs::exists(oldOrphan1) && !fs::exists(oldOrphan2) &&
+                    fs::exists(freshActiveTmp) && fs::exists(unrelatedOldTmp) && fs::exists(dbFile));
+
+        auto emptyParser = std::make_unique<MftParser>();
+        ASSERT_TRUE(emptyParser->importSnapshot(std::vector<FileRecordInit>{}, 9002ULL, 0u));
+        EXPECT_FALSE(dbMgr.saveSnapshot({emptyParser.get()}));
+        EXPECT_EQ(fs::file_size(dbFile, ec), healthyDbSize);
+
+        auto verifyParser = std::make_unique<MftParser>();
+        std::vector<MftParser*> verifyVec = {verifyParser.get()};
+        ASSERT_TRUE(dbMgr.loadSnapshot(verifyVec));
+        EXPECT_EQ(verifyParser->getFileCount(), 200u);
+    }
+
+    fs::remove_all(testDir, ec);
+}
+
+TEST(ServiceMemoryPolicyTest, Issue372DualTierDeltaWalAndAdaptiveCompactionBudget) {
+    using Policy = tools3000::service::ServiceStoragePolicy;
+    using Action = Policy::SnapshotPersistenceAction;
+
+    // 1. 按主库体积自适应整库压实冷静期（小库 2h / 中库 6h / 667MB 大库 12h）与 5% 侧车上限
+    EXPECT_EQ(Policy::computeFullCompactCooldownMs(50ULL * 1024ULL * 1024ULL), Policy::kFullCompactCooldownSmallDbMs);
+    EXPECT_EQ(Policy::computeFullCompactCooldownMs(150ULL * 1024ULL * 1024ULL), Policy::kFullCompactCooldownMediumDbMs);
+    EXPECT_EQ(Policy::computeFullCompactCooldownMs(667ULL * 1024ULL * 1024ULL), Policy::kFullCompactCooldownLargeDbMs);
+    EXPECT_EQ(Policy::computeFullCompactSidecarLimitBytes(100ULL * 1024ULL * 1024ULL), Policy::kFullCompactMinSidecarBytes);
+    EXPECT_GT(Policy::computeFullCompactSidecarLimitBytes(667ULL * 1024ULL * 1024ULL), 33ULL * 1024ULL * 1024ULL);
+
+    // 2. 真实 NTFS 32 MiB USN Journal 40% 安全跨度与低 headroom 环回预警
+    constexpr uint64_t kDefaultNtfsJournal32M = 32ULL * 1024ULL * 1024ULL;
+    const uint64_t safeSpan = Policy::computeDeltaUsnCheckpointSpanBytes(kDefaultNtfsJournal32M, false);
+    EXPECT_GE(safeSpan, 12ULL * 1024ULL * 1024ULL);
+    EXPECT_LE(safeSpan, 14ULL * 1024ULL * 1024ULL);
+    EXPECT_FALSE(Policy::isVolumeApproachingUsnWrap(100'000'000ULL, 102'000'000ULL, 80'000'000ULL, kDefaultNtfsJournal32M, false));
+    EXPECT_TRUE(Policy::isVolumeApproachingUsnWrap(100'000'000ULL, 114'000'000ULL, 80'000'000ULL, kDefaultNtfsJournal32M, false));
+    // 已持久化 USN 距 lowestValidUsn 不足 25% 且游标推进 >= 1 MiB -> 预警触发轻量侧车
+    EXPECT_TRUE(Policy::isVolumeApproachingUsnWrap(100'000'000ULL, 101'500'000ULL, 98'000'000ULL, kDefaultNtfsJournal32M, false));
+
+    // 3. 667 MB 大库常态运行：20 分钟有 3,000 条真实变更 -> 只写轻量侧车 WAL，严禁重写 667 MB 主库！
+    Policy::PeriodicPersistenceInput steady{};
+    steady.allPopulatedVolumesMapped = true;
+    steady.hasBaselineSnapshot = true;
+    steady.existingDbBytes = 667ULL * 1024ULL * 1024ULL;
+    steady.deltaSidecarBytes = 512ULL * 1024ULL;
+    steady.totalDeltaRecords = 3000u;
+    steady.totalPrivateIndexBytes = 4ULL * 1024ULL * 1024ULL;
+    steady.meaningfulMutationsSincePersist = 3000ULL;
+    steady.sinceLastDeltaOrFullSaveMs = 20ULL * 60ULL * 1000ULL;
+    steady.sinceLastFullCompactMs = 20ULL * 60ULL * 1000ULL;
+    EXPECT_EQ(Policy::decidePeriodicPersistenceAction(steady), Action::SaveDeltaSidecar);
+
+    // 冷静期内仅少量 USN 自写噪声（0 有效变更且未逼近环回）-> 绝对不写盘
+    Policy::PeriodicPersistenceInput quiet = steady;
+    quiet.meaningfulMutationsSincePersist = 0ULL;
+    quiet.maxUsnSpanSincePersistBytes = 256ULL * 1024ULL;
+    quiet.sinceLastDeltaOrFullSaveMs = 2ULL * 60ULL * 60ULL * 1000ULL;
+    EXPECT_EQ(Policy::decidePeriodicPersistenceAction(quiet), Action::None);
+
+    // 达到 65,536 Delta 高水位但尚在 12h 冷静期内 -> 仍写轻量侧车控写放大；超过 12h 后才压实整库
+    Policy::PeriodicPersistenceInput highDelta = steady;
+    highDelta.totalDeltaRecords = Policy::kFullCompactDeltaRecordThreshold;
+    highDelta.sinceLastFullCompactMs = 3ULL * 60ULL * 60ULL * 1000ULL;
+    EXPECT_EQ(Policy::decidePeriodicPersistenceAction(highDelta), Action::SaveDeltaSidecar);
+    highDelta.sinceLastFullCompactMs = Policy::kFullCompactCooldownLargeDbMs;
+    EXPECT_EQ(Policy::decidePeriodicPersistenceAction(highDelta), Action::CompactFullSnapshot);
+
+    // 4. 关机/闲置停服：常规增量直接毫秒写侧车，仅强刷/未映射/高水位才压实主库
+    Policy::ShutdownPersistenceInput shutdownSmall{};
+    shutdownSmall.hasBaselineSnapshot = true;
+    shutdownSmall.allPopulatedVolumesMapped = true;
+    shutdownSmall.existingDbBytes = 667ULL * 1024ULL * 1024ULL;
+    shutdownSmall.meaningfulMutationsSincePersist = 25ULL;
+    EXPECT_EQ(Policy::decideShutdownPersistenceAction(shutdownSmall), Action::SaveDeltaSidecar);
+
+    Policy::ShutdownPersistenceInput shutdownClean = shutdownSmall;
+    shutdownClean.meaningfulMutationsSincePersist = 0ULL;
+    shutdownClean.maxUsnSpanSincePersistBytes = 64ULL * 1024ULL;
+    EXPECT_EQ(Policy::decideShutdownPersistenceAction(shutdownClean), Action::None);
+
+    Policy::ShutdownPersistenceInput shutdownUnmapped = shutdownSmall;
+    shutdownUnmapped.allPopulatedVolumesMapped = false;
+    shutdownUnmapped.anyUnmappedPopulatedVolume = true;
+    EXPECT_EQ(Policy::decideShutdownPersistenceAction(shutdownUnmapped), Action::CompactFullSnapshot);
+}
+
+TEST(DatabaseSnapshotTest, Issue372DeltaSidecarRoundTripAndBaselineMismatchFallback) {
+    namespace fs = std::filesystem;
+    const fs::path testDir = fs::temp_directory_path() /
+        (L"Tools3000_DeltaSidecar_" + std::to_wstring(GetCurrentProcessId()) +
+         L"_" + std::to_wstring(GetTickCount64()));
+    std::error_code ec;
+    fs::remove_all(testDir, ec);
+    ASSERT_TRUE(fs::create_directories(testDir, ec));
+
+    const std::wstring dbFile = (testDir / L"Tools3000.db").wstring();
+    auto& dbMgr = tools3000::service::db::DatabaseManager::instance();
+    dbMgr.init(dbFile);
+    const std::wstring deltaFile =
+        tools3000::service::delta_v1::resolveDeltaSidecarPath(dbMgr.getDbPath());
+
+    {
+        // 1. 生成健康基线主库 EASYDB03（200 条记录）
+        auto baseWriter = std::make_unique<MftParser>();
+        std::vector<FileRecordInit> seed;
+        seed.reserve(200);
+        for (uint64_t i = 1; i <= 200; ++i) {
+            FileRecordInit r{};
+            r.fileReferenceNumber = i;
+            r.parentFileReferenceNumber = 0;
+            r.fileName = L"wal_base_doc_" + std::to_wstring(i) + L".txt";
+            r.fileSize = 2048ULL + i;
+            r.lastWriteTime = 134000000000000000ULL + i;
+            seed.push_back(std::move(r));
+        }
+        ASSERT_TRUE(baseWriter->importSnapshot(std::move(seed), 10000ULL, 0x12345678u));
+        ASSERT_TRUE(dbMgr.saveSnapshot({baseWriter.get()}));
+        ASSERT_FALSE(fs::exists(deltaFile));
+        const uint64_t baseDbSize = fs::file_size(dbFile, ec);
+        ASSERT_GT(baseDbSize, tools3000::service::kHealthySnapshotMinBytes);
+
+        // 2. 路径 A 只读 mmap 挂载基线，在其上施加新增(2条)/更新(1条)/删除(1条)变更并写轻量 EASYDL01 侧车
+        auto liveParser = std::make_unique<MftParser>();
+        std::vector<MftParser*> liveVec = {liveParser.get()};
+        bool deltaLoaded0 = false;
+        ASSERT_TRUE(dbMgr.loadSnapshot(liveVec, nullptr, &deltaLoaded0));
+        EXPECT_FALSE(deltaLoaded0);
+        ASSERT_TRUE(liveParser->isMappedBaselineActive());
+        EXPECT_EQ(liveParser->getFileCount(), 200u);
+
+        FileRecordInit updated10{};
+        updated10.fileReferenceNumber = 10;
+        updated10.fileName = L"wal_base_doc_10_renamed.md";
+        updated10.fileSize = 99999ULL;
+        updated10.lastWriteTime = 134000000000999999ULL;
+
+        FileRecordInit created501{};
+        created501.fileReferenceNumber = 501;
+        created501.fileName = L"wal_added_alpha.lnk";
+        created501.fileSize = 1024ULL;
+        created501.lastWriteTime = 134000000001000001ULL;
+
+        FileRecordInit created502{};
+        created502.fileReferenceNumber = 502;
+        created502.fileName = L"wal_added_beta.docx";
+        created502.fileSize = 4096ULL;
+        created502.lastWriteTime = 134000000001000002ULL;
+
+        ASSERT_TRUE(liveParser->applyDeltaSidecar(
+            /*deletedFrns=*/{5ULL},
+            /*upserts=*/{updated10, created501, created502},
+            /*hydratedFlags=*/{true, true, true},
+            /*newLastUsn=*/25000ULL,
+            /*expectedVolumeSerial=*/0x12345678u,
+            /*expectedJournalId=*/0ULL));
+        EXPECT_EQ(liveParser->getFileCount(), 201u);
+
+        uint64_t writtenDeltaBytes = 0;
+        ASSERT_TRUE(dbMgr.saveDeltaSidecar({liveParser.get()}, &writtenDeltaBytes));
+        EXPECT_GT(writtenDeltaBytes, 0ULL);
+        EXPECT_LT(writtenDeltaBytes, baseDbSize / 4ULL);
+        EXPECT_EQ(dbMgr.getDeltaSidecarSizeBytes(), writtenDeltaBytes);
+        // 主库零改写
+        EXPECT_EQ(fs::file_size(dbFile, ec), baseDbSize);
+
+        // 3. 冷重启加载：主库 mmap + 侧车重放 100% 精准还原 201 条与推进后的 USN=25000
+        auto coldParser = std::make_unique<MftParser>();
+        std::vector<MftParser*> coldVec = {coldParser.get()};
+        bool deltaLoaded1 = false;
+        ASSERT_TRUE(dbMgr.loadSnapshot(coldVec, nullptr, &deltaLoaded1));
+        EXPECT_TRUE(deltaLoaded1);
+        EXPECT_EQ(coldParser->getFileCount(), 201u);
+        EXPECT_EQ(coldParser->getCurrentUsn(), 25000ULL);
+        EXPECT_TRUE(coldParser->Search(L"wal_base_doc_5.txt", 10).empty());
+        const auto renamedHits = coldParser->Search(L"wal_base_doc_10_renamed.md", 10);
+        ASSERT_EQ(renamedHits.size(), 1u);
+        EXPECT_EQ(renamedHits[0].fileSize, 99999ULL);
+        EXPECT_EQ(coldParser->Search(L"wal_added_alpha.lnk", 10).size(), 1u);
+        EXPECT_EQ(coldParser->Search(L"wal_added_beta.docx", 10).size(), 1u);
+
+        // 4. 侧车字节损坏（模拟断电半写）：CRC32 校验拦截，安全降级回基线 200 条并自动清理损坏侧车
+        {
+            std::fstream fsCorrupt(deltaFile, std::ios::in | std::ios::out | std::ios::binary);
+            ASSERT_TRUE(fsCorrupt.is_open());
+            fsCorrupt.seekg(0, std::ios::end);
+            const auto sz = fsCorrupt.tellg();
+            ASSERT_GT(sz, 32);
+            fsCorrupt.seekp(sz - std::streamoff(4));
+            char bad = 0x5A;
+            fsCorrupt.write(&bad, 1);
+        }
+        auto recoverParser = std::make_unique<MftParser>();
+        std::vector<MftParser*> recoverVec = {recoverParser.get()};
+        bool deltaLoadedCorrupt = true;
+        ASSERT_TRUE(dbMgr.loadSnapshot(recoverVec, nullptr, &deltaLoadedCorrupt));
+        EXPECT_FALSE(deltaLoadedCorrupt);
+        EXPECT_EQ(recoverParser->getFileCount(), 200u);
+        EXPECT_FALSE(fs::exists(deltaFile));
+
+        // 5. 整库压实 saveSnapshot 成功后自动清理旧侧车
+        ASSERT_TRUE(dbMgr.saveDeltaSidecar({liveParser.get()}, nullptr));
+        ASSERT_TRUE(fs::exists(deltaFile));
+        liveParser.reset();
+        coldParser.reset();
+        recoverParser.reset();
+        ASSERT_TRUE(dbMgr.saveSnapshot({baseWriter.get()}));
+        EXPECT_FALSE(fs::exists(deltaFile));
+    }
+
+    fs::remove_all(testDir, ec);
+}
+
+TEST(SearchShortcutSupportTest, ExpressionMacroExcludeOptionAndDesktopFusion) {
+    using namespace tools3000::search;
+
+    // 1. lnk: / shortcut: / shortcuts: / 快捷方式: 语法宏识别与扩展名精确匹配
+    FileRecord lnkRec{101, 1, L"WeChat.lnk", L"wechat.lnk", L"wechat.lnk", L"wechat.lnk", false};
+    FileRecord urlRec{102, 1, L"Steam.url", L"steam.url", L"steam.url", L"steam.url", false};
+    FileRecord apprefRec{103, 1, L"Tool.appref-ms", L"tool.appref-ms", L"tool.appref-ms", L"tool.appref-ms", false};
+    FileRecord txtRec{104, 1, L"Readme.txt", L"readme.txt", L"readme.txt", L"readme.txt", false};
+    FileRecord dirRec{105, 1, L"Notes", L"notes", L"notes", L"notes", true};
+    for (const std::wstring& q : {L"lnk:", L"shortcut:", L"shortcuts:", L"快捷方式:"}) {
+        const auto expr = SearchExpression::parse(q);
+        EXPECT_TRUE(expr.matches(lnkRec, L'C', L"C:\\Users\\Demo\\Desktop\\WeChat.lnk"));
+        EXPECT_TRUE(expr.matches(urlRec, L'C', L"C:\\Users\\Demo\\Desktop\\Steam.url"));
+        EXPECT_TRUE(expr.matches(apprefRec, L'C', L"C:\\Users\\Demo\\Desktop\\Tool.appref-ms"));
+        EXPECT_FALSE(expr.matches(txtRec, L'C', L"C:\\Users\\Demo\\Desktop\\Readme.txt"));
+        EXPECT_FALSE(expr.matches(dirRec, L'C', L"C:\\Users\\Demo\\Desktop\\Notes"));
+    }
+
+    // 2. SearchQueryConfigUtils 显式快捷方式前缀探测
+    EXPECT_TRUE(queryHasExplicitShortcutPrefix("lnk:wechat"));
+    EXPECT_TRUE(queryHasExplicitShortcutPrefix("SHORTCUT: vscode"));
+    EXPECT_TRUE(queryHasExplicitShortcutPrefix("shortcuts:demo"));
+    EXPECT_TRUE(queryHasExplicitShortcutPrefix("\xE5\xBF\xAB\xE6\x8D\xB7\xE6\x96\xB9\xE5\xBC\x8F:chrome"));
+    EXPECT_FALSE(queryHasExplicitShortcutPrefix("wechat.lnk"));
+    EXPECT_FALSE(queryHasExplicitShortcutPrefix("app:wechat"));
+
+    // 3. MftParser excludeShortcuts 精确分流（仅排除 .lnk/.url/.appref-ms/.desklink，保留普通文档）
+    auto parser = std::make_unique<MftParser>();
+    std::vector<FileRecordInit> records;
+    {
+        FileRecordInit r1{};
+        r1.fileReferenceNumber = 1;
+        r1.fileName = L"QuickLaunch.lnk";
+        r1.fileSize = 1200;
+        records.push_back(std::move(r1));
+        FileRecordInit r2{};
+        r2.fileReferenceNumber = 2;
+        r2.fileName = L"QuickLaunch.url";
+        r2.fileSize = 300;
+        records.push_back(std::move(r2));
+        FileRecordInit r3{};
+        r3.fileReferenceNumber = 3;
+        r3.fileName = L"QuickLaunch_notes.txt";
+        r3.fileSize = 512;
+        records.push_back(std::move(r3));
+    }
+    ASSERT_TRUE(parser->importSnapshot(std::move(records), 100ULL, 1u));
+
+    SearchExcludeOptions noExcl{};
+    const auto allHits = parser->Search(L"QuickLaunch", 20, noExcl);
+    EXPECT_EQ(allHits.size(), 3u);
+
+    SearchExcludeOptions exclShortcut{};
+    exclShortcut.excludeShortcuts = true;
+    const auto filteredHits = parser->Search(L"QuickLaunch", 20, exclShortcut);
+    ASSERT_EQ(filteredHits.size(), 1u);
+    EXPECT_EQ(filteredHits[0].fileName, L"QuickLaunch_notes.txt");
+
+    // 4. fuseSearchResults 快捷方式与同路径 MFT 条目去重（绝不出现双条）
+    nlohmann::json filesDup = nlohmann::json::array({
+        {
+            {"name", "Visual Studio Code.lnk"},
+            {"path", "c:\\users\\demo\\desktop\\visual studio code.lnk"},
+            {"isDirectory", false},
+            {"resultType", "file"},
+            {"matchRank", 10}
+        }
+    });
+    nlohmann::json desktopShortcut = nlohmann::json::array({
+        {
+            {"name", "Visual Studio Code.lnk"},
+            {"path", "C:\\Users\\Demo\\Desktop\\Visual Studio Code.lnk"},
+            {"isDirectory", false},
+            {"resultType", "shortcut"},
+            {"launcherScore", 920},
+            {"frecencyScore", 0.0}
+        }
+    });
+    FusionOptions opts{};
+    opts.resultTypeOrder = defaultResultTypeOrder();
+    const auto fused = fuseSearchResults(
+        filesDup, nlohmann::json::array(), nlohmann::json::array(), nlohmann::json::array(), opts, desktopShortcut);
+    ASSERT_EQ(fused.size(), 1u);
+    EXPECT_EQ(fused[0].value("resultType", ""), "shortcut");
+}
+
+TEST(SearchPinnedItemsTest, SanitizeExactKeywordMatchAndPrependDedup) {
+    using namespace tools3000::search;
+
+    const nlohmann::json raw = nlohmann::json::array({
+        {
+            {"title", "EditPlus Portable"},
+            {"target", "D:/Portable/EditPlus/editplus.exe"},
+            {"args", "--single-instance"},
+            {"keywords", nlohmann::json::array({"edit", "EP", "edit"})}
+        },
+        {
+            {"title", "Dup Path"},
+            {"target", "d:\\portable\\editplus\\editplus.exe"},
+            {"keywords", nlohmann::json::array({"dup"})}
+        },
+        {
+            {"target", "C:\\Users\\Public\\Desktop\\Demo.lnk"},
+            {"keywords", nlohmann::json::array({"demo"})}
+        }
+    });
+
+    const auto clean = sanitizePinnedItemsJson(raw);
+    ASSERT_EQ(clean.size(), 2u);
+    EXPECT_EQ(clean[0].value("kind", ""), "app");
+    EXPECT_EQ(clean[0].value("args", ""), "--single-instance");
+    ASSERT_EQ(clean[0]["keywords"].size(), 2u);
+    EXPECT_EQ(clean[1].value("kind", ""), "shortcut");
+    EXPECT_EQ(clean[1].value("title", ""), "Demo");
+
+    // 精确关键词匹配（大小写不敏感、忽略首尾空白），非精确子串绝不误命中 (#215)
+    const auto hitExact = matchPinnedItemsForExactKeyword(clean, "  EDIT ");
+    ASSERT_EQ(hitExact.size(), 1u);
+    EXPECT_EQ(hitExact[0].value("name", ""), "EditPlus Portable");
+    EXPECT_TRUE(hitExact[0].value("topHitPinned", false));
+    EXPECT_TRUE(hitExact[0].value("pinnedKeywordMatch", false));
+    EXPECT_EQ(hitExact[0].value("launchArgs", ""), "--single-instance");
+
+    const auto hitPartial = matchPinnedItemsForExactKeyword(clean, "edi");
+    EXPECT_TRUE(hitPartial.empty());
+
+    // 置顶合并并按路径去重，不让同路径文件出现两条
+    const nlohmann::json existing = nlohmann::json::array({
+        {{"name", "readme.txt"}, {"path", "D:\\Work\\readme.txt"}, {"resultType", "file"}},
+        {{"name", "editplus.exe"}, {"path", "d:\\portable\\editplus\\editplus.exe"}, {"resultType", "file"}},
+    });
+    const auto merged = prependPinnedKeywordMatches(hitExact, existing);
+    ASSERT_EQ(merged.size(), 2u);
+    EXPECT_EQ(merged[0].value("name", ""), "EditPlus Portable");
+    EXPECT_EQ(merged[1].value("name", ""), "readme.txt");
+
+    // 启动页 3 区块顺序归一化
+    const auto order = normalizeHomeSectionOrder(nlohmann::json::array({"history", "invalid", "history"}));
+    ASSERT_EQ(order.size(), 3u);
+    EXPECT_EQ(order[0], "history");
+    EXPECT_EQ(order[1], "pinnedItems");
+    EXPECT_EQ(order[2], "pinnedSearches");
+}
+
+TEST(ExplorerTypeToSearchPolicyTest, GuardsNonListControlsAndMapsStarterCharacters) {
+    using namespace tools3000::search_protocol;
+
+    // 1. 宿主窗口白名单：仅接受 CabinetWClass / ExploreWClass
+    EXPECT_TRUE(isExplorerHostWindowClass(L"CabinetWClass"));
+    EXPECT_TRUE(isExplorerHostWindowClass(L"ExploreWClass"));
+    EXPECT_TRUE(isExplorerHostWindowClass(L"cabinetwclass"));
+    EXPECT_FALSE(isExplorerHostWindowClass(L"Progman"));
+    EXPECT_FALSE(isExplorerHostWindowClass(L"WorkerW"));
+    EXPECT_FALSE(isExplorerHostWindowClass(L"#32770"));
+
+    // 2. 焦点控件严格判定：必须为 DirectUIHWND/SysListView32 且祖先含 SHELLDLL_DefView，并避让编辑态与菜单态
+    const std::wstring_view defViewAncestors[] = {L"SHELLDLL_DefView", L"ShellTabWindowClass"};
+    EXPECT_TRUE(isExplorerFileListFocus(L"DirectUIHWND", defViewAncestors, 2, false, false));
+    EXPECT_TRUE(isExplorerFileListFocus(L"SysListView32", defViewAncestors, 2, false, false));
+    EXPECT_FALSE(isExplorerFileListFocus(L"DirectUIHWND", defViewAncestors, 2, true, false));  // 重命名/光标激活
+    EXPECT_FALSE(isExplorerFileListFocus(L"DirectUIHWND", defViewAncestors, 2, false, true));  // 弹出菜单
+    EXPECT_FALSE(isExplorerFileListFocus(L"Edit", defViewAncestors, 2, false, false));         // 重命名 Edit 框
+    EXPECT_FALSE(isExplorerFileListFocus(L"AutoSuggestBox", defViewAncestors, 2, false, false));
+    EXPECT_FALSE(isExplorerFileListFocus(L"SysTreeView32", defViewAncestors, 2, false, false)); // 左侧导航树
+    const std::wstring_view nonDefViewAncestors[] = {L"ReBarWindow32", L"WorkerW"};
+    EXPECT_FALSE(isExplorerFileListFocus(L"DirectUIHWND", nonDefViewAncestors, 2, false, false));
+
+    // 3. 起始键映射：空格留给 QuickLook，IME 键放行，字母/数字/-/_ 正常映射
+    EXPECT_EQ(resolveExplorerDirectTypeStarterChar(ExplorerVirtualKey::kSpace, false, false), '\0');
+    EXPECT_EQ(resolveExplorerDirectTypeStarterChar(ExplorerVirtualKey::kProcessKey, false, false), '\0');
+    EXPECT_EQ(resolveExplorerDirectTypeStarterChar(ExplorerVirtualKey::kKeyA, false, false), 'a');
+    EXPECT_EQ(resolveExplorerDirectTypeStarterChar(ExplorerVirtualKey::kKeyA, true, false), 'A');
+    EXPECT_EQ(resolveExplorerDirectTypeStarterChar(ExplorerVirtualKey::kKeyA, true, true), 'a');
+    EXPECT_EQ(resolveExplorerDirectTypeStarterChar(ExplorerVirtualKey::kDigit9, false, false), '9');
+    EXPECT_EQ(resolveExplorerDirectTypeStarterChar(ExplorerVirtualKey::kDigit9, true, false), '\0');
+    EXPECT_EQ(resolveExplorerDirectTypeStarterChar(ExplorerVirtualKey::kOemMinus, false, false), '-');
+    EXPECT_EQ(resolveExplorerDirectTypeStarterChar(ExplorerVirtualKey::kOemMinus, true, false), '_');
+
+    // 4. 综合决策校验：默认严格关闭（绝不破坏 Explorer 原生首字母定位），仅在显式开启后按需触发
+    EXPECT_FALSE(kDefaultExplorerTypeToSearchEnabled);
+    ExplorerTypeToSearchContext ctx{};
+    ctx.isKeyDown = true;
+    ctx.isExplorerHostWindow = true;
+    ctx.isFileListFocus = true;
+    EXPECT_FALSE(ctx.settingEnabled);
+    EXPECT_FALSE(evaluateExplorerTypeToSearch(ExplorerVirtualKey::kKeyA + ('r' - 'a'), ctx).shouldTrigger);
+
+    ctx.settingEnabled = true;
+    const auto hit = evaluateExplorerTypeToSearch(ExplorerVirtualKey::kKeyA + ('r' - 'a'), ctx);
+    EXPECT_TRUE(hit.shouldTrigger);
+    EXPECT_EQ(hit.starterChar, 'r');
+
+    ctx.ctrlDown = true;
+    EXPECT_FALSE(evaluateExplorerTypeToSearch(ExplorerVirtualKey::kKeyA, ctx).shouldTrigger);
+    ctx.ctrlDown = false;
+    ctx.settingEnabled = false;
+    EXPECT_FALSE(evaluateExplorerTypeToSearch(ExplorerVirtualKey::kKeyA, ctx).shouldTrigger);
+}
+
+#include "search/SearchPinnedItems.h"
+
+TEST(SearchPinnedItemsCategoriesAndSortTest, Limit200CategoriesDedupAndSortNormalization) {
+    using namespace tools3000::search;
+
+    EXPECT_EQ(kMaxPinnedLaunchItems, 200u);
+    EXPECT_EQ(kMaxPinnedCategories, 24u);
+    EXPECT_EQ(normalizePinnedSortMode("frequency"), "frequency");
+    EXPECT_EQ(normalizePinnedSortMode(" FREQUENCY "), "frequency");
+    EXPECT_EQ(normalizePinnedSortMode("manual"), "manual");
+    EXPECT_EQ(normalizePinnedSortMode("unknown"), "manual");
+
+    nlohmann::json rawCats = nlohmann::json::array({
+        {{"id", "dev"}, {"name", "开发工具"}, {"color", "#3B82F6"}},
+        {{"id", "dup_name"}, {"name", "开发工具"}, {"color", "#EF4444"}},
+        {{"id", ""}, {"name", "日常办公"}, {"color", "not-hex"}},
+        {{"id", "empty_name"}, {"name", "   "}, {"color", "#10B981"}},
+    });
+    const auto cleanCats = sanitizePinnedCategoriesJson(rawCats);
+    ASSERT_EQ(cleanCats.size(), 2u);
+    EXPECT_EQ(cleanCats[0]["id"], "dev");
+    EXPECT_EQ(cleanCats[0]["color"], "#3B82F6");
+    EXPECT_EQ(cleanCats[1]["name"], "日常办公");
+    EXPECT_FALSE(cleanCats[1]["id"].get<std::string>().empty());
+    EXPECT_EQ(cleanCats[1]["color"], "");
+
+    // 验证最多容纳 200 条常用固定项，且保留 categoryId 与 launchCount 字段
+    nlohmann::json rawItems = nlohmann::json::array();
+    for (int i = 0; i < 210; ++i) {
+        rawItems.push_back({
+            {"id", "pin_" + std::to_string(i)},
+            {"title", "Tool " + std::to_string(i)},
+            {"target", "C:\\Apps\\Tool" + std::to_string(i) + ".exe"},
+            {"categoryId", (i % 2 == 0) ? "dev" : ""},
+            {"launchCount", i * 3},
+            {"lastLaunchedAt", 1700000000 + i},
+        });
+    }
+    const auto cleanItems = sanitizePinnedItemsJson(rawItems);
+    ASSERT_EQ(cleanItems.size(), 200u);
+    EXPECT_EQ(cleanItems[0]["categoryId"], "dev");
+    EXPECT_EQ(cleanItems[2]["launchCount"], 6);
+    EXPECT_EQ(cleanItems[2]["lastLaunchedAt"], 1700000002);
+}
+
+TEST(SearchQueryConfigUtilsTest, TwoStageLazyFileServiceBypassWhenFoldersAndFilesDisabled) {
+    using namespace tools3000::search;
+
+    ViewportFilterOptions bothDisabled{};
+    bothDisabled.excludeFolders = true;
+    bothDisabled.excludeFiles = true;
+    ViewportFilterOptions filesEnabled{};
+    filesEnabled.excludeFolders = true;
+    filesEnabled.excludeFiles = false;
+
+    // 1. 文件夹与文件双关，常规启动器检索/空串 -> 必须直接走本地短路，0 唤醒搜索服务
+    EXPECT_TRUE(shouldBypassFileServiceForViewport(bothDisabled, "", false));
+    EXPECT_TRUE(shouldBypassFileServiceForViewport(bothDisabled, "chrome", false));
+    EXPECT_TRUE(shouldBypassFileServiceForViewport(bothDisabled, "vscode", false));
+
+    // 2. 只要开启了文件或文件夹之一，或携带显式文件/正文/路径语法，或限定了目录作用域 -> 正常按需唤醒服务
+    EXPECT_FALSE(shouldBypassFileServiceForViewport(filesEnabled, "chrome", false));
+    EXPECT_FALSE(shouldBypassFileServiceForViewport(bothDisabled, "ext:pdf", false));
+    EXPECT_FALSE(shouldBypassFileServiceForViewport(bothDisabled, "content:hello", false));
+    EXPECT_FALSE(shouldBypassFileServiceForViewport(bothDisabled, "doc: report", false));
+    EXPECT_FALSE(shouldBypassFileServiceForViewport(bothDisabled, "src\\main.cpp", false));
+    EXPECT_FALSE(shouldBypassFileServiceForViewport(bothDisabled, "lnk: code", false));
+    EXPECT_FALSE(shouldBypassFileServiceForViewport(bothDisabled, "chrome", true));
+}
+
+TEST(SearchPluginTakeoverWinSTest, ToggleWinSIdempotentCoexistenceConflictGuardAndScopedMergePatch) {
+    using namespace tools3000::core;
+
+    std::array<wchar_t, 4096> executablePath{};
+    const DWORD length = GetModuleFileNameW(
+        nullptr, executablePath.data(), static_cast<DWORD>(executablePath.size()));
+    ASSERT_GT(length, 0u);
+    ASSERT_LT(length, executablePath.size());
+
+    const auto executableDir = std::filesystem::path(executablePath.data()).parent_path();
+    std::filesystem::path pluginDllPath =
+        executableDir.parent_path() / L"plugins" / executableDir.filename() / L"Plugin_Search.dll";
+    if (!std::filesystem::exists(pluginDllPath)) {
+        pluginDllPath = executableDir / L"plugins" / L"Plugin_Search.dll";
+    }
+    ASSERT_TRUE(std::filesystem::exists(pluginDllPath));
+
+    const auto tempCfgDir = std::filesystem::temp_directory_path() /
+        (L"Tools3000_TakeoverWinSCfg_" + std::to_wstring(GetCurrentProcessId()) +
+         L"_" + std::to_wstring(GetTickCount64()));
+    std::error_code ec;
+    std::filesystem::create_directories(tempCfgDir, ec);
+
+    HWND msgHwnd = CreateWindowExW(
+        0, L"STATIC", L"T3kTakeoverWinSTestWnd", 0, 0, 0, 0, 0,
+        HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+    ASSERT_NE(msgHwnd, nullptr);
+
+    auto& cfg = ConfigManager::instance();
+    ASSERT_TRUE(cfg.initialize(tempCfgDir, "takeover_wins_test.json"));
+    auto& hm = HotkeyManager::instance();
+    hm.initialize(msgHwnd);
+
+    HMODULE hMod = LoadLibraryExW(
+        pluginDllPath.c_str(), nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    ASSERT_NE(hMod, nullptr);
+    using CreatePluginFunc = IPlugin* (*)();
+    const auto createPlugin = reinterpret_cast<CreatePluginFunc>(GetProcAddress(hMod, "CreatePlugin"));
+    ASSERT_NE(createPlugin, nullptr);
+    IPlugin* searchPlugin = createPlugin();
+    ASSERT_NE(searchPlugin, nullptr);
+
+    struct TakeoverGuard {
+        HMODULE mod = nullptr;
+        IPlugin* plugin = nullptr;
+        HWND hwnd = nullptr;
+        std::filesystem::path tempDir;
+        ~TakeoverGuard() {
+            if (plugin) plugin->shutdown();
+            ConfigManager::instance().clearCallbacks();
+            HotkeyManager::instance().shutdown();
+            if (mod) FreeLibrary(mod);
+            ConfigManager::instance().reset();
+            ConfigManager::instance().shutdown();
+            if (hwnd && IsWindow(hwnd)) {
+                DestroyWindow(hwnd);
+            }
+            std::error_code cleanupEc;
+            std::filesystem::remove_all(tempDir, cleanupEc);
+        }
+    } guard{hMod, searchPlugin, msgHwnd, tempCfgDir};
+
+    ASSERT_TRUE(searchPlugin->initialize());
+
+    const HotkeyDef altSpace{ModKey::Alt, VK_SPACE};
+    const HotkeyDef winS{ModKey::Win, 'S'};
+    ASSERT_TRUE(hm.registerHotkey("Toggle Search", altSpace, []() {}));
+    ASSERT_TRUE(hm.registerHotkey("Search In Current Folder", HotkeyDef{}, []() {}));
+    ASSERT_TRUE(hm.registerHotkey("Takeover Win+S Search", HotkeyDef{}, []() {}, /*preferHook=*/true));
+    ASSERT_TRUE(hm.registerHotkey("Dummy External Feature", HotkeyDef{}, []() {}));
+
+    std::vector<std::string> observedConfigKeys;
+    const size_t listenerId = cfg.onChange([&](const std::string& key) {
+        observedConfigKeys.push_back(key);
+    });
+
+    auto& bridge = MessageBridge::instance();
+    const auto callSync = [&](const char* method, const nlohmann::json& params) -> nlohmann::json {
+        const nlohmann::json req = {{"id", 960}, {"method", method}, {"params", params}};
+        const auto parsed = nlohmann::json::parse(bridge.handleMessage(req.dump()));
+        return parsed.value("result", nlohmann::json::object());
+    };
+
+    // 1. 默认 takeoverWinS == false
+    EXPECT_FALSE(callSync("search.getSettings", nlohmann::json::object()).value("takeoverWinS", true));
+
+    // 2. 开启 takeoverWinS：绑定 Takeover Win+S Search -> Win+S（走钩子），且通知键为 "/search" 而非 "*"
+    observedConfigKeys.clear();
+    const auto enableRes = callSync("search.saveSettings", {{"takeoverWinS", true}});
+    ASSERT_TRUE(enableRes.value("success", false));
+    EXPECT_TRUE(callSync("search.getSettings", nlohmann::json::object()).value("takeoverWinS", false));
+    ASSERT_TRUE(hm.getHotkeyDef("Takeover Win+S Search").has_value());
+    EXPECT_EQ(*hm.getHotkeyDef("Takeover Win+S Search"), winS);
+    EXPECT_FALSE(observedConfigKeys.empty());
+    for (const auto& k : observedConfigKeys) {
+        EXPECT_NE(k, "*");
+    }
+
+    // 3. 将 Toggle Search 改绑为 Win+S：自动清空 Takeover Win+S Search 幂等共存，不自我撞车
+    const auto bindToggleWinS = callSync("search.saveSettings", {{"hotkey", "Win+S"}});
+    ASSERT_TRUE(bindToggleWinS.value("success", false));
+    ASSERT_TRUE(hm.getHotkeyDef("Toggle Search").has_value());
+    EXPECT_EQ(*hm.getHotkeyDef("Toggle Search"), winS);
+    ASSERT_TRUE(hm.getHotkeyDef("Takeover Win+S Search").has_value());
+    EXPECT_TRUE(hm.getHotkeyDef("Takeover Win+S Search")->isEmpty());
+    EXPECT_TRUE(callSync("search.getSettings", nlohmann::json::object()).value("takeoverWinS", false));
+
+    // 4. 将 Toggle Search 从 Win+S 改回 Alt+Space：takeoverWinS 仍为 true 时自动恢复 Takeover Win+S Search 为 Win+S
+    const auto restoreToggleAltSpace = callSync("search.saveSettings", {{"hotkey", "Alt+Space"}});
+    ASSERT_TRUE(restoreToggleAltSpace.value("success", false));
+    EXPECT_EQ(*hm.getHotkeyDef("Toggle Search"), altSpace);
+    EXPECT_EQ(*hm.getHotkeyDef("Takeover Win+S Search"), winS);
+
+    // 5. 关闭 takeoverWinS：清空 Takeover Win+S Search
+    const auto disableRes = callSync("search.saveSettings", {{"takeoverWinS", false}});
+    ASSERT_TRUE(disableRes.value("success", false));
+    EXPECT_FALSE(callSync("search.getSettings", nlohmann::json::object()).value("takeoverWinS", true));
+    EXPECT_TRUE(hm.getHotkeyDef("Takeover Win+S Search")->isEmpty());
+
+    // 6. 冲突校验：当其他内部热键已占用 Win+S 时开启 takeoverWinS 必须拒绝且不落盘
+    ASSERT_TRUE(hm.rebindHotkey("Dummy External Feature", winS));
+    const auto conflictRes = callSync("search.saveSettings", {{"takeoverWinS", true}});
+    EXPECT_FALSE(conflictRes.value("success", true));
+    EXPECT_EQ(conflictRes.value("conflictType", ""), "internal");
+    EXPECT_EQ(conflictRes.value("field", ""), "takeoverWinS");
+    EXPECT_FALSE(callSync("search.getSettings", nlohmann::json::object()).value("takeoverWinS", true));
+
+    // 7. setIndexExcludeDrives 同样作用域限定 "/search"，绝不触发 "*" 串台广播
+    observedConfigKeys.clear();
+    const auto drivesRes = callSync("search.setIndexExcludeDrives", {{"drives", nlohmann::json::array({"Z"})}});
+    ASSERT_TRUE(drivesRes.value("success", false));
+    ASSERT_FALSE(observedConfigKeys.empty());
+    for (const auto& k : observedConfigKeys) {
+        EXPECT_NE(k, "*");
+    }
+
+    cfg.removeOnChange(listenerId);
+}
+
+TEST(MountPointVolumeIndexingTest, Issue401PolicyDiscoveryPathMaskSnapshotAndExclusionContracts) {
+    namespace vm = tools3000::common::volume_mount;
+    namespace vp = tools3000::service::volume_policy;
+    namespace fs = std::filesystem;
+
+    // 1. Everything 1.5 一卷多挂去重裁决矩阵
+    {
+        bool hasDrive = false;
+        char drv = 0;
+        // 同时有盘符与目录挂载点 -> 严格优先盘符，绝不重复索引同一物理卷
+        EXPECT_EQ(
+            vm::selectPrimaryMountPath({L"C:\\Users\\alice\\work\\", L"D:\\"}, hasDrive, drv),
+            L"D:\\");
+        EXPECT_TRUE(hasDrive);
+        EXPECT_EQ(drv, 'D');
+
+        // 仅挂载到多个 NTFS 目录、无盘符 -> 选取最短主挂载路径
+        EXPECT_EQ(
+            vm::selectPrimaryMountPath(
+                {L"C:\\Users\\alice\\deep\\nested\\work\\", L"c:/Users/alice/work"},
+                hasDrive, drv),
+            L"C:\\Users\\alice\\work\\");
+        EXPECT_FALSE(hasDrive);
+        EXPECT_EQ(drv, '\0');
+
+        // 空挂载列表（EFI / 恢复分区）-> 返回空串跳过
+        EXPECT_TRUE(vm::selectPrimaryMountPath({}, hasDrive, drv).empty());
+        EXPECT_FALSE(hasDrive);
+        EXPECT_EQ(drv, '\0');
+    }
+
+    // 2. Volume GUID 128-bit 解析、挂载根归一化、祖先路径分段与排除令牌解析
+    {
+        std::array<uint8_t, 16> guidBytes{};
+        ASSERT_TRUE(vm::parseVolumeGuidBytes(
+            L"\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\", guidBytes));
+        EXPECT_EQ(guidBytes[0], 0x01u);
+        EXPECT_EQ(guidBytes[1], 0x23u);
+        EXPECT_EQ(guidBytes[15], 0xefu);
+        EXPECT_FALSE(vm::parseVolumeGuidBytes(L"C:\\Users\\alice\\work\\", guidBytes));
+
+        EXPECT_EQ(vm::normalizeMountRoot(L"  c:/Users//alice/work  "), L"C:\\Users\\alice\\work\\");
+        EXPECT_EQ(vm::normalizeMountRoot(L"\\\\?\\C:\\Users\\alice\\work"), L"C:\\Users\\alice\\work\\");
+        EXPECT_TRUE(vm::normalizeMountRoot(L"\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\").empty());
+
+        const auto segs = vm::splitMountRootSegments(L"C:\\Users\\alice\\work\\");
+        ASSERT_EQ(segs.size(), 4u);
+        EXPECT_EQ(segs[0], L"C");
+        EXPECT_EQ(segs[1], L"Users");
+        EXPECT_EQ(segs[2], L"alice");
+        EXPECT_EQ(segs[3], L"work");
+
+        EXPECT_EQ(vm::normalizeExcludeVolumeToken(" d:\\ "), std::optional<std::string>("D"));
+        EXPECT_EQ(
+            vm::normalizeExcludeVolumeToken("C:\\Users\\Alice\\Work\\"),
+            std::optional<std::string>("c:\\users\\alice\\work"));
+    }
+
+    // 3. 无盘符目录挂载卷真实目录树遍历、完整路径构建、多级祖先路径搜索与全文候选验证
+    const fs::path tempRoot = fs::temp_directory_path() /
+        (L"Tools3000_MountVol401_" + std::to_wstring(GetCurrentProcessId()) +
+         L"_" + std::to_wstring(GetTickCount64()));
+    const fs::path mountDirA = tempRoot / L"work_mount_alpha";
+    const fs::path mountDirB = tempRoot / L"work_mount_beta";
+    std::error_code ec;
+    fs::create_directories(mountDirA / L"sub_project", ec);
+    fs::create_directories(mountDirB / L"archive", ec);
+    {
+        std::ofstream ofsA(mountDirA / L"sub_project" / L"mount401_unique_report.txt", std::ios::binary);
+        ofsA << "hello mounted volume alpha";
+        std::ofstream ofsB(mountDirB / L"archive" / L"mount401_beta_notes.txt", std::ios::binary);
+        ofsB << "hello mounted volume beta";
+    }
+    struct TempDirCleanup {
+        fs::path dir;
+        ~TempDirCleanup() {
+            std::error_code cEc;
+            fs::remove_all(dir, cEc);
+        }
+    } cleanup{tempRoot};
+
+    auto makeMountDesc = [](const fs::path& dir, const wchar_t* guidStr) {
+        vm::VolumeDescriptor desc{};
+        desc.volumeGuid = guidStr;
+        // 故意给不存在的虚拟设备路径，触发便携非管理员 DirectoryWalk 路径以实盘扫描 temp 目录
+        desc.devicePath = L"\\\\?\\Volume{00000000-0000-0000-0000-000000000000}";
+        desc.mountRoot = vm::normalizeMountRoot(dir.wstring());
+        desc.driveLetter = '\0';
+        desc.hostDriveLetter = vm::toUpperAsciiDrive(desc.mountRoot[0]);
+        desc.volumeKey = vm::makeVolumeKey('\0', desc.mountRoot);
+        desc.hasGuidBytes = vm::parseVolumeGuidBytes(desc.volumeGuid, desc.guidBytes);
+        desc.driveType = DRIVE_FIXED;
+        return desc;
+    };
+
+    const auto descA = makeMountDesc(mountDirA, L"\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\");
+    const auto descB = makeMountDesc(mountDirB, L"\\\\?\\Volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}\\");
+    EXPECT_TRUE(descA.isMountPointVolume());
+    EXPECT_TRUE(descB.isMountPointVolume());
+
+    MftParser parserA;
+    MftParser parserB;
+    ASSERT_TRUE(parserA.Initialize(descA));
+    ASSERT_TRUE(parserB.Initialize(descB));
+    parserA.EnumerateFiles();
+    parserB.EnumerateFiles();
+    ASSERT_TRUE(parserA.isReadyForQuery());
+    ASSERT_TRUE(parserB.isReadyForQuery());
+    EXPECT_GT(parserA.getFileCount(), 0u);
+    EXPECT_GT(parserB.getFileCount(), 0u);
+
+    // 按完整文件名搜索：返回位于挂载目录下的可打开绝对路径
+    const auto hitsName = parserA.Search(L"mount401_unique_report.txt", 20);
+    ASSERT_EQ(hitsName.size(), 1u);
+    const std::wstring expectedFullA = (mountDirA / L"sub_project" / L"mount401_unique_report.txt").wstring();
+    EXPECT_EQ(_wcsicmp(hitsName[0].fullPath.c_str(), expectedFullA.c_str()), 0);
+
+    // 按挂载祖先目录段 + 文件名联合搜索（同时验证含 '\' 路径查询、path: 算子与 matchPath=true 完整折叠多级挂载根祖先段）
+    const auto hitsSlash = parserA.Search(L"work_mount_alpha\\sub_project\\mount401_unique_report", 20);
+    ASSERT_EQ(hitsSlash.size(), 1u);
+    EXPECT_EQ(_wcsicmp(hitsSlash[0].fullPath.c_str(), expectedFullA.c_str()), 0);
+
+    const auto hitsPathOp = parserA.Search(L"path:work_mount_alpha mount401_unique_report", 20);
+    ASSERT_EQ(hitsPathOp.size(), 1u);
+    EXPECT_EQ(_wcsicmp(hitsPathOp[0].fullPath.c_str(), expectedFullA.c_str()), 0);
+
+    SearchParseOptions matchPathOpts{};
+    matchPathOpts.matchPath = true;
+    const auto hitsAncestor = parserA.Search(L"work_mount_alpha mount401_unique_report", 20, {}, {}, matchPathOpts);
+    ASSERT_EQ(hitsAncestor.size(), 1u);
+    EXPECT_EQ(_wcsicmp(hitsAncestor[0].fullPath.c_str(), expectedFullA.c_str()), 0);
+
+    // 全文候选收集路径同样携带完整挂载根路径与宿主盘符（使用真实用户区挂载根 C:\Users\alice\work\ 避开 %TEMP% 噪声剪枝）
+    {
+        vm::VolumeDescriptor userMountDesc{};
+        userMountDesc.volumeGuid = L"\\\\?\\Volume{99999999-8888-7777-6666-555555555555}\\";
+        userMountDesc.devicePath = L"\\\\?\\Volume{00000000-0000-0000-0000-000000000000}";
+        userMountDesc.mountRoot = L"C:\\Users\\alice\\work\\";
+        userMountDesc.driveLetter = '\0';
+        userMountDesc.hostDriveLetter = 'C';
+        userMountDesc.volumeKey = vm::makeVolumeKey('\0', userMountDesc.mountRoot);
+        userMountDesc.hasGuidBytes = vm::parseVolumeGuidBytes(userMountDesc.volumeGuid, userMountDesc.guidBytes);
+        userMountDesc.driveType = DRIVE_FIXED;
+
+        MftParser userMountParser;
+        ASSERT_TRUE(userMountParser.Initialize(userMountDesc));
+        std::vector<FileRecordInit> recs(2);
+        recs[0].fileReferenceNumber = 10;
+        recs[0].parentFileReferenceNumber = 0;
+        recs[0].fileName = L"sub_project";
+        recs[0].isDirectory = true;
+        recs[0].fileAttributes = FILE_ATTRIBUTE_DIRECTORY;
+        recs[1].fileReferenceNumber = 11;
+        recs[1].parentFileReferenceNumber = 10;
+        recs[1].fileName = L"mount401_unique_report.txt";
+        recs[1].isDirectory = false;
+        recs[1].fileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+        recs[1].fileSize = 128;
+        ASSERT_TRUE(userMountParser.importSnapshot(std::move(recs), 100, 0x55667788));
+
+        const auto contentExpr = SearchExpression::parse(L"path:work");
+        const auto candidates = userMountParser.CollectContentCandidates(contentExpr);
+        bool foundCandidateA = false;
+        for (const auto& c : candidates) {
+            if (_wcsicmp(c.fullPath.c_str(), L"C:\\Users\\alice\\work\\sub_project\\mount401_unique_report.txt") == 0) {
+                foundCandidateA = true;
+                EXPECT_EQ(c.driveLetter, 'C');
+            }
+        }
+        EXPECT_TRUE(foundCandidateA);
+    }
+
+    // 4. EASYDB03 零拷贝快照保存 + 重启按 128-bit Volume GUID 精准加载（双无盘符卷 0 串卷）
+    const std::wstring snapDbPath = (tempRoot / L"mount401.db").wstring();
+    auto& dbMgr = tools3000::service::db::DatabaseManager::instance();
+    const std::wstring prevDbPath = dbMgr.getDbPath();
+    dbMgr.init(snapDbPath);
+    ASSERT_TRUE(dbMgr.saveSnapshot({&parserA, &parserB}));
+
+    MftParser restoredA;
+    MftParser restoredB;
+    ASSERT_TRUE(restoredA.Initialize(descA));
+    ASSERT_TRUE(restoredB.Initialize(descB));
+    std::vector<MftParser*> restoreList = {&restoredA, &restoredB};
+    ASSERT_TRUE(dbMgr.loadSnapshot(restoreList));
+    const auto rHitsA = restoredA.Search(L"mount401_unique_report.txt", 10);
+    const auto rHitsB = restoredB.Search(L"mount401_beta_notes.txt", 10);
+    ASSERT_EQ(rHitsA.size(), 1u);
+    ASSERT_EQ(rHitsB.size(), 1u);
+    EXPECT_TRUE(restoredA.Search(L"mount401_beta_notes.txt", 10).empty());
+    EXPECT_TRUE(restoredB.Search(L"mount401_unique_report.txt", 10).empty());
+    dbMgr.init(prevDbPath);
+
+    // 5. IndexExcludeStore / VolumeNotifyRegistry / PartialReadiness / 遥测兼容无盘符挂载卷
+    {
+        vp::IndexExcludeStore exStore;
+        ASSERT_TRUE(exStore.initAndLoad(snapDbPath));
+        const auto diff = exStore.updateVolumeKeys({"D", vm::wideToUtf8(descA.mountRoot)});
+        EXPECT_TRUE(diff.persisted);
+        EXPECT_TRUE(exStore.isExcluded('D'));
+        EXPECT_TRUE(exStore.isExcludedVolume(descA.volumeKey, '\0'));
+        EXPECT_FALSE(exStore.isExcludedVolume(descB.volumeKey, '\0'));
+
+        vp::IndexExcludeStore exReload;
+        ASSERT_TRUE(exReload.initAndLoad(snapDbPath));
+        EXPECT_TRUE(exReload.isExcluded('D'));
+        EXPECT_TRUE(exReload.isExcludedVolume(descA.volumeKey, '\0'));
+
+        vp::VolumeNotifyRegistry reg;
+        const auto fakeN = reinterpret_cast<HDEVNOTIFY>(static_cast<uintptr_t>(0x3001));
+        const auto fakeH = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(0x4001));
+        reg.trackKeyMappingForTest(descA.volumeKey, fakeN, fakeH, '\0');
+        DEV_BROADCAST_HANDLE ev{};
+        ev.dbch_size = sizeof(ev);
+        ev.dbch_devicetype = DBT_DEVTYP_HANDLE;
+        ev.dbch_hdevnotify = fakeN;
+        EXPECT_EQ(
+            reg.resolveVolumeKeysFromBroadcast(reinterpret_cast<const DEV_BROADCAST_HDR*>(&ev)),
+            (std::vector<std::string>{descA.volumeKey}));
+
+        const std::vector<vp::VolumeReadinessInfo> vols = {
+            {'C', true, false, 'C', "C"},
+            {'\0', true, false, 'C', descA.volumeKey},
+        };
+        const auto rC = vp::evaluateQueryReadiness(true, vols, {'C'}, false);
+        EXPECT_TRUE(rC.allowQuery);
+        EXPECT_EQ(rC.targetVolumeCount, 2u);
+        EXPECT_EQ(rC.readyVolumeCount, 2u);
+
+        const std::vector<vp::VolumeTelemetrySample> samples = {
+            {'\0', "WorkDisk", 0, 120, 120, 120, 1000, true, false,
+             vm::wideToUtf8(descA.mountRoot), descA.volumeKey, vm::wideToUtf8(descA.volumeGuid), true},
+        };
+        const auto tel = vp::aggregateVolumeTelemetry(samples, std::vector<std::string>{descB.volumeKey}, 2000, true);
+        ASSERT_EQ(tel.volumesJson.size(), 2u);
+        EXPECT_EQ(tel.volumesJson[0]["drive"].get<std::string>(), "");
+        EXPECT_TRUE(tel.volumesJson[0]["isMountPoint"].get<bool>());
+        EXPECT_EQ(tel.volumesJson[0]["volumeKey"].get<std::string>(), descA.volumeKey);
+        EXPECT_TRUE(tel.volumesJson[1]["excluded"].get<bool>());
+        EXPECT_TRUE(tel.volumesJson[1]["isMountPoint"].get<bool>());
+    }
+}
+
+
+
 
 
 

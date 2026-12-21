@@ -3,348 +3,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 use super::*;
-
-/// 严格对齐 src/service/main.cpp 的 searchMode 协议值（绝不传非法 "filename"）
-pub fn canonical_backend_search_mode(ui_mode: &str) -> &'static str {
-    match ui_mode {
-        "content" => "content",
-        "both" => "both",
-        _ => "name",
-    }
-}
-
-/// 判断查询是否显式带有路径分隔符（例如 `项目\设计稿`），自动触发后端 matchPath
-pub fn query_requests_path_match(query: &str) -> bool {
-    query.contains('\\') || query.contains('/')
-}
-
-/// 判断按键是否为无修饰键的 Esc
-pub fn should_dismiss_on_escape(key: &str, ctrl: bool, alt: bool, platform: bool) -> bool {
-    key.eq_ignore_ascii_case("escape") && !ctrl && !alt && !platform
-}
-
-/// 判断触发新查询前是否应显式发送 `search.cancel`：
-/// 后端 SearchPlugin::search.cancel 会派发独立 detached 线程调用服务端 cancelAll()，
-/// 若与紧随其后的非空 search.query 并发竞争，后到达的 cancelAll() 会误杀最新查询导致 UI 永久转圈。
-/// 因此仅在清空回首页（无新 search.query 接管代际）且此前有在途查询时发送显式 cancel；
-/// 任何非空新查询均由服务端 issueServerEpoch 原子顶替旧查询，彻底杜绝跨线程竞态误杀。
-pub fn should_dispatch_explicit_cancel_before_query(
-    was_running: bool,
-    next_backend_query_empty: bool,
-) -> bool {
-    was_running && next_backend_query_empty
-}
-
-/// 自适应键盘输入防抖（毫秒）：空串 0ms 瞬回首页，文件名/路径 65ms 合并连击，全文/混合 180ms 护航
-pub fn resolve_search_debounce_ms(
-    backend_query: &str,
-    category: &str,
-    search_mode: &str,
-) -> u64 {
-    if backend_query.trim().is_empty() {
-        return 0;
-    }
-    if is_effective_content_search(backend_query, category, search_mode) {
-        180
-    } else {
-        65
-    }
-}
-
-/// 将多词 / 反斜杠路径拆分为标准化词元
-pub fn tokenize_search_query(query: &str) -> Vec<String> {
-    query
-        .split(|c: char| c.is_whitespace() || c == '\\' || c == '/')
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-pub(super) fn tokenize_quote_aware(query: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let chars: Vec<char> = query.chars().collect();
-    let n = chars.len();
-    let mut i = 0usize;
-    while i < n {
-        while i < n && chars[i].is_whitespace() {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        if chars[i] == '|' {
-            tokens.push("|".into());
-            i += 1;
-            continue;
-        }
-        let start = i;
-        let mut in_quotes = false;
-        while i < n {
-            let ch = chars[i];
-            if ch == '"' {
-                in_quotes = !in_quotes;
-                i += 1;
-                continue;
-            }
-            if !in_quotes && (ch.is_whitespace() || ch == '|') {
-                break;
-            }
-            i += 1;
-        }
-        if i > start {
-            tokens.push(chars[start..i].iter().collect());
-        }
-    }
-    tokens
-}
-
-pub(super) fn query_has_content_syntax(query: &str) -> bool {
-    for tok in tokenize_quote_aware(query) {
-        let norm = normalize_fullwidth_colon(&tok);
-        let body = norm.strip_prefix('!').unwrap_or(&norm);
-        let lower = body.to_ascii_lowercase();
-        if lower.starts_with("content:")
-            || body.starts_with("内容:")
-            || body.starts_with("文档内容:")
-            || (lower.starts_with("c:")
-                && body.len() > 2
-                && !body[2..].starts_with('\\')
-                && !body[2..].starts_with('/'))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-pub(super) fn is_text_content_compatible_category(category: &str) -> bool {
-    matches!(category, "all" | "doc" | "code" | "content")
-}
-
-/// 判断一次查询是否应触发磁盘全文正文穿透扫描：
-/// - 仅在用户显式指定（点击「全文」分类 / 输入 `content:`/`c:`/`内容:` 语法），
-///   或用户主动开启全文/混合模式且存在非空关键词且分类属于文档/代码/全部时触发；
-/// - 空输入及视频/图片/音频/压缩包/文件夹/应用/书签/系统分类 100% 走全量毫秒级 MFT 虚拟视口，绝不被 500 条截断！
-pub(super) fn is_effective_content_search(
-    query: &str,
-    category: &str,
-    search_mode: &str,
-) -> bool {
-    if category == "content" || query_has_content_syntax(query) {
-        return true;
-    }
-    let trimmed = query.trim();
-    if trimmed.is_empty() || !is_text_content_compatible_category(category) {
-        return false;
-    }
-    if strip_leading_category_prefix(trimmed).trim().is_empty() {
-        return false;
-    }
-    search_mode == "content" || search_mode == "both"
-}
-
-pub(super) fn is_local_only_prefix_query(query: &str, category: &str) -> bool {
-    if category == "app" || category == "bookmark" || category == "system" {
-        return true;
-    }
-    let norm = normalize_fullwidth_colon(query.trim()).to_ascii_lowercase();
-    norm.starts_with("app:")
-        || norm.starts_with("bm:")
-        || (norm.starts_with("b:")
-            && !norm[2..].starts_with('\\')
-            && !norm[2..].starts_with('/'))
-        || norm.starts_with("cmd:")
-        || norm.starts_with("set:")
-        || norm.starts_with("setting:")
-        || norm.starts_with("settings:")
-}
-
-/// 双向同步辅助：检测用户输入开头显式敲出的分类前缀（如 `pic:`、`cmd:`、`doc:`），自动联动激活对应分类标签
-pub(super) fn detect_explicit_category_from_query(raw: &str) -> Option<&'static str> {
-    let norm = normalize_fullwidth_colon(raw.trim()).to_ascii_lowercase();
-    if norm.starts_with("app:") {
-        return Some("app");
-    }
-    if norm.starts_with("bm:")
-        || (norm.starts_with("b:")
-            && !norm[2..].starts_with('\\')
-            && !norm[2..].starts_with('/'))
-    {
-        return Some("bookmark");
-    }
-    if norm.starts_with("cmd:")
-        || norm.starts_with("set:")
-        || norm.starts_with("setting:")
-        || norm.starts_with("settings:")
-    {
-        return Some("system");
-    }
-    if norm.starts_with("content:") {
-        return Some("content");
-    }
-    if norm.starts_with("folder:") || norm.starts_with("dir:") {
-        return Some("folder");
-    }
-    if norm.starts_with("doc:") {
-        return Some("doc");
-    }
-    if norm.starts_with("pic:") || norm.starts_with("img:") || norm.starts_with("image:") {
-        return Some("image");
-    }
-    if norm.starts_with("code:") {
-        return Some("code");
-    }
-    if norm.starts_with("video:") {
-        return Some("video");
-    }
-    if norm.starts_with("audio:") {
-        return Some("audio");
-    }
-    if norm.starts_with("archive:") || norm.starts_with("zip:") {
-        return Some("archive");
-    }
-    None
-}
-
-/// 切换分类时安全剥离输入开头的旧分类前缀，避免出现 `doc: pic: foo` 冲突叠加
-pub(super) fn strip_leading_category_prefix(raw: &str) -> String {
-    let trimmed = raw.trim_start();
-    let norm = normalize_fullwidth_colon(trimmed);
-    let lower = norm.to_ascii_lowercase();
-    for pfx in [
-        "settings:", "setting:", "content:", "archive:", "folder:", "video:", "audio:",
-        "image:", "code:", "app:", "cmd:", "set:", "doc:", "pic:", "img:", "dir:", "zip:", "bm:",
-    ] {
-        if lower.starts_with(pfx) {
-            return norm[pfx.len()..].trim_start().to_string();
-        }
-    }
-    if lower.starts_with("b:")
-        && !lower[2..].starts_with('\\')
-        && !lower[2..].starts_with('/')
-    {
-        return norm[2..].trim_start().to_string();
-    }
-    raw.to_string()
-}
-
-/// 解析查询中的 `sort:<col>` / `sort:<col>-asc` / `sort:<col>-desc` 快捷排序令牌
-pub(super) fn extract_sort_directive_from_query(raw: &str) -> Option<(String, &'static str)> {
-    for tok in tokenize_quote_aware(raw) {
-        let norm = normalize_fullwidth_colon(&tok).to_ascii_lowercase();
-        let Some(rest) = norm.strip_prefix("sort:") else {
-            continue;
-        };
-        if rest.is_empty() {
-            continue;
-        }
-        let (field_raw, dir_override) = if let Some(f) = rest.strip_suffix("-asc") {
-            (f, Some("asc"))
-        } else if let Some(f) = rest.strip_suffix("-desc") {
-            (f, Some("desc"))
-        } else if let Some(f) = rest.strip_suffix(":asc") {
-            (f, Some("asc"))
-        } else if let Some(f) = rest.strip_suffix(":desc") {
-            (f, Some("desc"))
-        } else {
-            (rest, None)
-        };
-        let canonical = canonical_sort_field(field_raw);
-        let dir = dir_override.unwrap_or_else(|| default_sort_direction_for_field(&canonical));
-        return Some((canonical, dir));
-    }
-    None
-}
-
-pub(super) fn compose_backend_query(
-    raw_trimmed: &str,
-    category: &str,
-    folder_scope: Option<&str>,
-    content_sub_scope: Option<&str>,
-) -> String {
-    if category == "app" || category == "bookmark" || category == "system" {
-        let norm = normalize_fullwidth_colon(raw_trimmed).to_ascii_lowercase();
-        let already = (category == "app"
-            && (norm.starts_with("app:")
-                || norm.starts_with("cmd:")
-                || norm.starts_with("set:")
-                || norm.starts_with("settings:")))
-            || (category == "bookmark"
-                && (norm.starts_with("bm:")
-                    || (norm.starts_with("b:")
-                        && !norm[2..].starts_with('\\')
-                        && !norm[2..].starts_with('/'))))
-            || (category == "system"
-                && (norm.starts_with("cmd:")
-                    || norm.starts_with("set:")
-                    || norm.starts_with("setting:")
-                    || norm.starts_with("settings:")));
-        if already {
-            return raw_trimmed.to_string();
-        }
-        let prefix = match category {
-            "app" => "app:",
-            "bookmark" => "b:",
-            _ => "cmd:",
-        };
-        return if raw_trimmed.is_empty() {
-            prefix.to_string()
-        } else {
-            format!("{prefix}{raw_trimmed}")
-        };
-    }
-
-    if raw_trimmed.is_empty() {
-        if let Some(scope) = folder_scope {
-            let prefix = SEARCH_CATEGORIES
-                .iter()
-                .find(|c| c.id == category)
-                .map(|c| c.prefix)
-                .unwrap_or("");
-            let base = if category == "content" { "" } else { prefix };
-            return apply_folder_scope_to_query(base, scope);
-        }
-        return String::new();
-    }
-
-    if is_local_only_prefix_query(raw_trimmed, "all") {
-        return raw_trimmed.to_string();
-    }
-
-    let has_cat_prefix = has_category_or_type_prefix(raw_trimmed);
-    let base = if category == "content" {
-        if let Some(sub) = content_sub_scope {
-            let sub_pfx = match sub {
-                "doc" => "doc:",
-                "code" => "code:",
-                _ => "",
-            };
-            if !sub_pfx.is_empty() && !has_cat_prefix {
-                format!("{sub_pfx} {raw_trimmed}")
-            } else {
-                raw_trimmed.to_string()
-            }
-        } else {
-            raw_trimmed.to_string()
-        }
-    } else if has_cat_prefix || category == "all" {
-        raw_trimmed.to_string()
-    } else if let Some(spec) = SEARCH_CATEGORIES.iter().find(|c| c.id == category) {
-        if spec.prefix.is_empty() {
-            raw_trimmed.to_string()
-        } else {
-            format!("{} {}", spec.prefix, raw_trimmed)
-        }
-    } else {
-        raw_trimmed.to_string()
-    };
-
-    if let Some(scope) = folder_scope {
-        apply_folder_scope_to_query(&base, scope)
-    } else {
-        base
-    }
-}
+pub(super) use super::query_guards::*;
 
 pub(super) fn is_recordable_search_query(raw: &str) -> bool {
     let trimmed = raw.trim();
@@ -544,6 +203,7 @@ pub(super) fn parse_hit_from_json(v: &Value) -> Option<SearchHit> {
         })
         .unwrap_or_else(|| match result_type.as_str() {
             "app" => i18n::tr_zh_str("本地应用"),
+            "shortcut" => i18n::tr_zh_str("快捷方式"),
             "bookmark" => browser_source
                 .as_deref()
                 .map(|b| i18n::tr_zh_fmt_str("{{browser}} 书签", &[("browser", b)]))
@@ -582,11 +242,17 @@ pub(super) fn parse_hit_from_json(v: &Value) -> Option<SearchHit> {
     let category = match result_type.as_str() {
         "app" => "app",
         "command" => "command",
+        "shortcut" => "shortcut",
         "bookmark" => "bookmark",
         _ => visual_category_for_ext(&name, is_dir),
     };
     let ext_label = match result_type.as_str() {
         "app" => "APP".into(),
+        "shortcut" => pb
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_uppercase())
+            .unwrap_or_else(|| "LNK".into()),
         "bookmark" => browser_source
             .as_deref()
             .map(|b| b.to_ascii_uppercase())
@@ -606,6 +272,22 @@ pub(super) fn parse_hit_from_json(v: &Value) -> Option<SearchHit> {
         .get("topHitPinned")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let pinned_keyword_match = v
+        .get("pinnedKeywordMatch")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let matched_keyword = v
+        .get("matchedKeyword")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let launch_args = v
+        .get("launchArgs")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let match_rank = v
         .get("matchRank")
         .and_then(Value::as_i64)
@@ -647,6 +329,9 @@ pub(super) fn parse_hit_from_json(v: &Value) -> Option<SearchHit> {
         is_system_setting,
         run_count,
         top_hit_pinned,
+        pinned_keyword_match,
+        matched_keyword,
+        launch_args,
         match_rank,
         content_relevance_tier,
         content_relevance_score,
@@ -734,6 +419,8 @@ pub(super) fn standalone_local_scan(
         .trim()
         .strip_prefix("app:")
         .or_else(|| query.trim().strip_prefix("b:"))
+        .or_else(|| query.trim().strip_prefix("lnk:"))
+        .or_else(|| query.trim().strip_prefix("shortcut:"))
         .or_else(|| query.trim().strip_prefix("content:"))
         .or_else(|| query.trim().strip_prefix("folder:"))
         .or_else(|| query.trim().strip_prefix("doc:"))
@@ -844,6 +531,9 @@ pub(super) fn standalone_local_scan(
                     is_system_setting: false,
                     run_count: 0,
                     top_hit_pinned: false,
+                    pinned_keyword_match: false,
+                    matched_keyword: None,
+                    launch_args: None,
                     match_rank: 0,
                     content_relevance_tier: None,
                     content_relevance_score: 0.0,
@@ -878,7 +568,15 @@ pub(super) fn apply_local_window_topmost(pinned: bool) {
     }
 }
 
-pub(super) fn notify_search_shown_and_warmup() {
+pub(super) fn notify_search_window_shown_only() {
+    if !is_ipc_connected() {
+        return;
+    }
+    // 两级惰性唤醒：窗口显式展示仅上报 windowShown 预热进程内应用索引，绝不盲目拉起全盘 MFT 服务
+    call_rpc_fire_and_forget("search", "search.windowShown", json!({}));
+}
+
+pub(super) fn request_search_service_warmup() {
     if !is_ipc_connected() {
         return;
     }
@@ -1040,10 +738,15 @@ impl SearchAppView {
                                 keep_running = true;
                             }
                         }
-                        if view.searching
+                        if view.batch.as_ref().is_some_and(|b| b.busy)
+                            || view.recycling
+                            || view.inline_rename.as_ref().is_some_and(|edit| edit.saving)
+                            || view.searching
                             || view.service_initializing
                             || view.progressive_scan.is_some()
                             || view.folder_picker_open
+                            || view.settings_fetch_singleflight.is_in_flight()
+                            || view.db_stats_fetch_in_flight
                             || !view.icon_in_flight.is_empty()
                             || !view.viewport.pages_in_flight.is_empty()
                         {
@@ -1086,6 +789,8 @@ impl SearchAppView {
         };
 
         let mut need_icon_prefetch = false;
+        let mut need_settings_rerun = false;
+        let mut need_db_stats_refresh = false;
         let mut next_progressive_slice: Option<(u64, String, &'static str, u64, u64, usize)> = None;
         let mut need_cold_retry_seq: Option<u64> = None;
         let mut need_cancel_heal_seq: Option<u64> = None;
@@ -1096,6 +801,11 @@ impl SearchAppView {
                     payload,
                     is_initial,
                 } => {
+                    if self.settings_fetch_singleflight.finish_and_take_pending() {
+                        need_settings_rerun = true;
+                    }
+                    let was_initial_pending = !self.initial_settings_loaded;
+                    self.initial_settings_loaded = true;
                     let prev_snap = RemoteSearchSyncSnapshot::capture(
                         &self.settings,
                         self.search_mode,
@@ -1107,24 +817,76 @@ impl SearchAppView {
                         self.search_mode,
                         self.category,
                     );
-                    if !is_initial {
-                        if !self.settings.web_search.enabled {
-                            self.active_web_engine_id = None;
+                    if !self.settings.web_search.enabled {
+                        self.active_web_engine_id = None;
+                    }
+                    if !self.settings.pinned_items.is_empty()
+                        && self.settings.icon_style == "native"
+                    {
+                        self.prefetch_pinned_item_native_icons(cx);
+                    }
+                    if prev_snap.icon_style != next_snap.icon_style
+                        && self.settings.icon_style == "native"
+                    {
+                        need_icon_prefetch = true;
+                    }
+                    if is_initial || was_initial_pending {
+                        if should_warmup_service_on_window_show(
+                            &self.settings,
+                            &self.query,
+                            self.folder_scope.is_some(),
+                            self.category,
+                            self.search_mode,
+                        ) {
+                            request_search_service_warmup();
                         }
-                        if prev_snap.icon_style != next_snap.icon_style
-                            && self.settings.icon_style == "native"
-                        {
-                            need_icon_prefetch = true;
+                    }
+                    let is_bare_empty = self.query.trim().is_empty()
+                        && self.folder_scope.is_none()
+                        && self.category == "all";
+                    if is_bare_empty && !self.settings.empty_query_show_all {
+                        // Issue #318：无论首次加载还是后续热同步，只要配置为「快捷启动页」且当前裸空输入，
+                        // 必须立即清空任何残余视口与列表并停留在快捷启动页。
+                        if self.has_any_rows() || self.viewport.active || self.searching {
+                            self.query_seq = self.query_seq.wrapping_add(1);
+                            self.close_active_viewport_session();
+                            self.results.clear();
+                            self.elapsed_ms = 0;
+                            self.searching = false;
+                            self.service_initializing = false;
+                            self.error_banner = None;
+                            self.selected_idx = None;
+                            self.vscroll_row_pos = 0.0;
+                            self.var_vscroll_px = 0.0;
                         }
-                        if prev_snap.needs_requery(&next_snap)
+                        cx.notify();
+                    } else if is_initial || was_initial_pending {
+                        let should_boot_search = !self.has_any_rows()
+                            && !self.searching
                             && (!self.query.trim().is_empty()
-                                || self.has_any_rows()
-                                || self.settings.empty_query_show_all)
+                                || self.folder_scope.is_some()
+                                || self.category != "all"
+                                || self.settings.empty_query_show_all);
+                        if should_boot_search
+                            || (prev_snap.needs_requery(&next_snap)
+                                && (!self.query.trim().is_empty()
+                                    || self.folder_scope.is_some()
+                                    || self.has_any_rows()
+                                    || self.settings.empty_query_show_all))
                         {
                             self.trigger_search_internal(None, false, cx);
                         } else if prev_snap.needs_redraw(&next_snap) {
                             cx.notify();
                         }
+                    } else if prev_snap.needs_requery(&next_snap)
+                        && (!self.query.trim().is_empty()
+                            || self.folder_scope.is_some()
+                            || self.has_any_rows()
+                            || self.settings.empty_query_show_all)
+                    {
+                        self.trigger_search_internal(None, false, cx);
+                    } else if prev_snap.needs_redraw(&next_snap) {
+                        cx.notify();
                     }
                 }
                 AsyncUiUpdate::PinnedLoaded(p) => {
@@ -1132,6 +894,7 @@ impl SearchAppView {
                     apply_local_window_topmost(p);
                 }
                 AsyncUiUpdate::DbStatsLoaded(val) => {
+                    self.db_stats_fetch_in_flight = false;
                     self.apply_db_stats_payload(&val);
                 }
                 AsyncUiUpdate::HistoryLoaded(items) => {
@@ -1178,6 +941,35 @@ impl SearchAppView {
                     silent,
                 } => {
                     if seq < self.query_seq {
+                        if session_id != 0 && is_ipc_connected() {
+                            call_rpc_fire_and_forget(
+                                "search",
+                                "search.closeViewport",
+                                json!({ "sessionId": session_id }),
+                            );
+                        }
+                        continue;
+                    }
+                    if !initializing
+                        && !busy
+                        && should_reject_viewport_open_for_empty_start_page(
+                            &self.query,
+                            self.folder_scope.is_some(),
+                            self.category,
+                            self.settings.empty_query_show_all,
+                        )
+                    {
+                        self.service_initializing = false;
+                        self.searching = false;
+                        self.results.clear();
+                        self.close_active_viewport_session();
+                        if session_id != 0 && is_ipc_connected() {
+                            call_rpc_fire_and_forget(
+                                "search",
+                                "search.closeViewport",
+                                json!({ "sessionId": session_id }),
+                            );
+                        }
                         continue;
                     }
                     self.main_query_arrived_for_seq = seq;
@@ -1201,7 +993,11 @@ impl SearchAppView {
                     self.scan_progress = None;
                     self.progressive_scan = None;
                     self.content_scan_paused = None;
+                    let had_error = error.is_some();
                     self.error_banner = error;
+                    if !had_error && !self.db_stats_loaded {
+                        need_db_stats_refresh = true;
+                    }
                     self.results.clear();
                     self.elapsed_ms = elapsed_ms;
 
@@ -1324,6 +1120,21 @@ impl SearchAppView {
                     if seq < self.query_seq {
                         continue;
                     }
+                    if !initializing
+                        && !busy
+                        && should_reject_viewport_open_for_empty_start_page(
+                            &self.query,
+                            self.folder_scope.is_some(),
+                            self.category,
+                            self.settings.empty_query_show_all,
+                        )
+                    {
+                        self.service_initializing = false;
+                        self.searching = false;
+                        self.results.clear();
+                        self.close_active_viewport_session();
+                        continue;
+                    }
                     self.main_query_arrived_for_seq = seq;
                     if total_indexed > 0 {
                         self.total_indexed = total_indexed;
@@ -1342,7 +1153,11 @@ impl SearchAppView {
                     }
 
                     self.service_initializing = false;
+                    let had_error = error.is_some();
                     self.error_banner = error;
+                    if !had_error && !self.db_stats_loaded {
+                        need_db_stats_refresh = true;
+                    }
 
                     if progressive_slice {
                         if let Some(ref mut ps) = self.progressive_scan {
@@ -1497,6 +1312,9 @@ impl SearchAppView {
                         self.total_indexed = total_indexed;
                     }
                     if running && ready {
+                        if !self.db_stats_loaded {
+                            need_db_stats_refresh = true;
+                        }
                         let prev = self.last_index_generation;
                         self.last_index_generation = Some(generation);
                         if let Some(p) = prev {
@@ -1535,6 +1353,27 @@ impl SearchAppView {
                         }
                     }
                 }
+                AsyncUiUpdate::BatchFinished(result) => self.finish_batch(result, cx),
+                AsyncUiUpdate::RecycleFinished(requested, result) => {
+                    self.recycling = false;
+                    match result {
+                        Ok(Some(paths)) => {
+                            let removed: HashSet<_> = paths.into_iter().collect();
+                            self.results.retain(|hit| !removed.contains(&hit.path));
+                            self.viewport.hide_recycled(&removed);
+                            self.selection = batch::Selection::default();
+                            self.selected_idx = None;
+                            self.trigger_search_internal(None, true, cx);
+                            self.action_notice = Some(if removed.len() == requested {
+                                format!("✓ {}  ({})", i18n::t_str("search.recycled"), requested)
+                            } else {
+                                format!("{} / {}  ·  {}", removed.len(), requested, i18n::t_str("search.recycleFailed"))
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(()) => self.action_notice = Some(i18n::t_str("search.recycleFailed")),
+                    }
+                }
                 AsyncUiUpdate::RenameFinished {
                     old_path,
                     ok,
@@ -1542,6 +1381,16 @@ impl SearchAppView {
                     new_name,
                     error,
                 } => {
+                    if let Some(edit) = &mut self.inline_rename {
+                        if edit.saving && edit.hit.path == old_path {
+                            if ok {
+                                self.inline_rename = None;
+                                self.restore_query_focus = true;
+                            } else {
+                                edit.saving = false;
+                            }
+                        }
+                    }
                     if ok {
                         if let Some(np) = new_path {
                             let apply_rename = |hit: &mut SearchHit| {
@@ -1608,6 +1457,32 @@ impl SearchAppView {
                         self.action_notice = Some(format!("__PIN_FOLDER_PICKED__:{picked}"));
                     }
                 }
+                AsyncUiUpdate::LocalLaunchTargetPicked {
+                    path,
+                    relocate_item_id,
+                } => {
+                    let clean = path.trim().to_string();
+                    if !clean.is_empty() {
+                        if let Some(reloc_id) = relocate_item_id {
+                            if let Some(item) =
+                                self.settings.pinned_items.iter_mut().find(|p| p.id == reloc_id)
+                            {
+                                item.target = clean.clone();
+                                item.is_directory = std::path::Path::new(&clean).is_dir();
+                                item.kind = infer_pinned_item_kind(&clean, item.is_directory);
+                                item.missing = false;
+                                let title = item.title.clone();
+                                self.persist_pinned_items(cx);
+                                self.action_notice = Some(i18n::tr_zh_fmt_str(
+                                    "已重新定位「{{name}}」的目标路径",
+                                    &[("name", title.as_str())],
+                                ));
+                            }
+                        } else if self.pinned_item_editor_modal.is_some() {
+                            self.pending_pitem_target_from_picker = Some(clean);
+                        }
+                    }
+                }
                 AsyncUiUpdate::ScopeBrowseFolderPicked(dir) => {
                     self.folder_picker_open = false;
                     if let Some(norm) = normalize_folder_scope_path(&dir) {
@@ -1647,9 +1522,21 @@ impl SearchAppView {
                     self.rebuilding_index = false;
                     self.action_notice = Some(note);
                 }
+                AsyncUiUpdate::OpenHitFinished {
+                    name,
+                    reveal,
+                    ok,
+                    not_found,
+                } => self.finish_open_hit(name, reveal, ok, not_found),
             }
         }
 
+        if need_settings_rerun {
+            self.fetch_remote_settings(false, cx);
+        }
+        if need_db_stats_refresh {
+            self.fetch_db_stats(cx);
+        }
         if need_icon_prefetch {
             self.prefetch_visible_native_icons(cx);
         }
@@ -1671,6 +1558,9 @@ impl SearchAppView {
         if !is_ipc_connected() {
             return;
         }
+        if !self.settings_fetch_singleflight.begin_or_coalesce() {
+            return;
+        }
         let q = self.async_queue.clone();
         self.ensure_async_pump(cx);
         call_rpc("search", "search.getSettings", json!({}), move |val| {
@@ -1688,9 +1578,17 @@ impl SearchAppView {
         if !val.is_object() {
             return;
         }
+        if val.get("resolvedRegion").is_some() {
+            self.region = tools3000_settings_model::region::RegionProfile::from_general(Some(val));
+        }
         let prev_default_mode = self.settings.default_search_mode.clone();
         let prev_default_category = self.settings.default_category.clone();
         apply_remote_settings_to_struct(&mut self.settings, val);
+        self.settings.empty_query_show_all = resolve_empty_query_show_all_with_override(
+            self.settings.empty_query_show_all,
+            &mut self.local_empty_query_override,
+            Instant::now(),
+        );
 
         if is_initial {
             self.search_mode = canonical_backend_search_mode(&self.settings.default_search_mode);
@@ -1733,9 +1631,10 @@ impl SearchAppView {
     }
 
     pub(super) fn fetch_db_stats(&mut self, cx: &mut Context<Self>) {
-        if !is_ipc_connected() {
+        if !is_ipc_connected() || self.db_stats_fetch_in_flight {
             return;
         }
+        self.db_stats_fetch_in_flight = true;
         let q = self.async_queue.clone();
         self.ensure_async_pump(cx);
         call_rpc("search", "search.getDbStats", json!({}), move |val| {
@@ -1747,25 +1646,38 @@ impl SearchAppView {
         if !val.is_object() {
             return;
         }
+        if val.get("success").and_then(Value::as_bool) == Some(false)
+            || val.get("ok").and_then(Value::as_bool) == Some(false)
+        {
+            return;
+        }
+        let has_record_count = val.get("totalRecords").is_some()
+            || val.get("totalFiles").is_some()
+            || val.get("totalIndexedFiles").is_some();
         let total = parse_u64_field(val, "totalRecords")
             .max(parse_u64_field(val, "totalFiles"))
             .max(parse_u64_field(val, "totalIndexedFiles"));
-        if total > 0 {
-            self.db_stats.total_records = total;
-            self.total_indexed = total;
+        let indexing = val
+            .get("indexing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let rebuild_in_progress = val
+            .get("rebuildInProgress")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if has_record_count {
+            self.db_stats_loaded = true;
+            if total > 0 || (!indexing && !rebuild_in_progress) {
+                self.db_stats.total_records = total;
+                self.total_indexed = total;
+            }
         }
         let vol = parse_u64_field(val, "volumeCount");
         if vol > 0 {
             self.db_stats.volume_count = vol;
         }
-        self.db_stats.indexing = val
-            .get("indexing")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        self.db_stats.rebuild_in_progress = val
-            .get("rebuildInProgress")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        self.db_stats.indexing = indexing;
+        self.db_stats.rebuild_in_progress = rebuild_in_progress;
         self.db_stats.phase = val
             .get("phase")
             .and_then(Value::as_str)
@@ -1788,6 +1700,9 @@ impl SearchAppView {
             .max(parse_u64_field(val, "indexSizeBytes"));
         if db_sz > 0 {
             self.db_stats.db_size_bytes = db_sz;
+        }
+        if let Some(arr) = val.get("excludedDrives").and_then(Value::as_array) {
+            self.db_stats.excluded_drives = arr.iter().filter_map(Value::as_str).filter_map(super::model::normalize_exclude_volume_key).collect();
         }
     }
 
@@ -1911,7 +1826,7 @@ impl SearchAppView {
                             && !view.searching
                             && !view.service_initializing
                             && view.context_menu.is_none()
-                            && view.rename_modal.is_none()
+                            && view.inline_rename.is_none()
                             && !is_effective_content_search(
                                 &view.query,
                                 view.category,
@@ -2067,7 +1982,10 @@ impl SearchAppView {
             let Some(hit) = self.hit_at(idx) else {
                 continue;
             };
-            if hit.result_type != "file" && hit.result_type != "app" {
+            if hit.result_type != "file"
+                && hit.result_type != "app"
+                && hit.result_type != "shortcut"
+            {
                 continue;
             }
             let needs_any = active_props
@@ -2176,6 +2094,12 @@ impl SearchAppView {
         for custom in &self.settings.custom_excluded_paths {
             if !custom.is_empty() && !excludes.iter().any(|e| e.eq_ignore_ascii_case(custom)) {
                 excludes.push(custom.clone());
+            }
+        }
+        for rule in &self.settings.custom_excluded_file_patterns {
+            let encoded = encode_file_exclusion_for_service(rule);
+            if !encoded.is_empty() && !excludes.iter().any(|e| e.eq_ignore_ascii_case(&encoded)) {
+                excludes.push(encoded);
             }
         }
 
@@ -2328,6 +2252,7 @@ impl SearchAppView {
         silent: bool,
         cx: &mut Context<Self>,
     ) {
+        self.selection = batch::Selection::default();
         self.debounce_seq = self.debounce_seq.wrapping_add(1);
         // 处于显式网页搜索引擎胶囊态时跳过本地文件服务查询，零磁盘/管道开销
         if self.active_web_engine_id.is_some() {
@@ -2387,9 +2312,20 @@ impl SearchAppView {
         }
 
         let is_content = is_effective_content_search(&backend_q, self.category, mode);
+        let is_explicit_calc =
+            (q.starts_with('=') || q.starts_with('\u{FF1D}')) && self.calc_result.is_some();
+        let needs_file_service = query_requires_file_service(
+            &self.settings,
+            &q,
+            &backend_q,
+            self.category,
+            mode,
+            self.folder_scope.is_some(),
+            is_explicit_calc,
+        );
         let empty_browse_enabled =
-            backend_q.is_empty() && !is_content && self.settings.empty_query_show_all;
-        let next_will_query_service = !backend_q.is_empty() || empty_browse_enabled;
+            backend_q.is_empty() && !is_content && self.settings.empty_query_show_all && needs_file_service;
+        let next_will_query_service = (!backend_q.is_empty() && !is_explicit_calc) || empty_browse_enabled;
 
         // 仅在真正清空回经典首页且此前有在途查询时发送显式 search.cancel；
         // 非空或全量浏览新查询交由服务端 issueServerEpoch 原子顶替旧查询，杜绝 detached cancel 竞态误杀！
@@ -2425,8 +2361,10 @@ impl SearchAppView {
 
             let limit = self.effective_result_limit_for_mode(is_content);
 
-            // 1. 0ms 瞬搜快轨：常规非全文、无文件夹限定且长度 >= 2 时并发秒出本地高置信应用/书签
+            // 1. 0ms 瞬搜快轨：仅当后续确需等待全盘文件服务时并发先出本地高置信应用/书签；
+            // 纯本地免服务模式直接由 openViewport local_offline 单次 0ms 返回完整结果，无需双发
             if !silent
+                && needs_file_service
                 && !is_content
                 && self.folder_scope.is_none()
                 && self.category == "all"
@@ -2495,6 +2433,16 @@ impl SearchAppView {
                     cx,
                 );
             } else {
+                // 空查询全量浏览（如开启「未输入时显示全部文件」）耗时可能较长，非静默触发前
+                // 先 0ms 释放旧虚拟视口并清空旧结果以立即切入加载态，绝不滞留上一次搜索结果
+                if !silent && backend_q.is_empty() {
+                    self.close_active_viewport_session();
+                    self.results.clear();
+                    self.selected_idx = None;
+                    self.vscroll_row_pos = 0.0;
+                    self.var_vscroll_px = 0.0;
+                    self.elapsed_ms = 0;
+                }
                 let payload = self.build_viewport_open_payload(&backend_q);
                 let q_slot = self.async_queue.clone();
                 self.ensure_async_pump(cx);

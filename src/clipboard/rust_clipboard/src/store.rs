@@ -37,6 +37,17 @@ pub fn set_global_dedup_enabled(enabled: bool) {
     }
 }
 
+pub fn set_global_trash_policy(retention_days: u32, max_items: usize) {
+    let (d, m) = crate::trash::store_global_trash_policy(retention_days, max_items);
+    if let Ok(guard) = active_store_slot().lock() {
+        if let Some(arc) = guard.upgrade() {
+            if let Ok(mut inner) = arc.lock() {
+                inner.set_trash_policy(d, m);
+            }
+        }
+    }
+}
+
 pub fn touch_active_store_item(id: u64, now_ms: u64) -> bool {
     let upgraded = active_store_slot()
         .lock()
@@ -52,17 +63,19 @@ pub fn touch_active_store_item(id: u64, now_ms: u64) -> bool {
 
 pub type PasswordFilter = extern "C" fn(*const c_char, usize) -> i32;
 
-struct StoreInner {
-    data_dir: PathBuf,
-    next_id: u64,
-    next_group_id: u64,
-    groups: Vec<ClipboardGroup>,
-    entries: Vec<ClipboardEntry>,
+pub(crate) struct StoreInner {
+    pub(crate) data_dir: PathBuf,
+    pub(crate) next_id: u64,
+    pub(crate) next_group_id: u64,
+    pub(crate) groups: Vec<ClipboardGroup>,
+    pub(crate) entries: Vec<ClipboardEntry>,
+    pub(crate) pending_durable_sync: bool,
+    pub(crate) initial_blob_gc_done: bool,
+    pub(crate) dedup_enabled: bool,
+    pub(crate) trash_retention_days: u32,
+    pub(crate) trash_max_items: usize,
     password_filter: Option<PasswordFilter>,
-    hidden_ids: HashSet<u64>,
-    pending_durable_sync: bool,
-    initial_blob_gc_done: bool,
-    dedup_enabled: bool,
+    pub(crate) hidden_ids: HashSet<u64>,
 }
 
 pub struct ClipboardStore {
@@ -94,6 +107,7 @@ impl ClipboardStore {
     ) -> Self {
         let _ = fs::create_dir_all(blobs_dir(&data_dir));
         let loaded = load_snapshot(&data_dir);
+        let (trash_retention_days, trash_max_items) = crate::trash::global_trash_policy();
         let mut inner = StoreInner {
             data_dir,
             next_id: loaded.next_id,
@@ -105,6 +119,8 @@ impl ClipboardStore {
             pending_durable_sync: false,
             initial_blob_gc_done: false,
             dedup_enabled,
+            trash_retention_days,
+            trash_max_items,
         };
         inner.set_password_filter(filter);
         inner.migrate_and_dedup_on_open();
@@ -216,7 +232,7 @@ impl ClipboardStore {
                 )
             })
             .unwrap_or_else(|_| {
-                "{\"total\":0,\"matched\":0,\"pinnedCount\":0,\"hiddenPinnedCount\":0,\"items\":[]}"
+                "{\"total\":0,\"matched\":0,\"pinnedCount\":0,\"hiddenPinnedCount\":0,\"trashCount\":0,\"items\":[]}"
                     .to_string()
             })
     }
@@ -232,7 +248,7 @@ impl ClipboardStore {
     pub fn delete_item(&mut self, id: u64) -> bool {
         self.inner
             .lock()
-            .map(|mut inner| inner.delete_item(id))
+            .map(|mut inner| inner.soft_or_hard_delete_item(id).0)
             .unwrap_or(false)
     }
 
@@ -290,18 +306,40 @@ impl ClipboardStore {
         }
     }
 
+    pub fn delete_item_returning_trashed_ids(&mut self, id: u64) -> (bool, Vec<u64>) {
+        self.inner
+            .lock()
+            .map(|mut inner| inner.soft_or_hard_delete_item(id))
+            .unwrap_or((false, Vec::new()))
+    }
+
     pub fn delete_items_batch(&mut self, ids: &[u64], skip_pinned: bool) -> u32 {
         self.inner
             .lock()
-            .map(|mut inner| inner.delete_items_batch(ids, skip_pinned))
+            .map(|mut inner| inner.soft_or_hard_delete_items_batch(ids, skip_pinned).0)
             .unwrap_or(0)
     }
 
-    pub fn update_item_text(&mut self, id: u64, raw_text: &str) -> bool {
+    pub fn delete_items_batch_with_ids_json(&mut self, ids: &[u64], skip_pinned: bool) -> String {
         self.inner
             .lock()
-            .map(|mut inner| inner.update_item_text(id, raw_text))
-            .unwrap_or(false)
+            .map(|mut inner| {
+                let (removed, trashed) = inner.soft_or_hard_delete_items_batch(ids, skip_pinned);
+                crate::trash::format_ids_action_json(removed, &trashed)
+            })
+            .unwrap_or_else(|_| "{\"removed\":0,\"trashedIds\":[]}".to_string())
+    }
+
+    pub fn update_item_text(&mut self, id: u64, raw_text: &str) -> bool {
+        self.inner.lock().map(|mut inner| inner.update_item_text(id, raw_text)).unwrap_or(false)
+    }
+
+    pub fn set_item_note(&mut self, id: u64, raw_note: &str) -> bool {
+        self.inner.lock().map(|mut inner| inner.set_item_note(id, raw_note)).unwrap_or(false)
+    }
+
+    pub fn set_note_by_content_hash(&mut self, content_hash: &str, raw_note: &str) -> u32 {
+        self.inner.lock().map(|mut inner| inner.set_note_by_content_hash(content_hash, raw_note)).unwrap_or(0)
     }
 
     pub fn list_groups_json(&self) -> String {
@@ -339,7 +377,61 @@ impl ClipboardStore {
     pub fn clear_history(&mut self, keep_pinned: bool) -> u32 {
         self.inner
             .lock()
-            .map(|mut inner| inner.clear_history(keep_pinned))
+            .map(|mut inner| inner.soft_or_hard_clear_history(keep_pinned).0)
+            .unwrap_or(0)
+    }
+
+    pub fn clear_history_with_ids_json(&mut self, keep_pinned: bool) -> String {
+        self.inner
+            .lock()
+            .map(|mut inner| {
+                let (removed, trashed) = inner.soft_or_hard_clear_history(keep_pinned);
+                crate::trash::format_ids_action_json(removed, &trashed)
+            })
+            .unwrap_or_else(|_| "{\"removed\":0,\"trashedIds\":[]}".to_string())
+    }
+
+    pub fn set_trash_policy(&mut self, retention_days: u32, max_items: usize) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.set_trash_policy(retention_days, max_items);
+        }
+    }
+
+    pub fn query_trash_json(&mut self, query: &str, offset: usize, limit: usize) -> String {
+        self.inner
+            .lock()
+            .map(|mut inner| inner.query_trash_json(query, offset, limit))
+            .unwrap_or_else(|_| {
+                let (d, m) = crate::trash::global_trash_policy();
+                crate::trash::empty_trash_query_json(d, m)
+            })
+    }
+
+    pub fn restore_trash_items(&mut self, ids: &[u64]) -> u32 {
+        self.inner
+            .lock()
+            .map(|mut inner| inner.restore_trash_items(ids))
+            .unwrap_or(0)
+    }
+
+    pub fn restore_all_trash(&mut self) -> u32 {
+        self.inner
+            .lock()
+            .map(|mut inner| inner.restore_all_trash())
+            .unwrap_or(0)
+    }
+
+    pub fn purge_trash_items(&mut self, ids: &[u64]) -> u32 {
+        self.inner
+            .lock()
+            .map(|mut inner| inner.purge_trash_items(ids))
+            .unwrap_or(0)
+    }
+
+    pub fn empty_trash(&mut self) -> u32 {
+        self.inner
+            .lock()
+            .map(|mut inner| inner.empty_trash())
             .unwrap_or(0)
     }
 
@@ -355,7 +447,7 @@ impl ClipboardStore {
             .lock()
             .map(|inner| inner.stats_json())
             .unwrap_or_else(|_| {
-                "{\"totalCount\":0,\"pinnedCount\":0,\"groupCount\":0,\"textCount\":0,\"imageCount\":0,\"filesCount\":0,\"colorCount\":0,\"contentBytes\":0,\"diskBytes\":0,\"dataDir\":\"\"}".to_string()
+                "{\"totalCount\":0,\"pinnedCount\":0,\"trashCount\":0,\"trashRetentionDays\":7,\"groupCount\":0,\"textCount\":0,\"imageCount\":0,\"filesCount\":0,\"colorCount\":0,\"contentBytes\":0,\"diskBytes\":0,\"dataDir\":\"\"}".to_string()
             })
     }
 
@@ -448,7 +540,7 @@ impl StoreInner {
     fn visible_entries(&self) -> impl Iterator<Item = &ClipboardEntry> {
         self.entries
             .iter()
-            .filter(|e| !self.hidden_ids.contains(&e.id))
+            .filter(|e| !e.is_trashed() && !self.hidden_ids.contains(&e.id))
     }
 
     fn accepted_text(&self, kind: ClipKind, raw: &str) -> Option<String> {
@@ -490,6 +582,11 @@ impl StoreInner {
                     entry.content_hash = normalized_hash;
                     changed = true;
                 }
+            }
+
+            if entry.is_trashed() {
+                deduped.push(entry);
+                continue;
             }
 
             if self.dedup_enabled
@@ -561,6 +658,13 @@ impl StoreInner {
         }
 
         self.entries = deduped;
+        let (purged_trash, trash_had_blob) = self.enforce_trash_limits(now_epoch_ms() as i64);
+        if purged_trash > 0 {
+            changed = true;
+            if trash_had_blob {
+                dropped_blob = true;
+            }
+        }
         sort_entries(&mut self.entries);
 
         if changed {
@@ -576,7 +680,7 @@ impl StoreInner {
         if self.hidden_ids.contains(&id) {
             return false;
         }
-        let Some(pos) = self.entries.iter().position(|e| e.id == id) else {
+        let Some(pos) = self.entries.iter().position(|e| e.id == id && !e.is_trashed()) else {
             return false;
         };
         let target_ms = if now_ms > 0 {
@@ -652,19 +756,46 @@ impl StoreInner {
         };
         let now = monotonic_now_ms(&self.entries, now_epoch_ms());
 
-        // 去重浮顶：命中同类型 + 同归一化内容指纹时更新时间戳、计数、最新文本与富文本，保留置顶与分组归属
+        // 去重浮顶（第 1 层：全历史归一化内容指纹；第 2 层：短时间窗 650ms 上游清洗二段写回就地合并）
         if self.dedup_enabled {
-            if let Some(existing) = self.entries.iter_mut().find(|e| {
-                !self.hidden_ids.contains(&e.id)
-                    && e.kind == kind
-                    && !e.content_hash.is_empty()
-                    && e.content_hash == content_hash
-            }) {
+            let matched_idx = self
+                .entries
+                .iter()
+                .position(|e| {
+                    !e.is_trashed() && !self.hidden_ids.contains(&e.id)
+                        && e.kind == kind
+                        && !e.content_hash.is_empty()
+                        && e.content_hash == content_hash
+                })
+                .or_else(|| {
+                    if kind != ClipKind::Text {
+                        return None;
+                    }
+                    let (idx, latest) = self
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| !e.is_trashed() && !self.hidden_ids.contains(&e.id) && !e.pinned && e.kind == ClipKind::Text)
+                        .max_by_key(|(_, e)| (e.updated_ms, e.id))?;
+                    crate::dedup::should_coalesce_rapid_text_rewrite(
+                        &latest.text,
+                        &latest.source_app,
+                        latest.updated_ms,
+                        latest.pinned,
+                        &text,
+                        source_app,
+                        now,
+                    )
+                    .then_some(idx)
+                });
+            if let Some(idx) = matched_idx {
+                let existing = &mut self.entries[idx];
                 let mut replaced_blob = false;
                 existing.updated_ms = now;
                 existing.copy_count = existing.copy_count.saturating_add(1);
                 if kind != ClipKind::Image {
                     existing.text = text;
+                    existing.content_hash = content_hash;
                     existing.byte_size = effective_bytes;
                     if !color_hex.is_empty() {
                         existing.color_hex = color_hex;
@@ -738,6 +869,8 @@ impl StoreInner {
             group_id: String::new(),
             html_rel_path,
             rtf_rel_path,
+            note: String::new(),
+            deleted_at_ms: 0,
             search_blob_lower: String::new(),
         };
         entry.rebuild_derived_fields();
@@ -768,49 +901,40 @@ impl StoreInner {
         let cap = if limit == 0 { 100 } else { limit.min(5000) };
         let should_exclude_pinned = exclude_pinned && kind_filter != "pinned";
 
-        let mut total_visible = 0usize;
+        let mut active_total = 0usize;
         let mut total_matched = 0usize;
         let mut total_pinned = 0usize;
         let mut hidden_pinned = 0usize;
-        let mut matched: Vec<&ClipboardEntry> = Vec::with_capacity(cap);
-
+        let mut note_hits: Vec<&ClipboardEntry> = Vec::new();
+        let mut body_hits: Vec<&ClipboardEntry> = Vec::new();
         for entry in self.visible_entries() {
-            total_visible += 1;
-            if entry.pinned {
-                total_pinned += 1;
+            active_total += 1;
+            if entry.pinned { total_pinned += 1; }
+            if !matches_kind_filter(entry, &kind_filter) { continue; }
+            if !group_filter.is_empty() && entry.group_id != group_filter { continue; }
+            if !terms.is_empty() && !terms.iter().all(|term| entry.search_blob_lower.contains(term.as_str())) { continue; }
+            if should_exclude_pinned && entry.pinned { hidden_pinned += 1; continue; }
+            if !terms.is_empty() && !entry.note.is_empty() {
+                let nl = entry.note.to_lowercase();
+                if terms.iter().all(|t| nl.contains(t.as_str())) { note_hits.push(entry); total_matched += 1; continue; }
             }
-            if !matches_kind_filter(entry, &kind_filter) {
-                continue;
-            }
-            if !group_filter.is_empty() && entry.group_id != group_filter {
-                continue;
-            }
-            if !terms.is_empty()
-                && !terms
-                    .iter()
-                    .all(|term| entry.search_blob_lower.contains(term.as_str()))
-            {
-                continue;
-            }
-            if should_exclude_pinned && entry.pinned {
-                hidden_pinned += 1;
-                continue;
-            }
-            if total_matched >= offset && matched.len() < cap {
-                matched.push(entry);
-            }
+            body_hits.push(entry);
             total_matched += 1;
         }
+        let matched: Vec<&ClipboardEntry> = note_hits.into_iter().chain(body_hits).skip(offset).take(cap).collect();
+        let trash_count = self.count_live_trash(now_epoch_ms() as i64);
 
-        let mut out = String::with_capacity(matched.len().saturating_mul(288) + 128);
+        let mut out = String::with_capacity(matched.len().saturating_mul(288) + 160);
         out.push_str("{\"total\":");
-        out.push_str(&total_visible.to_string());
+        out.push_str(&active_total.to_string());
         out.push_str(",\"matched\":");
         out.push_str(&total_matched.to_string());
         out.push_str(",\"pinnedCount\":");
         out.push_str(&total_pinned.to_string());
         out.push_str(",\"hiddenPinnedCount\":");
         out.push_str(&hidden_pinned.to_string());
+        out.push_str(",\"trashCount\":");
+        out.push_str(&trash_count.to_string());
         out.push_str(",\"items\":[");
         for (idx, item) in matched.iter().enumerate() {
             if idx > 0 {
@@ -836,7 +960,7 @@ impl StoreInner {
         if self.hidden_ids.contains(&id) {
             return None;
         }
-        let entry = self.entries.iter_mut().find(|e| e.id == id)?;
+        let entry = self.entries.iter_mut().find(|e| e.id == id && !e.is_trashed())?;
         entry.pinned = !entry.pinned;
         let now_pinned = entry.pinned;
         sort_entries(&mut self.entries);
@@ -844,58 +968,31 @@ impl StoreInner {
         Some(now_pinned)
     }
 
-    pub fn delete_item(&mut self, id: u64) -> bool {
-        if self.hidden_ids.contains(&id) {
-            return false;
-        }
-        let before = self.entries.len();
-        let mut removed_had_blob = false;
-        self.entries.retain(|e| {
-            if e.id != id {
-                return true;
-            }
-            if entry_has_blob(e) {
-                removed_had_blob = true;
-            }
-            false
-        });
-        if self.entries.len() == before {
-            return false;
-        }
+    fn set_item_note(&mut self, id: u64, raw_note: &str) -> bool {
+        if self.hidden_ids.contains(&id) { return false; }
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == id && !e.is_trashed()) else { return false; };
+        let norm = crate::model::normalize_note(raw_note);
+        if entry.note == norm { return true; }
+        entry.note = norm;
+        entry.rebuild_derived_fields();
         let _ = self.persist();
-        if removed_had_blob || !self.initial_blob_gc_done {
-            gc_unreferenced_blobs(&self.data_dir, &self.entries);
-            self.initial_blob_gc_done = true;
-        }
         true
     }
 
-    pub fn delete_items_batch(&mut self, ids: &[u64], skip_pinned: bool) -> u32 {
-        if ids.is_empty() {
-            return 0;
-        }
-        let target: HashSet<u64> = ids.iter().copied().collect();
-        let before = self.entries.len();
-        let mut removed_had_blob = false;
-        self.entries.retain(|e| {
-            if !target.contains(&e.id) || self.hidden_ids.contains(&e.id) {
-                return true;
-            }
-            let keep = skip_pinned && e.pinned;
-            if !keep && entry_has_blob(e) {
-                removed_had_blob = true;
-            }
-            keep
-        });
-        let removed = before.saturating_sub(self.entries.len()) as u32;
-        if removed > 0 {
-            let _ = self.persist();
-            if removed_had_blob || !self.initial_blob_gc_done {
-                gc_unreferenced_blobs(&self.data_dir, &self.entries);
-                self.initial_blob_gc_done = true;
+    fn set_note_by_content_hash(&mut self, content_hash: &str, raw_note: &str) -> u32 {
+        let key = content_hash.trim();
+        if key.is_empty() { return 0; }
+        let norm = crate::model::normalize_note(raw_note);
+        let mut updated = 0u32;
+        for entry in &mut self.entries {
+            if !self.hidden_ids.contains(&entry.id) && !entry.is_trashed() && entry.content_hash.eq_ignore_ascii_case(key) && entry.note != norm {
+                entry.note = norm.clone();
+                entry.rebuild_derived_fields();
+                updated += 1;
             }
         }
-        removed
+        if updated > 0 { let _ = self.persist(); }
+        updated
     }
 
     fn update_item_text(&mut self, id: u64, raw_text: &str) -> bool {
@@ -909,7 +1006,7 @@ impl StoreInner {
             return false;
         }
 
-        let Some(target_idx) = self.entries.iter().position(|e| e.id == id) else {
+        let Some(target_idx) = self.entries.iter().position(|e| e.id == id && !e.is_trashed()) else {
             return false;
         };
         if self.entries[target_idx].kind == ClipKind::Image
@@ -1093,7 +1190,7 @@ impl StoreInner {
         let target: HashSet<u64> = ids.iter().copied().collect();
         let mut updated = 0u32;
         for e in &mut self.entries {
-            if target.contains(&e.id) && !self.hidden_ids.contains(&e.id) && e.group_id != trimmed {
+            if !e.is_trashed() && target.contains(&e.id) && !self.hidden_ids.contains(&e.id) && e.group_id != trimmed {
                 e.group_id = trimmed.to_string();
                 updated += 1;
             }
@@ -1102,37 +1199,6 @@ impl StoreInner {
             let _ = self.persist();
         }
         updated
-    }
-
-    pub fn clear_history(&mut self, keep_pinned: bool) -> u32 {
-        let before = self.entries.len();
-        let mut removed_had_blob = false;
-        if keep_pinned {
-            self.entries.retain(|e| {
-                if e.pinned {
-                    true
-                } else {
-                    self.hidden_ids.remove(&e.id);
-                    if entry_has_blob(e) {
-                        removed_had_blob = true;
-                    }
-                    false
-                }
-            });
-        } else {
-            removed_had_blob = self.entries.iter().any(entry_has_blob);
-            self.entries.clear();
-            self.hidden_ids.clear();
-        }
-        let removed = before.saturating_sub(self.entries.len()) as u32;
-        if removed > 0 {
-            let _ = self.persist();
-            if removed_had_blob || !self.initial_blob_gc_done {
-                gc_unreferenced_blobs(&self.data_dir, &self.entries);
-                self.initial_blob_gc_done = true;
-            }
-        }
-        removed
     }
 
     pub fn prune(&mut self, max_items: u32, max_days: u32) -> u32 {
@@ -1144,6 +1210,7 @@ impl StoreInner {
     }
 
     pub fn stats_json(&self) -> String {
+        let mut active_total = 0usize;
         let mut pinned_count = 0usize;
         let mut image_count = 0usize;
         let mut text_count = 0usize;
@@ -1152,6 +1219,7 @@ impl StoreInner {
         let mut total_bytes = 0u64;
 
         for e in self.visible_entries() {
+            active_total += 1;
             if e.pinned {
                 pinned_count += 1;
             }
@@ -1163,6 +1231,7 @@ impl StoreInner {
             }
             total_bytes = total_bytes.saturating_add(e.byte_size);
         }
+        let trash_count = self.count_live_trash(now_epoch_ms() as i64);
 
         let mut disk_bytes = fs::metadata(self.data_dir.join("history.t3k"))
             .map(|m| m.len())
@@ -1175,11 +1244,15 @@ impl StoreInner {
             }
         }
 
-        let mut out = String::with_capacity(288);
+        let mut out = String::with_capacity(320);
         out.push_str("{\"totalCount\":");
-        out.push_str(&(text_count + image_count + files_count + color_count).to_string());
+        out.push_str(&active_total.to_string());
         out.push_str(",\"pinnedCount\":");
         out.push_str(&pinned_count.to_string());
+        out.push_str(",\"trashCount\":");
+        out.push_str(&trash_count.to_string());
+        out.push_str(",\"trashRetentionDays\":");
+        out.push_str(&self.trash_retention_days.to_string());
         out.push_str(",\"groupCount\":");
         out.push_str(&self.groups.len().to_string());
         out.push_str(",\"textCount\":");
@@ -1204,10 +1277,13 @@ impl StoreInner {
         let before = self.entries.len();
         let mut removed_had_blob = false;
 
-        // 1. 按保留天数淘汰非置顶过期条目（置顶与已归属收藏分组的条目永久安全保留）
+        // 1. 按保留天数淘汰非置顶过期活跃条目（置顶、收藏分组与回收站内条目绝不被主历史 prune 误删；超期活跃条目直接物理淘汰绝不进回收站）
         if max_days > 0 {
             let cutoff_ms = now_ms.saturating_sub((max_days as u64).saturating_mul(86_400_000));
             self.entries.retain(|e| {
+                if e.is_trashed() {
+                    return true;
+                }
                 let keep = e.pinned || !e.group_id.is_empty() || e.updated_ms >= cutoff_ms;
                 if !keep {
                     self.hidden_ids.remove(&e.id);
@@ -1219,7 +1295,7 @@ impl StoreInner {
             });
         }
 
-        // 2. 按最大条数上限淘汰最旧的普通未置顶未归组条目
+        // 2. 按最大条数上限淘汰最旧的普通未置顶未归组活跃条目（直接物理淘汰绝不进回收站）
         const MIN_CLIPBOARD_MAX_ITEMS: usize = 20;
         const MAX_CLIPBOARD_MAX_ITEMS: usize = 5000;
         const DEFAULT_CLIPBOARD_MAX_ITEMS: usize = 5000;
@@ -1230,7 +1306,7 @@ impl StoreInner {
         };
         let mut transient_seen = 0usize;
         self.entries.retain(|e| {
-            if e.pinned || !e.group_id.is_empty() || self.hidden_ids.contains(&e.id) {
+            if e.is_trashed() || e.pinned || !e.group_id.is_empty() || self.hidden_ids.contains(&e.id) {
                 true
             } else {
                 transient_seen += 1;
@@ -1251,7 +1327,7 @@ impl StoreInner {
     }
 
     /// 日常写入走 OS 页缓存原子写（保留 FNV-1a 校验与 .tmp/.bak 原子替换，消除每次复制触发硬件 FlushFileBuffers 阻塞 SSD 队列）
-    fn persist(&mut self) -> Result<(), String> {
+    pub(crate) fn persist(&mut self) -> Result<(), String> {
         let res = save_snapshot_with_sync(
             &self.data_dir,
             self.next_id,
@@ -1622,7 +1698,8 @@ impl StoreInner {
                         .min(u32::MAX as u64) as u32;
 
                     if let Some(existing) = self.entries.iter_mut().find(|e| {
-                        e.kind == ClipKind::Image
+                        !e.is_trashed()
+                            && e.kind == ClipKind::Image
                             && !e.content_hash.is_empty()
                             && e.content_hash == content_hash
                     }) {
@@ -1686,6 +1763,8 @@ impl StoreInner {
                         group_id: resolved_group_id,
                         html_rel_path: String::new(),
                         rtf_rel_path: String::new(),
+                        note: crate::model::normalize_note(item.get("note").and_then(|v| v.as_str()).unwrap_or("")),
+                        deleted_at_ms: 0,
                         search_blob_lower: String::new(),
                     };
                     entry.rebuild_derived_fields();
@@ -1721,7 +1800,7 @@ impl StoreInner {
 
                     let content_hash = compute_text_content_hash(kind, &text);
                     if let Some(existing) = self.entries.iter_mut().find(|e| {
-                        !self.hidden_ids.contains(&e.id)
+                        !e.is_trashed() && !self.hidden_ids.contains(&e.id)
                             && e.kind == kind
                             && !e.content_hash.is_empty()
                             && e.content_hash == content_hash
@@ -1797,8 +1876,9 @@ impl StoreInner {
                         pinned,
                         copy_count,
                         group_id: resolved_group_id,
-                        html_rel_path,
-                        rtf_rel_path,
+                        html_rel_path, rtf_rel_path,
+                        note: crate::model::normalize_note(item.get("note").and_then(|v| v.as_str()).unwrap_or("")),
+                        deleted_at_ms: 0,
                         search_blob_lower: String::new(),
                     };
                     entry.rebuild_derived_fields();
@@ -1898,7 +1978,7 @@ fn append_backup_entry_json(
 }
 
 #[inline]
-fn entry_has_blob(entry: &ClipboardEntry) -> bool {
+pub(crate) fn entry_has_blob(entry: &ClipboardEntry) -> bool {
     !entry.image_rel_path.is_empty()
         || !entry.html_rel_path.is_empty()
         || !entry.rtf_rel_path.is_empty()
@@ -1917,7 +1997,7 @@ fn matches_kind_filter(entry: &ClipboardEntry, filter: &str) -> bool {
 }
 
 /// 保证同一毫秒内重复复制或触达浮顶时时间戳严格单调递增，确保新操作稳定排在未固定区第 1 位
-fn monotonic_now_ms(entries: &[ClipboardEntry], now: u64) -> u64 {
+pub(crate) fn monotonic_now_ms(entries: &[ClipboardEntry], now: u64) -> u64 {
     let max_existing = entries.iter().map(|e| e.updated_ms).max().unwrap_or(0);
     if max_existing >= now {
         max_existing.saturating_add(1)
@@ -1927,7 +2007,7 @@ fn monotonic_now_ms(entries: &[ClipboardEntry], now: u64) -> u64 {
 }
 
 /// 置顶优先，同优先级按最近更新时间戳倒序排列
-fn sort_entries(entries: &mut [ClipboardEntry]) {
+pub(crate) fn sort_entries(entries: &mut [ClipboardEntry]) {
     entries.sort_by(|a, b| {
         b.pinned
             .cmp(&a.pinned)
@@ -1948,4 +2028,9 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
 }
 
 #[cfg(test)]
+#[path = "store_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "store/tests.rs"]
+mod password_tests;

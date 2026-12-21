@@ -225,6 +225,7 @@ void KeyboardHook::reclaimRetiredCallbacksLocked() noexcept {
         m_retiredNativeCaptureCallbacks.clear();
         m_retiredOverlayNavInterceptors.clear();
         m_retiredDirectTypeInterceptors.clear();
+        m_retiredExplorerDirectTypeInterceptors.clear();
     }
 }
 
@@ -319,6 +320,17 @@ bool KeyboardHook::isConsumedContextVkAlive(uint64_t consumedTickMs, uint64_t no
            (nowTickMs - consumedTickMs) <= kConsumedContextVkTtlMs;
 }
 
+bool KeyboardHook::isConsumedTextExpanderVkAlive(uint64_t consumedTickMs, uint64_t nowTickMs) noexcept {
+    return consumedTickMs != 0 && nowTickMs >= consumedTickMs &&
+           (nowTickMs - consumedTickMs) <= kConsumedTextExpanderVkTtlMs;
+}
+
+void KeyboardHook::clearConsumedTextExpanderVks() noexcept {
+    std::lock_guard teLock(m_textExpanderConsumeMutex);
+    m_consumedTextExpanderVks.clear();
+    m_hasConsumedTextExpanderVk.store(false, std::memory_order_release);
+}
+
 uint8_t KeyboardHook::computeStalePhysicalModBitsToHeal(
     uint8_t curPhysBits,
     uint8_t liveLogicalMask,
@@ -381,7 +393,9 @@ uint8_t KeyboardHook::physicalModifierBits() const noexcept {
 uint8_t KeyboardHook::effectiveModifierMask() const noexcept {
     static const bool s_allowInjectedKeyboard =
         (GetEnvironmentVariableW(L"TOOLS3000_ALLOW_INJECTED_KEYBOARD", nullptr, 0) > 0);
-    const uint8_t testMods = s_allowInjectedKeyboard
+    const bool allowInjectedKeyboard =
+        s_allowInjectedKeyboard || m_allowInjectedKeyboardForTest.load(std::memory_order_relaxed);
+    const uint8_t testMods = allowInjectedKeyboard
         ? m_testModifierMask.load(std::memory_order_relaxed)
         : 0;
     const uint8_t logicalMask = queryLiveLogicalModMask(testMods);
@@ -409,6 +423,14 @@ void KeyboardHook::resetPhysicalModifierStateForTesting() noexcept {
     m_softReleasedModMask.store(0, std::memory_order_release);
     m_softReleasedTickMs.store(0, std::memory_order_release);
     m_lastPhysicalModDownTickMs.store(0, std::memory_order_release);
+    m_syntheticAltGrCtrlDown.store(false, std::memory_order_relaxed);
+    m_realLCtrlDown.store(false, std::memory_order_relaxed);
+    m_realRCtrlDown.store(false, std::memory_order_relaxed);
+    {
+        std::lock_guard lock(m_hookHotkeyMutex);
+        m_pressedHookVks.clear();
+        m_pressedHookVkTickMs.clear();
+    }
     m_lastSeenSidecarAltComboSeq.store(SharedInputCoherence::instance().altComboSeq(), std::memory_order_release);
     m_doubleTapResetPending.store(true, std::memory_order_release);
 }
@@ -536,6 +558,7 @@ void KeyboardHook::uninstall() {
         m_consumedContextVks.clear();
         m_hasConsumedContextVk.store(false, std::memory_order_release);
     }
+    clearConsumedTextExpanderVks();
     {
         std::lock_guard lock(m_callbackMutex);
         reclaimRetiredCallbacksLocked();
@@ -564,6 +587,7 @@ void KeyboardHook::setPaused(bool paused) {
             m_consumedContextVks.clear();
             m_hasConsumedContextVk.store(false, std::memory_order_release);
         }
+        clearConsumedTextExpanderVks();
     }
 }
 
@@ -593,6 +617,7 @@ void KeyboardHook::setFullscreenSuspended(bool suspended) {
             m_consumedContextVks.clear();
             m_hasConsumedContextVk.store(false, std::memory_order_release);
         }
+        clearConsumedTextExpanderVks();
     }
 }
 
@@ -618,6 +643,7 @@ void KeyboardHook::setRemoteSuspended(bool suspended) {
             m_consumedContextVks.clear();
             m_hasConsumedContextVk.store(false, std::memory_order_release);
         }
+        clearConsumedTextExpanderVks();
     }
 }
 
@@ -647,11 +673,10 @@ bool KeyboardHook::isScreenAnnotatorDrawing() const noexcept {
 }
 
 bool KeyboardHook::injectTestKeyEvent(DWORD vkCode, UINT scanCode, bool isKeyUp, DWORD flags) {
-    static const bool s_allowInjectedKeyboard =
-        (GetEnvironmentVariableW(L"TOOLS3000_ALLOW_INJECTED_KEYBOARD", nullptr, 0) > 0);
-    if (!s_allowInjectedKeyboard) {
+    if (GetEnvironmentVariableW(L"TOOLS3000_ALLOW_INJECTED_KEYBOARD", nullptr, 0) == 0) {
         return false;
     }
+    m_allowInjectedKeyboardForTest.store(true, std::memory_order_release);
 
     uint8_t modBit = 0;
     if (vkCode == VK_CONTROL || vkCode == VK_LCONTROL || vkCode == VK_RCONTROL) modBit = 0x01;
@@ -677,6 +702,18 @@ bool KeyboardHook::injectTestKeyEvent(DWORD vkCode, UINT scanCode, bool isKeyUp,
     const WPARAM wParam = isKeyUp ? WM_KEYUP : WM_KEYDOWN;
     lowLevelKeyboardProc(HC_ACTION, wParam, reinterpret_cast<LPARAM>(&kbd));
     return true;
+}
+
+bool KeyboardHook::dispatchKeyEventForTesting(DWORD vkCode, UINT scanCode, bool isKeyUp, DWORD flags) {
+    KBDLLHOOKSTRUCT kbd{};
+    kbd.vkCode = vkCode;
+    kbd.scanCode = (scanCode != 0) ? scanCode : MapVirtualKeyW(vkCode, MAPVK_VK_TO_VSC);
+    kbd.flags = flags | (isKeyUp ? LLKHF_UP : 0);
+    kbd.time = GetTickCount();
+    kbd.dwExtraInfo = kTestInjectedExtraInfoTag;
+
+    const WPARAM wParam = isKeyUp ? WM_KEYUP : WM_KEYDOWN;
+    return lowLevelKeyboardProc(HC_ACTION, wParam, reinterpret_cast<LPARAM>(&kbd)) != 0;
 }
 
 void KeyboardHook::rebuildHookHotkeyIndicesLocked() noexcept {
@@ -793,6 +830,10 @@ void KeyboardHook::clearCallbacks() {
         if (m_directTypeInterceptorHolder) {
             m_retiredDirectTypeInterceptors.push_back(std::move(m_directTypeInterceptorHolder));
         }
+        m_explorerDirectTypeInterceptorPtr.store(nullptr, std::memory_order_seq_cst);
+        if (m_explorerDirectTypeInterceptorHolder) {
+            m_retiredExplorerDirectTypeInterceptors.push_back(std::move(m_explorerDirectTypeInterceptorHolder));
+        }
         reclaimRetiredCallbacksLocked();
     }
     m_nativeCaptureActive.store(false, std::memory_order_release);
@@ -806,6 +847,7 @@ void KeyboardHook::clearCallbacks() {
         m_consumedContextVks.clear();
         m_hasConsumedContextVk.store(false, std::memory_order_release);
     }
+    clearConsumedTextExpanderVks();
     clearHookHotkeys();
 }
 
@@ -964,18 +1006,21 @@ void KeyboardHook::setKeyboardActivityCallback(std::function<void(DWORD vkCode, 
     reclaimRetiredCallbacksLocked();
 }
 
-void KeyboardHook::setTextExpanderObserver(std::function<void(const KBDLLHOOKSTRUCT& data, WPARAM wParam)> observer) {
-    std::lock_guard lock(m_callbackMutex);
-    if (m_textExpanderObserverHolder) {
-        m_retiredTextExpanderObservers.push_back(std::move(m_textExpanderObserverHolder));
+void KeyboardHook::setTextExpanderObserver(std::function<bool(const KBDLLHOOKSTRUCT& data, WPARAM wParam)> observer) {
+    {
+        std::lock_guard lock(m_callbackMutex);
+        if (m_textExpanderObserverHolder) {
+            m_retiredTextExpanderObservers.push_back(std::move(m_textExpanderObserverHolder));
+        }
+        if (observer) {
+            m_textExpanderObserverHolder = std::make_unique<TextExpanderObserverFn>(std::move(observer));
+            m_textExpanderObserverPtr.store(m_textExpanderObserverHolder.get(), std::memory_order_seq_cst);
+        } else {
+            m_textExpanderObserverPtr.store(nullptr, std::memory_order_seq_cst);
+        }
+        reclaimRetiredCallbacksLocked();
     }
-    if (observer) {
-        m_textExpanderObserverHolder = std::make_unique<TextExpanderObserverFn>(std::move(observer));
-        m_textExpanderObserverPtr.store(m_textExpanderObserverHolder.get(), std::memory_order_seq_cst);
-    } else {
-        m_textExpanderObserverPtr.store(nullptr, std::memory_order_seq_cst);
-    }
-    reclaimRetiredCallbacksLocked();
+    clearConsumedTextExpanderVks();
 }
 
 void KeyboardHook::setNativeCaptureCallback(std::function<void(const std::string& hotkeyStr)> cb) {
@@ -1057,6 +1102,23 @@ void KeyboardHook::setDirectTypeInterceptor(std::function<bool(const KBDLLHOOKST
         m_directTypeInterceptorPtr.store(m_directTypeInterceptorHolder.get(), std::memory_order_seq_cst);
     } else {
         m_directTypeInterceptorPtr.store(nullptr, std::memory_order_seq_cst);
+    }
+    reclaimRetiredCallbacksLocked();
+}
+
+void KeyboardHook::setExplorerDirectTypeInterceptor(std::function<bool(const KBDLLHOOKSTRUCT& data, WPARAM wParam)> interceptor) {
+    if (interceptor) {
+        install();
+    }
+    std::lock_guard lock(m_callbackMutex);
+    if (m_explorerDirectTypeInterceptorHolder) {
+        m_retiredExplorerDirectTypeInterceptors.push_back(std::move(m_explorerDirectTypeInterceptorHolder));
+    }
+    if (interceptor) {
+        m_explorerDirectTypeInterceptorHolder = std::make_unique<DirectTypeInterceptorFn>(std::move(interceptor));
+        m_explorerDirectTypeInterceptorPtr.store(m_explorerDirectTypeInterceptorHolder.get(), std::memory_order_seq_cst);
+    } else {
+        m_explorerDirectTypeInterceptorPtr.store(nullptr, std::memory_order_seq_cst);
     }
     reclaimRetiredCallbacksLocked();
 }
@@ -1155,8 +1217,10 @@ LRESULT CALLBACK KeyboardHook::lowLevelKeyboardProc(int nCode, WPARAM wParam, LP
         } capGuard{self.m_activeHookCalls};
 
         auto* data = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
-        static const bool s_allowInjectedCapture =
+        static const bool s_allowInjectedCaptureEnv =
             (GetEnvironmentVariableW(L"TOOLS3000_ALLOW_INJECTED_KEYBOARD", nullptr, 0) > 0);
+        const bool s_allowInjectedCapture =
+            s_allowInjectedCaptureEnv || self.m_allowInjectedKeyboardForTest.load(std::memory_order_relaxed);
         if (data) {
             const bool isUnitTestSyntheticCapture = (data->dwExtraInfo == kTestInjectedExtraInfoTag);
             // 安全门禁：仅当前台窗口归属 Tools3000 自身进程（Tools3000.exe / Tools3000_GpuiHost.exe）时才拦截录键；
@@ -1305,8 +1369,10 @@ LRESULT CALLBACK KeyboardHook::lowLevelKeyboardProc(int nCode, WPARAM wParam, LP
             // 分层放行外部非自身 LLKHF_INJECTED（兼容 oink / Barrier / Synergy / Deskflow / Mouse Without Borders / 向日葵 / ToDesk）：
             // - 热键层（双击修饰键、钩子热键、上下文优先快捷键、悬浮导航、录键）默认接受非自身外部注入；
             // - 打字/改键/统计观察层（TextExpander、DirectType、KeyboardRemapper、StatsManager、普通按键回显）保持保守过滤。
-            static const bool s_allowInjectedKeyboard =
+            static const bool s_allowInjectedKeyboardEnv =
                 (GetEnvironmentVariableW(L"TOOLS3000_ALLOW_INJECTED_KEYBOARD", nullptr, 0) > 0);
+            const bool s_allowInjectedKeyboard =
+                s_allowInjectedKeyboardEnv || self.m_allowInjectedKeyboardForTest.load(std::memory_order_relaxed);
             if (data) {
                 const bool isExternalInjected = (data->flags & LLKHF_INJECTED) != 0;
                 const bool allowConservativeInputLayer = !isExternalInjected || s_allowInjectedKeyboard;
@@ -1609,6 +1675,12 @@ LRESULT CALLBACK KeyboardHook::lowLevelKeyboardProc(int nCode, WPARAM wParam, LP
                                         continue;
                                     }
                                     if (entry.def.isDoubleTap() && entry.def.modifiers == matchedMod) {
+                                        if (entry.def.hasSideConstraint()) {
+                                            const uint8_t trigBit = physicalBitForVk(data->vkCode);
+                                            if (trigBit == 0 || (entry.def.normalizedModSideMask() & trigBit) != trigBit) {
+                                                continue;
+                                            }
+                                        }
                                         cbToFire = entry.callback;
                                         matchedName = entry.name;
                                         break;
@@ -1739,22 +1811,69 @@ LRESULT CALLBACK KeyboardHook::lowLevelKeyboardProc(int nCode, WPARAM wParam, LP
                                 if (hasShift) currentMods = currentMods | ModKey::Shift;
                                 if (hasWin)   currentMods = currentMods | ModKey::Win;
 
+                                // 惰性构筑 8 位有效物理修饰键位图：仅在遇到带左右侧别约束的候选热键时计算，
+                                // 优先保留真实 m_physicalModBits（兼容软释放窗口单侧连射），且隔离 AltGr 合成假 LCtrl。
+                                bool hasComputedEffectivePhysBits = false;
+                                uint8_t effectivePhysBits = 0;
+                                auto getEffectivePhysBits = [&]() -> uint8_t {
+                                    if (hasComputedEffectivePhysBits) {
+                                        return effectivePhysBits;
+                                    }
+                                    hasComputedEffectivePhysBits = true;
+                                    const bool altGrOnlyCtrl =
+                                        self.m_syntheticAltGrCtrlDown.load(std::memory_order_relaxed) &&
+                                        !self.m_realLCtrlDown.load(std::memory_order_relaxed) &&
+                                        !self.m_realRCtrlDown.load(std::memory_order_relaxed);
+                                    auto resolveGroupBits = [&](uint8_t groupMask, uint8_t lBit, uint8_t rBit,
+                                                                int lVk, int rVk, bool blockAsyncFallback) {
+                                        if ((effectiveMask & groupMask) == 0) {
+                                            return;
+                                        }
+                                        const uint8_t physPair = static_cast<uint8_t>(physBits & (lBit | rBit));
+                                        if (physPair != 0) {
+                                            effectivePhysBits = static_cast<uint8_t>(effectivePhysBits | physPair);
+                                            return;
+                                        }
+                                        if (blockAsyncFallback) {
+                                            return;
+                                        }
+                                        if ((GetAsyncKeyState(lVk) & 0x8000) != 0) {
+                                            effectivePhysBits = static_cast<uint8_t>(effectivePhysBits | lBit);
+                                        }
+                                        if ((GetAsyncKeyState(rVk) & 0x8000) != 0) {
+                                            effectivePhysBits = static_cast<uint8_t>(effectivePhysBits | rBit);
+                                        }
+                                    };
+                                    resolveGroupBits(kModMaskCtrl,  kPhysBitLCtrl,  kPhysBitRCtrl,  VK_LCONTROL, VK_RCONTROL, altGrOnlyCtrl);
+                                    resolveGroupBits(kModMaskAlt,   kPhysBitLAlt,   kPhysBitRAlt,   VK_LMENU,    VK_RMENU,    false);
+                                    resolveGroupBits(kModMaskShift, kPhysBitLShift, kPhysBitRShift, VK_LSHIFT,   VK_RSHIFT,   false);
+                                    resolveGroupBits(kModMaskWin,   kPhysBitLWin,   kPhysBitRWin,   VK_LWIN,     VK_RWIN,     false);
+                                    return effectivePhysBits;
+                                };
+
                                 HotkeyCallback cbToFire;
                                 std::string matchedName;
                                 {
                                     std::lock_guard lock(self.m_hookHotkeyMutex);
-                                    // 瞬态高优上下文钩子热键（如长截图运行期热键）严格优先于同键普通全局钩子热键
+                                    // 瞬态高优上下文钩子热键（如长截图运行期热键）严格优先；其次精确侧别约束优先于任意侧别匹配
                                     const HookHotkeyEntry* bestMatch = nullptr;
                                     for (const auto& [id, entry] : self.m_hookHotkeys) {
                                         if (fullscreenSuspended && !entry.allowDuringFullscreen) {
                                             continue;
                                         }
-                                        if (!entry.def.isDoubleTap() && entry.def.virtualKey == vk && entry.def.modifiers == currentMods) {
+                                        if (entry.def.isDoubleTap() || entry.def.virtualKey != vk) {
+                                            continue;
+                                        }
+                                        const bool entryHasSide = entry.def.hasSideConstraint();
+                                        const bool matched = entryHasSide
+                                            ? entry.def.matchesPhysicalModBits(getEffectivePhysBits())
+                                            : (entry.def.modifiers == currentMods);
+                                        if (matched) {
                                             if (entry.highPriority) {
                                                 bestMatch = &entry;
                                                 break;
                                             }
-                                            if (!bestMatch) {
+                                            if (!bestMatch || (!bestMatch->def.hasSideConstraint() && entryHasSide)) {
                                                 bestMatch = &entry;
                                             }
                                         }
@@ -1865,15 +1984,51 @@ LRESULT CALLBACK KeyboardHook::lowLevelKeyboardProc(int nCode, WPARAM wParam, LP
                             directType && *directType && (*directType)(*data, wParam)) {
                             return 1;
                         }
+                        if (auto* explorerDirectType = self.m_explorerDirectTypeInterceptorPtr.load(std::memory_order_acquire);
+                            explorerDirectType && *explorerDirectType && (*explorerDirectType)(*data, wParam)) {
+                            return 1;
+                        }
                     }
                 }
 
-                // 共享单钩子文本扩展观察者：在未被拦截的非注入物理按键按下时直达 TextExpander（全进程仅 1 条 WH_KEYBOARD_LL）
-                if ((wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) &&
-                    ((data->flags & LLKHF_INJECTED) == 0)) {
-                    if (auto* teObs = self.m_textExpanderObserverPtr.load(std::memory_order_acquire);
-                        teObs && *teObs) {
-                        (*teObs)(*data, wParam);
+                // 共享单钩子文本扩展观察者：在未被拦截的非注入物理按键按下时直达 TextExpander（全进程仅 1 条 WH_KEYBOARD_LL）；
+                // 当观察者返回 true 时同步吞掉该分隔键（如 Tab / Enter），并在 1500ms TTL 内连带吞掉配对 KeyUp，杜绝目标应用跳焦或提前提交。
+                if ((data->flags & LLKHF_INJECTED) == 0) {
+                    if ((wParam == WM_KEYUP || wParam == WM_SYSKEYUP) &&
+                        self.m_hasConsumedTextExpanderVk.load(std::memory_order_acquire)) {
+                        bool consumedUp = false;
+                        {
+                            std::lock_guard teLock(self.m_textExpanderConsumeMutex);
+                            if (const auto it = self.m_consumedTextExpanderVks.find(data->vkCode);
+                                it != self.m_consumedTextExpanderVks.end()) {
+                                consumedUp = isConsumedTextExpanderVkAlive(it->second, entryTickMs);
+                                self.m_consumedTextExpanderVks.erase(it);
+                            }
+                            for (auto cleanIt = self.m_consumedTextExpanderVks.begin();
+                                 cleanIt != self.m_consumedTextExpanderVks.end();) {
+                                if (!isConsumedTextExpanderVkAlive(cleanIt->second, entryTickMs)) {
+                                    cleanIt = self.m_consumedTextExpanderVks.erase(cleanIt);
+                                } else {
+                                    ++cleanIt;
+                                }
+                            }
+                            if (self.m_consumedTextExpanderVks.empty()) {
+                                self.m_hasConsumedTextExpanderVk.store(false, std::memory_order_release);
+                            }
+                        }
+                        if (consumedUp) {
+                            return 1;
+                        }
+                    } else if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
+                        if (auto* teObs = self.m_textExpanderObserverPtr.load(std::memory_order_acquire);
+                            teObs && *teObs && (*teObs)(*data, wParam)) {
+                            {
+                                std::lock_guard teLock(self.m_textExpanderConsumeMutex);
+                                self.m_consumedTextExpanderVks[data->vkCode] = entryTickMs;
+                                self.m_hasConsumedTextExpanderVk.store(true, std::memory_order_release);
+                            }
+                            return 1;
+                        }
                     }
                 }
 

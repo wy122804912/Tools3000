@@ -1114,15 +1114,10 @@ struct FeatureUsageInsightSpec {
 };
 
 // 单一事实源：细粒度子功能真实月活短码白名单（catalogRev >= 4；与 StatsManager 白名单和 Worker MODULE_CATALOG 强一致）
-constexpr std::array<FeatureUsageInsightSpec, 8> kFeatureUsageInsightSpecs = {{
-    {"use_cap"},
-    {"use_draw"},
-    {"use_fm_3p"},
-    {"use_ocr"},
-    {"use_pq"},
-    {"use_rec"},
-    {"use_tr"},
-    {"use_wf"},
+constexpr std::array<FeatureUsageInsightSpec, 17> kFeatureUsageInsightSpecs = {{
+    {"use_cap"}, {"use_cli_mcp"}, {"use_clp_trash"}, {"use_collage"}, {"use_draw"}, {"use_fm_3p"},
+    {"use_hc"}, {"use_ocr"}, {"use_pin"}, {"use_pq"}, {"use_rec"}, {"use_sch_ft"},
+    {"use_sch_pin"}, {"use_scroll"}, {"use_tr"}, {"use_tr_win"}, {"use_wf"},
 }};
 
 bool isWindowManagerSubmoduleEnabled(const ConfigManager& cfg, std::string_view featureKey) {

@@ -3,6 +3,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "ui/QuickTranslatePopupWindow.h"
+#include "ui/QuickTranslateZhConvertHelper.h"
 
 #include "core/config/ConfigManager.h"
 #include "core/events/EventBus.h"
@@ -14,6 +15,7 @@
 #include "core/utils/DragCursorUtils.h"
 #include "core/utils/DpiUtils.h"
 #include "core/utils/DWriteFontUtils.h"
+#include "core/utils/DWriteLayoutUtils.h"
 #include "core/utils/ThemeUtils.h"
 #include "core/utils/TraceId.h"
 #include "core/utils/UiThreadJoin.h"
@@ -351,6 +353,9 @@ std::string QuickTranslatePopupWindow::formatLanguagePillLabel(
     bool isChineseUi,
     bool isAutoTarget,
     std::string_view detectedLang) {
+    if (QuickTranslateZhConvertHelper::isZhConvertTargetCode(langCode)) {
+        return QuickTranslateZhConvertHelper::formatPillLabel(langCode, isChineseUi, isAutoTarget);
+    }
     const std::string canon = tools3000::core::translate::TranslationService::canonicalizeLanguageCode(langCode);
     if (canon.empty() || canon == "auto") {
         if (!detectedLang.empty()) {
@@ -431,14 +436,14 @@ std::string QuickTranslatePopupWindow::nextQuickTargetLanguage(std::string_view 
 }
 
 void QuickTranslatePopupWindow::loadQuickLanguagePrefs(std::string& outSource, std::string& outTarget) const {
-    // 每次新划词均回归智能双向自动互译（或设置页显式配置的目标语种），绝不因历史临时切换而永久锁死单向
     outSource = "auto";
     outTarget = "auto";
+    QuickTranslateZhConvertHelper::loadPersistedTargetPref(outTarget);
 }
 
 void QuickTranslatePopupWindow::saveQuickLanguagePrefs(
-    std::string_view /*sourcePref*/, std::string_view /*targetPref*/) const {
-    // 浮窗内点击交换按钮或临时切换语种仅作用于当前浮窗会话，不再持久化锁死 /translate/quickTargetLang
+    std::string_view /*sourcePref*/, std::string_view targetPref) const {
+    QuickTranslateZhConvertHelper::savePersistedTargetPref(targetPref);
 }
 
 bool QuickTranslatePopupWindow::initialize(HINSTANCE hInstance) {
@@ -597,6 +602,11 @@ void QuickTranslatePopupWindow::triggerQuickTranslate(
             std::string targetPref = "auto";
             loadQuickLanguagePrefs(sourcePref, targetPref);
 
+            if (QuickTranslateZhConvertHelper::isZhConvertTargetCode(targetPref)) {
+                dispatchZhConvertResultOnUiThread(reqId, cleaned, fromClipboard, targetPref, cursorPt, foregroundHwnd);
+                return;
+            }
+
             const bool lockTarget = (targetPref != "auto");
             const std::string uiLangTag = tools3000::core::UiI18n::getEffectiveLanguageTag();
             const std::string effectiveTarget = lockTarget
@@ -614,7 +624,8 @@ void QuickTranslatePopupWindow::triggerQuickTranslate(
 
             // 3. 1ms 内立即在 UI 线程弹出加载中轻量卡片
             tools3000::core::MainThreadDispatcher::instance().post(
-                [this, reqId, cleaned, fromClipboard, providerLabel, sourcePref, targetPref, effectiveTarget, cursorPt]() {
+                [this, reqId, cleaned, fromClipboard, providerLabel, sourcePref, targetPref, effectiveTarget, cursorPt, foregroundHwnd]() {
+                    m_sourceHwnd = foregroundHwnd;
                     presentLoadingOnUiThread(
                         reqId, cleaned, fromClipboard, providerLabel,
                         sourcePref, targetPref, effectiveTarget, cursorPt);
@@ -724,6 +735,10 @@ void QuickTranslatePopupWindow::translateTextAsync(
     }
 
     const uint64_t reqId = m_requestSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (QuickTranslateZhConvertHelper::isZhConvertTargetCode(targetLangOverride)) {
+        dispatchZhConvertResultOnUiThread(reqId, cleaned, fromClipboard, targetLangOverride, anchorPt, m_sourceHwnd);
+        return;
+    }
     auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
     const std::string traceId = tools3000::core::TraceId::current();
 
@@ -1161,7 +1176,7 @@ void QuickTranslatePopupWindow::rebuildLayoutsAndResize(bool repositionAtAnchor)
         m_vocabBtnRect.right + actionGap + actionBtnSize, btnY + actionBtnSize);
 
     const float copyW = 104.0f;
-    const float retryW = 68.0f;
+    const float retryW = QuickTranslateZhConvertHelper::isZhConvertTargetCode(m_targetLangPref) ? 88.0f : 68.0f;
     m_copyBtnRect = D2D1::RectF(
         kCardWidthDip - kOuterPadDip - copyW, btnY,
         kCardWidthDip - kOuterPadDip, btnY + btnH);
@@ -1542,6 +1557,11 @@ void QuickTranslatePopupWindow::copyTranslationToClipboard() {
 }
 
 void QuickTranslatePopupWindow::triggerRetry() {
+    if (QuickTranslateZhConvertHelper::isZhConvertTargetCode(m_targetLangPref) &&
+        m_state.load(std::memory_order_acquire) == PopupState::Ready) {
+        replaceSourceSelection();
+        return;
+    }
     if (m_sourceTextUtf8.empty()) return;
     translateTextAsync(
         m_sourceTextUtf8, m_fromClipboard, m_anchorPt,
@@ -1632,6 +1652,12 @@ void QuickTranslatePopupWindow::applyLanguageSelection(
 
 void QuickTranslatePopupWindow::swapLanguages() {
     if (m_sourceTextUtf8.empty()) return;
+    if (QuickTranslateZhConvertHelper::isZhConvertTargetCode(m_targetLangPref)) {
+        const std::string nextTarget = QuickTranslateZhConvertHelper::swapZhConvertTargetCode(
+            m_targetLangPref, m_effectiveTargetLang);
+        applyLanguageSelection("auto", nextTarget, /*swapTextWithResult=*/true);
+        return;
+    }
     const auto settings = tools3000::core::translate::TranslationService::instance().loadSettings();
     const bool explicitSourceBefore = (m_sourceLangPref != "auto");
     const LanguagePair next = computeSwappedLanguagePair(
@@ -1727,6 +1753,8 @@ void QuickTranslatePopupWindow::showTargetLanguageMenu() {
             zh ? entry.zhMenu : entry.enMenu);
     }
 
+    QuickTranslateZhConvertHelper::appendMenuItems(menu, m_targetLangPref, zh);
+
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(
         menu,
@@ -1749,7 +1777,9 @@ void QuickTranslatePopupWindow::showTargetLanguageMenu() {
     m_menuOpen = false;
     SetForegroundWindow(hwnd);
 
-    if (cmd == kMenuIdAuto) {
+    if (const std::string zhTarget = QuickTranslateZhConvertHelper::resolveMenuCommand(cmd); !zhTarget.empty()) {
+        applyLanguageSelection("auto", zhTarget);
+    } else if (cmd == kMenuIdAuto) {
         applyLanguageSelection(m_sourceLangPref, "auto");
     } else if (cmd >= kMenuIdLangBase && cmd < kMenuIdLangBase + kSupportedLanguages.size()) {
         const auto& chosen = kSupportedLanguages[cmd - kMenuIdLangBase];
@@ -1871,9 +1901,17 @@ void QuickTranslatePopupWindow::render() {
         : tools3000::core::trW(L"划词", L"Selection");
     const std::wstring providerWide = tools3000::core::WinUtils::utf8ToWstring(m_providerLabelUtf8) +
                                       L" · " + sourceTag;
+    const float providerLeft = m_targetLangRect.right + 10.0f;
+    const float providerMaxRight = (std::max)(providerLeft, m_pinBtnRect.left - 8.0f);
+    const float providerMaxW = providerMaxRight - providerLeft;
+    float providerHitW = providerMaxW;
+    if (m_dwriteFactory && m_badgeFormat && providerMaxW > 20.0f) {
+        const float measuredW = tools3000::core::measureSingleLineTextWidth(
+            m_dwriteFactory.Get(), m_badgeFormat.Get(), providerWide, providerMaxW, 24.0f, providerMaxW);
+        providerHitW = (std::min)(providerMaxW, std::ceil(measuredW) + 8.0f);
+    }
     const D2D1_RECT_F providerRc = D2D1::RectF(
-        m_targetLangRect.right + 10.0f, 10.0f,
-        (std::max)(m_targetLangRect.right + 10.0f, m_pinBtnRect.left - 8.0f), 34.0f);
+        providerLeft, 10.0f, providerLeft + providerHitW, 34.0f);
     m_providerRect = providerRc;
     if (m_badgeFormat && providerRc.right > providerRc.left + 20.0f) {
         const bool providerHovered = (m_hoveredButton == HitButton::ProviderBadge);
@@ -2162,12 +2200,15 @@ void QuickTranslatePopupWindow::render() {
             brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
+    const bool isZhMode = QuickTranslateZhConvertHelper::isZhConvertTargetCode(m_targetLangPref);
     if (st == PopupState::Ready || st == PopupState::Error) {
         brush->SetColor(isPressedActive(HitButton::Retry) ? palette.badgeBg
             : (m_hoveredButton == HitButton::Retry ? palette.btnHoverBg : palette.btnBg));
         m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(m_retryBtnRect, 6.0f, 6.0f), brush.Get());
         if (m_btnFormat) {
-            const std::wstring retryLabel = zh ? L"重试" : L"Retry";
+            const std::wstring retryLabel = (isZhMode && st == PopupState::Ready)
+                ? tools3000::core::trWCstrFor(zh, L"替换原文", L"Replace Text")
+                : (zh ? L"重试" : L"Retry");
             brush->SetColor(palette.titleText);
             m_renderTarget->DrawTextW(
                 retryLabel.c_str(), static_cast<UINT32>(retryLabel.size()),
@@ -2181,7 +2222,8 @@ void QuickTranslatePopupWindow::render() {
         if (m_btnFormat) {
             const std::wstring copyLabel = m_copiedFeedbackActive
                 ? (zh ? L"已复制" : L"Copied")
-                : (zh ? L"复制译文" : L"Copy Result");
+                : (isZhMode ? tools3000::core::trWCstrFor(zh, L"复制结果", L"Copy Result")
+                            : (zh ? L"复制译文" : L"Copy Result"));
             brush->SetColor(palette.accentText);
             m_renderTarget->DrawTextW(
                 copyLabel.c_str(), static_cast<UINT32>(copyLabel.size()),
@@ -2193,30 +2235,33 @@ void QuickTranslatePopupWindow::render() {
     if (m_hoveredButton == HitButton::ProviderBadge && !m_providerDetailUtf8.empty() &&
         m_dwriteFactory && m_sourceFormat) {
         const std::wstring detailW = tools3000::core::WinUtils::utf8ToWstring(m_providerDetailUtf8);
-        const float maxTipW = (std::max)(140.0f, w - kOuterPadDip * 2.0f);
+        tools3000::core::FloatingTooltipLayoutSpec spec{};
+        spec.anchorRect = m_providerRect;
+        spec.boundsRect = D2D1::RectF(kOuterPadDip, 4.0f, w - kOuterPadDip, h - 4.0f);
+        spec.padX = 9.0f;
+        spec.padY = 6.0f;
+        spec.minWidth = 110.0f;
+        spec.maxWidth = (std::max)(140.0f, w - kOuterPadDip * 2.0f);
+        spec.minHeight = 26.0f;
+        spec.maxHeight = 84.0f;
+        spec.anchorGapY = 4.0f;
+        spec.preferredTopY = kHeaderHeightDip + 4.0f;
+        spec.widthSlack = 2.0f;
+
         Microsoft::WRL::ComPtr<IDWriteTextLayout> tipLayout;
-        if (SUCCEEDED(m_dwriteFactory->CreateTextLayout(
-                detailW.c_str(), static_cast<UINT32>(detailW.size()),
-                m_sourceFormat.Get(), maxTipW - 18.0f, 96.0f, tipLayout.GetAddressOf())) &&
-            tipLayout) {
-            DWRITE_TEXT_METRICS tm{};
-            if (SUCCEEDED(tipLayout->GetMetrics(&tm))) {
-                const float tipW = std::clamp(std::ceil(tm.widthIncludingTrailingWhitespace) + 20.0f, 110.0f, maxTipW);
-                const float tipH = std::clamp(std::ceil(tm.height) + 12.0f, 26.0f, 84.0f);
-                const float tipX = std::clamp(m_providerRect.left, kOuterPadDip, (std::max)(kOuterPadDip, w - kOuterPadDip - tipW));
-                const float tipY = kHeaderHeightDip + 4.0f;
-                const D2D1_RECT_F tipRc = D2D1::RectF(tipX, tipY, tipX + tipW, tipY + tipH);
-                brush->SetColor(palette.bg);
-                m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(tipRc, 7.0f, 7.0f), brush.Get());
-                brush->SetColor(palette.pillBg);
-                m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(tipRc, 7.0f, 7.0f), brush.Get());
-                brush->SetColor(palette.border);
-                m_renderTarget->DrawRoundedRectangle(D2D1::RoundedRect(tipRc, 7.0f, 7.0f), brush.Get(), 1.0f);
-                brush->SetColor(palette.titleText);
-                m_renderTarget->DrawTextLayout(
-                    D2D1::Point2F(tipRc.left + 9.0f, tipRc.top + 6.0f),
-                    tipLayout.Get(), brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            }
+        tools3000::core::FloatingTooltipGeometry geom{};
+        if (tools3000::core::prepareMeasuredTooltipLayout(
+                m_dwriteFactory.Get(), m_sourceFormat.Get(), detailW, spec, tipLayout, geom)) {
+            const auto tipRounded = D2D1::RoundedRect(geom.bubbleRect, 7.0f, 7.0f);
+            brush->SetColor(palette.bg);
+            m_renderTarget->FillRoundedRectangle(tipRounded, brush.Get());
+            brush->SetColor(palette.pillBg);
+            m_renderTarget->FillRoundedRectangle(tipRounded, brush.Get());
+            brush->SetColor(palette.border);
+            m_renderTarget->DrawRoundedRectangle(tipRounded, brush.Get(), 1.0f);
+            brush->SetColor(palette.titleText);
+            tools3000::core::drawMeasuredTooltipText(
+                m_renderTarget.Get(), tipLayout.Get(), geom, brush.Get());
         }
     }
 

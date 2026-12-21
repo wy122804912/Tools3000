@@ -37,6 +37,8 @@ pub(in self) use tools3000_ipc_client::{call_rpc, call_rpc_fire_and_forget};
 
 #[path = "../search_table.rs"]
 mod search_table;
+mod recycle;
+mod batch;
 #[path = "../search_properties.rs"]
 mod search_properties;
 #[path = "../search_column_modals.rs"]
@@ -48,20 +50,36 @@ mod search_web_rank;
 
 mod actions;
 mod calculator;
+mod file_exclusions;
 mod folder_scope;
 mod model;
+mod pinned_categories;
+mod pinned_items;
+mod query_guards;
 mod query_pipeline;
 mod render;
 mod render_overlays;
+mod viewport_store;
 
 pub use calculator::{eval_quick_calculator, CalcKind, CalcResult};
 pub use folder_scope::{extract_leading_existing_dir_scope, normalize_folder_scope_path};
 pub use model::{
     decode_icon_data_uri, extract_highlight_keywords, format_windows_filetime_local,
-    ContentSnippet, DbStatsInfo, DriveInfo, PinnedSearchItem, SearchHit, SearchHistoryItem,
-    SearchUserSettings,
+    ContentSnippet, DbStatsInfo, DriveInfo, PinnedLaunchItem, PinnedSearchItem, SearchHit,
+    SearchHistoryItem, SearchUserSettings,
 };
-pub use query_pipeline::{query_requests_path_match, should_dismiss_on_escape};
+pub(in self) use file_exclusions::{
+    encode_file_exclusion_for_service, resolve_hit_file_exclusion_rule,
+};
+pub(in self) use pinned_categories::{
+    derive_pinned_title_from_target, parse_keywords_input, PinnedCategoryContextMenuState,
+    PinnedCategoryDrag, PinnedCategoryModalState,
+};
+pub(in self) use pinned_items::{
+    infer_pinned_item_kind, normalize_home_section_order, HomeSectionDrag, PinnedItemCardDrag,
+    PinnedItemContextMenuState, PinnedItemEditorModalState, DEFAULT_HOME_SECTIONS,
+};
+pub use query_guards::{query_requests_path_match, should_dismiss_on_escape};
 
 #[cfg(test)]
 use model::{compute_highlight_ranges, format_windows_filetime_utc};
@@ -82,15 +100,18 @@ pub(in self) use model::{
     format_size, format_thousands_u64, is_initializing_error_text, is_pinnable_image_name,
     localize_index_phase, parse_u64_field, remove_custom_content_format_entry,
     render_highlighted_text, render_snippet_highlighted_text, toggle_drive_selection,
-    visual_category_for_ext, visual_for_category, CategorySpec, RemoteSearchSyncSnapshot,
+    rename_stem_end, rename_without_overwrite, visual_category_for_ext, visual_for_category, CategorySpec, RemoteSearchSyncSnapshot,
     SyntaxGuideItem, HOME_QUICK_EXAMPLES, SEARCH_CATEGORIES, SYNTAX_GUIDE_ITEMS, SYNTAX_TABS,
 };
 pub(in self) use query_pipeline::{
     apply_local_window_topmost, build_results_csv_utf8_bom, detect_explicit_category_from_query,
-    extract_sort_directive_from_query, is_effective_content_search, is_local_only_prefix_query,
-    matches_preview_shortcut, normalize_category_order, notify_search_shown_and_warmup,
-    parse_hit_from_json, parse_pinned_searches_from_value, sort_hits,
-    strip_leading_category_prefix, tokenize_quote_aware,
+    extract_sort_directive_from_query, is_effective_content_search, is_honest_empty_index_state,
+    is_local_only_prefix_query, matches_preview_shortcut, normalize_category_order,
+    notify_search_window_shown_only, parse_hit_from_json, parse_pinned_searches_from_value,
+    request_search_service_warmup, should_defer_initial_empty_search,
+    should_warmup_service_on_window_show, is_service_standby_state,
+    should_show_prefs_first_run_hint,
+    sort_hits, strip_leading_category_prefix, tokenize_quote_aware, SettingsFetchSingleflight,
 };
 
 pub(in self) use search_column_modals::{ColumnManagerModalState, PropertyPickerModalState};
@@ -160,7 +181,7 @@ const FILETIME_TICKS_PER_SEC: u64 = 10_000_000;
 
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 异步回包通道、上下文菜单与重命名弹窗状态模型
+// 异步回包通道、上下文菜单与行内重命名状态模型
 // ─────────────────────────────────────────────────────────────────────────────
 
 enum AsyncUiUpdate {
@@ -224,6 +245,8 @@ enum AsyncUiUpdate {
         generation: u64,
         total_indexed: u64,
     },
+    BatchFinished(batch::Outcome),
+    RecycleFinished(usize, Result<Option<Vec<String>>, ()>),
     RenameFinished {
         old_path: String,
         ok: bool,
@@ -238,9 +261,19 @@ enum AsyncUiUpdate {
         values: HashMap<String, HashMap<String, PropertyCellValue>>,
     },
     PinnedBrowseFolderPicked(String),
+    LocalLaunchTargetPicked {
+        path: String,
+        relocate_item_id: Option<String>,
+    },
     ScopeBrowseFolderPicked(String),
     ExcludeBrowseFolderPicked(String),
     ActionNotice(String),
+    OpenHitFinished {
+        name: String,
+        reveal: bool,
+        ok: bool,
+        not_found: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -251,8 +284,10 @@ struct ContextMenuState {
 }
 
 #[derive(Debug, Clone)]
-struct RenameModalState {
+struct InlineRename {
     hit: SearchHit,
+    row: usize,
+    saving: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -275,6 +310,7 @@ pub struct SearchAppView {
     query: String,
     folder_scope: Option<String>,
     pending_scope_from_picker: Option<String>,
+    pending_hide_after_open: bool,
     folder_picker_open: bool,
     search_mode: &'static str, // "name" | "content" | "both"
     category: &'static str,
@@ -303,9 +339,24 @@ pub struct SearchAppView {
     history_active_idx: usize,
     pinned_popover_open: bool,
     pinned_editor_modal: Option<PinnedEditorModalState>,
+    pinned_item_editor_modal: Option<PinnedItemEditorModalState>,
+    pinned_item_ctx_menu: Option<PinnedItemContextMenuState>,
+    pending_pitem_target_from_picker: Option<String>,
+    home_section_drag: Option<HomeSectionDrag>,
+    pinned_item_card_drag: Option<PinnedItemCardDrag>,
+    active_pinned_category_id: String,
+    pinned_category_drag: Option<PinnedCategoryDrag>,
+    pinned_category_ctx_menu: Option<PinnedCategoryContextMenuState>,
+    pinned_category_modal: Option<PinnedCategoryModalState>,
     context_menu: Option<ContextMenuState>,
     context_menu_active_idx: usize,
-    rename_modal: Option<RenameModalState>,
+    inline_rename: Option<InlineRename>,
+    restore_query_focus: bool,
+    results_focus: gpui_kit::FocusHandle,
+    recycling: bool,
+    selection: batch::Selection,
+    batch: Option<batch::Batch>,
+    batch_input: Entity<gpui_kit::component::input::TextareaState>,
     column_manager_modal: Option<ColumnManagerModalState>,
     property_picker_modal: Option<PropertyPickerModalState>,
 
@@ -365,6 +416,7 @@ pub struct SearchAppView {
     content_scan_paused: Option<ContentScanPausedState>,
     scan_progress: Option<(u64, u64)>, // (scanned, total)
     last_excluded_undo_path: Option<String>,
+    last_excluded_undo_file_pattern: Option<String>,
 
     // 提示与计算器反馈
     error_banner: Option<String>,
@@ -376,8 +428,14 @@ pub struct SearchAppView {
     // 数据集合
     results: Vec<SearchHit>,
     highlight_keywords: Vec<String>,
+    region: tools3000_settings_model::region::RegionProfile,
     settings: SearchUserSettings,
+    initial_settings_loaded: bool,
+    local_empty_query_override: Option<(bool, Instant)>,
+    settings_fetch_singleflight: SettingsFetchSingleflight,
     db_stats: DbStatsInfo,
+    db_stats_loaded: bool,
+    db_stats_fetch_in_flight: bool,
     search_history: Vec<SearchHistoryItem>,
     drives: Vec<DriveInfo>,
     last_recorded_query: String,
@@ -400,9 +458,15 @@ pub struct SearchAppView {
     pin_name_input: Entity<InputState>,
     pin_query_input: Entity<InputState>,
     pin_folder_input: Entity<InputState>,
+    pitem_title_input: Entity<InputState>,
+    pitem_target_input: Entity<InputState>,
+    pitem_keywords_input: Entity<InputState>,
+    pitem_args_input: Entity<InputState>,
+    pcat_name_input: Entity<InputState>,
     custom_fmt_input: Entity<InputState>,
     bm_folder_exclude_input: Entity<InputState>,
     excl_folder_input: Entity<InputState>,
+    excl_file_pattern_input: Entity<InputState>,
     web_eng_name_input: Entity<InputState>,
     web_eng_kw_input: Entity<InputState>,
     web_eng_url_input: Entity<InputState>,
@@ -438,6 +502,8 @@ impl SearchAppView {
             st
         });
 
+        let batch_input = cx.new(|cx| gpui_kit::component::input::TextareaState::new(window, cx)
+            .soft_wrap(false));
         let rename_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n::tr_zh_str("输入新名称…")));
         let prop_search_input = cx.new(|cx| {
@@ -483,6 +549,11 @@ impl SearchAppView {
                 "输入或粘贴目录路径后按回车添加排除，如 D:\\Temp",
             ))
         });
+        let excl_file_pattern_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(i18n::tr_zh_str(
+                "输入扩展名或文件名模式后回车，如 tmp / *.bak / ~$*",
+            ))
+        });
         let web_eng_name_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(i18n::tr_zh_str("例如：NPM / DeepSeek / 内网 Wiki"))
@@ -491,6 +562,24 @@ impl SearchAppView {
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n::tr_zh_str("如 npm / ds")));
         let web_eng_url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("https://example.com/search?q={query}")
+        });
+        let pitem_title_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n::tr_zh_str("例如：EditPlus / 常用项目目录"))
+        });
+        let pitem_target_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n::tr_zh_str("选择或输入 .exe / .lnk / 文件 / 文件夹路径"))
+        });
+        let pitem_keywords_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n::tr_zh_str("例如：edit, ep（精确输入时置顶直达）"))
+        });
+        let pitem_args_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(i18n::tr_zh_str("可选，例如 --incognito"))
+        });
+        let pcat_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(i18n::tr_zh_str("例如：开发工具 / 常用办公"))
         });
 
         let async_queue = Arc::new(Mutex::new(VecDeque::new()));
@@ -569,6 +658,55 @@ impl SearchAppView {
             true
         });
 
+        // 2b+. 管理员提权 UIPI 穿透文件拖放桥（WM_DROPFILES）：
+        //      确保即使 Tools3000 以管理员身份运行，从普通权限桌面/资源管理器拖入 .exe / .lnk / 文件夹
+        //      也能 100% 穿透 Windows UIPI 拦截直接固定到常用启动区或自动填入添加弹窗。
+        {
+            let (drop_tx, drop_rx) = std::sync::mpsc::channel::<Vec<std::path::PathBuf>>();
+            let drop_rx = std::sync::Arc::new(std::sync::Mutex::new(drop_rx));
+            let tx_bridge = drop_tx.clone();
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+                let installed = crate::window_shell::install_elevated_uipi_drop_bridge(
+                    SEARCH_WINDOW_TITLE,
+                    move |paths| {
+                        let _ = tx_bridge.send(paths);
+                    },
+                );
+                if !installed {
+                    return;
+                }
+                loop {
+                    let rx_clone = drop_rx.clone();
+                    let next = cx
+                        .background_executor()
+                        .spawn(async move {
+                            rx_clone.lock().ok().and_then(|g| g.recv().ok())
+                        })
+                        .await;
+                    let Some(paths) = next else {
+                        break;
+                    };
+                    let ok = weak
+                        .update(cx, |this, cx| {
+                            if this.pinned_item_editor_modal.is_some() {
+                                // 弹窗打开态仍可直接消费外部拖入文件并关闭弹窗，避免管理员态丢拖放
+                                this.pinned_item_editor_modal = None;
+                            }
+                            this.ingest_dropped_pinned_paths(&paths, cx);
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            let _ = drop_tx;
+        }
+
         // 2c. 失焦自动隐藏（遵守 hideOnBlur && !pinned，且放行 450ms 冷启/热呼聚焦过渡期防止误杀刚呼出的窗口）
         let weak_blur = cx.entity().downgrade();
         subs.push(cx.observe_window_activation(window, move |this, window, cx| {
@@ -587,7 +725,12 @@ impl SearchAppView {
                 || this.column_resize_drag.is_some()
                 || this.column_reorder_drag.is_some()
                 || this.cat_reorder_drag.is_some()
-                || this.result_order_drag.is_some();
+                || this.result_order_drag.is_some()
+                || this.home_section_drag.is_some()
+                || this.pinned_item_card_drag.is_some()
+                || this.pinned_category_drag.is_some()
+                || this.pinned_category_ctx_menu.is_some()
+                || this.pinned_category_modal.is_some();
             if had_active_drag {
                 this.vscroll_drag = None;
                 this.hscroll_drag = None;
@@ -595,6 +738,11 @@ impl SearchAppView {
                 this.column_reorder_drag = None;
                 this.cat_reorder_drag = None;
                 this.result_order_drag = None;
+                this.home_section_drag = None;
+                this.pinned_item_card_drag = None;
+                this.pinned_category_drag = None;
+                this.pinned_category_ctx_menu = None;
+                this.pinned_category_modal = None;
                 this.viewport_page_throttle_pending = false;
                 cx.notify();
             }
@@ -603,7 +751,9 @@ impl SearchAppView {
                 && this.settings.hide_on_blur
                 && !this.pinned
                 && !had_active_drag
-                && this.rename_modal.is_none()
+                && this.batch.is_none()
+                && !this.recycling
+                && this.inline_rename.is_none()
                 && this.context_menu.is_none()
                 && this.column_menu.is_none()
                 && this.cat_context_menu.is_none()
@@ -722,13 +872,24 @@ impl SearchAppView {
             },
         ));
 
+        subs.push(cx.subscribe_in(&batch_input, window, |_, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) { cx.notify(); }
+        }));
+
         // 4. 重命名输入框回车确认
         subs.push(cx.subscribe_in(
             &rename_input,
             window,
             |this, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    this.confirm_rename(window, cx);
+                match ev {
+                    InputEvent::PressEnter { .. } if !this.rename_input.read(cx).is_composing() => {
+                        this.confirm_rename(window, cx);
+                    }
+                    InputEvent::Blur if this.inline_rename.as_ref().is_some_and(|edit| !edit.saving) => {
+                        this.inline_rename = None;
+                        cx.notify();
+                    }
+                    _ => {}
                 }
             },
         ));
@@ -769,7 +930,7 @@ impl SearchAppView {
             },
         ));
 
-        // 8. 自定义排除目录输入框回车添加
+        // 8. 自定义排除目录与排除文件类型输入框回车添加
         subs.push(cx.subscribe_in(
             &excl_folder_input,
             window,
@@ -779,6 +940,38 @@ impl SearchAppView {
                 }
             },
         ));
+        subs.push(cx.subscribe_in(
+            &excl_file_pattern_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.add_excluded_file_patterns_from_input(window, cx);
+                }
+            },
+        ));
+
+        // 8b. 本地启动项编辑弹窗任意输入框回车直接保存
+        for inp in [
+            &pitem_title_input,
+            &pitem_target_input,
+            &pitem_keywords_input,
+            &pitem_args_input,
+        ] {
+            subs.push(cx.subscribe_in(inp, window, |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. })
+                    && this.pinned_item_editor_modal.is_some()
+                {
+                    this.save_pinned_item_editor(cx);
+                }
+            }));
+        }
+
+        // 8c. 自定义分类弹窗回车直接保存
+        subs.push(cx.subscribe_in(&pcat_name_input, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) && this.pinned_category_modal.is_some() {
+                this.save_pinned_category_modal(cx);
+            }
+        }));
 
         query_input.update(cx, |st, cx| {
             st.focus(window, cx);
@@ -793,6 +986,7 @@ impl SearchAppView {
             query: init_q,
             folder_scope: init_scope,
             pending_scope_from_picker: None,
+            pending_hide_after_open: false,
             folder_picker_open: false,
             search_mode: "name",
             category: "all",
@@ -819,9 +1013,24 @@ impl SearchAppView {
             history_active_idx: 0,
             pinned_popover_open: false,
             pinned_editor_modal: None,
+            pinned_item_editor_modal: None,
+            pinned_item_ctx_menu: None,
+            pending_pitem_target_from_picker: None,
+            home_section_drag: None,
+            pinned_item_card_drag: None,
+            active_pinned_category_id: String::new(),
+            pinned_category_drag: None,
+            pinned_category_ctx_menu: None,
+            pinned_category_modal: None,
             context_menu: None,
             context_menu_active_idx: 0,
-            rename_modal: None,
+            inline_rename: None,
+            restore_query_focus: false,
+            results_focus: cx.focus_handle(),
+            recycling: false,
+            selection: batch::Selection::default(),
+            batch: None,
+            batch_input,
             column_manager_modal: None,
             property_picker_modal: None,
             columns_config: SearchColumnsConfig::load_from_default_path(),
@@ -873,6 +1082,7 @@ impl SearchAppView {
             content_scan_paused: None,
             scan_progress: None,
             last_excluded_undo_path: None,
+            last_excluded_undo_file_pattern: None,
             error_banner: None,
             action_notice: None,
             calc_result: calc_initial,
@@ -880,8 +1090,14 @@ impl SearchAppView {
             calc_copied_label: None,
             results: Vec::new(),
             highlight_keywords: init_highlights,
+            region: tools3000_settings_model::region::RegionProfile::Global,
             settings: SearchUserSettings::default(),
+            initial_settings_loaded: false,
+            local_empty_query_override: None,
+            settings_fetch_singleflight: SettingsFetchSingleflight::default(),
             db_stats: DbStatsInfo::default(),
+            db_stats_loaded: false,
+            db_stats_fetch_in_flight: false,
             search_history: Vec::new(),
             drives: Vec::new(),
             last_recorded_query: String::new(),
@@ -898,9 +1114,15 @@ impl SearchAppView {
             pin_name_input,
             pin_query_input,
             pin_folder_input,
+            pitem_title_input,
+            pitem_target_input,
+            pitem_keywords_input,
+            pitem_args_input,
+            pcat_name_input,
             custom_fmt_input,
             bm_folder_exclude_input,
             excl_folder_input,
+            excl_file_pattern_input,
             web_eng_name_input,
             web_eng_kw_input,
             web_eng_url_input,
@@ -911,7 +1133,7 @@ impl SearchAppView {
             _subscriptions: subs,
         };
 
-        notify_search_shown_and_warmup();
+        notify_search_window_shown_only();
         view.sync_input_placeholder(window, cx);
         view.fetch_remote_settings(true, cx);
         view.fetch_pinned_state(cx);
@@ -919,7 +1141,16 @@ impl SearchAppView {
         view.fetch_db_stats(cx);
         view.fetch_system_drives(cx);
         view.start_live_watch_loop(cx);
-        view.trigger_search(cx);
+        // Issue #318：联机冷启且当前为空输入无目录作用域时，等待首次 search.getSettings 回包后再决定
+        // 展示「快捷启动页」还是「全部文件」，彻底杜绝本地默认值 empty_query_show_all=true 抢跑拉全盘列表！
+        if !should_defer_initial_empty_search(
+            is_ipc_connected(),
+            &view.query,
+            view.folder_scope.is_some(),
+            view.initial_settings_loaded,
+        ) {
+            view.trigger_search(cx);
+        }
         // 独立预览模式兜底：若外部宿主未显式调用 mark_placement_restored，350ms 后自动解锁位置记忆
         cx.spawn(async move |weak, cx| {
             cx.background_executor()
@@ -992,17 +1223,38 @@ impl SearchAppView {
         self.column_reorder_drag = None;
         self.cat_reorder_drag = None;
         self.result_order_drag = None;
+        self.home_section_drag = None;
+        self.pinned_item_card_drag = None;
+        self.pinned_item_ctx_menu = None;
+        self.pinned_item_editor_modal = None;
+        self.pinned_category_drag = None;
+        self.pinned_category_ctx_menu = None;
+        self.pinned_category_modal = None;
         self.cat_context_menu = None;
         self.history_dropdown_open = false;
         self.pinned_popover_open = false;
-        notify_search_shown_and_warmup();
+        notify_search_window_shown_only();
+        let next_q_preview = initial_query.as_deref().unwrap_or(self.query.as_str());
+        if self.initial_settings_loaded
+            && should_warmup_service_on_window_show(
+                &self.settings,
+                next_q_preview,
+                self.folder_scope.is_some(),
+                self.category,
+                self.search_mode,
+            )
+        {
+            request_search_service_warmup();
+        }
         self.fetch_remote_settings(false, cx);
         self.fetch_pinned_state(cx);
         self.fetch_db_stats(cx);
         self.fetch_search_history(cx);
 
+        let mut had_non_empty_initial_query = false;
         if let Some(q) = initial_query {
             if !q.is_empty() {
+                had_non_empty_initial_query = true;
                 self.query = q.clone();
                 self.query_input.update(cx, |st, cx| {
                     st.set_value(q, window, cx);
@@ -1017,6 +1269,12 @@ impl SearchAppView {
             self.trigger_search(cx);
         } else if !scope_already_triggered
             && !self.has_any_rows()
+            && !should_defer_initial_empty_search(
+                is_ipc_connected(),
+                &self.query,
+                self.folder_scope.is_some(),
+                self.initial_settings_loaded,
+            )
             && (self.settings.empty_query_show_all
                 || !self.query.trim().is_empty()
                 || self.folder_scope.is_some())
@@ -1034,7 +1292,7 @@ impl SearchAppView {
             }
         }
         self.sync_input_placeholder(window, cx);
-        let should_select_all = !self.query.is_empty();
+        let should_select_all = !had_non_empty_initial_query && !self.query.is_empty();
         self.query_input.update(cx, |st, cx| {
             st.focus(window, cx);
             if should_select_all {
@@ -1144,16 +1402,27 @@ impl SearchAppView {
         self.column_reorder_drag = None;
         self.cat_reorder_drag = None;
         self.result_order_drag = None;
+        self.home_section_drag = None;
+        self.pinned_item_card_drag = None;
+        self.pinned_item_ctx_menu = None;
+        self.pinned_item_editor_modal = None;
+        self.pinned_category_drag = None;
+        self.pinned_category_ctx_menu = None;
+        self.pinned_category_modal = None;
         self.cat_context_menu = None;
         self.vscroll_drag = None;
         self.hscroll_drag = None;
         self.history_dropdown_open = false;
         self.pinned_popover_open = false;
-        self.rename_modal = None;
+        self.selection = batch::Selection::default();
+        if !self.batch.as_ref().is_some_and(|b| b.busy) { self.batch = None; }
+        self.inline_rename = None;
+        self.restore_query_focus = false;
         self.column_manager_modal = None;
         self.property_picker_modal = None;
         self.pinned_editor_modal = None;
         self.pending_scope_from_picker = None;
+        self.pending_hide_after_open = false;
         self.folder_picker_open = false;
         self.stop_active_search(cx);
         // 仅关闭服务端分页会话（不 0ms 暴清图标与首屏前 24 条结果，连续高频 Alt+Space 零闪烁；30s 后由温瘦身回收）
@@ -1449,6 +1718,23 @@ impl SearchAppView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::query_pipeline::{
+        resolve_empty_query_show_all_with_override,
+        should_reject_viewport_open_for_empty_start_page,
+    };
+
+    #[test]
+    fn rename_selects_stem_or_complete_directory_and_dotfile() {
+        for (name, directory, stem) in [
+            ("项目报告.pdf", false, "项目报告"),
+            ("archive.tar.gz", false, "archive.tar"),
+            (".gitignore", false, ".gitignore"),
+            ("文档.2026", true, "文档.2026"),
+            ("README", false, "README"),
+        ] {
+            assert_eq!(&name[..rename_stem_end(name, directory)], stem);
+        }
+    }
 
     #[test]
     fn canonical_backend_search_mode_never_emits_invalid_filename_token() {
@@ -1592,25 +1878,33 @@ mod tests {
 
     #[test]
     fn categories_and_syntax_guide_cover_full_production_specs() {
-        assert_eq!(SEARCH_CATEGORIES.len(), 12);
+        assert_eq!(SEARCH_CATEGORIES.len(), 13);
         assert_eq!(SEARCH_CATEGORIES[3].id, "system");
         assert_eq!(SEARCH_CATEGORIES[3].prefix, "cmd:");
+        assert_eq!(SEARCH_CATEGORIES[4].id, "shortcut");
+        assert_eq!(SEARCH_CATEGORIES[4].prefix, "lnk:");
         assert!(is_local_only_prefix_query("env", "system"));
         assert_eq!(
             compose_backend_query("env", "system", None, None),
             "cmd:env"
         );
         assert_eq!(detect_explicit_category_from_query("cmd:env"), Some("system"));
+        assert_eq!(detect_explicit_category_from_query("lnk:微信"), Some("shortcut"));
+        assert_eq!(detect_explicit_category_from_query("shortcut:vscode"), Some("shortcut"));
+        assert_eq!(detect_explicit_category_from_query("快捷方式:桌面"), Some("shortcut"));
         assert_eq!(strip_leading_category_prefix("cmd:env"), "env");
+        assert_eq!(strip_leading_category_prefix("lnk:微信"), "微信");
+        assert_eq!(strip_leading_category_prefix("快捷方式:桌面"), "桌面");
         assert_eq!(
             format_relative_dir_in_scope("D:\\Work\\Sub", Some("D:\\Work")),
             ".\\Sub"
         );
         assert_eq!(localize_index_phase("syncing"), "正在同步变更");
-        assert!(SYNTAX_GUIDE_ITEMS.len() >= 40);
+        assert!(SYNTAX_GUIDE_ITEMS.len() >= 41);
         assert!(SYNTAX_GUIDE_ITEMS.iter().any(|i| i.example == "dc:thisweek"));
         assert!(SYNTAX_GUIDE_ITEMS.iter().any(|i| i.example == "wfn:Cargo.toml"));
         assert!(SYNTAX_GUIDE_ITEMS.iter().any(|i| i.example == "后缀:pdf;docx"));
+        assert!(SYNTAX_GUIDE_ITEMS.iter().any(|i| i.example == "lnk:code"));
         assert_eq!(
             compose_backend_query("dm:today", "doc", None, None),
             "doc: dm:today"
@@ -1619,8 +1913,14 @@ mod tests {
             compose_backend_query("size:>10mb", "doc", None, None),
             "doc: size:>10mb"
         );
+        assert_eq!(
+            compose_backend_query("wechat", "shortcut", None, None),
+            "lnk: wechat"
+        );
         assert_eq!(visual_category_for_ext("server.ts", false), "code");
         assert_eq!(visual_category_for_ext("clip.m2ts", false), "video");
+        assert_eq!(visual_category_for_ext("WeChat.lnk", false), "shortcut");
+        assert_eq!(visual_category_for_ext("Steam.url", false), "shortcut");
         assert_eq!(SYNTAX_TABS.len(), 5);
         assert_eq!(HOME_QUICK_EXAMPLES.len(), 6);
         assert!(is_initializing_error_text("Search service initializing"));
@@ -1933,5 +2233,160 @@ mod tests {
         }))
         .unwrap();
         assert!(SearchAppView::resolve_hit_scope_folder(&bm_hit).is_none());
+    }
+
+    #[test]
+    fn settings_fetch_singleflight_coalesces_eight_concurrent_calls_to_one_in_flight_plus_one_trailing() {
+        let mut sf = SettingsFetchSingleflight::default();
+        assert!(!sf.is_in_flight());
+
+        // 同毫秒爆发 8 次 fetch_remote_settings：仅第 1 次获得在途派发权，其余 7 次折叠为 1 次尾随重跑
+        let mut dispatched = 0usize;
+        for _ in 0..8 {
+            if sf.begin_or_coalesce() {
+                dispatched += 1;
+            }
+        }
+        assert_eq!(dispatched, 1);
+        assert!(sf.is_in_flight());
+
+        // 第 1 次在途回包后：清空在途标记并精准放行最多 1 次尾随补拉
+        assert!(sf.finish_and_take_pending());
+        assert!(!sf.is_in_flight());
+
+        // 发起尾随补拉；若期间无新触发，回包后彻底空闲不再重跑
+        assert!(sf.begin_or_coalesce());
+        assert!(sf.is_in_flight());
+        assert!(!sf.finish_and_take_pending());
+        assert!(!sf.is_in_flight());
+
+        // 空闲态下无 pending 时调用 finish_and_take_pending 保持幂等安全
+        assert!(!sf.finish_and_take_pending());
+        assert!(!sf.is_in_flight());
+    }
+
+    #[test]
+    fn honest_empty_index_state_guards_against_startup_flicker_and_detects_zero_records() {
+        // 1. 未拿到 getDbStats 有效回包前绝不误报空库（消除开窗闪烁）
+        assert!(!is_honest_empty_index_state(
+            true, false, false, false, false, false, false, "idle", 0
+        ));
+
+        // 2. 离线态、初始化中、查询中、重建中或正在扫描/同步阶段均不误报空库
+        assert!(!is_honest_empty_index_state(
+            false, true, false, false, false, false, false, "idle", 0
+        ));
+        assert!(!is_honest_empty_index_state(
+            true, true, true, false, false, false, false, "idle", 0
+        ));
+        assert!(!is_honest_empty_index_state(
+            true, true, false, true, false, false, false, "idle", 0
+        ));
+        assert!(!is_honest_empty_index_state(
+            true, true, false, false, true, false, false, "idle", 0
+        ));
+        assert!(!is_honest_empty_index_state(
+            true, true, false, false, false, true, false, "idle", 0
+        ));
+        assert!(!is_honest_empty_index_state(
+            true, true, false, false, false, false, true, "idle", 0
+        ));
+        assert!(!is_honest_empty_index_state(
+            true, true, false, false, false, false, false, "scanning", 0
+        ));
+
+        // 3. 索引记录非空时绝不报空库
+        assert!(!is_honest_empty_index_state(
+            true, true, false, false, false, false, false, "idle", 128_000
+        ));
+
+        // 4. 在线 + 已拿有效 stats + 非扫描/非重建 + phase 为 idle/ready/空 + 0 条记录 => 诚实空库态
+        assert!(is_honest_empty_index_state(
+            true, true, false, false, false, false, false, "idle", 0
+        ));
+        assert!(is_honest_empty_index_state(
+            true, true, false, false, false, false, false, "ready", 0
+        ));
+        assert!(is_honest_empty_index_state(
+            true, true, false, false, false, false, false, "", 0
+        ));
+    }
+
+    #[test]
+    fn issue_318_empty_query_start_page_guards_cold_start_sync_and_stale_viewport() {
+        // 1. 冷启联机且空输入无目录作用域，未收到首次 getSettings 前必须延迟首搜
+        assert!(should_defer_initial_empty_search(true, "", false, false));
+        assert!(should_defer_initial_empty_search(true, "   ", false, false));
+        // 收到首次配置后、带初始词/目录作用域或离线时不延迟
+        assert!(!should_defer_initial_empty_search(true, "", false, true));
+        assert!(!should_defer_initial_empty_search(true, "report", false, false));
+        assert!(!should_defer_initial_empty_search(true, "", true, false));
+        assert!(!should_defer_initial_empty_search(false, "", false, false));
+
+        // 2. ViewportOpened 空态守卫：仅当空输入 + 无目录作用域 + all 分类 + 设为快捷启动页时拦截过时全盘回包
+        assert!(should_reject_viewport_open_for_empty_start_page("", false, "all", false));
+        assert!(should_reject_viewport_open_for_empty_start_page("   ", false, "all", false));
+        assert!(!should_reject_viewport_open_for_empty_start_page("", false, "all", true));
+        assert!(!should_reject_viewport_open_for_empty_start_page("lnk:", false, "all", false));
+        assert!(!should_reject_viewport_open_for_empty_start_page("", true, "all", false));
+        assert!(!should_reject_viewport_open_for_empty_start_page("", false, "shortcut", false));
+
+        // 3. RemoteSearchSyncSnapshot 必须感知 empty_query_show_all 与启动页子开关变更
+        let mut s_all = SearchUserSettings::default();
+        let snap_all = RemoteSearchSyncSnapshot::capture(&s_all, "name", "all");
+        s_all.empty_query_show_all = false;
+        let snap_start = RemoteSearchSyncSnapshot::capture(&s_all, "name", "all");
+        assert!(snap_all.needs_requery(&snap_start));
+        assert!(snap_all.needs_redraw(&snap_start));
+
+        let mut s_pin = s_all.clone();
+        s_pin.show_pinned_on_empty = true;
+        let snap_pin = RemoteSearchSyncSnapshot::capture(&s_pin, "name", "all");
+        assert!(!snap_start.needs_requery(&snap_pin));
+        assert!(snap_start.needs_redraw(&snap_pin));
+
+        // 4. 本地点击切换后的短窗口保护：防止在途旧 getSettings 闪回覆盖，一旦远端追平即自动清除保护
+        let now = Instant::now();
+        let mut ov = Some((false, now));
+        assert!(!resolve_empty_query_show_all_with_override(true, &mut ov, now + Duration::from_millis(200)));
+        assert!(ov.is_some());
+        assert!(!resolve_empty_query_show_all_with_override(false, &mut ov, now + Duration::from_millis(300)));
+        assert!(ov.is_none());
+        let mut ov_expired = Some((false, now));
+        assert!(resolve_empty_query_show_all_with_override(true, &mut ov_expired, now + Duration::from_secs(3)));
+        assert!(ov_expired.is_none());
+    }
+
+    #[test]
+    fn shortcut_hit_parses_metadata_and_supports_disk_scope_and_admin_launch() {
+        let hit = parse_hit_from_json(&json!({
+            "name": "Visual Studio Code.lnk",
+            "path": "C:\\Users\\Demo\\Desktop\\Visual Studio Code.lnk",
+            "resultType": "shortcut",
+            "isDirectory": false,
+            "size": 1536
+        }))
+        .expect("shortcut parsed");
+        assert_eq!(hit.result_type, "shortcut");
+        assert_eq!(hit.category, "shortcut");
+        assert_eq!(hit.ext_label, "LNK");
+        assert!(can_run_as_admin_hit(&hit));
+        assert_eq!(
+            SearchAppView::resolve_hit_scope_folder(&hit).as_deref(),
+            Some("C:\\Users\\Demo\\Desktop")
+        );
+    }
+
+    #[test]
+    fn prefs_first_run_hint_avoids_cold_start_flicker_and_retires_once_discovered() {
+        // 联机冷启尚未收到首包配置前绝不提前闪亮，防老用户闪烁
+        assert!(!should_show_prefs_first_run_hint(true, false, false, false));
+        // 首包落定且从未点过设置 -> 亮起首次主题色胶囊 + 提示点
+        assert!(should_show_prefs_first_run_hint(true, true, false, false));
+        // 离线预览模式未看过也正常展示首次醒目态
+        assert!(should_show_prefs_first_run_hint(false, false, false, false));
+        // 设置抽屉已展开或已点击过一次 -> 永久退去首次醒目态，回归低调常驻「设置」胶囊
+        assert!(!should_show_prefs_first_run_hint(true, true, false, true));
+        assert!(!should_show_prefs_first_run_hint(true, true, true, false));
     }
 }

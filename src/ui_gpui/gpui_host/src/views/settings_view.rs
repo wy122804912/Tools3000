@@ -39,7 +39,7 @@ use tools3000_settings_model::{
     action_label_en, build_domain_update_rpc_with_context, count_modified_settings_for_page,
     default_active_plugins, default_sub_tab, default_value, evaluate_dependency,
     evaluate_dependency_hints, find_page_by_id, float_stepper_from_hundredths,
-    float_stepper_to_hundredths, hotkey_supports_app_exclusion, is_modified,
+    float_stepper_to_hundredths, is_modified,
     is_page_visible_in_sidebar, is_setting_locked, normalize_plugin_id, normalize_setting_value,
     plugin_id_for_master_toggle, query_settings, resolve_domain_value,
     resolve_hotkey_display_name_i18n, write_dotted_value, ControlKind, DependencyEval,
@@ -62,7 +62,7 @@ use crate::theme_bridge::{
 use crate::ui_primitives::{
     animated_page_enter, cache_process_icon_uri, clear_app_icon_cache, clear_search_capsule,
     desktop_status_bar, elevated_card, flat_divider, floating_shadows, get_cached_process_icon,
-    hotkey_empty_prompt, hotkey_exclusion_trigger, hotkey_recorder_slot, hotkey_recording_prompt,
+    hotkey_empty_prompt, hotkey_recorder_slot, hotkey_recording_prompt,
     kbd_combo,
     kbd_combo_compact, mono_nav_icon, paper_surface, pill_shadows, section_heading, segmented_item,
     segmented_track, t3k_btn_icon, t3k_button, truncated_text_with_tooltip, T3kButton,
@@ -72,13 +72,14 @@ use crate::ui_primitives::{
 use crate::window_shell::{current_working_set_mb, GpuiHostDiagnostics};
 
 #[path = "settings_modals/mod.rs"]
-mod settings_modals;
+pub(super) mod settings_modals;
 #[path = "settings_topbar.rs"]
 mod settings_topbar;
 #[path = "gesture_studio.rs"]
 pub(super) mod gesture_studio;
 #[path = "settings_system/mod.rs"]
 mod pages_system;
+use pages_system::{is_bare_single_key_hotkey, sided_space_hotkey_suggestion};
 #[path = "stats_studio.rs"]
 mod stats_studio;
 #[path = "settings_media/mod.rs"]
@@ -238,15 +239,39 @@ pub fn extract_snap_layouts_array(domain_val: &Value) -> Option<&Vec<Value>> {
 pub(super) fn resolve_snap_layout_zones(lay: &Value) -> Vec<SnapZoneRect> {
     if let Some(arr) = lay.get("zones").and_then(Value::as_array) {
         if !arr.is_empty() {
-            return arr
+            // 兼容两套坐标口径：Rust 原始 0..1 归一化坐标与 C++ translateRustLayoutToUi 输出的 0..100 百分比坐标，
+            // 混用会让 Canvas 布局全部分区跑到画布外而呈现空白预览/空白缩略图。
+            let mut raw: Vec<(f32, f32, f32, f32)> = arr
                 .iter()
+                .map(|z| {
+                    let x = z.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                    let y = z.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                    let w = z
+                        .get("w")
+                        .or_else(|| z.get("width"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.5) as f32;
+                    let h = z
+                        .get("h")
+                        .or_else(|| z.get("height"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(1.0) as f32;
+                    (x, y, w, h)
+                })
+                .collect();
+            let percent_scale = raw.iter().any(|(x, y, w, h)| *x > 1.0 || *y > 1.0 || *w > 1.0 || *h > 1.0);
+            if percent_scale {
+                for r in &mut raw { r.0 /= 100.0; r.1 /= 100.0; r.2 /= 100.0; r.3 /= 100.0; }
+            }
+            return raw
+                .into_iter()
                 .enumerate()
-                .map(|(i, z)| SnapZoneRect {
+                .map(|(i, (x, y, w, h))| SnapZoneRect {
                     index: i + 1,
-                    x_pct: z.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32,
-                    y_pct: z.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32,
-                    w_pct: z.get("w").and_then(Value::as_f64).unwrap_or(0.5) as f32,
-                    h_pct: z.get("h").and_then(Value::as_f64).unwrap_or(1.0) as f32,
+                    x_pct: x.clamp(0.0, 1.0),
+                    y_pct: y.clamp(0.0, 1.0),
+                    w_pct: w.clamp(0.05, 1.0),
+                    h_pct: h.clamp(0.05, 1.0),
                 })
                 .collect();
         }
@@ -577,6 +602,24 @@ pub fn format_recorded_hotkey_ex(ev: &KeyDownEvent, allow_single_key: bool) -> O
         "left" => "Left".to_string(),
         "right" => "Right".to_string(),
         "`" | "backquote" => "`".to_string(),
+        "printscreen" | "prtsc" | "snapshot" => "PrintScreen".to_string(),
+        "pause" => "Pause".to_string(),
+        "scrolllock" => "ScrollLock".to_string(),
+        "numpadadd" | "num+" => "Num+".to_string(),
+        "numpadsubtract" | "num-" => "Num-".to_string(),
+        "numpadmultiply" | "num*" => "Num*".to_string(),
+        "numpaddivide" | "num/" => "Num/".to_string(),
+        "numpaddecimal" | "num." => "Num.".to_string(),
+        other if other.starts_with("numpad") && other.len() == 7 && other.as_bytes()[6].is_ascii_digit() => {
+            format!("Num{}", other.as_bytes()[6] as char)
+        }
+        "volumemute" | "audiovolumemute" => "VolumeMute".to_string(),
+        "volumedown" | "audiovolumedown" => "VolumeDown".to_string(),
+        "volumeup" | "audiovolumeup" => "VolumeUp".to_string(),
+        "medianext" | "mediatracknext" => "MediaNext".to_string(),
+        "mediaprev" | "mediatrackprevious" => "MediaPrev".to_string(),
+        "mediastop" => "MediaStop".to_string(),
+        "mediaplaypause" => "MediaPlayPause".to_string(),
         other if other.starts_with('f') && other.len() <= 3 && other[1..].chars().all(|c| c.is_ascii_digit()) => {
             other.to_ascii_uppercase()
         }
@@ -591,13 +634,9 @@ pub fn format_recorded_hotkey_ex(ev: &KeyDownEvent, allow_single_key: bool) -> O
     };
 
     let m = ev.keystroke.modifiers;
-    let is_fn_key = key_token
-        .strip_prefix('F')
-        .and_then(|s| s.parse::<u8>().ok())
-        .is_some_and(|n| (1..=24).contains(&n));
-    // 非单键模式（全局热键）：必须包含 Ctrl/Alt/Win 主修饰键，或是 F1~F24 功能键；
-    // 严禁裸单键与纯 Shift+<字母/数字/空格/标点>（例如 Shift+A / Shift+1 / Shift+Space）劫持日常打字！
-    if !allow_single_key && !m.control && !m.alt && !m.platform && !is_fn_key {
+    let is_safe_solo = pages_media::capture_toolbar::is_safe_solo_global_key_token(&key_token);
+    // 非单键模式（全局热键）：与 C++ HotkeyDef::isSafe() 1:1 对齐，放行 Ctrl/Alt/Win 组合与安全独立功能键
+    if !allow_single_key && !m.control && !m.alt && !m.platform && !is_safe_solo {
         return None;
     }
 
@@ -711,6 +750,11 @@ pub(super) fn inline_hotkey_allows_system_combos(target: &str) -> bool {
 }
 
 /// 全局触发类内联热键（WindowKit 热键、动作流热键、远控急救热键等）须拦截系统硬保留键
+/// 全站设置页唯一内容区最大宽度（单一事实源 SSOT）：
+/// 1280px 笔记本 / 竖屏 / 1080p@125%-150% 自动 100% 铺满；
+/// 2K / 4K / 21:9 / 32:9 带鱼屏下全站 24 页页头、二级 Tab、工作台与表单卡片 100% 同一垂直边线对称居中，0px 跳动。
+pub(super) const SETTINGS_CANVAS_MAX_W: f32 = 1400.0;
+
 pub(super) fn inline_hotkey_blocks_hard_reserved(target: &str) -> bool {
     target.starts_with("wm-hk:")
         || target.starts_with("workflow:")
@@ -1123,8 +1167,6 @@ pub struct SettingsAppView {
     pub(super) history_starred_only: bool,
     pub(super) history_app_filter: String,
     pub(super) cap_tmpl_debounce_seq: u64,
-    pub(super) capture_toolbar_customizer_open: bool,
-    capture_toolbar_drag: Option<pages_media::CaptureToolbarDrag>,
     pub(super) ocr_status: Value,
     pub(super) inpaint_status: Value,
     pub(super) clipboard_stats: Value,
@@ -1328,7 +1370,6 @@ impl SettingsAppView {
                 }
             } else {
                 this.cancel_hotkey_recording(cx);
-                this.capture_toolbar_drag = None;
                 crate::window_shell::save_settings_window_placement("Tools3000 设置中心");
             }
         }));
@@ -1556,8 +1597,6 @@ impl SettingsAppView {
             history_starred_only: false,
             history_app_filter: String::new(),
             cap_tmpl_debounce_seq: 0,
-            capture_toolbar_customizer_open: open_toolbar_customizer,
-            capture_toolbar_drag: None,
             ocr_status: json!({}),
             inpaint_status: json!({}),
             clipboard_stats: json!({}),
@@ -1832,14 +1871,7 @@ impl SettingsAppView {
         }
         let (_, masked) = slot.spec();
         let ph = slot.localized_placeholder();
-        let initial_val = slot.backup_field_key().and_then(|key| {
-            let b = self.domains.get("backup")?;
-            let s = b.get("settings").unwrap_or(b);
-            s.get(key)
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty())
-                .map(ToString::to_string)
-        });
+        let initial_val = self.backup_cached_field(slot).filter(|v| !v.is_empty());
         let entity = cx.new(|cx| {
             let mut st = InputState::new(window, cx).placeholder(ph);
             if masked {
@@ -1901,13 +1933,8 @@ impl SettingsAppView {
         if let Some(ent) = self.lazy_inputs.get(&slot) {
             return ent.read(cx).value().to_string();
         }
-        if let Some(key) = slot.backup_field_key() {
-            if let Some(b) = self.domains.get("backup") {
-                let s = b.get("settings").unwrap_or(b);
-                if let Some(v) = s.get(key).and_then(Value::as_str) {
-                    return v.to_string();
-                }
-            }
+        if let Some(val) = self.backup_cached_field(slot) {
+            return val;
         }
         String::new()
     }
@@ -2007,12 +2034,16 @@ impl SettingsAppView {
         // 先淘汰不再属于当前页/弹窗的懒输入实体及其事件订阅
         self.lazy_inputs.retain(|slot, _| needed.contains(slot));
         self.lazy_input_subs.retain(|slot, _| needed.contains(slot));
+        let has_backup_inputs = needed.contains(&LazyInputSlot::BackupFolder);
         // 若离开云备份区域，下次重进可重新按最新后端域水合
-        if !needed.contains(&LazyInputSlot::BackupFolder) {
+        if !has_backup_inputs {
             self.backup_hydrated = false;
         }
         for slot in needed {
             let _ = self.ensure_lazy_input(slot, window, cx);
+        }
+        if has_backup_inputs {
+            self.sync_backup_inputs_hydration_state(window, cx);
         }
     }
 
@@ -2061,11 +2092,9 @@ impl SettingsAppView {
         self.active_page = target.to_string();
         if target == "capture" && sub_tab.as_deref() == Some("toolbar_customizer") {
             self.active_sub_tab = "screenshot".to_string();
-            self.capture_toolbar_customizer_open = true;
         } else {
             self.active_sub_tab = sub_tab.unwrap_or_else(|| default_sub_tab(target).to_string());
         }
-        self.capture_toolbar_drag = None;
         self.main_scroll_handle.set_offset(point(px(0.0), px(0.0)));
         self.search_query.clear();
         self.modified_only = false;
@@ -2141,18 +2170,7 @@ impl SettingsAppView {
             | "capture:toolbarConfigChanged" => {
                 self.fetch_rpc_into("capture", "capture.getSettings", json!({}), cx);
             }
-            "capture:openToolbarCustomizer" | "capture.openToolbarCustomizer" => {
-                self.navigate("capture", Some("screenshot".to_string()), cx);
-                self.capture_toolbar_customizer_open = true;
-                self.fetch_rpc_into("capture", "capture.getSettings", json!({}), cx);
-                cx.notify();
-            }
             "ui:openSettings" | "settings:open" | "settings:navigate" => {
-                let focus_section = payload
-                    .get("focusSection")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
                 let target_page = payload
                     .get("page")
                     .or_else(|| payload.get("navId"))
@@ -2165,12 +2183,7 @@ impl SettingsAppView {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
-                if focus_section == "toolbar_customizer" {
-                    self.navigate("capture", Some("screenshot".to_string()), cx);
-                    self.capture_toolbar_customizer_open = true;
-                    self.fetch_rpc_into("capture", "capture.getSettings", json!({}), cx);
-                    cx.notify();
-                } else if let Some(pg) = target_page {
+                if let Some(pg) = target_page {
                     self.navigate(pg, target_sub_tab, cx);
                 }
             }
@@ -2524,6 +2537,23 @@ impl SettingsAppView {
                     self.fetch_rpc_into("ocr", "ocr.getSettings", json!({}), cx);
                     self.fetch_rpc_into("_ocr_status", "ocr.getStatus", json!({}), cx);
                 }
+            }
+            "translate:settingsChanged" | "translate.settingsChanged" => {
+                if self.active_page == "ocr" || self.domains.contains_key("translate") {
+                    self.fetch_rpc_into("translate", "translate.getSettings", json!({}), cx);
+                }
+            }
+            "config:changed" | "config.changed" => {
+                self.domains.clear();
+                let cur_page = self.active_page.clone();
+                if cur_page != "general" {
+                    self.fetch_rpc_into("general", "general.getSettings", json!({}), cx);
+                    self.fetch_rpc_into("_backup_settings", "backup.getSettings", json!({}), cx);
+                }
+                self.fetch_rpc_into("_plugins", "plugins.getAll", json!({}), cx);
+                self.fetch_rpc_into("_hotkeys", "hotkey.getAll", json!({}), cx);
+                self.fetch_rpc_into("_hotkey_exclusions", "hotkey.getExclusions", json!({}), cx);
+                self.fetch_domain_for_page(&cur_page, cx);
             }
             _ => {}
         }
@@ -2917,6 +2947,12 @@ impl SettingsAppView {
             self.fetch_rpc_into("dev_toolbox", "devToolbox.getSettings", json!({}), cx);
         }
         self.fetch_rpc_into("_stats_palette_pref", "config.get", json!({ "key": "/stats/heatmapPalette" }), cx);
+        self.fetch_rpc_into(
+            settings_modals::FB_HISTORY_DOMAIN_KEY,
+            "feedback.getHistory",
+            json!({}),
+            cx,
+        );
     }
 
     pub(super) fn fetch_domain_for_page(&self, page: &str, cx: &mut Context<Self>) {
@@ -3342,6 +3378,10 @@ impl SettingsAppView {
                             }
                         }
                     }
+                    if let Some(fs_arr) = v.get("fullscreenExempt").and_then(Value::as_array) {
+                        self.ui_values
+                            .insert("_hk_fullscreen_exempt".into(), Value::Array(fs_arr.clone()));
+                    }
                 }
                 "_changelog_state" => {
                     self.changelog_state = v.clone();
@@ -3351,6 +3391,25 @@ impl SettingsAppView {
                     {
                         self.startup_gate_checked = true;
                         self.active_modal = Some(ActiveModal::WhatsNew);
+                    }
+                }
+                settings_modals::FB_HISTORY_DOMAIN_KEY => {
+                    self.ui_flags.remove(settings_modals::FB_HISTORY_REFRESHING_KEY);
+                    let has_items = v
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty());
+                    self.domains.insert(k, v);
+                    if has_items
+                        && !self
+                            .ui_flags
+                            .get(settings_modals::FB_HISTORY_AUTO_REFRESHED_KEY)
+                            .copied()
+                            .unwrap_or(false)
+                    {
+                        self.ui_flags
+                            .insert(settings_modals::FB_HISTORY_AUTO_REFRESHED_KEY.into(), true);
+                        self.trigger_feedback_history_refresh(false, cx);
                     }
                 }
                 "_onboarding_done" => {
@@ -3413,17 +3472,13 @@ impl SettingsAppView {
                     self.file_manager_config = v;
                 }
                 "_backup_settings" => {
-                    if let Some(folders) = v.get("detectedFolders").and_then(Value::as_array) {
-                        self.backup_detected_folders = folders.clone();
-                    }
-                    if let Some(s) = v.get("settings") {
-                        self.hydrate_backup_form(s, window, cx);
-                    }
-                    self.ui_values.insert("backup_meta".into(), v);
+                    self.on_backup_settings_received(v, window, cx);
                 }
                 "_backup_snapshots" => {
-                    if let Some(arr) = v.get("snapshots").and_then(Value::as_array) {
-                        self.backup_snapshots = arr.clone();
+                    if v.get("success").and_then(Value::as_bool).unwrap_or(true) {
+                        if let Some(arr) = v.get("snapshots").and_then(Value::as_array) {
+                            self.backup_snapshots = arr.clone();
+                        }
                     }
                 }
                 sync_tag @ ("__bak_save_then_run"
@@ -3752,7 +3807,19 @@ impl SettingsAppView {
                 self.feedback_submitting = false;
                 let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
                 if ok {
+                    let is_relay_ok = val
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .is_some_and(|m| m == "relay_submitted");
                     self.feedback_result = Some(val);
+                    if is_relay_ok && is_ipc_connected() {
+                        self.fetch_rpc_into(
+                            settings_modals::FB_HISTORY_DOMAIN_KEY,
+                            "feedback.getHistory",
+                            json!({}),
+                            cx,
+                        );
+                    }
                     self.toast_text = Some((
                         i18n::t_or_str(
                             "",
@@ -4035,7 +4102,7 @@ impl SettingsAppView {
         }
     }
 
-    fn hydrate_backup_form(&mut self, s: &Value, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn hydrate_backup_form(&mut self, s: &Value, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(en) = s.get("enabled").and_then(Value::as_bool) {
             self.backup_enabled = en;
         }
@@ -4070,29 +4137,10 @@ impl SettingsAppView {
                 ));
             }
         }
-        if !self.backup_hydrated {
-            let mut hydrated_any = false;
-            for slot in [
-                LazyInputSlot::BackupFolder,
-                LazyInputSlot::BackupWebdavUrl,
-                LazyInputSlot::BackupWebdavUser,
-                LazyInputSlot::BackupS3Endpoint,
-                LazyInputSlot::BackupS3Region,
-                LazyInputSlot::BackupS3Bucket,
-                LazyInputSlot::BackupS3Prefix,
-                LazyInputSlot::BackupS3Ak,
-            ] {
-                if let (Some(inp), Some(key)) = (self.try_lazy_input(slot).cloned(), slot.backup_field_key()) {
-                    hydrated_any = true;
-                    if let Some(val) = s.get(key).and_then(Value::as_str) {
-                        let owned = val.to_string();
-                        inp.update(cx, |st, cx| st.set_value(owned, window, cx));
-                    }
-                }
-            }
-            if hydrated_any {
-                self.backup_hydrated = true;
-            }
+        if !self.backup_hydrated
+            && self.hydrate_backup_inputs_from_settings(s, false, window, cx)
+        {
+            self.backup_hydrated = true;
         }
     }
 
@@ -4245,6 +4293,33 @@ impl SettingsAppView {
             .entry(def.domain.to_string())
             .or_insert_with(|| json!({}));
         write_dotted_value(dom, def.field_path, normalized.clone());
+
+        // 全局「相邻分区窗口间距」变更时乐观同步各布局的 gap，
+        // 让同页的显示器实时预览与布局缩略图无需等待后端刷新即可立即呈现新像素间距
+        if def.id == "wm-snap-gap" {
+            if let Some(gap_px) = normalized
+                .as_i64()
+                .or_else(|| normalized.as_f64().map(|v| v.round() as i64))
+            {
+                let gap_px = gap_px.clamp(0, 48);
+                if let Some(layouts) = dom
+                    .pointer_mut("/settings/snapZones/layouts")
+                    .and_then(Value::as_array_mut)
+                {
+                    for layout in layouts {
+                        if let Some(obj) = layout.as_object_mut() {
+                            let show_spacing = obj
+                                .get("showSpacing")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true);
+                            if show_spacing {
+                                obj.insert("gap".into(), json!(gap_px));
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // 实时同步语言、RTL 方向与字族栈
         if def.id == "gen-language" {
@@ -4521,25 +4596,22 @@ impl SettingsAppView {
         self.recording_hotkey = None;
         self.last_mod_tap = None;
         let allow_system_combos = inline_hotkey_allows_system_combos(&t);
+        let allow_mouse = pages_media::capture_toolbar::inline_hotkey_allows_mouse_button(&t);
         self.inline_hotkey_target = Some(t);
         self.inline_hotkey_allow_single = allow_single_key;
         if is_ipc_connected() {
             call_rpc_fire_and_forget(
                 "settings",
                 "hotkey.setPaused",
-                json!({
-                    "paused": true,
-                    "nativeCapture": true,
-                    "allowSystemCombos": allow_system_combos
-                }),
+                json!({ "paused": true, "nativeCapture": true, "allowSystemCombos": allow_system_combos }),
             );
         }
         self.toast_text = Some((
-            i18n::t_or_str(
-                "",
-                "正在录制快捷键，请按下目标按键组合（Backspace 清空 · Esc 取消）",
-                "Recording shortcut: press target key combo (Backspace to clear · Esc to cancel)",
-            ),
+            if allow_mouse {
+                i18n::t_or_str("", "正在录制快捷键，请按下键盘按键、鼠标中键或侧键（Backspace 清空 · Esc 取消）", "Recording shortcut: press key, middle click, or mouse X1/X2 (Backspace to clear · Esc to cancel)")
+            } else {
+                i18n::t_or_str("", "正在录制快捷键，请按下目标按键组合（Backspace 清空 · Esc 取消）", "Recording shortcut: press target key combo (Backspace to clear · Esc to cancel)")
+            },
             false,
         ));
         cx.notify();
@@ -4665,21 +4737,7 @@ impl SettingsAppView {
                 .insert(format!("recorded_hk:{target}"), combo.to_string());
         }
         self.toast_text = Some((
-            if combo.is_empty() {
-                i18n::t_or_str("", "已清空快捷键绑定", "Cleared shortcut binding")
-            } else if combo.eq_ignore_ascii_case("Ctrl+Space") {
-                fmt_bilingual(
-                    "已录制快捷键：{{combo}}（将由底层钩子接管系统默认中英文切换键）",
-                    "Recorded shortcut: {{combo}} (system IME toggle overridden by low-level hook)",
-                    &[("combo", combo)],
-                )
-            } else {
-                fmt_bilingual(
-                    "已录制快捷键：{{combo}}",
-                    "Recorded shortcut: {{combo}}",
-                    &[("combo", combo)],
-                )
-            },
+            pages_media::capture_toolbar::format_inline_recorded_toast(target, combo),
             false,
         ));
         cx.notify();
@@ -4994,6 +5052,9 @@ impl SettingsAppView {
                 return;
             }
             if let Some(combo) = format_recorded_hotkey_ex(ev, self.inline_hotkey_allow_single) {
+                if combo == "Win" && !inline_hotkey_allows_system_combos(&target) {
+                    return;
+                }
                 self.finish_inline_hotkey_recording(&target, &combo, cx);
             }
             return;
@@ -5005,14 +5066,21 @@ impl SettingsAppView {
                 self.fetch_rpc_into("_stats_locks", "stats.getKeyboardLockStates", json!({}), cx);
             }
         }
-        // 1.45 截图工具栏拖拽排序态按 Esc 优先取消拖拽
-        if self.capture_toolbar_drag.is_some() && key == "escape" {
-            self.cancel_capture_toolbar_drag(cx);
-            return;
-        }
         // 1.5 顶栏弹出浮卡打开时按 Esc 优先优雅关闭
         if self.active_topbar_popover.is_some() && key == "escape" {
             self.active_topbar_popover = None;
+            cx.notify();
+            return;
+        }
+        // 1.52 翻译页内「添加翻译服务」分组面板打开时按 Esc 关闭
+        if key == "escape"
+            && self
+                .ui_flags
+                .get("tr_add_picker_open")
+                .copied()
+                .unwrap_or(false)
+        {
+            self.ui_flags.insert("tr_add_picker_open".into(), false);
             cx.notify();
             return;
         }
@@ -5478,11 +5546,12 @@ impl SettingsAppView {
         def: &'static SettingDef,
         pal: GpuiPalette,
         is_first: bool,
+        is_last: bool,
         is_narrow: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        self.render_setting_row_impl(def, pal, is_first, is_narrow, false, window, cx)
+        self.render_setting_row_impl(def, pal, is_first, is_last, is_narrow, false, window, cx)
     }
 
     /// 供专属结构化页签按 Schema ID 精准复用统一 SettingRow（共享修改标记、恢复默认、策略锁与依赖门禁，杜绝重复实现）
@@ -5505,6 +5574,7 @@ impl SettingsAppView {
                 def,
                 pal,
                 is_first,
+                false,
                 is_narrow,
                 suppress_child_indent,
                 window,
@@ -5519,6 +5589,7 @@ impl SettingsAppView {
         def: &'static SettingDef,
         pal: GpuiPalette,
         is_first: bool,
+        is_last: bool,
         is_narrow: bool,
         suppress_child_indent: bool,
         window: &mut Window,
@@ -5539,6 +5610,8 @@ impl SettingsAppView {
                 .px(px(16.0))
                 .py(px(12.0))
                 .when(!is_first, |r| r.border_t_1().border_color(pal.divider))
+                .when(is_first, |r| r.rounded_t(px(R_CARD - 1.0)))
+                .when(is_last, |r| r.rounded_b(px(R_CARD - 1.0)))
                 .gap(px(10.0))
                 .items_start()
                 .bg(pal.surface_elevated)
@@ -5806,7 +5879,7 @@ impl SettingsAppView {
                 if def.choices.len() <= 4 {
                     segmented_track(pal)
                         .flex_wrap()
-                        .when(!choice_use_inline_segmented, |el| el.max_w_full())
+                        .when(!choice_use_inline_segmented || is_narrow, |el| el.max_w_full())
                         .children(def.choices.iter().enumerate().map(|(idx, opt)| {
                             let active = cur_s.eq_ignore_ascii_case(opt.value)
                                 || (cur_s.parse::<f64>().ok().zip(opt.value.parse::<f64>().ok()))
@@ -5872,11 +5945,11 @@ impl SettingsAppView {
                         self.inline_hotkey_target.as_deref() == Some(target_key.as_str());
                     let cur_preview = cur_str.trim().to_string();
                     let tk = target_key.clone();
-                    let inline_slot_tip = i18n::t_or_str(
-                        "",
-                        "点击键帽槽直接按下快捷键录制 (Esc 取消)",
-                        "Click slot and press keys to record shortcut (Esc to cancel)",
-                    );
+                    let inline_slot_tip = if allow_single {
+                        i18n::t_or_str("", "点击后按键盘键、鼠标中键或侧键录制 (Esc 取消)", "Click and press key, middle click, or mouse X1/X2 (Esc to cancel)")
+                    } else {
+                        i18n::t_or_str("", "点击键帽槽直接按下快捷键录制 (Esc 取消)", "Click slot and press keys to record shortcut (Esc to cancel)")
+                    };
                     h_dir()
                         .gap(px(6.0))
                         .items_center()
@@ -6195,134 +6268,7 @@ impl SettingsAppView {
                     )
                     .into_any_element()
             }
-            ControlKind::HotkeyRow => {
-                let hk_name = if !def.hotkey_or_action.is_empty() {
-                    def.hotkey_or_action
-                } else {
-                    def.field_path
-                };
-                let raw = val.as_str().map(str::trim).unwrap_or("");
-                let is_rec = self.recording_hotkey.as_deref() == Some(hk_name);
-                let conflict = self.hotkey_conflicts.get(hk_name).cloned();
-                let supports_excl = hotkey_supports_app_exclusion(hk_name);
-                let excl_apps: Vec<String> = self
-                    .per_hotkey_exclusions
-                    .get(hk_name)
-                    .cloned()
-                    .unwrap_or_default();
-                let setting_row_group = SharedString::from(format!("setting-row-{}", def.id));
-                let hk_start = hk_name.to_string();
-                let hk_clear = hk_name.to_string();
-                let hk_excl_name = hk_name.to_string();
-                let hk_slot_tip = i18n::t_or_str(
-                    "",
-                    "点击录制新的全局快捷键 (Esc 取消)",
-                    "Click to record a new global shortcut (Esc to cancel)",
-                );
-
-                v_flex()
-                    .items_end_dir()
-                    .flex_shrink_0()
-                    .gap(px(5.0))
-                    .child(
-                        h_dir()
-                            .gap(px(6.0))
-                            .items_center()
-                            .flex_wrap()
-                            .when(supports_excl, |row| {
-                                row.child(
-                                    hotkey_exclusion_trigger(
-                                        SharedString::from(format!("hk-excl-{}", def.id)),
-                                        setting_row_group.clone(),
-                                        &excl_apps,
-                                        pal,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_hotkey_exclusion_modal(hk_excl_name.clone(), cx);
-                                    })),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .child(
-                                        hotkey_recorder_slot(
-                                            SharedString::from(format!("hk-slot-{}", def.id)),
-                                            is_rec,
-                                            conflict.is_some(),
-                                            pal,
-                                        )
-                                        .tooltip(move |w, cx| Tooltip::new(hk_slot_tip.clone()).build(w, cx))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if is_rec {
-                                                this.cancel_hotkey_recording(cx);
-                                            } else {
-                                                this.begin_hotkey_recording(hk_start.clone(), cx);
-                                            }
-                                        }))
-                                        .child(if is_rec {
-                                            hotkey_recording_prompt(
-                                                i18n::t_or(
-                                                    "",
-                                                    "请按下快捷键... (Esc 取消)",
-                                                    "Press shortcut... (Esc to cancel)",
-                                                ),
-                                                pal,
-                                            )
-                                            .into_any_element()
-                                        } else if raw.is_empty() {
-                                            hotkey_empty_prompt(
-                                                i18n::t_or(
-                                                    "",
-                                                    "未绑定 · 点击录制",
-                                                    "Unbound · Click to record",
-                                                ),
-                                                pal,
-                                            )
-                                            .into_any_element()
-                                        } else {
-                                            kbd_combo(raw, pal).into_any_element()
-                                        }),
-                                    ),
-                            )
-                            .when(!raw.is_empty() && !is_rec, |row| {
-                                row.child(
-                                    icon_button(
-                                        SharedString::from(format!("hk-clr-{}", def.id)),
-                                        "x",
-                                        i18n::t_or("", "清空此快捷键绑定", "Clear this shortcut"),
-                                        BTN_H_COMPACT,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.apply_hotkey_binding(&hk_clear, "", cx);
-                                    })),
-                                )
-                            }),
-                    )
-                    .when_some(conflict, |col, msg| {
-                        let conflict_text = fmt_bilingual(
-                            "冲突：{{msg}}",
-                            "Conflict: {{msg}}",
-                            &[("msg", msg.as_str())],
-                        );
-                        col.child(
-                            h_dir()
-                                .gap(px(4.0))
-                                .items_center()
-                                .child(lucide_svg("circle-alert", 12.5).text_color(pal.danger))
-                                .child(
-                                    div()
-                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal.danger)
-                                        .child(conflict_text),
-                                ),
-                        )
-                    })
-                    .into_any_element()
-            }
+            ControlKind::HotkeyRow => self.render_hotkey_row_control(def, &val, pal, cx),
             ControlKind::ActionRow => {
                 let primary_label = if def.id == "gen-act-reset" && self.reset_confirm_pending {
                     i18n::t_or("", "确认重置全部设置", "Confirm Reset All Settings")
@@ -6486,16 +6432,22 @@ impl SettingsAppView {
                         .whitespace_normal()
                         .text_start_dir()
                         .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                        .line_height(crate::typography::spx(18.0))
                         .text_color(pal.text_muted)
                         .child(row_desc),
                 )
             });
 
+        // 2~4 项分段选择器在堆叠布局下必须贴合内容宽，严禁被 v_flex 默认 stretch 拉成右侧空心死灰槽
+        let is_compact_segmented_choice =
+            def.kind == ControlKind::Choice && def.choices.len() <= 4;
+
         // 当企业策略锁定或前置父开关关闭时，包裹交互屏蔽盾并柔和降透明，杜绝误点绕过
         let wrapped_control = if is_row_disabled {
-            div()
+            let inner = div()
                 .relative()
-                .when(stacked_control, |d| d.w_full())
+                .when(stacked_control && !is_compact_segmented_choice, |d| d.w_full())
+                .when(stacked_control && is_compact_segmented_choice, |d| d.max_w_full().min_w_0())
                 .when(!stacked_control, |d| d.flex_shrink_0())
                 .opacity(0.42)
                 .child(control_el)
@@ -6509,8 +6461,14 @@ impl SettingsAppView {
                             window.prevent_default();
                             cx.stop_propagation();
                         }),
-                )
-                .into_any_element()
+                );
+            if stacked_control && is_compact_segmented_choice {
+                h_dir().w_full().min_w_0().items_center().child(inner).into_any_element()
+            } else {
+                inner.into_any_element()
+            }
+        } else if stacked_control && is_compact_segmented_choice {
+            h_dir().w_full().min_w_0().items_center().child(control_el).into_any_element()
         } else if stacked_control {
             div().w_full().min_w_0().child(control_el).into_any_element()
         } else {
@@ -6533,7 +6491,7 @@ impl SettingsAppView {
                 .when(!is_first, |row| row.border_t_1().border_color(pal.divider))
                 .when(is_row_disabled, |row| row.bg(pal.wash))
                 .when(hover_highlight, |row| row.hover(move |s| s.bg(pal.wash)))
-                .gap(px(9.0))
+                .gap(px(11.0))
                 .when(is_child_row, |row| {
                     row.child(
                         div()
@@ -6601,11 +6559,16 @@ impl SettingsAppView {
             (PageCategory::CoreTools, i18n::t_or("", "效率工具", "Core Tools")),
             (PageCategory::Insights, i18n::t_or("", "洞察与关于", "Insights & About")),
         ];
-        let feedback_tip = i18n::t_or_str(
-            "",
-            "问题反馈与诊断打包",
-            "Feedback & Diagnostic Logs",
-        );
+        let fb_unread = self.feedback_history_unread_count();
+        let feedback_tip = if fb_unread > 0 {
+            fmt_bilingual(
+                "问题反馈与诊断打包（{{count}} 条新回复或进展）",
+                "Feedback & Diagnostic Logs ({{count}} unread updates)",
+                &[("count", &fb_unread.to_string())],
+            )
+        } else {
+            i18n::t_or_str("", "问题反馈与诊断打包", "Feedback & Diagnostic Logs")
+        };
         let onboarding_tip = i18n::t_or_str("", "打开使用引导", "Open Getting Started Guide");
 
         if collapsed {
@@ -6683,6 +6646,7 @@ impl SettingsAppView {
                         .child(
                             div()
                                 .id("rail-feedback")
+                                .relative()
                                 .size(px(28.0))
                                 .rounded(px(R_CONTROL))
                                 .flex()
@@ -6692,11 +6656,23 @@ impl SettingsAppView {
                                 .hover(move |s| s.bg(pal.wash))
                                 .tooltip(move |w, cx| Tooltip::new(fb_tip.clone()).build(w, cx))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.feedback_result = None;
-                                    this.active_modal = Some(ActiveModal::Feedback);
-                                    cx.notify();
+                                    this.open_feedback_modal(cx);
                                 }))
-                                .child(lucide_svg("message-square-plus", 14.0).text_color(pal.text_secondary)),
+                                .child(lucide_svg("message-square-plus", 14.0).text_color(pal.text_secondary))
+                                .when(fb_unread > 0, |btn| {
+                                    btn.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(3.0))
+                                            .when(!rtl, |d| d.right(px(3.0)))
+                                            .when(rtl, |d| d.left(px(3.0)))
+                                            .size(px(7.5))
+                                            .rounded(px(99.0))
+                                            .bg(pal.danger)
+                                            .border_1()
+                                            .border_color(pal.sidebar_bg),
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -6914,11 +6890,37 @@ impl SettingsAppView {
                                         Tooltip::new(feedback_tip.clone()).build(w, cx)
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.feedback_result = None;
-                                        this.active_modal = Some(ActiveModal::Feedback);
-                                        cx.notify();
+                                        this.open_feedback_modal(cx);
                                     }))
-                                    .child(lucide_svg("message-square-plus", scale_dim(13.0)).text_color(pal.text_muted))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                lucide_svg("message-square-plus", scale_dim(13.0))
+                                                    .text_color(if fb_unread > 0 {
+                                                        pal.accent_text
+                                                    } else {
+                                                        pal.text_muted
+                                                    }),
+                                            )
+                                            .when(fb_unread > 0, |wrap| {
+                                                wrap.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(-2.5))
+                                                        .when(!rtl, |d| d.right(px(-3.0)))
+                                                        .when(rtl, |d| d.left(px(-3.0)))
+                                                        .size(px(7.0))
+                                                        .rounded(px(99.0))
+                                                        .bg(pal.danger)
+                                                        .border_1()
+                                                        .border_color(pal.sidebar_bg),
+                                                )
+                                            }),
+                                    )
                                     .child(
                                         div()
                                             .min_w_0()
@@ -7182,12 +7184,18 @@ impl Render for SettingsAppView {
         if !suppress_schema_sections {
             rendered_section_cards.reserve(grouped_sections.len());
             for (sec_zh, sec_en, defs) in grouped_sections {
-                let mut rows = Vec::with_capacity(defs.len());
+                let defs_len = defs.len();
+                let mut rows = Vec::with_capacity(defs_len);
                 for (i, def) in defs.into_iter().enumerate() {
+                    let extra = self.render_wheel_selector_after_setting(def.id, pal, cx);
+                    let is_last = i + 1 == defs_len && extra.is_none();
                     rows.push(
-                        self.render_setting_row(def, pal, i == 0, is_narrow, window, cx)
+                        self.render_setting_row(def, pal, i == 0, is_last, is_narrow, window, cx)
                             .into_any_element(),
                     );
+                    if let Some(extra) = extra {
+                        rows.push(extra);
+                    }
                 }
                 let sec_title = i18n::t_or_str("", sec_zh, sec_en);
                 rendered_section_cards.push(
@@ -7205,20 +7213,14 @@ impl Render for SettingsAppView {
             None
         };
 
-        let is_workspace_page = matches!(
-            self.active_page.as_str(),
-            "stats"
-                | "performance"
-                | "window_manager"
-                | "gesture"
-                | "keyboard_remapper"
-                | "hotkeys"
-                | "capture"
-                | "ocr"
-                | "history"
-                | "search"
-        );
-        let canvas_max_w = if is_workspace_page { 1160.0 } else { 940.0 };
+        // SnapZones 排除应用名单已移至页签最末，位于全部自定义设置与通用 Schema 设置卡之后
+        let wm_snap_excluded_tail = if !searching && !self.modified_only {
+            self.render_wm_snap_excluded_tail(pal, window, cx)
+        } else {
+            None
+        };
+
+        // 全站唯一 1400px 流体对称居中容器（页头、二级 Tab、工作台、表单与排除名单 100% 同一垂线到底）
 
         // 打破「工作台永远压顶」一刀切：核心总开关与行为偏好应首屏直出的页面优先展示 Schema 卡片
         let schema_first = !searching
@@ -7239,7 +7241,7 @@ impl Render for SettingsAppView {
         let inner_canvas = v_flex()
             .w_full()
             .min_w_0()
-            .max_w(px(canvas_max_w))
+            .max_w(px(SETTINGS_CANVAS_MAX_W))
             .mx_auto()
             .px(px(if is_narrow { 20.0 } else { 28.0 }))
             .pt(px(14.0))
@@ -7334,6 +7336,7 @@ impl Render for SettingsAppView {
             .children(top_section_cards)
             .when_some(workbench_el, |c, el| c.child(el))
             .children(bottom_section_cards)
+            .when_some(wm_snap_excluded_tail, |c, el| c.child(el))
             // 仅看已修改态下本页已全部恢复默认时的友好空态引导（避免留下空白画布）
             .when(
                 !searching
@@ -7623,12 +7626,10 @@ impl Render for SettingsAppView {
             .relative()
             .bg(pal.window_bg)
             .text_color(pal.text_primary)
-            .on_mouse_down(
-                gpui_kit::MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.cancel_hotkey_recording_from_outside_mouse_down(cx);
-                }),
-            )
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|this, _, _, cx| { this.cancel_hotkey_recording_from_outside_mouse_down(cx); }))
+            .on_mouse_down(gpui_kit::MouseButton::Middle, cx.listener(|this, ev, _, cx| this.handle_inline_mouse_shortcut_down(ev, cx)))
+            .on_mouse_down(gpui_kit::MouseButton::Navigate(gpui_kit::NavigationDirection::Back), cx.listener(|this, ev, _, cx| this.handle_inline_mouse_shortcut_down(ev, cx)))
+            .on_mouse_down(gpui_kit::MouseButton::Navigate(gpui_kit::NavigationDirection::Forward), cx.listener(|this, ev, _, cx| this.handle_inline_mouse_shortcut_down(ev, cx)))
             .on_key_down(cx.listener(Self::handle_key_down))
             // 1. 极净 36px 外框一体顶栏（全面支持 RTL 逻辑镜像：品牌与快捷区随语种自动对调）
             .child(
@@ -7662,8 +7663,7 @@ impl Render for SettingsAppView {
                             .min_w_0()
                             .h_full()
                             .pb(px(4.0))
-                            .when(!rtl, |d| d.pr(px(4.0)))
-                            .when(rtl, |d| d.pl(px(4.0)))
+                            .px(px(4.0))
                             .overflow_hidden()
                             .child(
                                 paper_surface(pal)
@@ -7675,7 +7675,7 @@ impl Render for SettingsAppView {
                                     .child(
                                         h_dir()
                                             .w_full()
-                                            .max_w(px(canvas_max_w))
+                                            .max_w(px(SETTINGS_CANVAS_MAX_W))
                                             .mx_auto()
                                             .px(px(if is_narrow { 20.0 } else { 28.0 }))
                                             .pt(px(20.0))
@@ -7769,7 +7769,7 @@ impl Render for SettingsAppView {
                                         col.child(
                                             v_flex()
                                                 .w_full()
-                                                .max_w(px(canvas_max_w))
+                                                .max_w(px(SETTINGS_CANVAS_MAX_W))
                                                 .mx_auto()
                                                 .px(px(if is_narrow { 20.0 } else { 28.0 }))
                                                 .pb(px(4.0))
@@ -7942,10 +7942,6 @@ impl Render for SettingsAppView {
                             }),
                     ),
             )
-            // 3.5 截图工具栏原生指针拖拽排序全窗透明接管层（4px 死区 + 悬浮跟随预览行，绝不阻断普通交互）
-            .when(self.capture_toolbar_drag.is_some(), |root| {
-                root.child(self.render_capture_toolbar_drag_scrim(window, pal, cx))
-            })
             // 4. 顶栏语言 / 外观与材质实体浮卡层（严防 Mica 透字重影，与模态窗互斥）
             .when_some(
                 if self.active_modal.is_none() && !self.gesture_editor_open {

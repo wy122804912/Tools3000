@@ -19,18 +19,25 @@
 #include "capture/PinInputController.h"
 #include "capture/PinMemoryGovernor.h"
 #include "capture/PinOcrTypes.h"
+#include "capture/PinSessionStore.h"
 #include "capture/PinBorderChromeWindow.h"
 #include "capture/MarkupEngine.h"
 #include "capture/InPlaceTranslateEngine.h"
+#include "core/events/MainThreadDispatcher.h"
+#include "core/logger/Logger.h"
 #include "core/utils/WindowImeGuard.h"
+#include "core/utils/WinUtils.h"
 #include "ocr/OcrEngine.h"
 #include <windows.h>
 #include <d2d1.h>
 #include <dwrite.h>
 #include <wrl/client.h>
 #include <opencv2/core.hpp>
+#include <algorithm>
 #include <array>
 #include <climits>
+#include <cmath>
+#include <utility>
 #include <vector>
 #include <memory>
 #include <cstdint>
@@ -158,11 +165,11 @@ public:
         return configured;
     }
 
-    /// 设置透明度 (0.0~1.0)
-    void setOpacity(float opacity);
+    /// 设置透明度 (0.0~1.0；fineMode=true 时 HUD 展示精细微调标识)
+    void setOpacity(float opacity, bool fineMode = false);
 
-    /// 设置缩放比例
-    void setScale(float scale);
+    /// 设置缩放比例 (fineMode=true 时 HUD 展示精细微调标识)
+    void setScale(float scale, bool fineMode = false);
 
     /// 旋转贴图（90, 180, 270 度）
     void rotate(int angleDeg);
@@ -182,7 +189,7 @@ public:
     void resetScale();
 
     /// 折叠 / 展开贴图 (微晶迷你胶囊, 快捷键 M)
-    void toggleFold();
+    void toggleFold(const POINT* triggerClientPt = nullptr);
     bool isFolded() const { return m_folded; }
 
     /// 贴图内直接像素取色（默认 HEX，complementaryFormat=true 输出 rgb(r, g, b)），写入剪贴板并展示 1.6s 微晶色块 Toast
@@ -206,6 +213,16 @@ public:
     /// 原生 OLE 拖出贴图图片文件（拖入微信/QQ/浏览器/资源管理器；动图贴图直接拖出原 GIF）
     bool startDragOutFile();
 
+    /// 贴图自定义备注（保存/拖出优先按备注命名，并通过 EventBus 与剪贴板双向同步）
+    const std::string& noteUtf8() const noexcept { return m_noteUtf8; }
+    void setNoteUtf8(std::string_view noteUtf8, bool broadcastSync = true);
+    void setNoteOrigin(uint64_t clipboardItemId, std::string imageContentHash,
+                       std::string_view initialNoteUtf8, bool broadcastSync = false);
+    void openNoteEditor();
+    static void applySyncedNoteFromClipboard(uint64_t clipboardItemId,
+                                             std::string_view imageHash,
+                                             std::string_view noteUtf8);
+
     /// 贴图分组归属 (0 = 未分组, 1..32 = 第 1~32 组)
     int groupId() const noexcept { return m_groupId; }
     void setGroupId(int groupId);
@@ -214,7 +231,7 @@ public:
     void showOcrScriptPopupMenu(POINT screenPt);
     void showTranslateTargetPopupMenu(POINT screenPt);
 
-    /// 重新进入标注编辑模式
+    /// 重新进入非模态二次标注编辑模式（100% 复用 F1 截屏全量工具栏与样式引擎）
     void editMarkup();
 
     /// 提取贴图文本 (OCR)
@@ -333,6 +350,8 @@ public:
     bool startInPlaceTextReplace();
     /// 双击已存在的原位改字图元重新进入无损二次编辑
     bool startInPlaceTextReplaceOnElement(size_t elementIdx);
+    /// 双击客户端坐标命中已有原位改字图元时自动进入二次编辑
+    bool tryStartInPlaceTextReplaceAtClientPoint(int clientX, int clientY);
     /// 提交或取消回滚当前原位改字编辑态
     void commitInPlaceTextReplace(bool keepChanges = true);
     bool isEditingTextReplace() const noexcept { return m_editingTextReplaceIdx >= 0; }
@@ -499,6 +518,11 @@ public:
     /// 整理贴图：以不重叠自适应网格平铺在所在显示器工作区，尊重单组过滤参数并恢复可见
     static void arrangeAll(int groupFilter = kArrangeUseActiveFilter);
 
+    /// 收集当前可见（并符合当前分组筛选）的所有贴图原图用于拼图工作台合并（最多 24 张）
+    static std::vector<cv::Mat> collectVisiblePinImages();
+    static void openCollageFromVisiblePins();
+    static bool matchesUndoCloseHotkey(WPARAM vk, bool ctrl, bool alt, bool shift);
+
     /// ── 贴图分组与按组查看全局编排 ───────────────────────────────────────
     static bool isAllHidden() noexcept { return s_allHidden; }
     static int activeGroupFilter() noexcept { return s_activeGroupFilter; }
@@ -539,6 +563,29 @@ public:
     static bool waitForPendingOcrWorkers(uint32_t timeoutMs = 5000) noexcept;
     static uint32_t globalActiveOcrWorkerCount() noexcept;
 
+    /// 判断源图是否包含真实透明像素（4 通道且存在 alpha < 255；决定是否启用 Per-Pixel Alpha 分层透明渲染）
+    static bool imageHasRealTransparency(const cv::Mat& image) noexcept;
+
+    /// 对 UpdateLayeredWindow 预乘 BGRA 缓冲施加可命中透明保底：非穿透态将 alpha==0 写入 (0,0,0,1)，
+    /// 视觉 0.39% 不可见全透明，同时确保 Win32 鼠标拖拽/缩放/悬停/右键 100% 命中不点穿
+    static void applyTransparentHitTestAlphaFloor(uint32_t* bgraPixels, size_t pixelCount) noexcept;
+
+    /// 查询当前贴图是否处于 Per-Pixel Alpha 透明分层模式
+    bool usesPerPixelAlpha() const noexcept { return m_usePerPixelAlpha; }
+
+    /// ── 跨重启贴图会话持久化与启动无感恢复（模板化按需实例化，零外部符号泄漏至纯单测 TU） ──
+    template <typename StoreT = PinSessionStore>
+    static void initializeSessionPersistence();
+
+    template <typename StoreT = PinSessionStore>
+    static void shutdownSessionPersistence();
+
+    template <typename StoreT = PinSessionStore>
+    static PinSessionSnapshot captureSessionSnapshotForStore(StoreT& store);
+
+    template <typename StoreT = PinSessionStore>
+    static size_t applyRestoredSessionFromStore(StoreT& store, PinSessionSnapshot&& session);
+
 private:
     PinWindow();
     PinWindow(const PinWindow&) = delete;
@@ -546,9 +593,19 @@ private:
 
     bool initWindow(HINSTANCE hInstance, int x, int y, int w, int h);
     bool createRenderResources(const cv::Mat& image);
+    bool ensurePrimaryRenderTarget(UINT targetW, UINT targetH);
+    bool ensureLayeredSurface(UINT width, UINT height);
+    void releaseLayeredSurface() noexcept;
+    bool presentLayeredSurface();
+    void resizeRenderTarget(UINT width, UINT height);
+    void resetRenderTargets() noexcept;
     bool ensureTextResources(float dpiScale);
     float measureUiTextWidth(const std::wstring& text, float dpiScale);
     SIZE computeFoldCapsuleSize(float dpiScale);
+    bool prepareFoldPreviewCache(const POINT* triggerClientPt);
+    bool ensureFoldPreviewBitmap();
+    void clearFoldPreviewCache() noexcept;
+    void renderFoldedThumbnail(D2D1_SIZE_F size, bool isDark, const D2D1_COLOR_F& textPrimary);
     void applySharpWindowCorners();
     void updateWindowCornerRegion();
     void focusWindowInternal(bool raiseZOrder);
@@ -559,7 +616,7 @@ private:
     bool hitTestOcrBlockAtClientPoint(int x, int y) const;
     void applyLayeredOpacity();  // 按 opacity × 穿透提示系数 应用分层透明度
     void handleMouseWheel(WPARAM wParam, LPARAM lParam);
-    void handleZoomWheel(int delta, POINT cursorScreenPt, bool hasCursorPt);
+    void handleZoomWheel(int delta, POINT cursorScreenPt, bool hasCursorPt, bool fineMode = false);
     void handleZoomStageMouseInterrupt(UINT msg, WPARAM wParam, POINT screenPt);
     void stopZoomAnimation(bool renderFinalSharpness = false, bool snapToTarget = false);
     void finishZoomAnimationAtScale(double finalScale, bool updateHudBadge);
@@ -596,6 +653,7 @@ private:
     float m_scale = 1.0f;
     bool m_zoomAnimating = false;
     bool m_zoomStageActive = false;
+    bool m_zoomFineMode = false;
     double m_zoomCurScale = 1.0;
     double m_zoomTargetScale = 1.0;
     double m_zoomCurLeft = 0.0;
@@ -804,6 +862,8 @@ private:
     void executeInteractiveButton(int btnId, int clientX, int clientY, bool shiftHeld);
 
     uint64_t m_pinInstanceId = 0;
+    std::string m_sessionPinId;
+    uint32_t m_sessionContentRevision = 1;
     mutable uint64_t m_lastInteractionTick = 0;
     std::atomic<bool> m_ocrDeferredUntilHover{false};
     mutable std::mutex m_imageVaultMutex;
@@ -842,6 +902,9 @@ private:
     std::vector<MarkupElement> m_markupElements;  // 1:1 原始像素空间下的独立可二次编辑矢量列表
     float m_cardCornerRadius = 0.0f;       // 微晶字签/色卡签基准像素圆角 (0 = 普通直角截图)
     std::wstring m_pinnedSourceText;       // 微晶字签/色卡签原始纯文本，支持零误差一键复制
+    std::string m_noteUtf8;                // 自定义备注（另存/拖出文件名 SSOT + 剪贴板双向同步）
+    uint64_t m_sourceClipboardItemId = 0;
+    std::string m_imageContentHash;
 
     // D2D & DirectWrite 缓存
     struct PinBitmapTile {
@@ -852,8 +915,22 @@ private:
         Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
     };
     Microsoft::WRL::ComPtr<ID2D1Factory> m_d2dFactory;
-    Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> m_renderTarget;
+    Microsoft::WRL::ComPtr<ID2D1RenderTarget> m_renderTarget;
+    Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> m_hwndRenderTarget;
+    Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> m_dcRenderTarget;
+    bool m_usePerPixelAlpha = false;
+    HDC m_layeredMemDc = nullptr;
+    HBITMAP m_layeredDib = nullptr;
+    HGDIOBJ m_layeredOldBmp = nullptr;
+    void* m_layeredBits = nullptr;
+    UINT m_layeredWidth = 0;
+    UINT m_layeredHeight = 0;
+    bool m_layeredSurfaceReady = false;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> m_bitmap;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> m_foldPreviewBitmap;
+    cv::Mat m_foldPreviewBgra;
+    bool m_foldPreviewHasAlpha = false;
+    bool m_foldPreviewCenteredFit = false;
     std::vector<PinBitmapTile> m_bitmapTiles;
     Microsoft::WRL::ComPtr<IDWriteFactory> m_dwriteFactory;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_uiLeadTextFormat;
@@ -869,6 +946,312 @@ private:
     static int s_activeGroupFilter; // -1=全部, 0=仅未分组, 1..32=仅对应组
     static std::array<bool, PinGroupConstants::kMaxGroupId + 1> s_createdGroups;
 };
+
+template <typename StoreT>
+inline PinSessionSnapshot PinWindow::captureSessionSnapshotForStore(StoreT& store) {
+    PinSessionSnapshot snap;
+    snap.schemaVersion = StoreT::kSchemaVersion;
+    snap.activeGroupFilter = s_activeGroupFilter;
+    snap.allHidden = s_allHidden;
+    for (int g = PinGroupConstants::kMinGroupId; g <= PinGroupConstants::kMaxGroupId; ++g) {
+        if (s_createdGroups[static_cast<size_t>(g)]) {
+            snap.createdGroups.push_back(g);
+        }
+    }
+    snap.items.reserve(s_instances.size());
+
+    for (const auto& pin : s_instances) {
+        if (!pin || !pin->isAlive() || !pin->m_hwnd || !IsWindow(pin->m_hwnd)) {
+            continue;
+        }
+        if (pin->m_sessionPinId.empty()) {
+            pin->m_sessionPinId = StoreT::generatePinId();
+        }
+
+        PinSessionItem item;
+        item.id = pin->m_sessionPinId;
+        if (pin->isAnimatedGif() && !pin->m_gifSourcePath.empty()) {
+            item.kind = PinSessionItemKind::Gif;
+        } else if (!pin->m_pinnedSourceText.empty()) {
+            item.kind = PinSessionItemKind::Text;
+        } else {
+            item.kind = PinSessionItemKind::Image;
+        }
+
+        PinSessionContentKey key{};
+        key.contentRevision = pin->m_sessionContentRevision;
+        key.displayGeneration = pin->m_displayImageGeneration;
+        key.contentFingerprint = pin->m_contentFingerprint;
+        key.origWidth = pin->m_origWidth;
+        key.origHeight = pin->m_origHeight;
+        key.markupCount = pin->m_markupElements.size();
+        key.inverted = pin->m_inverted;
+        key.grayscale = pin->m_grayscale;
+        if (item.kind == PinSessionItemKind::Gif) {
+            key.gifSourcePath = pin->m_gifSourcePath;
+        }
+
+        if (auto cached = store.lookupCachedPersistedMedia(item.id, key); cached.has_value()) {
+            item.mediaFile = cached->first;
+            item.contentRevision = cached->second;
+            key.contentRevision = cached->second;
+        } else {
+            if (pin->m_sessionContentRevision == 0) {
+                pin->m_sessionContentRevision = 1;
+            } else {
+                ++pin->m_sessionContentRevision;
+            }
+            key.contentRevision = pin->m_sessionContentRevision;
+            item.contentRevision = pin->m_sessionContentRevision;
+            item.mediaFile = StoreT::buildMediaFileName(item.id, item.contentRevision, item.kind);
+
+            if (item.kind == PinSessionItemKind::Gif) {
+                item.gifSourcePath = pin->m_gifSourcePath;
+                if (!pin->m_gifFrames.empty() && !pin->m_gifFrames[0].empty()) {
+                    item.image = pin->m_gifFrames[0].clone();
+                }
+            } else {
+                pin->ensureImagesMaterialized();
+                std::lock_guard<std::mutex> vLock(pin->m_imageVaultMutex);
+                if (!pin->m_sourceImage.empty()) {
+                    item.image = pin->m_sourceImage.clone();
+                }
+                if (pin->m_grayscale && !pin->m_colorBackup.empty()) {
+                    item.rawColorBackup = pin->m_colorBackup.clone();
+                }
+                item.needsPixelNormalization = (pin->m_inverted || pin->m_grayscale);
+            }
+        }
+        item.hasContentKey = true;
+        item.contentKey = std::move(key);
+
+        RECT winRc{};
+        if (GetWindowRect(pin->m_hwnd, &winRc)) {
+            item.x = static_cast<int>(winRc.left);
+            item.y = static_cast<int>(winRc.top);
+            item.width = (std::max)(1, static_cast<int>(winRc.right - winRc.left));
+            item.height = (std::max)(1, static_cast<int>(winRc.bottom - winRc.top));
+        }
+        item.origWidth = pin->m_origWidth;
+        item.origHeight = pin->m_origHeight;
+        item.scale = pin->m_scale;
+        item.opacity = pin->m_opacity;
+        item.groupId = pin->m_groupId;
+        item.collapsed = pin->m_folded;
+        if (pin->m_folded &&
+            pin->m_unfoldedRect.right > pin->m_unfoldedRect.left &&
+            pin->m_unfoldedRect.bottom > pin->m_unfoldedRect.top) {
+            item.hasUnfoldedRect = true;
+            item.unfoldedRect = pin->m_unfoldedRect;
+        }
+        item.clickThrough = pin->m_clickThrough;
+        item.alwaysOnTop = pin->m_alwaysOnTop;
+        item.shadowEnabled = pin->m_showShadow;
+        item.inverted = pin->m_inverted;
+        item.grayscale = pin->m_grayscale;
+        item.gifPlaying = pin->m_gifPlaying;
+        item.cardCornerRadius = pin->m_cardCornerRadius;
+        item.ocrScriptMode = pin->m_ocrScriptModeOverride;
+        item.noteUtf8 = pin->m_noteUtf8;
+        item.sourceClipboardItemId = pin->m_sourceClipboardItemId;
+        item.imageContentHash = pin->m_imageContentHash;
+        if (!pin->m_pinnedSourceText.empty()) {
+            item.textContentUtf8 = tools3000::core::WinUtils::wstringToUtf8(pin->m_pinnedSourceText);
+        }
+
+        snap.items.push_back(std::move(item));
+    }
+    return snap;
+}
+
+template <typename StoreT>
+inline size_t PinWindow::applyRestoredSessionFromStore(StoreT& store, PinSessionSnapshot&& session) {
+    if (session.items.empty()) {
+        return 0;
+    }
+
+    RECT primaryWork{};
+    const auto monitorWorkAreas = StoreT::enumerateMonitorWorkAreas(primaryWork);
+
+    for (int gid : session.createdGroups) {
+        ensureExplicitGroupCreated(gid);
+    }
+
+    const int prevFilter = s_activeGroupFilter;
+    s_activeGroupFilter = PinGroupConstants::kFilterAllGroups;
+
+    size_t restoredCount = 0;
+    for (auto& item : session.items) {
+        std::wstring sourceTextW;
+        if (!item.textContentUtf8.empty()) {
+            sourceTextW = tools3000::core::WinUtils::utf8ToWstring(item.textContentUtf8);
+        }
+
+        cv::Mat displayMat = item.image;
+        if (displayMat.empty() && item.kind == PinSessionItemKind::Text && !sourceTextW.empty()) {
+            cv::Scalar bgr;
+            std::wstring colorLabel;
+            if (parseColorString(sourceTextW, bgr, colorLabel)) {
+                displayMat = renderColorSwatch(bgr, colorLabel, 1.0f);
+            } else {
+                displayMat = renderTextToImage(sourceTextW);
+            }
+        }
+        if (displayMat.empty()) {
+            continue;
+        }
+
+        const float safeScale = std::clamp(item.scale, 0.1f, 5.0f);
+        const int targetW = (std::max)(16, static_cast<int>(std::lround(static_cast<double>(displayMat.cols) * safeScale)));
+        const int targetH = (std::max)(16, static_cast<int>(std::lround(static_cast<double>(displayMat.rows) * safeScale)));
+
+        const int rawUnfoldedX = (item.collapsed && item.hasUnfoldedRect)
+            ? static_cast<int>(item.unfoldedRect.left) : item.x;
+        const int rawUnfoldedY = (item.collapsed && item.hasUnfoldedRect)
+            ? static_cast<int>(item.unfoldedRect.top) : item.y;
+        const RECT clampedUnfolded = StoreT::clampRectToAvailableMonitors(
+            RECT{rawUnfoldedX, rawUnfoldedY, rawUnfoldedX + targetW, rawUnfoldedY + targetH},
+            monitorWorkAreas, primaryWork);
+
+        auto pin = create(
+            displayMat,
+            static_cast<int>(clampedUnfolded.left),
+            static_cast<int>(clampedUnfolded.top),
+            item.cardCornerRadius,
+            sourceTextW,
+            /*cleanBaseImage=*/{},
+            /*markupElements=*/{},
+            /*autoStartLiveOcr=*/false,
+            /*precomputedTextBlocks=*/{},
+            safeScale);
+        if (!pin || !pin->m_hwnd || !IsWindow(pin->m_hwnd)) {
+            continue;
+        }
+
+        pin->m_sessionPinId = item.id.empty() ? StoreT::generatePinId() : item.id;
+        pin->m_sessionContentRevision = (item.contentRevision == 0) ? 1u : item.contentRevision;
+        pin->m_groupId = PinGroupPalette::normalizeGroupId(item.groupId);
+        pin->m_showShadow = item.shadowEnabled;
+        pin->m_opacity = std::clamp(item.opacity, 0.1f, 1.0f);
+        if (!item.ocrScriptMode.empty()) {
+            pin->m_ocrScriptModeOverride = item.ocrScriptMode;
+        }
+        pin->m_noteUtf8 = item.noteUtf8;
+        pin->m_sourceClipboardItemId = item.sourceClipboardItemId;
+        pin->m_imageContentHash = item.imageContentHash;
+
+        if (item.kind == PinSessionItemKind::Gif && !item.decodedGifFrames.empty()) {
+            pin->m_gifFrames = std::move(item.decodedGifFrames);
+            pin->m_gifFrameDelaysMs = std::move(item.decodedGifDelaysMs);
+            pin->m_gifFrameIndex = 0;
+            pin->m_gifPlaying = item.gifPlaying && (pin->m_gifFrames.size() > 1);
+            pin->m_gifSourcePath = item.gifSourcePath;
+        } else if (sourceTextW.empty() && pin->isLiveTextEnabled()) {
+            pin->m_ocrDeferredUntilHover.store(true, std::memory_order_release);
+        }
+
+        if (!item.alwaysOnTop) {
+            pin->m_alwaysOnTop = false;
+            SetWindowPos(pin->m_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        if (item.clickThrough) {
+            pin->m_clickThrough = true;
+            LONG_PTR ex = GetWindowLongPtrW(pin->m_hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(pin->m_hwnd, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT);
+        }
+        if (item.inverted) {
+            pin->invertColors();
+        }
+        if (item.grayscale) {
+            pin->toggleGrayscale();
+        }
+        if (item.collapsed) {
+            pin->toggleFold();
+            RECT foldRc{};
+            if (GetWindowRect(pin->m_hwnd, &foldRc)) {
+                const int fw = (std::max)(16, static_cast<int>(foldRc.right - foldRc.left));
+                const int fh = (std::max)(16, static_cast<int>(foldRc.bottom - foldRc.top));
+                const RECT clampedFold = StoreT::clampRectToAvailableMonitors(
+                    RECT{item.x, item.y, item.x + fw, item.y + fh},
+                    monitorWorkAreas, primaryWork);
+                SetWindowPos(pin->m_hwnd, nullptr,
+                             static_cast<int>(clampedFold.left),
+                             static_cast<int>(clampedFold.top),
+                             0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            pin->m_unfoldedRect = clampedUnfolded;
+        } else if (pin->isGifPlaying()) {
+            pin->scheduleNextGifFrameTimer();
+        }
+
+        pin->applyLayeredOpacity();
+        pin->render();
+
+        if (!item.mediaFile.empty()) {
+            PinSessionContentKey key{};
+            key.contentRevision = pin->m_sessionContentRevision;
+            key.displayGeneration = pin->m_displayImageGeneration;
+            key.contentFingerprint = pin->m_contentFingerprint;
+            key.origWidth = pin->m_origWidth;
+            key.origHeight = pin->m_origHeight;
+            key.markupCount = pin->m_markupElements.size();
+            key.inverted = pin->m_inverted;
+            key.grayscale = pin->m_grayscale;
+            if (item.kind == PinSessionItemKind::Gif) {
+                key.gifSourcePath = pin->m_gifSourcePath;
+            }
+            store.recordCachedPersistedMedia(
+                pin->m_sessionPinId, key, item.mediaFile, pin->m_sessionContentRevision);
+        }
+
+        ++restoredCount;
+    }
+
+    s_activeGroupFilter = prevFilter;
+    const int desiredFilter = PinGroupPalette::normalizeFilter(session.activeGroupFilter);
+    const bool filterHasTargets =
+        desiredFilter == PinGroupConstants::kFilterAllGroups ||
+        countInGroup(desiredFilter) > 0 ||
+        (desiredFilter >= PinGroupConstants::kMinGroupId && isExplicitGroupCreated(desiredFilter));
+    if (desiredFilter != PinGroupConstants::kFilterAllGroups && filterHasTargets) {
+        setActiveGroupFilter(desiredFilter);
+    } else {
+        s_activeGroupFilter = PinGroupConstants::kFilterAllGroups;
+        syncPinZOrderPool();
+        refreshGroupBar();
+    }
+
+    LOG_INFO("PinWindow: restored {} persisted desktop pin(s) on startup", restoredCount);
+    return restoredCount;
+}
+
+template <typename StoreT>
+inline void PinWindow::initializeSessionPersistence() {
+    auto& store = StoreT::instance();
+    PinSessionHooks hooks{};
+    hooks.captureSnapshot = [&store]() -> PinSessionSnapshot {
+        return PinWindow::captureSessionSnapshotForStore(store);
+    };
+    hooks.applyRestoredSession = [&store](PinSessionSnapshot&& session) {
+        (void)PinWindow::applyRestoredSessionFromStore(store, std::move(session));
+    };
+    hooks.postToUiThread = [](std::function<void()> task) {
+        auto& dispatcher = tools3000::core::MainThreadDispatcher::instance();
+        if (dispatcher.isInitialized()) {
+            dispatcher.post(std::move(task));
+        } else if (task) {
+            task();
+        }
+    };
+    store.initialize(std::move(hooks));
+    (void)store.startAsyncRestoreIfEnabled();
+}
+
+template <typename StoreT>
+inline void PinWindow::shutdownSessionPersistence() {
+    StoreT::instance().flushSyncAndBeginShutdown();
+}
 
 }  // namespace tools3000::capture
 
