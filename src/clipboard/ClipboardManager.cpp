@@ -3,6 +3,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "clipboard/ClipboardManager.h"
+#include "clipboard/DriveSync.h"
 #include "clipboard/ClipboardRustFfi.h"
 #include "clipboard/PasswordClipboardPolicy.h"
 #include "clipboard/PasswordVault.h"
@@ -1294,6 +1295,7 @@ bool ClipboardManager::initialize(
     tools3000::core::backup::ConfigBackupService::instance().setClipboardBackupProvider(
         std::move(backupProvider));
 
+    if (customDataDir.empty()) drive::start(m_dataDir.parent_path());
     LOG_INFO("ClipboardManager: initialized (enabled={}, dataDir={})", loaded.enabled, dataDirUtf8);
     return true;
 }
@@ -1302,6 +1304,7 @@ void ClipboardManager::shutdown() {
     if (!m_initialized.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    drive::stop();
     // 首要注销备份回调，彻底杜绝停机/析构后悬空 this 指针
     tools3000::core::backup::ConfigBackupService::instance().setClipboardBackupProvider({});
     m_enabled.store(false, std::memory_order_release);
@@ -3664,8 +3667,12 @@ void ClipboardManager::sendCtrlVPasteAsync(HWND targetHwnd, bool recoveredFromFo
     }).detach();
 }
 
+void ClipboardManager::notifyDriveChanged() {
+    notifyChanged({{"reason", "drive_sync"}});
+}
+
 bool ClipboardManager::activateItem(uint64_t id, bool plainTextOnly, bool autoPaste,
-                                    HWND targetHwnd, bool recoveredFromFocusLoss) {
+                                    HWND targetHwnd, bool recoveredFromFocusLoss, bool promote) {
     const auto item = getItem(id);
     if (!item.is_object()) return false;
 
@@ -3717,7 +3724,7 @@ bool ClipboardManager::activateItem(uint64_t id, bool plainTextOnly, bool autoPa
         }
     }
 
-    if (ok && getSettings().promoteOnPaste &&
+    if (promote && ok && getSettings().promoteOnPaste &&
         m_storeReady.load(std::memory_order_acquire) &&
         m_storeInitOk.load(std::memory_order_acquire)) {
         if (t3k_clip_touch_item(nullptr, id, 0) != 0) {

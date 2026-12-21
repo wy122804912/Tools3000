@@ -69,6 +69,13 @@ uint32_t t3k_clip_restore_all_trash();
 uint32_t t3k_clip_purge_trash_items(const uint64_t* ids, uint32_t count);
 uint32_t t3k_clip_empty_trash();
 
+// 增量同步。返回的字符串使用 t3k_clipboard_free_string 释放。deleted 首次调用开始监听，读取后清空。
+char* t3k_clip_drive_index();
+char* t3k_clip_drive_export(uint64_t id);
+char* t3k_clip_drive_deleted();
+// 成功返回本地 ID；0 表示受保护或不存在，负数表示失败。device_utf8 为空时仅显示云端标志。
+int64_t t3k_clip_drive_apply(const char* entry_json_utf8, const char* device_utf8, int32_t deleted, int32_t sync_pin);
+
 char* t3k_clipboard_export_filtered_json(
     int32_t include_text,
     int32_t include_color,

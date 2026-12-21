@@ -390,6 +390,8 @@ add_custom_command(
         "${CMAKE_SOURCE_DIR}/src/clipboard/rust_clipboard/src/model.rs"
         "${CMAKE_SOURCE_DIR}/src/clipboard/rust_clipboard/src/storage.rs"
         "${CMAKE_SOURCE_DIR}/src/clipboard/rust_clipboard/src/store.rs"
+        "${CMAKE_SOURCE_DIR}/src/clipboard/rust_clipboard/src/store/drive.rs"
+        "${CMAKE_SOURCE_DIR}/src/clipboard/rust_clipboard/src/trash.rs"
         "${CMAKE_SOURCE_DIR}/src/clipboard/rust_clipboard/src/ffi.rs"
         "${CMAKE_SOURCE_DIR}/src/clipboard/rust_clipboard/Cargo.toml"
     COMMENT "Building Rust persistent clipboard kernel (tools3000_clipboard_rs.lib)..."
@@ -416,6 +418,9 @@ set(UI_OBJECT_SOURCES
     src/keyboard_remapper/KeyboardRemapper.cpp
     src/clipboard/ClipboardManager.cpp
     src/clipboard/ClipboardBackup.cpp
+    src/clipboard/DriveSync.cpp
+    src/clipboard/DriveChannel.cpp
+    src/clipboard/DriveToolbox.cpp
     src/clipboard/PasswordVault.cpp
     src/clipboard/PasswordClipboard.cpp
     src/clipboard/ClipboardNoteSync.cpp
@@ -857,6 +862,8 @@ if(BUILD_TESTING)
             tests/unit/test_core_suite.cpp
             tests/unit/test_dev_toolbox.cpp
             tests/unit/test_password_vault.cpp
+            tests/unit/test_drive_toolbox.cpp
+            tests/unit/test_drive_sync.cpp
             tests/unit/test_industry_preview_suite.cpp
         OBJECT_LIBS ui_objects gesture_objects service_objects dialog_objects
         CMAKE_DEPS tools3000_content_rs_target tools3000_clipboard_rs_target tools3000_kbd_remap_rs_target
@@ -866,7 +873,7 @@ if(BUILD_TESTING)
             ole32 oleaut32 wbemuuid shcore advapi32 shlwapi d2d1 dwrite winmm winhttp
             windowsapp dbghelp version propsys uiautomationcore ${TOOLS3000_RUST_STD_WIN_LIBS}
         OWNED_DIRS src/core src/common src/clipboard src/keyboard_remapper src/text_expander
-        TEST_SOURCES tests/unit/test_core.inc tests/unit/test_backup_v2.inc tests/unit/test_dev_toolbox.cpp tests/unit/test_password_vault.cpp tests/unit/test_industry_preview.inc
+        TEST_SOURCES tests/unit/test_core.inc tests/unit/test_backup_v2.inc tests/unit/test_dev_toolbox.cpp tests/unit/test_password_vault.cpp tests/unit/test_drive_toolbox.cpp tests/unit/test_drive_sync.cpp tests/unit/test_industry_preview.inc
         FALLBACK_DIRS src/core src/common src/ui src/clipboard src/keyboard_remapper src/gesture src/service
     )
 

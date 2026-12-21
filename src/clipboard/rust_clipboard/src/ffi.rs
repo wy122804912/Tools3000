@@ -552,3 +552,53 @@ pub unsafe extern "C" fn t3k_clipboard_import_filtered_json(
     }
     -1
 }
+
+fn drive_read(f: impl FnOnce(&ClipboardStore) -> Option<String>) -> *mut c_char {
+    store_slot()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.store.as_ref().and_then(f))
+        .map(string_to_c_ptr)
+        .unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "C" fn t3k_clip_drive_index() -> *mut c_char {
+    drive_read(ClipboardStore::drive_index)
+}
+
+#[no_mangle]
+pub extern "C" fn t3k_clip_drive_deleted() -> *mut c_char {
+    drive_read(ClipboardStore::drive_deleted)
+}
+
+#[no_mangle]
+pub extern "C" fn t3k_clip_drive_export(id: u64) -> *mut c_char {
+    drive_read(|store| store.drive_export(id))
+}
+
+/// # Safety
+/// Non-null pointers must reference NUL-terminated UTF-8 strings for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn t3k_clip_drive_apply(
+    entry: *const c_char,
+    device: *const c_char,
+    deleted: i32,
+    sync_pin: i32,
+) -> i64 {
+    if let Ok(guard) = store_slot().lock() {
+        if let Some(store) = guard.store.as_ref() {
+            return store
+                .drive_apply(
+                    cstr_to_str(entry),
+                    cstr_to_str(device),
+                    deleted != 0,
+                    sync_pin != 0,
+                )
+                .ok()
+                .and_then(|id| i64::try_from(id).ok())
+                .unwrap_or(-1);
+        }
+    }
+    -1
+}

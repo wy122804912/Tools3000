@@ -1,5 +1,5 @@
-//! Developer toolbox history is local only. The settings store and its cloud
-//! backup never need the input data, search terms, previews or image paths.
+//! The settings store and its cloud backup never need toolbox contents.
+//! The optional Drive sync worker accesses the same history under a file lock.
 use std::{
     collections::{hash_map::DefaultHasher, HashSet},
     fs::{self, File, OpenOptions},
@@ -91,6 +91,9 @@ struct Entry {
     body: String,
     // Narrow down duplicate candidates before comparing the original bytes.
     fingerprint: u64,
+    // Sync metadata changes without changing the displayed execution time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sync_modified_ms: Option<i64>,
     // Replaying a local timestamp after moving time zones must not change it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     time_result: Option<String>,
@@ -121,6 +124,48 @@ fn directory(root: &Path, category: Category) -> Result<PathBuf, String> {
         Category::Curl => "curl",
     };
     Ok(root.join("dev_toolbox").join("history").join(name))
+}
+
+// File::lock on Windows uses LockFileEx. Keep the file outside the category
+// so the orphan collector and clear operations can never unlink an active lock.
+fn lock_history(dir: &Path) -> Result<File, String> {
+    let parent = dir.parent().ok_or(IO_ERROR)?;
+    fs::create_dir_all(parent).map_err(|_| IO_ERROR)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.with_extension("lock"))
+        .map_err(|_| IO_ERROR)?;
+    file.lock().map_err(|_| IO_ERROR)?;
+    Ok(file)
+}
+
+pub(super) fn revision(root: &Path, category: Category) -> Option<std::time::SystemTime> {
+    fs::metadata(directory(root, category).ok()?.join(INDEX))
+        .ok()?
+        .modified()
+        .ok()
+}
+
+// Only explicit delete/clear creates a deletion marker. Expiring an entry or
+// dropping it for a local size limit must not erase it on another machine.
+// These local ids are never reused (including when importing across devices).
+fn remember_deleted<'a>(
+    dir: &Path,
+    deleted: impl Iterator<Item = &'a String>,
+) -> Result<(), String> {
+    let path = dir.with_extension("deleted");
+    let mut ids: Vec<String> = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return Err(IO_ERROR.into()),
+    };
+    ids.retain(|id| valid_id(id));
+    ids.extend(deleted.cloned());
+    ids.drain(..ids.len().saturating_sub(10_000));
+    atomic_write(dir, &path, &serde_json::to_vec(&ids).map_err(|_| IO_ERROR)?)
 }
 
 fn body_path(dir: &Path, body: &str) -> PathBuf {
@@ -238,6 +283,7 @@ pub fn list(
 ) -> Result<Vec<Record>, String> {
     let _lock = LOCK.lock().map_err(|_| IO_ERROR)?;
     let dir = directory(root, category)?;
+    let _file_lock = lock_history(&dir)?;
     let entries = load(&dir, category, limits)?;
     let keyword = search.trim().to_lowercase();
     let mut matches = Vec::new();
@@ -272,6 +318,7 @@ pub fn list(
 pub fn prune(root: &Path, category: Category, limits: Limits) -> Result<(), String> {
     let _lock = LOCK.lock().map_err(|_| IO_ERROR)?;
     let dir = directory(root, category)?;
+    let _file_lock = lock_history(&dir)?;
     let entries = load(&dir, category, limits)?;
     remove_orphans(&dir, &entries)
 }
@@ -379,6 +426,7 @@ pub fn save(
     }
     let _lock = LOCK.lock().map_err(|_| IO_ERROR)?;
     let dir = directory(root, category)?;
+    let _file_lock = lock_history(&dir)?;
     let mut entries = read_index(&dir, category)?;
     let mut hasher = DefaultHasher::new();
     hasher.write(if category == Category::Curl {
@@ -441,6 +489,13 @@ pub fn save(
             record: record.clone(),
             body,
             fingerprint,
+            sync_modified_ms: Some(previous.as_ref().map_or(record.timestamp_ms, |old| {
+                record.timestamp_ms.max(
+                    old.sync_modified_ms
+                        .unwrap_or(old.record.timestamp_ms)
+                        .saturating_add(1),
+                )
+            })),
             time_result: (options.tool == Tool::Time).then(|| output.output.clone()),
             data_uri_header: if options.tool == Tool::Image && !options.image_encode {
                 request
@@ -469,6 +524,7 @@ pub fn restore(root: &Path, category: Category, id: &str) -> Result<(Request, Ou
     let (entry, data) = {
         let _lock = LOCK.lock().map_err(|_| IO_ERROR)?;
         let dir = directory(root, category)?;
+        let _file_lock = lock_history(&dir)?;
         let entry = read_index(&dir, category)?
             .into_iter()
             .find(|e| e.record.id == id)
@@ -544,33 +600,47 @@ fn update_record(
 ) -> Result<(), String> {
     let _lock = LOCK.lock().map_err(|_| IO_ERROR)?;
     let dir = directory(root, category)?;
+    let _file_lock = lock_history(&dir)?;
     let mut entries = read_index(&dir, category)?;
     let entry = entries
         .iter_mut()
         .find(|e| e.record.id == id)
         .ok_or(MISSING)?;
     update(&mut entry.record);
+    entry.sync_modified_ms = Some(
+        Utc::now().timestamp_millis().max(
+            entry
+                .sync_modified_ms
+                .unwrap_or(entry.record.timestamp_ms)
+                .saturating_add(1),
+        ),
+    );
     commit(&dir, &entries, Vec::new())
 }
 
 pub fn delete(root: &Path, category: Category, id: &str) -> Result<(), String> {
     let _lock = LOCK.lock().map_err(|_| IO_ERROR)?;
     let dir = directory(root, category)?;
+    let _file_lock = lock_history(&dir)?;
     let mut entries = read_index(&dir, category)?;
     let i = entries
         .iter()
         .position(|e| e.record.id == id)
         .ok_or(MISSING)?;
     let removed = entries.remove(i);
-    commit(&dir, &entries, vec![removed])
+    commit(&dir, &entries, vec![removed])?;
+    remember_deleted(&dir, std::iter::once(&id.to_owned()))
 }
 
 pub fn clear(root: &Path, category: Category) -> Result<(), String> {
     let _lock = LOCK.lock().map_err(|_| IO_ERROR)?;
     let dir = directory(root, category)?;
+    let _file_lock = lock_history(&dir)?;
     // Explicit clearing must also work when a damaged index cannot be loaded.
     if dir.exists() {
+        let removed = read_index(&dir, category).unwrap_or_default();
         atomic_write(&dir, &dir.join(INDEX), b"[]")?;
+        remember_deleted(&dir, removed.iter().map(|e| &e.record.id))?;
         remove_orphans(&dir, &[])?;
     }
     Ok(())

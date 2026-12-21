@@ -2077,6 +2077,11 @@ impl SettingsAppView {
         let prev_page = self.active_page.clone();
         let target = if find_page_by_id(page).is_some() { page } else { "general" };
         if prev_page != target {
+            if prev_page == "general" {
+                self.domains.remove("_drive_sync_draft");
+                self.ui_flags.remove("_drive_requested");
+                self.ui_flags.remove("_drive_loading");
+            }
             // 离开重型视图时立即卸下缩略图/图标缓存与上一页动态输入框，杜绝跨页常驻堆内存膨胀
             if prev_page == "history" {
                 self.domains.remove("_history");
@@ -3525,6 +3530,9 @@ impl SettingsAppView {
                 }
                 "_inpaint_status" => {
                     self.inpaint_status = v;
+                }
+                "_drive_init" | "_drive_saved" | "_drive_status" | "_drive_pick" => {
+                    self.handle_drive_sync(&k, v, window, cx);
                 }
                 "_clip_stats" => {
                     self.clipboard_stats = v;

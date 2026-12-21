@@ -19,6 +19,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+mod drive;
+
 static GLOBAL_DEDUP_ENABLED: AtomicBool = AtomicBool::new(true);
 static ACTIVE_STORE_WEAK: OnceLock<Mutex<Weak<Mutex<StoreInner>>>> = OnceLock::new();
 
@@ -76,6 +78,7 @@ pub(crate) struct StoreInner {
     pub(crate) trash_max_items: usize,
     password_filter: Option<PasswordFilter>,
     pub(crate) hidden_ids: HashSet<u64>,
+    drive_deletes: Option<std::collections::VecDeque<(ClipKind, String)>>,
 }
 
 pub struct ClipboardStore {
@@ -116,6 +119,7 @@ impl ClipboardStore {
             entries: loaded.entries,
             password_filter: None,
             hidden_ids: HashSet::new(),
+            drive_deletes: None,
             pending_durable_sync: false,
             initial_blob_gc_done: false,
             dedup_enabled,
@@ -248,7 +252,10 @@ impl ClipboardStore {
     pub fn delete_item(&mut self, id: u64) -> bool {
         self.inner
             .lock()
-            .map(|mut inner| inner.soft_or_hard_delete_item(id).0)
+            .map(|mut inner| {
+                inner.remember_deletes(Some(&[id]), false);
+                inner.soft_or_hard_delete_item(id).0
+            })
             .unwrap_or(false)
     }
 
@@ -309,14 +316,20 @@ impl ClipboardStore {
     pub fn delete_item_returning_trashed_ids(&mut self, id: u64) -> (bool, Vec<u64>) {
         self.inner
             .lock()
-            .map(|mut inner| inner.soft_or_hard_delete_item(id))
+            .map(|mut inner| {
+                inner.remember_deletes(Some(&[id]), false);
+                inner.soft_or_hard_delete_item(id)
+            })
             .unwrap_or((false, Vec::new()))
     }
 
     pub fn delete_items_batch(&mut self, ids: &[u64], skip_pinned: bool) -> u32 {
         self.inner
             .lock()
-            .map(|mut inner| inner.soft_or_hard_delete_items_batch(ids, skip_pinned).0)
+            .map(|mut inner| {
+                inner.remember_deletes(Some(ids), skip_pinned);
+                inner.soft_or_hard_delete_items_batch(ids, skip_pinned).0
+            })
             .unwrap_or(0)
     }
 
@@ -324,6 +337,7 @@ impl ClipboardStore {
         self.inner
             .lock()
             .map(|mut inner| {
+                inner.remember_deletes(Some(ids), skip_pinned);
                 let (removed, trashed) = inner.soft_or_hard_delete_items_batch(ids, skip_pinned);
                 crate::trash::format_ids_action_json(removed, &trashed)
             })
@@ -377,7 +391,10 @@ impl ClipboardStore {
     pub fn clear_history(&mut self, keep_pinned: bool) -> u32 {
         self.inner
             .lock()
-            .map(|mut inner| inner.soft_or_hard_clear_history(keep_pinned).0)
+            .map(|mut inner| {
+                inner.remember_deletes(None, keep_pinned);
+                inner.soft_or_hard_clear_history(keep_pinned).0
+            })
             .unwrap_or(0)
     }
 
@@ -385,6 +402,7 @@ impl ClipboardStore {
         self.inner
             .lock()
             .map(|mut inner| {
+                inner.remember_deletes(None, keep_pinned);
                 let (removed, trashed) = inner.soft_or_hard_clear_history(keep_pinned);
                 crate::trash::format_ids_action_json(removed, &trashed)
             })
@@ -1532,10 +1550,24 @@ impl StoreInner {
         include_image: bool,
         include_file: bool,
     ) -> Result<usize, String> {
+        let root = parse_json(payload_json)?;
+        self.import_filtered_root(
+            &root, include_text, include_color, include_image, include_file, None,
+        )
+    }
+
+    fn import_filtered_root(
+        &mut self,
+        root: &crate::model::JsonValue,
+        include_text: bool,
+        include_color: bool,
+        include_image: bool,
+        include_file: bool,
+        drive_pin: Option<bool>,
+    ) -> Result<usize, String> {
         const MAX_IMPORT_IMAGE_BYTES: usize = 16 * 1024 * 1024;
         const MAX_IMPORT_ENTRIES: usize = 5000;
 
-        let root = parse_json(payload_json)?;
         if root.as_object().is_none() {
             return Err("invalid_clipboard_backup_root".to_string());
         }
@@ -1703,10 +1735,9 @@ impl StoreInner {
                             && !e.content_hash.is_empty()
                             && e.content_hash == content_hash
                     }) {
-                        if pinned && !existing.pinned {
-                            existing.pinned = true;
-                            changed = true;
-                        }
+                        changed |= drive::merge_metadata(
+                            existing, item, pinned, drive_pin, &source_app, updated_ms,
+                        );
                         if existing.group_id.is_empty() && !resolved_group_id.is_empty() {
                             existing.group_id = resolved_group_id;
                             changed = true;
@@ -1805,10 +1836,9 @@ impl StoreInner {
                             && !e.content_hash.is_empty()
                             && e.content_hash == content_hash
                     }) {
-                        if pinned && !existing.pinned {
-                            existing.pinned = true;
-                            changed = true;
-                        }
+                        changed |= drive::merge_metadata(
+                            existing, item, pinned, drive_pin, &source_app, updated_ms,
+                        );
                         if existing.group_id.is_empty() && !resolved_group_id.is_empty() {
                             existing.group_id = resolved_group_id;
                             changed = true;

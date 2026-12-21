@@ -187,7 +187,8 @@ public:
     /// 将历史条目写回系统剪贴板，并可选向 targetHwnd 无感发送 Ctrl+V 粘贴（非纯文本模式原样保留 HTML/RTF 富文本）
     /// @param recoveredFromFocusLoss true 表示本剪贴板窗口刚持有前台焦点并切回目标，需为浏览器/Electron 等多进程应用留出回稳缓冲
     bool activateItem(uint64_t id, bool plainTextOnly, bool autoPaste,
-                      HWND targetHwnd = nullptr, bool recoveredFromFocusLoss = false);
+                      HWND targetHwnd = nullptr, bool recoveredFromFocusLoss = false, bool promote = true);
+    void notifyDriveChanged();
 
     /// 按选定顺序合并多条文本记录写回系统剪贴板并可选无感贴出
     bool activateItemsBatch(const std::vector<uint64_t>& ids, const std::string& separator,

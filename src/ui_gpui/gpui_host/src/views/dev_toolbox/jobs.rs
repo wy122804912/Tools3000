@@ -503,9 +503,16 @@ impl Toolbox {
                     return;
                 }
             }
-            let rows = cx
+            let (rows, root, revision) = cx
                 .background_executor()
-                .spawn(async move { history::list(&root, category, limits, &query) })
+                .spawn(async move {
+                    let revision = history::revision(&root, category);
+                    (
+                        history::list(&root, category, limits, &query),
+                        root,
+                        revision,
+                    )
+                })
                 .await;
             let _ = this.update_in(cx, |this, _, cx| {
                 if version == this.revision {
@@ -516,6 +523,30 @@ impl Toolbox {
                     cx.notify();
                 }
             });
+            // Watch the immutable index replacement, not the bodies. A new
+            // query owns a new revision and retires this watcher automatically.
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let path = root.clone();
+                let changed = cx
+                    .background_executor()
+                    .spawn(async move { history::revision(&path, category) != revision })
+                    .await;
+                let keep_watching = this.update_in(cx, |this, w, cx| {
+                    if this.revision != version || !this.show_history {
+                        return false;
+                    }
+                    if changed && this.editing.is_none() && !this.confirm && !this.changing_history
+                    {
+                        this.refresh(w, cx);
+                        return false;
+                    }
+                    true
+                });
+                if !keep_watching.unwrap_or(false) {
+                    break;
+                }
+            }
         })
         .detach();
     }

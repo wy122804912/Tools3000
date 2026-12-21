@@ -166,7 +166,14 @@ impl SettingsAppView {
             self.render_engine_and_data_dir_card(pal, is_portable, data_dir.clone(), cx)
                 .into_any_element()
         });
-        let backup_card_el = open_backup.then(|| self.render_cloud_backup_card(pal, is_narrow, cx).into_any_element());
+        let backup_card_el = open_backup.then(|| {
+            v_flex()
+                .w_full()
+                .gap(px(12.0))
+                .child(self.render_drive_sync_card(pal, window, cx))
+                .child(self.render_cloud_backup_card(pal, is_narrow, cx))
+                .into_any_element()
+        });
         let privacy_card_el = open_privacy.then(|| self.render_privacy_transparency_card(pal, is_narrow, cx).into_any_element());
         let excl_card_el = open_excl.then(|| self.render_global_exclusions_card(pal, cx).into_any_element());
 

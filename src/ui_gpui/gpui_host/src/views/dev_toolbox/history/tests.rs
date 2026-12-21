@@ -470,3 +470,30 @@ fn curl_limits_cover_the_response_and_invalid_snapshots_fail_closed() {
     clear(root, cat).unwrap();
     assert!(!path.exists());
 }
+
+#[test]
+fn sync_clock_and_deletion_markers_distinguish_eviction_from_explicit_removal() {
+    let sandbox = Sandbox::new();
+    let root = &sandbox.0;
+    let dir = directory(root, Json).unwrap();
+    let first = insert(root, &request(Tool::Json, "1"));
+    let second = insert(root, &request(Tool::Json, "2"));
+    change(root, Json, Change::Remark(second.id.clone(), "note".into())).unwrap();
+    let index = read_index(&dir, Json).unwrap();
+    assert!(index[0].sync_modified_ms.unwrap() > second.timestamp_ms);
+    assert_eq!(index[0].record.timestamp_ms, second.timestamp_ms);
+    let markers = dir.with_extension("deleted");
+    let limits = Limits {
+        max_items: 1,
+        ..Default::default()
+    };
+    prune(root, Json, limits).unwrap();
+    assert!(!markers.exists());
+    delete(root, Json, &second.id).unwrap();
+    let third = insert(root, &request(Tool::Json, "2"));
+    assert_ne!(third.id, second.id);
+    clear(root, Json).unwrap();
+    let ids: Vec<String> = serde_json::from_slice(&fs::read(markers).unwrap()).unwrap();
+    assert!(!ids.contains(&first.id));
+    assert_eq!(ids, vec![second.id, third.id]);
+}
