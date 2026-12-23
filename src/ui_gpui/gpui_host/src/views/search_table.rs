@@ -1874,13 +1874,14 @@ impl SearchAppView {
     ) -> impl IntoElement {
         let drag = self.column_reorder_drag.as_ref();
         let vp_w: f32 = window.viewport_size().width.into();
+        let (eff_sort_field, eff_sort_dir) = self.effective_sort_spec();
         let ghost_el = drag.filter(|d| d.active).map(|d| {
             let is_sorted = d
                 .col
                 .sort_field_id()
-                .map(|sf| self.settings.sort_field == sf)
+                .map(|sf| eff_sort_field == sf)
                 .unwrap_or(false);
-            let sort_asc = self.settings.sort_direction == "asc";
+            let sort_asc = eff_sort_dir == "asc";
             let pill_w = d.col_width.clamp(88.0, 180.0);
             let left_x = (d.current_x - pill_w * 0.5).clamp(8.0, (vp_w - pill_w - 8.0).max(8.0));
             let top_y = (d.table_origin_y - 1.0).max(40.0);
@@ -3136,12 +3137,13 @@ impl SearchAppView {
                     .children(layout.columns.iter().map(|(col, col_w)| {
                         let col = col.clone();
                         let col_w = *col_w;
+                        let (eff_sort_field, eff_sort_dir) = self.effective_sort_spec();
                         let sort_field_id = col.sort_field_id();
                         let is_sorted = sort_field_id
                             .as_deref()
-                            .map(|sf| self.settings.sort_field == sf)
+                            .map(|sf| eff_sort_field == sf)
                             .unwrap_or(false);
-                        let sort_asc = self.settings.sort_direction == "asc";
+                        let sort_asc = eff_sort_dir == "asc";
                         let is_reordering_this = active_reorder_col.as_ref() == Some(&col);
                         let col_for_left = col.clone();
                         let col_for_right = col.clone();

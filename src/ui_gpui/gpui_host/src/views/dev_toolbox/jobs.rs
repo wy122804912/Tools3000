@@ -4,7 +4,7 @@ use std::io::{Cursor, Read};
 
 pub(super) enum Source {
     Run(String, Vec<u8>),
-    SendCurl(String, Arc<std::sync::atomic::AtomicBool>),
+    SendCurl(String, Arc<std::sync::atomic::AtomicBool>, String),
     Paste(String),
     Preview(String),
     Delimited {
@@ -42,8 +42,8 @@ pub(super) fn process(
     let mut record = options.tool != Tool::Password && !draft;
     let (input, bytes) = match source {
         Source::Run(input, b) => (input, b),
-        Source::SendCurl(text, cancel) if options.tool == Tool::Curl => {
-            transfer = Some(cancel);
+        Source::SendCurl(text, cancel, env_vars) if options.tool == Tool::Curl => {
+            transfer = Some((cancel, env_vars));
             (text, vec![])
         }
         Source::SendCurl(..) => return Err("Invalid Bash cURL".into()),
@@ -114,11 +114,14 @@ pub(super) fn process(
     // Neither pasting a command nor loading its snapshot is permission to send.
     let result = match (restored, transfer.as_ref()) {
         (Some(output), _) => Ok(output),
-        (None, Some(cancel)) => engine::send_curl(&req.input, options, cancel),
+        (None, Some((cancel, env_vars))) => {
+            let expanded = engine::curl_env::expand_placeholders(&req.input, env_vars);
+            engine::send_curl(&expanded, options, cancel)
+        }
         _ if draft => Ok(Output::default()),
         _ => engine::run(&req),
     };
-    if transfer.is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Acquire)) {
+    if transfer.is_some_and(|(cancel, _)| cancel.load(std::sync::atomic::Ordering::Acquire)) {
         return Err("HTTP request failed".into());
     }
     let (mut media, error) = match result {
@@ -169,7 +172,8 @@ impl Toolbox {
             }
             self.reset_result();
             let pending = engine::PendingRequest::default();
-            let source = Source::SendCurl(self.input(cx), pending.0.clone());
+            let env_vars = self.active_curl_env_vars();
+            let source = Source::SendCurl(self.input(cx), pending.0.clone(), env_vars);
             self.pending_http = Some(pending);
             self.submit(source, w, cx);
             return;

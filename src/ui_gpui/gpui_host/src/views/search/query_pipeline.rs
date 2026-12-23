@@ -473,7 +473,11 @@ pub(super) fn standalone_local_scan(
                 stack.push((path.clone(), depth + 1));
             }
             let cat = visual_category_for_ext(&name, is_dir);
-            if category != "all" && category != "content" && cat != category {
+            if category == "wechat" {
+                if is_dir {
+                    continue;
+                }
+            } else if category != "all" && category != "content" && cat != category {
                 continue;
             }
             let path_str = path.to_string_lossy().to_string();
@@ -694,6 +698,14 @@ pub(super) fn normalize_category_order(raw: &[String]) -> Vec<String> {
         if item != "all" && valid.contains(item.as_str()) && !out.contains(item) {
             out.push(item.clone());
         }
+    }
+    if !out.iter().any(|s| s == "wechat") {
+        let insert_idx = out
+            .iter()
+            .position(|s| s == "app")
+            .unwrap_or(1)
+            .min(out.len());
+        out.insert(insert_idx, "wechat".to_string());
     }
     for spec in SEARCH_CATEGORIES {
         if !out.iter().any(|s| s == spec.id) {
@@ -1004,10 +1016,11 @@ impl SearchAppView {
                     // 离线前缀（app:/b:/cmd:）全量在 page 0，按前端当前列排序对齐
                     let mut initial_page = first_page;
                     if session_id == 0 && !initial_page.is_empty() {
+                        let (eff_field, eff_dir) = self.effective_sort_spec();
                         sort_hits(
                             &mut initial_page,
-                            &self.settings.sort_field,
-                            self.settings.sort_direction,
+                            eff_field,
+                            eff_dir,
                             &self.prop_cache,
                         );
                     }
@@ -1160,6 +1173,10 @@ impl SearchAppView {
                     }
 
                     if progressive_slice {
+                        let (eff_field, eff_dir) = {
+                            let (f, d) = self.effective_sort_spec();
+                            (f.to_string(), d)
+                        };
                         if let Some(ref mut ps) = self.progressive_scan {
                             if ps.seq == seq {
                                 ps.accumulated_ms = ps.accumulated_ms.saturating_add(elapsed_ms);
@@ -1178,13 +1195,13 @@ impl SearchAppView {
                                     }
                                 }
                                 if added > 0 {
-                                    if self.settings.sort_field == "relevance" {
+                                    if eff_field == "relevance" {
                                         sort_progressive_content_hits(&mut self.results);
                                     } else {
                                         sort_hits(
                                             &mut self.results,
-                                            &self.settings.sort_field,
-                                            self.settings.sort_direction,
+                                            &eff_field,
+                                            eff_dir,
                                             &self.prop_cache,
                                         );
                                     }
@@ -1252,10 +1269,11 @@ impl SearchAppView {
                         self.progressive_scan = None;
                         self.content_scan_paused = None;
                         let mut sorted_hits = hits;
+                        let (eff_field, eff_dir) = self.effective_sort_spec();
                         sort_hits(
                             &mut sorted_hits,
-                            &self.settings.sort_field,
-                            self.settings.sort_direction,
+                            eff_field,
+                            eff_dir,
                             &self.prop_cache,
                         );
                         let prev_selected_path = if silent {
@@ -2239,7 +2257,14 @@ impl SearchAppView {
     }
 
     pub(super) fn build_viewport_open_payload(&self, backend_query: &str) -> Value {
-        compose_viewport_open_payload(&self.settings, self.query_seq, backend_query)
+        let (eff_field, eff_dir) = self.effective_sort_spec();
+        compose_viewport_open_payload_with_sort(
+            &self.settings,
+            self.query_seq,
+            backend_query,
+            eff_field,
+            eff_dir,
+        )
     }
 
     pub(super) fn trigger_search(&mut self, cx: &mut Context<Self>) {
@@ -2291,18 +2316,45 @@ impl SearchAppView {
             self.action_notice = None;
         }
 
-        let mut backend_q = compose_backend_query(
-            &q,
-            self.category,
-            self.folder_scope.as_deref(),
-            self.content_sub_scope,
-        );
+        let wechat_dir = if self.category == "wechat" {
+            effective_wechat_files_dir(&self.settings)
+        } else {
+            None
+        };
+        if self.category == "wechat" && wechat_dir.is_none() {
+            if was_running && retry_started.is_none() && is_ipc_connected() {
+                call_rpc_fire_and_forget("search", "search.cancel", json!({}));
+            }
+            self.close_active_viewport_session();
+            self.results.clear();
+            self.elapsed_ms = 0;
+            self.searching = false;
+            self.service_initializing = false;
+            self.error_banner = None;
+            self.selected_idx = None;
+            self.vscroll_row_pos = 0.0;
+            self.var_vscroll_px = 0.0;
+            cx.notify();
+            return;
+        }
+
+        let mut backend_q = if let Some(ref wdir) = wechat_dir {
+            compose_wechat_backend_query(&q, wdir)
+        } else {
+            compose_backend_query(
+                &q,
+                self.category,
+                self.folder_scope.as_deref(),
+                self.content_sub_scope,
+            )
+        };
         // 显式点选任意文件分类标签（文档/图片/代码/视频/音频/压缩包/文件夹）时始终列出该分类全量文件，
         // 即使关闭「空输入显示全盘文件」也能点击分类即见完整列表
         if backend_q.is_empty()
             && self.folder_scope.is_none()
             && self.category != "all"
             && self.category != "content"
+            && self.category != "wechat"
         {
             if let Some(spec) = SEARCH_CATEGORIES.iter().find(|c| c.id == self.category) {
                 if !spec.prefix.is_empty() {
@@ -2456,7 +2508,21 @@ impl SearchAppView {
             let started = Instant::now();
             self.searching = false;
             self.service_initializing = false;
-            if q.is_empty() && self.folder_scope.is_none() {
+            if let Some(ref wdir) = wechat_dir {
+                let mut hits = standalone_local_scan(
+                    &q,
+                    Some(wdir.as_str()),
+                    "wechat",
+                    if self.settings.max_results == 0 {
+                        1000
+                    } else {
+                        self.settings.max_results.clamp(20, 2000) as usize
+                    },
+                );
+                let (eff_field, eff_dir) = self.effective_sort_spec();
+                sort_hits(&mut hits, eff_field, eff_dir, &self.prop_cache);
+                self.results = hits;
+            } else if q.is_empty() && self.folder_scope.is_none() {
                 self.results.clear();
             } else {
                 let mut hits = standalone_local_scan(
@@ -2469,10 +2535,11 @@ impl SearchAppView {
                         self.settings.max_results.clamp(20, 2000) as usize
                     },
                 );
+                let (eff_field, eff_dir) = self.effective_sort_spec();
                 sort_hits(
                     &mut hits,
-                    &self.settings.sort_field,
-                    self.settings.sort_direction,
+                    eff_field,
+                    eff_dir,
                     &self.prop_cache,
                 );
                 self.results = hits;

@@ -8189,6 +8189,7 @@ dependencies = [
  "image",
  "percent-encoding",
  "qrcode",
+ "regex",
  "resvg 0.49.0",
  "rqrr",
  "serde",

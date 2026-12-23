@@ -5,6 +5,7 @@
 #include "ui/SlintClipboardWindow.h"
 #include "ui/ClipboardHoverPreviewWindow.h"
 #include "ui/ClipboardPopupPolicy.h"
+#include "ui/SlintClipboardDevActions.h"
 #include "ui/PasswordDialog.h"
 #include "clipboard/ClipboardManager.h"
 #include "clipboard/ClipboardNativeDrag.h"
@@ -2208,24 +2209,25 @@ void SlintClipboardWindow::handleUiActionOnMainThread(const std::string& actionJ
         return heldForeground;
     };
     if (action == "pasteItem") {
-        const uint64_t id = msg.value("id", static_cast<uint64_t>(0));
         const auto s = mgr.getSettings();
-        const bool plain = msg.value("plainTextOnly", s.plainTextByDefault);
         const bool autoPaste = msg.value("autoPaste", s.autoPaste);
-        const bool hideAfter = msg.value("hideAfter", s.hideOnPaste && !m_pinned);
         const bool rustWasFocused = msg.value("wasFocused", false);
         const HWND target = resolveTargetForPaste(rustWasFocused);
-        const bool recoveredFromFocusLoss =
-            handoffForegroundAndHideForPaste(hideAfter, autoPaste, rustWasFocused, target);
-        std::thread([id, plain, autoPaste, target, recoveredFromFocusLoss]() {
-            if (!tools3000::clipboard::ClipboardManager::instance().activateItem(
-                    id, plain, autoPaste, target, recoveredFromFocusLoss)) {
-                LOG_WARN("SlintClipboardWindow: activateItem failed (id={}, plain={}, autoPaste={}, target=0x{:X})",
-                         id, plain, autoPaste, reinterpret_cast<uintptr_t>(target));
-            }
-        }).detach();
+        const bool recovered = handoffForegroundAndHideForPaste(msg.value("hideAfter", s.hideOnPaste && !m_pinned), autoPaste, rustWasFocused, target);
+        (void)slint_clip_dev::handlePasteItemAction(msg, mgr, target, recovered);
         return;
     }
+    if (action == "pasteRedactedItem") {
+        const auto s = mgr.getSettings();
+        const bool autoPaste = msg.value("autoPaste", s.autoPaste);
+        const bool rustWasFocused = msg.value("wasFocused", false);
+        const HWND target = autoPaste ? resolveTargetForPaste(rustWasFocused) : nullptr;
+        const bool hideAfter = msg.value("hideAfter", autoPaste && s.hideOnPaste && !m_pinned);
+        const bool recovered = autoPaste && handoffForegroundAndHideForPaste(hideAfter, autoPaste, rustWasFocused, target);
+        (void)slint_clip_dev::handlePasteRedactedItemAction(msg, mgr, m_pinned, target, recovered);
+        return;
+    }
+    if (action == "diffItems") { (void)slint_clip_dev::handleDiffItemsAction(msg, mgr); return; }
     if (action == "pasteItemsBatch") {
         auto ids = extractUint64Array(msg, "ids");
         const auto s = mgr.getSettings();

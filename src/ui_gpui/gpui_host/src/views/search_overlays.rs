@@ -109,6 +109,7 @@ fn prefs_popover_tab_label(tid: &str) -> SharedString {
 pub(super) fn localized_category_label(cat_id: &str, fallback_zh: &str) -> SharedString {
     match cat_id {
         "all" => i18n::t("search.catAll"),
+        "wechat" => i18n::t_or("", "微信", "WeChat"),
         "app" => i18n::t("search.catApps"),
         "bookmark" => i18n::t("search.catBookmarks"),
         "system" => i18n::tr_zh("系统"),
@@ -770,7 +771,11 @@ impl SearchAppView {
             .collect();
 
         let rtl = is_rtl();
-        let show_sort_chip = self.settings.sort_field != "relevance";
+        let (eff_sort_field, eff_sort_dir) = {
+            let (f, d) = self.effective_sort_spec();
+            (f.to_string(), d)
+        };
+        let show_sort_chip = eff_sort_field != "relevance";
         let show_on_demand_content_btn = !self.query.trim().is_empty()
             && !self.searching
             && self.calc_result.is_none()
@@ -805,10 +810,10 @@ impl SearchAppView {
 
         let measured_cat_x = self.measured_cat_x.clone();
         let measured_cat_y = self.measured_cat_y.clone();
-        let sort_label = TableColId::from_raw_id(&self.settings.sort_field)
+        let sort_label = TableColId::from_raw_id(&eff_sort_field)
             .map(|c| c.label_zh())
-            .unwrap_or_else(|| self.settings.sort_field.clone());
-        let sort_dir_sym = if self.settings.sort_direction == "asc" {
+            .unwrap_or_else(|| eff_sort_field.clone());
+        let sort_dir_sym = if eff_sort_dir == "asc" {
             "↑"
         } else {
             "↓"
@@ -4459,11 +4464,12 @@ mod tests {
         let orig: Vec<String> = SEARCH_CATEGORIES.iter().map(|c| c.id.to_string()).collect();
         // 「全部」不可拖动
         assert!(reorder_category_order_list(&orig, "all", 2).is_none());
-        // 将「系统」移到「应用」之前 (movable slot 0)
+        // 将「系统」移到「微信」与「应用」之前 (movable slot 0)
         let moved = reorder_category_order_list(&orig, "system", 0).expect("moved");
         assert_eq!(moved[0], "all");
         assert_eq!(moved[1], "system");
-        assert_eq!(moved[2], "app");
+        assert_eq!(moved[2], "wechat");
+        assert_eq!(moved[3], "app");
         // 原位不动返回 None
         let idx = moved.iter().position(|x| x == "system").unwrap() - 1;
         assert!(reorder_category_order_list(&moved, "system", idx).is_none());

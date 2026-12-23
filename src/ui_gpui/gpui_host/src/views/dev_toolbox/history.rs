@@ -393,7 +393,7 @@ fn same_operation(a: Options, b: Options) -> bool {
             Tool::Qr => a.qr_generate == b.qr_generate,
             Tool::Token | Tool::Calculator | Tool::Statistics | Tool::Curl => true,
             Tool::Delimiter => a.split_by == b.split_by && a.join_with == b.join_with,
-            Tool::Password => false,
+            Tool::Password | Tool::Diff | Tool::Cron | Tool::Regex | Tool::BackendConvert | Tool::Hosts | Tool::Env => false,
         }
 }
 

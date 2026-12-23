@@ -18,6 +18,11 @@ export struct DetailFileItemView {
     is-dir: bool,
 }
 
+export struct DevKvItemView {
+    key: string,
+    value: string,
+}
+
 export component ClipDetailPane inherits Rectangle {
     in property <bool> has-selection: false;
     in property <bool> window-focused: false;
@@ -57,12 +62,28 @@ export component ClipDetailPane inherits Rectangle {
 
     // 多选态删除路由与回收站模式
     in property <int> batch-selected-count: 0;
+    in property <bool> batch-can-diff: false;
     in property <string> batch-delete-label: "";
     in property <bool> trash-mode: false;
+
+    // 开发者结构化预览
+    in property <bool> dev-has-structured: false;
+    in property <string> dev-format-badge: "";
+    in property <bool> dev-is-json: false;
+    in property <string> dev-formatted-text: "";
+    in property <[DevKvItemView]> dev-json-paths: [];
+    in property <[DevKvItemView]> dev-url-params: [];
+    in property <int> dev-view-mode: 0; // 0=raw, 1=pretty, 2=kv (JSONPath / URL params)
 
     callback request-interactive-focus();
     callback open-group-picker();
     callback paste-clicked(bool);        // plain_text_only
+    callback redact-paste-clicked(bool); // auto_paste
+    callback batch-diff-clicked();
+    callback dev-set-view-mode(int);
+    callback dev-copy-text(string);
+    callback dev-minify-clicked();
+    callback dev-transform-clicked(string);
     callback copy-only-clicked();
     callback add-to-queue-clicked();
     callback split-lines-queue-clicked();
@@ -493,46 +514,244 @@ export component ClipDetailPane inherits Rectangle {
                 }
             }
 
-            // 2E. 纯文本 / 富文本无边框只读可选预览（点击自动激活窗口焦点，原生支持划词 Ctrl+C 复制）
-            if !root.is-editing && root.kind == "text" : Rectangle {
+            // 2E. 纯文本 / 富文本无边框只读可选预览（含按需结构化美化 / JSONPath / URL 参数视图）
+            if !root.is-editing && root.kind == "text" : VerticalLayout {
                 width: 100%;
                 height: 100%;
-                background: transparent;
+                spacing: 0px;
 
-                ScrollView {
-                    width: 100%;
-                    height: 100%;
-                    content-width: self.visible-width;
-                    content-height: max(self.visible-height, ro-text.preferred-height + 24px);
+                if root.dev-has-structured : Rectangle {
+                    height: round(30.0 * ThemeTokens.ui-scale) * 1px;
+                    background: ThemeTokens.bg-surface;
 
-                    ro-text := TextInput {
-                        x: 12px;
-                        y: 10px;
-                        width: max(60px, parent.visible-width - 24px);
-                        height: max(parent.visible-height - 20px, self.preferred-height);
-                        read-only: true;
-                        single-line: false;
-                        text: root.detail-text;
-                        font-family: ThemeTokens.mono-font-family;
-                        font-size: ThemeTokens.font-small;
-                        font-weight: 500;
-                        color: ThemeTokens.text-primary;
-                        selection-background-color: ThemeTokens.accent-pill-bg;
-                        selection-foreground-color: ThemeTokens.text-primary;
-                        wrap: word-wrap;
+                    Flickable {
+                        width: 100%;
+                        height: 100%;
+                        interactive: true;
+                        mouse-drag-pan-enabled: false;
+                        content-width: max(self.width, dev-bar.preferred-width + 16px);
+
+                        dev-bar := HorizontalLayout {
+                            x: 8px;
+                            y: 0px;
+                            height: parent.height;
+                            spacing: 4px;
+                            alignment: start;
+
+                            Rectangle {
+                                height: round(22.0 * ThemeTokens.ui-scale) * 1px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 5px;
+                                background: root.dev-view-mode == 0 ? ThemeTokens.accent-soft-bg : transparent;
+                                border-width: 1px;
+                                border-color: root.dev-view-mode == 0 ? ThemeTokens.accent-border : ThemeTokens.border-subtle;
+                                HorizontalLayout {
+                                    padding-left: 7px; padding-right: 7px; alignment: center;
+                                    Text {
+                                        text: I18nStrings.dev-view-raw;
+                                        font-size: ThemeTokens.font-caption;
+                                        font-weight: 600;
+                                        color: root.dev-view-mode == 0 ? ThemeTokens.accent : ThemeTokens.text-secondary;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                TouchArea { mouse-cursor: pointer; clicked => { root.dev-set-view-mode(0); } }
+                            }
+
+                            Rectangle {
+                                height: round(22.0 * ThemeTokens.ui-scale) * 1px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 5px;
+                                background: root.dev-view-mode == 1 ? ThemeTokens.accent-soft-bg : transparent;
+                                border-width: 1px;
+                                border-color: root.dev-view-mode == 1 ? ThemeTokens.accent-border : ThemeTokens.border-subtle;
+                                HorizontalLayout {
+                                    padding-left: 7px; padding-right: 7px; alignment: center;
+                                    Text {
+                                        text: root.dev-format-badge + " " + I18nStrings.dev-view-pretty;
+                                        font-size: ThemeTokens.font-caption;
+                                        font-weight: 600;
+                                        color: root.dev-view-mode == 1 ? ThemeTokens.accent : ThemeTokens.text-secondary;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                TouchArea { mouse-cursor: pointer; clicked => { root.dev-set-view-mode(1); } }
+                            }
+
+                            if root.dev-json-paths.length > 0 || root.dev-url-params.length > 0 : Rectangle {
+                                height: round(22.0 * ThemeTokens.ui-scale) * 1px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 5px;
+                                background: root.dev-view-mode == 2 ? ThemeTokens.accent-soft-bg : transparent;
+                                border-width: 1px;
+                                border-color: root.dev-view-mode == 2 ? ThemeTokens.accent-border : ThemeTokens.border-subtle;
+                                HorizontalLayout {
+                                    padding-left: 7px; padding-right: 7px; alignment: center;
+                                    Text {
+                                        text: root.dev-json-paths.length > 0 ? I18nStrings.dev-view-paths : I18nStrings.dev-view-params;
+                                        font-size: ThemeTokens.font-caption;
+                                        font-weight: 600;
+                                        color: root.dev-view-mode == 2 ? ThemeTokens.accent : ThemeTokens.text-secondary;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                TouchArea { mouse-cursor: pointer; clicked => { root.dev-set-view-mode(2); } }
+                            }
+
+                            if root.dev-is-json : Rectangle {
+                                height: round(22.0 * ThemeTokens.ui-scale) * 1px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 5px;
+                                background: min-ta.has-hover ? ThemeTokens.pill-hover : transparent;
+                                border-width: 1px;
+                                border-color: ThemeTokens.border-subtle;
+                                HorizontalLayout {
+                                    padding-left: 7px; padding-right: 7px; alignment: center;
+                                    Text { text: I18nStrings.dev-minify-btn; font-size: ThemeTokens.font-caption; font-weight: 600; color: ThemeTokens.text-secondary; vertical-alignment: center; }
+                                }
+                                min-ta := TouchArea { mouse-cursor: pointer; clicked => { root.dev-minify-clicked(); } }
+                            }
+
+                            Rectangle {
+                                height: round(22.0 * ThemeTokens.ui-scale) * 1px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 5px;
+                                background: unesc-ta.has-hover ? ThemeTokens.pill-hover : transparent;
+                                border-width: 1px;
+                                border-color: ThemeTokens.border-subtle;
+                                HorizontalLayout {
+                                    padding-left: 7px; padding-right: 7px; alignment: center;
+                                    Text { text: I18nStrings.dev-unescape-btn; font-size: ThemeTokens.font-caption; font-weight: 600; color: ThemeTokens.text-secondary; vertical-alignment: center; }
+                                }
+                                unesc-ta := TouchArea { mouse-cursor: pointer; clicked => { root.dev-transform-clicked("unescape"); } }
+                            }
+
+                            Rectangle {
+                                height: round(22.0 * ThemeTokens.ui-scale) * 1px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 5px;
+                                background: esc-ta.has-hover ? ThemeTokens.pill-hover : transparent;
+                                border-width: 1px;
+                                border-color: ThemeTokens.border-subtle;
+                                HorizontalLayout {
+                                    padding-left: 7px; padding-right: 7px; alignment: center;
+                                    Text { text: I18nStrings.dev-escape-btn; font-size: ThemeTokens.font-caption; font-weight: 600; color: ThemeTokens.text-secondary; vertical-alignment: center; }
+                                }
+                                esc-ta := TouchArea { mouse-cursor: pointer; clicked => { root.dev-transform-clicked("escape"); } }
+                            }
+
+                            if root.dev-view-mode == 1 : Rectangle {
+                                height: round(22.0 * ThemeTokens.ui-scale) * 1px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 5px;
+                                background: cpv-ta.has-hover ? ThemeTokens.pill-hover : transparent;
+                                border-width: 1px;
+                                border-color: ThemeTokens.border-subtle;
+                                HorizontalLayout {
+                                    padding-left: 7px; padding-right: 7px; alignment: center;
+                                    Text { text: I18nStrings.dev-copy-view-btn; font-size: ThemeTokens.font-caption; font-weight: 600; color: ThemeTokens.text-secondary; vertical-alignment: center; }
+                                }
+                                cpv-ta := TouchArea { mouse-cursor: pointer; clicked => { root.dev-copy-text(root.dev-formatted-text); } }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        y: parent.height - 1px;
+                        width: 100%;
+                        height: 1px;
+                        background: ThemeTokens.border-subtle;
                     }
                 }
 
-                // 仅在窗口未获焦时捕获首次点击以平稳激活可划词/Ctrl+C 态
-                TouchArea {
-                    width: 100%;
-                    height: 100%;
-                    enabled: !root.window-focused;
-                    mouse-cursor: text;
-                    pointer-event(ev) => {
-                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
-                            root.request-interactive-focus();
-                            ro-text.focus();
+                if !(root.dev-has-structured && root.dev-view-mode == 2) : Rectangle {
+                    vertical-stretch: 1;
+                    background: transparent;
+
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.visible-width;
+                        content-height: max(self.visible-height, ro-text.preferred-height + 24px);
+
+                        ro-text := TextInput {
+                            x: 12px;
+                            y: 10px;
+                            width: max(60px, parent.visible-width - 24px);
+                            height: max(parent.visible-height - 20px, self.preferred-height);
+                            read-only: true;
+                            single-line: false;
+                            text: (root.dev-has-structured && root.dev-view-mode == 1)
+                                ? root.dev-formatted-text
+                                : root.detail-text;
+                            font-family: ThemeTokens.mono-font-family;
+                            font-size: ThemeTokens.font-small;
+                            font-weight: 500;
+                            color: ThemeTokens.text-primary;
+                            selection-background-color: ThemeTokens.accent-pill-bg;
+                            selection-foreground-color: ThemeTokens.text-primary;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        enabled: !root.window-focused;
+                        mouse-cursor: text;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                root.request-interactive-focus();
+                                ro-text.focus();
+                            }
+                        }
+                    }
+                }
+
+                if root.dev-has-structured && root.dev-view-mode == 2 : ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 4px;
+                        alignment: start;
+
+                        for kv in (root.dev-json-paths.length > 0 ? root.dev-json-paths : root.dev-url-params) : Rectangle {
+                            height: round(28.0 * ThemeTokens.ui-scale) * 1px;
+                            border-radius: 6px;
+                            background: kv-ta.has-hover ? ThemeTokens.card-hover : ThemeTokens.bg-surface;
+                            border-width: 1px;
+                            border-color: ThemeTokens.border-subtle;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                spacing: 8px;
+                                Text {
+                                    text: kv.key;
+                                    font-family: ThemeTokens.mono-font-family;
+                                    font-size: ThemeTokens.font-caption;
+                                    font-weight: 600;
+                                    color: ThemeTokens.accent;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: kv.value;
+                                    font-family: ThemeTokens.mono-font-family;
+                                    font-size: ThemeTokens.font-caption;
+                                    font-weight: 500;
+                                    color: ThemeTokens.text-secondary;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-alignment: right;
+                                }
+                            }
+                            kv-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.dev-copy-text(root.dev-json-paths.length > 0 ? kv.key : kv.value);
+                                }
+                            }
                         }
                     }
                 }
@@ -779,6 +998,32 @@ export component ClipDetailPane inherits Rectangle {
                     icon-source: LucideIcons.trash;
                     danger: root.batch-selected-count > 0;
                     clicked => { root.delete-clicked(); }
+                }
+            }
+
+            // Row 4: 开发者快捷动作（脱敏粘贴 / 脱敏复制 / 双条 Diff）
+            if root.kind == "text" || root.kind == "color" || root.batch-can-diff : HorizontalLayout {
+                spacing: 7px;
+                alignment: start;
+
+                if root.kind == "text" || root.kind == "color" : ActionButton {
+                    btn-height: ThemeTokens.action-btn-compact-height;
+                    label: I18nStrings.action-redact-paste;
+                    icon-source: LucideIcons.eye-off;
+                    clicked => { root.redact-paste-clicked(true); }
+                }
+                if root.kind == "text" || root.kind == "color" : ActionButton {
+                    btn-height: ThemeTokens.action-btn-compact-height;
+                    label: I18nStrings.action-redact-copy;
+                    icon-source: LucideIcons.copy;
+                    clicked => { root.redact-paste-clicked(false); }
+                }
+                if root.batch-can-diff : ActionButton {
+                    btn-height: ThemeTokens.action-btn-compact-height;
+                    label: I18nStrings.batch-diff-btn;
+                    icon-source: LucideIcons.split;
+                    primary: true;
+                    clicked => { root.batch-diff-clicked(); }
                 }
             }
         }

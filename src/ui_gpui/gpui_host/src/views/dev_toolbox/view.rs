@@ -67,7 +67,13 @@ pub(super) fn button(
 fn name(tool: Tool) -> SharedString {
     tr(match tool {
         Tool::Json => "JSON 格式化",
+        Tool::Diff => return t("devToolboxDiff.name"),
         Tool::Curl => return t("devToolboxCurl.name"),
+        Tool::Cron => return t("devToolboxBackend.cron"),
+        Tool::Regex => return t("devToolboxBackend.regex"),
+        Tool::BackendConvert => return t("devToolboxBackend.backendConvert"),
+        Tool::Hosts => return t("devToolboxBackend.hosts"),
+        Tool::Env => return t("devToolboxBackend.env"),
         Tool::Calculator => "数学计算器",
         Tool::Statistics => "文本统计",
         Tool::Delimiter => "分隔转换",
@@ -129,7 +135,11 @@ impl Toolbox {
             .bg(p.sidebar_bg);
         for (ix, (tool, icon)) in [
             (Tool::Json, "file-code-2"),
+            (Tool::Diff, "columns-2"),
             (Tool::Curl, "terminal"),
+            (Tool::Cron, "calendar-clock"),
+            (Tool::Regex, "regex"),
+            (Tool::BackendConvert, "arrow-left-right"),
             (Tool::Calculator, "calculator"),
             (Tool::Statistics, "chart-column"),
             (Tool::Delimiter, "columns-3"),
@@ -139,6 +149,8 @@ impl Toolbox {
             (Tool::Qr, "layout-grid"),
             (Tool::Token, "shield"),
             (Tool::Password, "lock"),
+            (Tool::Hosts, "globe"),
+            (Tool::Env, "sliders-horizontal"),
         ]
         .into_iter()
         .enumerate()
@@ -154,6 +166,17 @@ impl Toolbox {
                         .child(tr("编码转换")),
                 );
             }
+            if tool == Tool::Hosts {
+                side = side.child(
+                    div()
+                        .mt(px(16.))
+                        .mb(px(3.))
+                        .px(px(9.))
+                        .text_size(fpx(crate::typography::TYPE_CAPTION))
+                        .text_color(p.text_muted)
+                        .child(t("devToolboxBackend.envSection")),
+                );
+            }
             side = side.child(
                 button(("tool", ix), icon, name(tool), p, self.options.tool == tool)
                     .w_full()
@@ -163,7 +186,24 @@ impl Toolbox {
                     .on_click(cx.listener(move |this, _, w, cx| this.switch(tool, w, cx))),
             );
         }
-        side.child(div().flex_1()).child(
+        side.child(div().flex_1())
+            .child(
+                button(
+                    "auto-detect-clip",
+                    "sparkles",
+                    t("devToolboxBackend.autoDetectClip"),
+                    p,
+                    self.options.auto_detect_clipboard,
+                )
+                .h(px(28.))
+                .text_size(fpx(crate::typography::TYPE_CAPTION))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.options.auto_detect_clipboard = !this.options.auto_detect_clipboard;
+                    this.remember();
+                    cx.notify();
+                })),
+            )
+            .child(
             button("settings", "settings", tr("设置"), p, false).on_click(cx.listener(
                 |this, _, _, cx| {
                     if !runtime::settings(this.pid) {
@@ -634,7 +674,16 @@ impl Toolbox {
                     .child(" · ")
                     .child(tr(history));
             }
-            Tool::Password | Tool::Json | Tool::Calculator | Tool::Statistics => {}
+            Tool::Password
+            | Tool::Json
+            | Tool::Calculator
+            | Tool::Statistics
+            | Tool::Diff
+            | Tool::Cron
+            | Tool::Regex
+            | Tool::BackendConvert
+            | Tool::Hosts
+            | Tool::Env => {}
         }
         row
     }
@@ -999,7 +1048,13 @@ impl Toolbox {
             } else {
                 match self.options.tool {
                     Tool::Json => tr("拖入 JSON 或粘贴完整内容自动格式化").to_string(),
+                    Tool::Diff => t("devToolboxDiff.emptyHint").to_string(),
                     Tool::Curl => t("devToolboxCurl.hint").to_string(),
+                    Tool::Cron => t("devToolboxBackend.cron").to_string(),
+                    Tool::Regex => t("devToolboxBackend.regex").to_string(),
+                    Tool::BackendConvert => t("devToolboxBackend.backendConvert").to_string(),
+                    Tool::Hosts => t("devToolboxBackend.hosts").to_string(),
+                    Tool::Env => t("devToolboxBackend.env").to_string(),
                     Tool::Text | Tool::Password | Tool::Calculator | Tool::Statistics => {
                         "Ctrl + Enter".to_owned()
                     }
@@ -1049,6 +1104,42 @@ impl Toolbox {
                     );
             }
             if !self.options.image_output() {
+                if let Some(http) = &self.media.http {
+                    if !http.body.is_empty() && self.options.tool == Tool::Curl {
+                        let body_j = http.body.clone();
+                        let body_l = http.body.clone();
+                        let body_r = http.body.clone();
+                        row = row
+                            .child(
+                                button("curl-to-json", "file-code-2", t("devToolboxBackend.sendToJson"), p, false)
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        let b = body_j.clone();
+                                        this.switch(Tool::Json, w, cx);
+                                        this.submit(Source::Paste(b), w, cx);
+                                    })),
+                            )
+                            .child(
+                                button("curl-to-diff-l", "columns-2", t("devToolboxBackend.sendToDiffLeft"), p, false)
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        let b = body_l.clone();
+                                        this.switch(Tool::Diff, w, cx);
+                                        this.diff.left_label = "cURL Left".to_string();
+                                        this.diff.left_input.update(cx, |ed, cx| ed.set_value(&b, w, cx));
+                                        this.schedule_diff_compute(cx);
+                                    })),
+                            )
+                            .child(
+                                button("curl-to-diff-r", "columns-2", t("devToolboxBackend.sendToDiffRight"), p, false)
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        let b = body_r.clone();
+                                        this.switch(Tool::Diff, w, cx);
+                                        this.diff.right_label = "cURL Right".to_string();
+                                        this.diff.right_input.update(cx, |ed, cx| ed.set_value(&b, w, cx));
+                                        this.schedule_diff_compute(cx);
+                                    })),
+                            );
+                    }
+                }
                 row = row.child(
                     button("copy", "copy", tr("复制结果"), p, true)
                         .on_click(cx.listener(|this, _, _, cx| this.copy(false, cx))),
@@ -1140,13 +1231,72 @@ impl Toolbox {
 impl Render for Toolbox {
     fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = GpuiPalette::from_tokens(self.dark, &self.accent);
+        if matches!(
+            self.options.tool,
+            Tool::Diff | Tool::Cron | Tool::Regex | Tool::BackendConvert | Tool::Hosts | Tool::Env
+        ) {
+            let mut work = v_flex().flex_1().min_w_0().h_full().px(px(14.)).bg(p.window_bg);
+            if let Some(banner) = self.render_clip_detect_banner(p, cx) {
+                work = work.child(banner);
+            }
+            work = match self.options.tool {
+                Tool::Diff => work.child(self.diff_toolbar(p, cx)).child(self.diff_body(p, cx)),
+                Tool::Cron => work.child(self.render_cron_tool(p, cx)),
+                Tool::Regex => work.child(self.render_regex_tool(p, cx)),
+                Tool::BackendConvert => work.child(self.render_backend_convert_tool(p, cx)),
+                Tool::Hosts => work.child(self.render_hosts_tool(p, cx)),
+                Tool::Env => work.child(self.render_env_tool(p, cx)),
+                _ => work,
+            };
+            let main = h_flex()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .child(self.sidebar(p, cx))
+                .child(work);
+            return v_flex()
+                .size_full()
+                .bg(p.window_bg)
+                .text_color(p.text_primary)
+                .text_size(fpx(crate::typography::TYPE_BODY))
+                .track_focus(&self.focus)
+                .child(
+                    TitleBar::new()
+                        .bg(p.sidebar_bg)
+                        .border_b_1()
+                        .border_color(p.border_subtle)
+                        .child(
+                            h_flex()
+                                .h_full()
+                                .items_center()
+                                .gap(px(8.))
+                                .pl(px(12.))
+                                .child(
+                                    lucide_svg("wrench", 14.).text_color(p.accent_text),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(fpx(crate::typography::TYPE_CAPTION))
+                                        .text_color(p.text_primary)
+                                        .child(format!("Tools3000 · {}", tr("开发工具箱"))),
+                                ),
+                        ),
+                )
+                .child(main);
+        }
         let mut work = v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
             .px(px(14.))
-            .bg(p.window_bg)
-            .child(self.toolbar(p, cx));
+            .bg(p.window_bg);
+        if let Some(banner) = self.render_clip_detect_banner(p, cx) {
+            work = work.child(banner);
+        }
+        work = work.child(self.toolbar(p, cx));
+        if self.options.tool == Tool::Curl {
+            work = work.child(self.render_curl_env_bar(p, cx));
+        }
         if self.options.live() {
             work = work.child(self.live_view(p, cx));
         } else {

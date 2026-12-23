@@ -18,6 +18,7 @@ use crate::domain::{
     parse_color_formats, parse_file_entries,
 };
 mod appearance;
+mod dev_actions;
 use appearance::apply_i18n_and_theme_to_window;
 use crate::font_loader;
 use crate::i18n::LocaleBundle;
@@ -986,20 +987,22 @@ fn sync_selection_bar_to_window(
     locale: &LocaleBundle,
     selected_count: usize,
 ) {
-    let textable_count = with_state(|st| {
+    let (textable_count, can_diff) = with_state(|st| {
         let inner = st.list_model.inner.borrow();
         let selected_set: std::collections::HashSet<u64> =
             inner.selection.selected_ids.iter().copied().collect();
-        inner
+        let txt = inner
             .items
             .iter()
             .filter(|i| selected_set.contains(&i.id) && i.kind != "image")
-            .count()
+            .count();
+        (txt, dev_actions::compute_batch_can_diff(&inner.selection.selected_ids, &inner.items))
     })
-    .unwrap_or(0);
+    .unwrap_or((0, false));
 
     win.set_selected_count(selected_count as i32);
     win.set_selected_textable_count(textable_count as i32);
+    win.set_batch_can_diff(can_diff);
     win.set_selected_count_label(SharedString::from(
         locale.tr_fmt("selectedCount", &[("count", &selected_count.to_string())]),
     ));
@@ -1206,6 +1209,7 @@ pub(crate) fn sync_detail_pane_to_window(win: &ClipboardPopupWindow) {
             win.set_detail_is_editing(false);
             win.set_detail_has_preview_image(false);
             win.set_detail_preview_image(Image::default());
+            dev_actions::clear_dev_preview(win);
         }
         DetailPlan::Populated {
             item,
@@ -1236,6 +1240,7 @@ pub(crate) fn sync_detail_pane_to_window(win: &ClipboardPopupWindow) {
             win.set_detail_pinned(item.pinned);
             win.set_detail_group_label(SharedString::from(group_label));
             win.set_detail_text(SharedString::from(full_text.as_str()));
+            dev_actions::sync_dev_preview_for_text(win, &item.kind, &full_text);
 
             let split_cnt = if item.kind == "text" || item.kind == "color" {
                 count_split_lines(&full_text)
@@ -2586,6 +2591,9 @@ fn wire_window_callbacks(win: &ClipboardPopupWindow) {
                     }
                 }
                 "protectText" => request_password_dialog(Some(idx)),
+                "redactPaste" => dev_actions::redact_item_index(idx, true),
+                "redactCopy" => dev_actions::redact_item_index(idx, false),
+                "diffSelected" => dev_actions::trigger_diff_selected(),
                 "pinScreen" => {
                     if let Some(id) = item_id_for_row(idx, true) {
                         emit_host_action(json!({ "action": "pinItem", "id": id, "autoOcr": false, "autoTranslate": false }));
@@ -2627,6 +2635,7 @@ fn wire_window_callbacks(win: &ClipboardPopupWindow) {
             activate_item_index(idx, if plain { Some(true) } else { None }, Some(true));
         }
     });
+    dev_actions::register_dev_callbacks(win);
     win.on_detail_copy_only(|| {
         if let Some(idx) = with_state(|st| st.list_model.inner.borrow().selection.active_index) {
             activate_item_index(idx, None, Some(false));
@@ -3127,6 +3136,9 @@ fn handle_keyboard_command(key: &str, alt: bool, ctrl: bool, shift: bool) {
         }
         "TogglePin" => {
             win.invoke_detail_toggle_pin();
+        }
+        "DiffSelected" => {
+            dev_actions::trigger_diff_selected();
         }
         "QueueSelected" => {
             win.invoke_batch_enqueue_queue();

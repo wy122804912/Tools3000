@@ -21,6 +21,7 @@
 #include "search/SearchExclusionConfig.h"
 #include "search/SearchPropertyExtractor.h"
 #include "search/SearchQueryConfigUtils.h"
+#include "search/PortLocksmith.h"
 #include "search/SystemCommandCatalog.h"
 #include "core/ipc/WindowKitController.h"
 #include "common/search_protocol/PipeProtocol.h"
@@ -1757,6 +1758,13 @@ public:
                 return makeOfflineResponse(std::move(bmResults), t0);
             }
 
+            const auto portParsed = tools3000::search::PortLocksmith::parsePortQuery(query);
+            if (portParsed.isPortQuery) {
+                const auto t0 = std::chrono::steady_clock::now();
+                return makeOfflineResponse(
+                    tools3000::search::PortLocksmith::queryPortEntriesToJson(portParsed.filter, 80u), t0);
+            }
+
             // ── 2. 极客系统命令 & Windows 10/11 系统设置离线直搜 (`cmd:` / `set:` / `setting:` / `settings:` 前缀，0ms 响应，绝不拉起全盘索引服务) ──
             const auto cmdParsed = tools3000::search::SystemCommandCatalog::parseCommandQuery(query);
             if (cmdParsed.isExplicitCommandQuery) {
@@ -2107,6 +2115,13 @@ public:
                     return makeOfflineViewportResp(std::move(bmResults), t0);
                 }
 
+                const auto portParsed = tools3000::search::PortLocksmith::parsePortQuery(query);
+                if (portParsed.isPortQuery) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    return makeOfflineViewportResp(
+                        tools3000::search::PortLocksmith::queryPortEntriesToJson(portParsed.filter, 100u), t0);
+                }
+
                 const auto cmdParsed = tools3000::search::SystemCommandCatalog::parseCommandQuery(query);
                 if (cmdParsed.isExplicitCommandQuery) {
                     const auto t0 = std::chrono::steady_clock::now();
@@ -2359,6 +2374,13 @@ public:
                 return {{"results", nlohmann::json::array()}, {"elapsedMs", 0}};
             }
             const auto t0 = std::chrono::steady_clock::now();
+            const auto portParsed = tools3000::search::PortLocksmith::parsePortQuery(query);
+            if (portParsed.isPortQuery) {
+                auto portRes = tools3000::search::PortLocksmith::queryPortEntriesToJson(portParsed.filter, 40u);
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+                return {{"results", std::move(portRes)}, {"elapsedMs", elapsed}};
+            }
             auto pinned = buildLocalFusedResultsShared(
                 query, nlohmann::json::array(), /*launcherFirstFallback=*/false, 20u, /*pinnedOnly=*/true, &params);
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2684,6 +2706,7 @@ public:
                 rawPreviewShortcut, hotkey, previewShortcutCustomized);
             int maxResults = cfg.get<int>("/search/maxResults", 0);
             std::string defaultCategory = cfg.get<std::string>("/search/defaultCategory", "all");
+            std::string wechatFilesPath = cfg.get<std::string>("/search/wechatFilesPath", "");
             bool caseSensitive = cfg.get<bool>("/search/caseSensitive", false);
             bool matchPath = cfg.get<bool>("/search/matchPath", false);
             bool pinyinEnabled = tools3000::search::resolveEffectivePinyinEnabled(cfg);
@@ -2835,6 +2858,7 @@ public:
                 {"previewShortcutCustomized", previewShortcutCustomized},
                 {"maxResults", maxResults},
                 {"defaultCategory", defaultCategory},
+                {"wechatFilesPath", wechatFilesPath},
                 {"defaultSearchMode", defaultSearchMode},
                 {"caseSensitive", caseSensitive},
                 {"matchPath", matchPath},
@@ -2907,6 +2931,20 @@ public:
                 const std::string cat = params["defaultCategory"].get<std::string>();
                 searchPatch["defaultCategory"] = cat;
                 uiPrefPatch["defaultCategory"] = cat;
+            }
+            if (params.contains("wechatFilesPath") && params["wechatFilesPath"].is_string()) {
+                std::string rawPath = params["wechatFilesPath"].get<std::string>();
+                // 去除首尾空白与外层双引号
+                while (!rawPath.empty() && std::isspace(static_cast<unsigned char>(rawPath.front()))) {
+                    rawPath.erase(rawPath.begin());
+                }
+                while (!rawPath.empty() && std::isspace(static_cast<unsigned char>(rawPath.back()))) {
+                    rawPath.pop_back();
+                }
+                if (rawPath.size() >= 2 && rawPath.front() == '"' && rawPath.back() == '"') {
+                    rawPath = rawPath.substr(1, rawPath.size() - 2);
+                }
+                searchPatch["wechatFilesPath"] = rawPath;
             }
             if (params.contains("defaultSearchMode") && params["defaultSearchMode"].is_string()) {
                 const std::string mode = params["defaultSearchMode"].get<std::string>();

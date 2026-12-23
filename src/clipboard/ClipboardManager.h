@@ -195,6 +195,11 @@ public:
                             bool autoPaste, HWND targetHwnd = nullptr,
                             bool recoveredFromFocusLoss = false);
 
+    /// 使用既有 10 维隐私脱敏规则将文本条目脱敏后写回系统剪贴板（防重采集），可选自动粘贴（实现于 ClipboardDevActions.cpp）
+    bool activateRedactedItem(uint64_t id, bool autoPaste, HWND targetHwnd = nullptr,
+                              bool recoveredFromFocusLoss = false,
+                              uint32_t* outReplacements = nullptr);
+
     // ── 粘贴队列（顺序接力粘贴 / Paste Queue）统一引擎接口 ──
     static constexpr ULONG_PTR kInternalKeyboardInjectedTag = 0x54334B42u; ///< "T3KB" 通用内部合成按键防自回环签名
     static constexpr ULONG_PTR kPasteQueueInjectedTag = 0x54335051u;       ///< "T3PQ" 防底层钩子自触发递归

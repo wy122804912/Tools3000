@@ -3,11 +3,19 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+pub mod backend_convert;
+pub mod clip_detect;
 mod codec;
+pub mod cron;
 mod curl;
+pub mod curl_env;
 pub use curl::{http_output, send_curl, HttpResponse, PendingRequest};
 mod credentials;
+pub mod diff;
+pub mod env_mgr;
+pub mod hosts;
 mod qr;
+pub mod regex_tool;
 pub use credentials::Password;
 mod delimiter;
 pub use delimiter::{JoinWith, SplitBy};
@@ -25,7 +33,13 @@ pub use picture::mime;
 pub enum Tool {
     #[default]
     Json,
+    Diff,
     Curl,
+    Cron,
+    Regex,
+    BackendConvert,
+    Hosts,
+    Env,
     Text,
     Time,
     Image,
@@ -69,6 +83,7 @@ pub struct Options {
     pub qr_generate: bool,
     pub split_by: SplitBy,
     pub join_with: JoinWith,
+    pub auto_detect_clipboard: bool,
     #[serde(skip)]
     pub password: Password,
 }
@@ -87,6 +102,7 @@ impl Default for Options {
             qr_generate: true,
             split_by: Default::default(),
             join_with: Default::default(),
+            auto_detect_clipboard: true,
             password: Password::default(),
         }
     }
@@ -174,6 +190,9 @@ pub fn run(request: &Request) -> Result<Output, ToolError> {
         return Err(ToolError::new("Input exceeds 10 MiB"));
     }
     let output = match opts.tool {
+        Tool::Diff | Tool::Cron | Tool::Regex | Tool::BackendConvert | Tool::Hosts | Tool::Env => {
+            return Ok(Output::default())
+        }
         Tool::Curl => return Err(ToolError::new("Invalid Bash cURL")),
         Tool::Json => json::format(&request.input, opts)?,
         Tool::Text => codec::text(&request.input, opts)?,

@@ -1,5 +1,7 @@
 //! Standalone native developer tools. Only preferences are exchanged with
 //! the host; documents and images never travel through its IPC channel.
+mod backend_views;
+mod diff_view;
 mod document;
 mod engine;
 mod errors;
@@ -9,6 +11,7 @@ mod live;
 mod private_clipboard;
 mod runtime;
 mod selection;
+mod sys_env_views;
 mod view;
 
 use crate::{i18n::tr_zh as tr, theme_bridge::GpuiPalette};
@@ -37,6 +40,10 @@ use std::{
 struct Toolbox {
     root: PathBuf,
     pid: u32,
+    diff_launch_override: bool,
+    diff: diff_view::DiffState,
+    backend: backend_views::BackendViewsState,
+    sysenv: sys_env_views::SysEnvState,
     config: runtime::Config,
     dark: bool,
     accent: String,
@@ -214,10 +221,12 @@ impl Toolbox {
             .ok()
             .and_then(|b| serde_json::from_slice::<Options>(&b).ok())
             .unwrap_or_default();
+        let pending_diff = diff_view::read_and_consume_pending_diff(&root);
+        let diff_launch_override = pending_diff.is_some();
         let mut stamp = None;
         let config = runtime::Config::read(&root, &mut stamp)
             .unwrap_or_else(|| runtime::Config::parse(&serde_json::Value::Null));
-        if pid != 0 && !config.enabled {
+        if pid != 0 && !config.enabled && !diff_launch_override {
             cx.defer(|cx| cx.quit());
         }
         let folder = root.clone();
@@ -225,18 +234,27 @@ impl Toolbox {
         cx.spawn_in(w, async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let path = folder.clone();
-            let (alive, changed, modified) = cx
+            let (alive, changed, modified, incoming_diff) = cx
                 .background_executor()
                 .spawn(async move {
                     let alive = pid == 0 || runtime::owner(pid).is_some();
                     let cfg = runtime::Config::read(&path, &mut stamp);
-                    (alive, cfg, stamp)
+                    let incoming_diff = diff_view::read_and_consume_pending_diff(&path);
+                    (alive, cfg, stamp, incoming_diff)
                 })
                 .await;
             stamp = modified;
             if this
                 .update_in(cx, |this, w, cx| {
-                    if !alive || (pid != 0 && changed.as_ref().is_some_and(|c| !c.enabled)) {
+                    if let Some(payload) = incoming_diff {
+                        this.diff_launch_override = true;
+                        this.apply_pending_diff(payload, w, cx);
+                    }
+                    if !alive
+                        || (pid != 0
+                            && !this.diff_launch_override
+                            && changed.as_ref().is_some_and(|c| !c.enabled))
+                    {
                         cx.quit();
                         return;
                     }
@@ -288,11 +306,18 @@ impl Toolbox {
         let panels = cx.new(|_| gpui_kit::component::ResizableState::default());
         cx.observe(&panels, |this, _, cx| this.fit_text(cx))
             .detach();
-        let this = Self {
+        let diff = diff_view::DiffState::new(w, cx);
+        let backend = backend_views::BackendViewsState::new(w, cx);
+        let sysenv = sys_env_views::SysEnvState::new(&root, w, cx);
+        let mut this = Self {
             panels,
             reflow: None,
             root,
             pid,
+            diff_launch_override,
+            diff,
+            backend,
+            sysenv,
             config,
             dark,
             accent,
@@ -337,7 +362,19 @@ impl Toolbox {
             selection: selection::Selection::new(cx),
         };
         this.prune(cx);
-        this.focus_input(w, cx);
+        if let Some(payload) = pending_diff {
+            this.apply_pending_diff(payload, w, cx);
+        } else {
+            if this.options.auto_detect_clipboard {
+                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    this.sysenv.detected_clip = engine::clip_detect::detect(&text);
+                }
+            }
+            if this.options.tool == Tool::Env {
+                this.refresh_path_inspection(cx);
+            }
+            this.focus_input(w, cx);
+        }
         this
     }
 
@@ -480,6 +517,9 @@ impl Toolbox {
         self.confirm = false;
         if tool == Tool::Password {
             self.show_history = false;
+        }
+        if tool == Tool::Env && self.sysenv.path_entries.is_empty() {
+            self.refresh_path_inspection(cx);
         }
         self.clear(w, cx);
         self.options.pretty = true;

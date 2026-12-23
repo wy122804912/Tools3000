@@ -459,6 +459,46 @@ pub(super) fn compose_backend_query(
     }
 }
 
+pub(super) fn compose_wechat_backend_query(raw_trimmed: &str, wechat_dir: &str) -> String {
+    let scope_prefix = if wechat_dir.ends_with('\\') {
+        wechat_dir.to_string()
+    } else {
+        format!("{wechat_dir}\\")
+    };
+    let scope_token = format!("\"{scope_prefix}\"");
+    let trimmed = raw_trimmed.trim();
+    if trimmed.is_empty() {
+        return format!("{scope_token} file:");
+    }
+    let mut branches = Vec::new();
+    let mut in_quotes = false;
+    let mut start = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == '|' && !in_quotes {
+            let part = trimmed[start..idx].trim();
+            if !part.is_empty() {
+                branches.push(part);
+            }
+            start = idx + 1;
+        }
+    }
+    let tail = trimmed[start..].trim();
+    if !tail.is_empty() {
+        branches.push(tail);
+    }
+    if branches.len() <= 1 {
+        format!("{scope_token} file: {trimmed}")
+    } else {
+        branches
+            .into_iter()
+            .map(|b| format!("{scope_token} file: {b}"))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+}
+
 /// 判定用户是否在综合「全部」视图中关闭了全盘文件与文件夹结果且默认检索模式非正文全文
 pub(super) fn is_file_service_disabled_in_all_view(settings: &SearchUserSettings) -> bool {
     let dis_folder = settings
@@ -511,6 +551,9 @@ pub(super) fn should_warmup_service_on_window_show(
     } else {
         canonical_backend_search_mode(search_mode)
     };
+    if category == "wechat" {
+        return effective_wechat_files_dir(settings).is_some();
+    }
     if !trimmed.is_empty() || has_folder_scope || category != "all" {
         return query_requires_file_service(
             settings,
@@ -537,6 +580,9 @@ pub(super) fn query_requires_file_service(
     has_folder_scope: bool,
     is_explicit_calc: bool,
 ) -> bool {
+    if category == "wechat" {
+        return effective_wechat_files_dir(settings).is_some();
+    }
     if is_explicit_calc {
         return false;
     }

@@ -21,6 +21,7 @@
 #include "core/plugin/PluginManager.h"
 #include "core/utils/WinUtils.h"
 #include "core/utils/PathOperations.h"
+#include "search/PortLocksmith.h"
 #include "search/SearchPropertyExtractor.h"
 #include "search/ServiceStartupPolicy.h"
 #include "service/PipeEndpoint.h"

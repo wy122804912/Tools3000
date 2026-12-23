@@ -12,7 +12,7 @@ import { ThemeTokens, I18nStrings } from "tokens.slint";
 import { VectorIcon, LucideIcons } from "icons.slint";
 import { WinIconButton, FilterPill, ActionButton, CodeBadge, FooterHintPair, WindowDragStrip, FocusRingFrame } from "components.slint";
 import { ClipListItemView, ClipListPane } from "list_pane.slint";
-import { DetailFileItemView, ClipDetailPane } from "detail_pane.slint";
+import { DetailFileItemView, DevKvItemView, ClipDetailPane } from "detail_pane.slint";
 
 export { ThemeTokens, I18nStrings, ClipListItemView, DetailFileItemView }
 
@@ -141,6 +141,15 @@ export component ClipboardPopupWindow inherits Window {
     in-out property <string> detail-color-hsl: "";
     in-out property <[DetailFileItemView]> detail-file-items: [];
     in-out property <string> detail-files-count-label: "";
+    in-out property <bool> batch-can-diff: false;
+    in-out property <bool> detail-dev-has-structured: false;
+    in-out property <string> detail-dev-format-badge: "";
+    in-out property <bool> detail-dev-is-json: false;
+    in-out property <string> detail-dev-formatted-text: "";
+    in-out property <string> detail-dev-minified-text: "";
+    in-out property <[DevKvItemView]> detail-dev-json-paths: [];
+    in-out property <[DevKvItemView]> detail-dev-url-params: [];
+    in-out property <int> detail-dev-view-mode: 0;
 
     // ── 浮层下拉 / 右键菜单 / Toast ──
     in-out property <int> group-picker-mode: 0; // 0=closed, 1=single-item, 2=batch-items, 3=context-item
@@ -205,6 +214,7 @@ export component ClipboardPopupWindow inherits Window {
     callback batch-enqueue-queue();
     callback batch-cycle-separator();
     callback batch-merge-paste();
+    callback batch-diff();
     callback batch-delete();
 
     callback card-pointer-down(int);
@@ -221,6 +231,11 @@ export component ClipboardPopupWindow inherits Window {
     callback detail-edit-note();
 
     callback detail-paste(bool);
+    callback detail-redact-paste(bool);
+    callback detail-dev-set-view-mode(int);
+    callback detail-dev-copy-text(string);
+    callback detail-dev-minify();
+    callback detail-dev-transform(string);
     callback detail-copy-only();
     callback detail-add-to-queue();
     callback detail-split-lines-queue();
@@ -321,6 +336,13 @@ export component ClipboardPopupWindow inherits Window {
             if (ev.modifiers.control && !ev.modifiers.alt && (ev.text == "p" || ev.text == "P")) {
                 root.key-command("TogglePin", false, true, false);
                 return accept;
+            }
+            if (ev.modifiers.control && !ev.modifiers.alt && !ev.modifiers.shift
+                && (ev.text == "d" || ev.text == "D" || ev.text == "\u{0004}")) {
+                if (root.batch-can-diff && (!search-input.has-focus || root.search-query == "")) {
+                    root.key-command("DiffSelected", false, true, false);
+                    return accept;
+                }
             }
             if (ev.text == Key.F2 && !ev.modifiers.control && !ev.modifiers.alt) {
                 root.key-command("EditNote", false, false, ev.modifiers.shift);
@@ -1992,6 +2014,12 @@ export component ClipboardPopupWindow inherits Window {
                                     primary: true;
                                     clicked => { root.batch-merge-paste(); }
                                 }
+                                if root.batch-can-diff : ActionButton {
+                                    btn-height: ThemeTokens.action-btn-compact-height;
+                                    label: I18nStrings.batch-diff-btn;
+                                    icon-source: LucideIcons.split;
+                                    clicked => { root.batch-diff(); }
+                                }
                                 if root.groups.length > 0 : ActionButton {
                                     btn-height: ThemeTokens.action-btn-compact-height;
                                     label: I18nStrings.batch-move-to-group;
@@ -2129,12 +2157,26 @@ export component ClipboardPopupWindow inherits Window {
                         file-items: root.detail-file-items;
                         files-count-label: root.detail-files-count-label;
                         batch-selected-count: root.selected-count;
+                        batch-can-diff: root.batch-can-diff;
                         batch-delete-label: root.batch-delete-label;
                         trash-mode: root.trash-mode;
+                        dev-has-structured: root.detail-dev-has-structured;
+                        dev-format-badge: root.detail-dev-format-badge;
+                        dev-is-json: root.detail-dev-is-json;
+                        dev-formatted-text: root.detail-dev-formatted-text;
+                        dev-json-paths: root.detail-dev-json-paths;
+                        dev-url-params: root.detail-dev-url-params;
+                        dev-view-mode: root.detail-dev-view-mode;
 
                         request-interactive-focus => { root.request-interactive-focus(); }
                         open-group-picker => { root.group-picker-mode = 1; }
                         paste-clicked(plain) => { root.detail-paste(plain); }
+                        redact-paste-clicked(auto-paste) => { root.detail-redact-paste(auto-paste); }
+                        batch-diff-clicked => { root.batch-diff(); }
+                        dev-set-view-mode(m) => { root.detail-dev-set-view-mode(m); }
+                        dev-copy-text(t) => { root.detail-dev-copy-text(t); }
+                        dev-minify-clicked => { root.detail-dev-minify(); }
+                        dev-transform-clicked(op) => { root.detail-dev-transform(op); }
                         copy-only-clicked => { root.detail-copy-only(); }
                         add-to-queue-clicked => { root.detail-add-to-queue(); }
                         split-lines-queue-clicked => { root.detail-split-lines-queue(); }
@@ -2487,6 +2529,9 @@ export component ClipboardPopupWindow inherits Window {
                             { id: "paste", label: I18nStrings.action-paste, icon: LucideIcons.corner-down-left, danger: false, show: !root.trash-mode },
                             { id: "pastePlain", label: I18nStrings.action-paste-plain, icon: LucideIcons.file-text, danger: false, show: !root.trash-mode && root.ctx-menu-has-rich },
                             { id: "copy", label: I18nStrings.action-copy-only, icon: LucideIcons.copy, danger: false, show: !root.trash-mode },
+                            { id: "redactPaste", label: I18nStrings.action-redact-paste, icon: LucideIcons.eye-off, danger: false, show: !root.trash-mode && root.ctx-menu-can-protect },
+                            { id: "redactCopy", label: I18nStrings.action-redact-copy, icon: LucideIcons.copy, danger: false, show: !root.trash-mode && root.ctx-menu-can-protect },
+                            { id: "diffSelected", label: I18nStrings.batch-diff-btn, icon: LucideIcons.split, danger: false, show: !root.trash-mode && root.batch-can-diff },
                             { id: "protectText", label: I18nStrings.protect-text, icon: LucideIcons.eye-off, danger: false, show: !root.trash-mode && root.ctx-menu-can-protect },
                             { id: "pinScreen", label: I18nStrings.action-pin-to-screen, icon: LucideIcons.sticky-note, danger: false, show: !root.trash-mode && root.ctx-menu-can-pin-screen },
                             { id: "queue", label: "+ " + I18nStrings.action-add-to-queue, icon: LucideIcons.circle-dot, danger: false, show: !root.trash-mode },

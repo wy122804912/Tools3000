@@ -10325,6 +10325,32 @@ TEST(MountPointVolumeIndexingTest, Issue401PolicyDiscoveryPathMaskSnapshotAndExc
     }
 }
 
+TEST(PortLocksmithTest, ParsesPortQueryAndRejectsProtectedKillTargets) {
+    using tools3000::search::PortLocksmith;
+    const auto q1 = PortLocksmith::parsePortQuery("port:8080");
+    EXPECT_TRUE(q1.isPortQuery);
+    EXPECT_EQ(q1.filter, "8080");
+
+    const auto q2 = PortLocksmith::parsePortQuery("PORT: java");
+    EXPECT_TRUE(q2.isPortQuery);
+    EXPECT_EQ(q2.filter, "java");
+
+    EXPECT_FALSE(PortLocksmith::parsePortQuery("report:2026").isPortQuery);
+
+    EXPECT_TRUE(PortLocksmith::isPortKillUri("portkill://1234/8080/TCP"));
+    const auto u = PortLocksmith::parsePortKillUri("portkill://1234/8080/TCP");
+    EXPECT_TRUE(u.valid);
+    EXPECT_EQ(u.pid, 1234u);
+    EXPECT_EQ(u.port, 8080u);
+    EXPECT_EQ(u.proto, "TCP");
+
+    const auto sysRes = PortLocksmith::executePortKillUri("portkill://4/445/TCP");
+    EXPECT_FALSE(sysRes.value("success", true));
+    const auto selfRes = PortLocksmith::executePortKillUri(
+        "portkill://" + std::to_string(GetCurrentProcessId()) + "/0/TCP");
+    EXPECT_FALSE(selfRes.value("success", true));
+}
+
 
 
 

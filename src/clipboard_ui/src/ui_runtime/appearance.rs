@@ -135,6 +135,17 @@ pub(super) fn apply_i18n_and_theme_to_window(win: &ClipboardPopupWindow) {
     tr.set_action_edit_note(SharedString::from(locale.tr("actionEditNote")));
     tr.set_add_note_hint(SharedString::from(locale.tr("addNoteHint")));
     tr.set_note_placeholder(SharedString::from(locale.tr("notePlaceholder")));
+    tr.set_action_redact_paste(SharedString::from(locale.tr("actionRedactPaste")));
+    tr.set_action_redact_copy(SharedString::from(locale.tr("actionRedactCopy")));
+    tr.set_batch_diff_btn(SharedString::from(locale.tr("batchDiffBtn")));
+    tr.set_dev_view_raw(SharedString::from(locale.tr("devViewRaw")));
+    tr.set_dev_view_pretty(SharedString::from(locale.tr("devViewPretty")));
+    tr.set_dev_view_paths(SharedString::from(locale.tr("devViewPaths")));
+    tr.set_dev_view_params(SharedString::from(locale.tr("devViewParams")));
+    tr.set_dev_minify_btn(SharedString::from(locale.tr("devMinifyBtn")));
+    tr.set_dev_escape_btn(SharedString::from(locale.tr("devEscapeBtn")));
+    tr.set_dev_unescape_btn(SharedString::from(locale.tr("devUnescapeBtn")));
+    tr.set_dev_copy_view_btn(SharedString::from(locale.tr("devCopyViewBtn")));
 
     let pin_img_label = if settings.pin_paste_hotkey.trim().is_empty() {
         locale.tr("actionPinImage")

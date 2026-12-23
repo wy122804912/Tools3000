@@ -425,6 +425,7 @@ set(UI_OBJECT_SOURCES
     src/clipboard/PasswordClipboard.cpp
     src/clipboard/ClipboardNoteSync.cpp
     src/clipboard/ClipboardTrashBridge.cpp
+    src/clipboard/ClipboardDevActions.cpp
     src/clipboard/ClipboardNativeDrag.cpp
     src/clipboard/PasteQueueEngine.cpp
     src/ui/PasteQueueOverlay.cpp
@@ -484,6 +485,7 @@ set(SEARCH_OBJECT_SOURCES
     src/search/SearchPropertyExtractor.cpp
     src/search/BrowserBookmarkIndex.cpp
     src/search/SystemCommandCatalog.cpp
+    src/search/PortLocksmith.cpp
     src/search/InstalledAppIndex.cpp
     src/search/InstalledAppIndexFusion.cpp
     src/search/EverythingIpcBridge.cpp
@@ -491,7 +493,7 @@ set(SEARCH_OBJECT_SOURCES
 add_library(search_objects OBJECT ${SEARCH_OBJECT_SOURCES})
 target_include_directories(search_objects PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(search_objects PUBLIC Tools3000Core
-    nlohmann_json::nlohmann_json spdlog::spdlog advapi32 shell32 bcrypt version windowscodecs propsys ole32 oleaut32
+    nlohmann_json::nlohmann_json spdlog::spdlog advapi32 shell32 bcrypt version windowscodecs propsys ole32 oleaut32 iphlpapi ws2_32
 )
 
 # ── 2. Plugin_Gesture (动态库) ────────────────────────────────────────────────
@@ -612,7 +614,7 @@ tools3000_add_version_resource(Plugin_Search "Tools3000 Search Plugin" "Plugin_S
 tools3000_add_plugin_manifest(Plugin_Search)
 target_compile_definitions(Plugin_Search PRIVATE PLUGIN_EXPORTS)
 target_include_directories(Plugin_Search PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(Plugin_Search PRIVATE Tools3000Core nlohmann_json::nlohmann_json spdlog::spdlog advapi32 shell32 bcrypt version windowscodecs propsys ole32 oleaut32)
+target_link_libraries(Plugin_Search PRIVATE Tools3000Core nlohmann_json::nlohmann_json spdlog::spdlog advapi32 shell32 bcrypt version windowscodecs propsys ole32 oleaut32 iphlpapi ws2_32)
 set_target_properties(Plugin_Search PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/plugins")
 
 # ── 3.7. Plugin_DialogEnhancer (动态库) ────────────────────────────────────────

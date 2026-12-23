@@ -5,8 +5,13 @@
 #include "core/hotkey/HotkeyManager.h"
 #include "core/i18n/UiI18n.h"
 #include "core/ipc/MessageBridge.h"
+#include "core/logger/Logger.h"
 #include "core/utils/ThemeUtils.h"
 #include "core/utils/WinUtils.h"
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 
 namespace tools3000::ui::dev_toolbox_host {
 namespace {
@@ -58,6 +63,72 @@ bool handleSettingsRequest(UINT msg, WPARAM wParam, LPARAM lParam, ShowSettings 
     if (!wParam && !lParam && core::dev_toolbox::isEnabled()) {
         showSettings("dev_toolbox", "");
         core::MessageBridge::instance().pushEvent("settings:navigate", {{"page", "dev_toolbox"}});
+    }
+    return true;
+}
+
+bool openWithDiff(const std::string& leftLabel, const std::string& leftText,
+                  const std::string& rightLabel, const std::string& rightText) {
+    using namespace tools3000::core;
+    const auto exe = tools3000::ui::NativeUiHostClient::resolveHostExePath();
+    const auto root = WinUtils::getAppDataDirectory();
+    auto& cfg = ConfigManager::instance();
+    if (exe.empty() || !root.is_absolute()) {
+        LOG_WARN("DevToolboxHost: openWithDiff skipped because host exe or app data dir is unavailable");
+        return false;
+    }
+
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const nlohmann::json payload = {
+        {"leftLabel", leftLabel},
+        {"rightLabel", rightLabel},
+        {"left", leftText},
+        {"right", rightText},
+        {"createdAtMs", nowMs}
+    };
+    const std::string serialized = payload.dump();
+
+    const std::filesystem::path pendingPath = root / L"dev_toolbox_pending_diff.json";
+    const std::filesystem::path tmpPath = root / L"dev_toolbox_pending_diff.json.tmp";
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    {
+        std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            LOG_WARN("DevToolboxHost: openWithDiff failed to open temporary diff payload file");
+            return false;
+        }
+        ofs.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
+        ofs.flush();
+        if (!ofs) {
+            ofs.close();
+            std::filesystem::remove(tmpPath, ec);
+            LOG_WARN("DevToolboxHost: openWithDiff failed to write temporary diff payload file");
+            return false;
+        }
+    }
+    std::filesystem::rename(tmpPath, pendingPath, ec);
+    if (ec) {
+        std::filesystem::remove(pendingPath, ec);
+        ec.clear();
+        std::filesystem::rename(tmpPath, pendingPath, ec);
+        if (ec) {
+            std::filesystem::remove(tmpPath, ec);
+            LOG_WARN("DevToolboxHost: openWithDiff failed to commit pending diff payload file");
+            return false;
+        }
+    }
+
+    (void)cfg.flush();
+    const auto args = tools3000::ui::NativeUiHostClient::devToolboxArguments(
+        root, GetCurrentProcessId(), WinUtils::utf8ToWstring(UiI18n::getEffectiveLanguageTag()),
+        WinUtils::utf8ToWstring(cfg.get<std::string>("/general/accentColor", "blue")),
+        NativeThemePalette::isEffectiveDarkMode());
+    if (!WinUtils::openProgramAsDesktopUser(exe, args)) {
+        std::filesystem::remove(pendingPath, ec);
+        LOG_WARN("DevToolboxHost: openWithDiff failed to launch dev toolbox host");
+        return false;
     }
     return true;
 }

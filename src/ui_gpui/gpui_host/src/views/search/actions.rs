@@ -63,6 +63,12 @@ impl SearchAppView {
             i18n::tr_zh_str("全文内容穿透搜索（支持代码、Office、WPS、PDF 与配置文件）")
         } else if self.search_mode == "both" {
             i18n::tr_zh_str("智能混合搜索（文件名 + 全文正文同步检索）")
+        } else if self.category == "wechat" {
+            i18n::t_or_str(
+                "",
+                "在已配置的微信文件目录中按时间倒序搜索文件（可在设置 → 搜索中配置路径）",
+                "Search files in the configured WeChat directory sorted by newest first (configure path in Settings → Search)",
+            )
         } else {
             let hint = SEARCH_CATEGORIES
                 .iter()
@@ -209,8 +215,11 @@ impl SearchAppView {
         }
 
         self.category = cat;
+        self.wechat_custom_sort = None;
         self.selected_idx = None;
-        if (cat == "app" || cat == "bookmark" || cat == "system") && self.folder_scope.is_some() {
+        if (cat == "app" || cat == "bookmark" || cat == "system" || cat == "wechat")
+            && self.folder_scope.is_some()
+        {
             self.folder_scope = None;
         }
         self.sync_input_placeholder(window, cx);
@@ -468,6 +477,16 @@ impl SearchAppView {
         self.trigger_search(cx);
     }
 
+    pub(super) fn effective_sort_spec(&self) -> (&str, &'static str) {
+        if self.category == "wechat" {
+            if let Some((ref f, d)) = self.wechat_custom_sort {
+                return (f.as_str(), d);
+            }
+            return ("modified", "desc");
+        }
+        (&self.settings.sort_field, self.settings.sort_direction)
+    }
+
     /// 3 态列头点击排序：默认方向 -> 反向 -> 恢复相关度默认排序
     pub(super) fn cycle_column_sort(&mut self, field: &str, cx: &mut Context<Self>) {
         let canonical = canonical_sort_field(field);
@@ -476,6 +495,21 @@ impl SearchAppView {
             return;
         }
         let default_dir = default_sort_direction_for_field(&canonical);
+        if self.category == "wechat" {
+            let (cur_field, cur_dir) = self.effective_sort_spec();
+            if cur_field == canonical {
+                if cur_dir == default_dir {
+                    let next_dir = if default_dir == "desc" { "asc" } else { "desc" };
+                    self.wechat_custom_sort = Some((canonical, next_dir));
+                } else {
+                    self.wechat_custom_sort = Some(("modified".into(), "desc"));
+                }
+            } else {
+                self.wechat_custom_sort = Some((canonical, default_dir));
+            }
+            self.apply_sort_change_inner(false, cx);
+            return;
+        }
         if self.settings.sort_field == canonical {
             if self.settings.sort_direction == default_dir {
                 self.settings.sort_direction = if default_dir == "desc" { "asc" } else { "desc" };
@@ -492,6 +526,11 @@ impl SearchAppView {
     }
 
     pub(super) fn reset_sort_to_relevance(&mut self, cx: &mut Context<Self>) {
+        if self.category == "wechat" {
+            self.wechat_custom_sort = Some(("relevance".into(), "desc"));
+            self.apply_sort_change_inner(false, cx);
+            return;
+        }
         if self.settings.sort_field == "relevance" {
             return;
         }
@@ -501,35 +540,43 @@ impl SearchAppView {
     }
 
     pub(super) fn apply_sort_change(&mut self, cx: &mut Context<Self>) {
-        self.save_settings_patch(json!({
-            "uiPreferences": {
-                "sortField": self.settings.sort_field,
-                "sortDirection": self.settings.sort_direction,
-            }
-        }));
+        self.apply_sort_change_inner(true, cx);
+    }
+
+    pub(super) fn apply_sort_change_inner(&mut self, persist: bool, cx: &mut Context<Self>) {
+        if persist {
+            self.save_settings_patch(json!({
+                "uiPreferences": {
+                    "sortField": self.settings.sort_field,
+                    "sortDirection": self.settings.sort_direction,
+                }
+            }));
+        }
+        let (eff_field, eff_dir) = self.effective_sort_spec();
         if self.viewport.active
             && self.viewport.session_id != 0
             && is_ipc_connected()
-            && is_server_sortable_field(&self.settings.sort_field)
+            && is_server_sortable_field(eff_field)
         {
             // 服务端全量全局排序（对全部几百万/千万条记录排序，而非仅排本地缓存页）
             self.trigger_search(cx);
             return;
         }
+        let eff_field = eff_field.to_string();
         if self.viewport.active && self.viewport.session_id == 0 {
             if let Some(page0) = self.viewport.pages.get_mut(&0) {
                 sort_hits(
                     page0,
-                    &self.settings.sort_field,
-                    self.settings.sort_direction,
+                    &eff_field,
+                    eff_dir,
                     &self.prop_cache,
                 );
             }
         } else {
             sort_hits(
                 &mut self.results,
-                &self.settings.sort_field,
-                self.settings.sort_direction,
+                &eff_field,
+                eff_dir,
                 &self.prop_cache,
             );
         }

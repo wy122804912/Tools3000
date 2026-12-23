@@ -845,6 +845,7 @@ const ALTDRAG_MOD_CHOICES: &[ChoiceOption] = &[
 ];
 const SEARCH_CAT_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "all", label_key: "", fallback_zh: "全部结果", fallback_en: "All" },
+    ChoiceOption { value: "wechat", label_key: "", fallback_zh: "微信文件", fallback_en: "WeChat Files" },
     ChoiceOption { value: "app", label_key: "", fallback_zh: "应用程序", fallback_en: "Apps" },
     ChoiceOption { value: "bookmark", label_key: "", fallback_zh: "浏览器书签", fallback_en: "Bookmarks" },
     ChoiceOption { value: "system", label_key: "", fallback_zh: "系统命令", fallback_en: "System" },
@@ -1515,6 +1516,7 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_toggle!("srch-case", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Advanced, "search", "caseSensitive", "search.saveSettings", "false", "默认区分大小写", "Case Sensitive", "开启后严格区分英文大小写", "Case-sensitive filename matching", "caseSensitive"),
     def_choice!("srch-def-cat", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Standard, "search", "defaultCategory", "search.saveSettings", "\"all\"", SEARCH_CAT_CHOICES, "呼出默认搜索分类", "Default Category", "打开搜索窗时默认选中的标签页", "Default tab on open", "defaultCategory")
         .with_dep("srch-def-mode", DepCondition::NotEquals("content"), DepUnmetBehavior::Hide, "仅搜正文内容模式不区分默认分类", "Content-only search mode ignores default category"),
+    def_path!("srch-wechat-dir", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Standard, "search", "wechatFilesPath", "search.saveSettings", "打开目录", "微信文件目录", "WeChat Files Directory", "用于搜索栏「微信」分类直接定位的本地文件夹（例如 WeChat Files\\wxid_xxx\\FileStorage\\File）；留空时点击「微信」显示为空", "Local folder used by the WeChat category in Search (e.g. WeChat Files\\wxid_xxx\\FileStorage\\File); leave empty to show no results", "wechat weixin wx file dir path 微信 文件 目录 路径"),
     def_choice!("srch-icon", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Advanced, "search", "iconStyle", "search.saveSettings", "\"native\"", SEARCH_ICON_CHOICES, "结果列表图标风格", "Result Icon Style", "使用原生 Shell 缩略图标或极致轻量矢量图标", "Native Shell or vector icons", "iconStyle"),
     def_int!("srch-max", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Standard, "search", "maxResults", "search.saveSettings", "0", 0, 10000, 50, "", "单次展示结果上限（0 为不限）", "Max Results (0=All)", "设为 0 展示全量命中（默认不限，虚拟列表最高支持 10,000 条秒显），或设定自定义上限", "Max results displayed per query (0 = unlimited, up to 10,000)", "maxResults"),
 

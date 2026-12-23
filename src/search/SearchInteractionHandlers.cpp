@@ -1,5 +1,6 @@
 #include "search/SearchInteractionHandlers.h"
 #include "search/BrowserBookmarkIndex.h"
+#include "search/PortLocksmith.h"
 #include "search/SystemCommandCatalog.h"
 
 #include "core/config/ConfigManager.h"
@@ -143,6 +144,9 @@ void registerSearchInteractionHandlers(tools3000::core::MessageBridge& bridge) {
             ? params.value("launchArgs", params.value("args", std::string{}))
             : std::string{};
         std::string commandId;
+        if (PortLocksmith::isPortKillUri(path)) {
+            return PortLocksmith::executePortKillUri(path);
+        }
         if (isSystemCommandRequest(params, path, commandId)) {
             return executeWhitelistedSystemCommandResponse(commandId, false);
         }
@@ -179,6 +183,9 @@ void registerSearchInteractionHandlers(tools3000::core::MessageBridge& bridge) {
             ? params.value("launchArgs", params.value("args", std::string{}))
             : std::string{};
         std::string commandId;
+        if (PortLocksmith::isPortKillUri(path)) {
+            return PortLocksmith::executePortKillUri(path);
+        }
         if (isSystemCommandRequest(params, path, commandId)) {
             return executeWhitelistedSystemCommandResponse(commandId, true);
         }

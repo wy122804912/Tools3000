@@ -4,6 +4,7 @@
 
 #![allow(non_snake_case)]
 
+pub mod dev_preview;
 pub mod domain;
 pub mod ffi;
 pub mod font_loader;
