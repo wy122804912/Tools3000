@@ -257,7 +257,7 @@ impl SettingsAppView {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&folder).cleanable(true)),
+                                .child(t3k_input(&folder, BTN_H_STANDARD).cleanable(true)),
                         )
                         .child(
                             std_button("drive-browse", i18n::t("backup.browseBtn"), BTN_H_STANDARD)
@@ -318,7 +318,7 @@ impl SettingsAppView {
                             .masked(true)
                     })
                 });
-                card = card.child(Input::new(input));
+                card = card.child(t3k_input(input, BTN_H_STANDARD));
             } else {
                 card = card.child(div().text_color(pal.warning).child(label("plain")));
             }

@@ -2063,6 +2063,7 @@ impl SettingsAppView {
         let s1 = slot_val(0, &["latest", "updateCheck", "slot1"]);
         let s2 = slot_val(1, &["env", "envPing", "environment", "slot2"]);
         let s3 = slot_val(2, &["mod", "modulePing", "modules", "slot3"]);
+        let s4 = slot_val(3, &["pref", "prefPing", "preferences", "slot4"]);
 
         let s1_active = s1
             .and_then(|o| o.get("active").and_then(Value::as_bool))
@@ -2074,6 +2075,9 @@ impl SettingsAppView {
             .and_then(|o| o.get("active").and_then(Value::as_bool))
             .unwrap_or(check_updates_enabled && anonymous_ping_enabled);
         let s3_active = s3
+            .and_then(|o| o.get("active").and_then(Value::as_bool))
+            .unwrap_or(check_updates_enabled && anonymous_ping_enabled);
+        let s4_active = s4
             .and_then(|o| o.get("active").and_then(Value::as_bool))
             .unwrap_or(check_updates_enabled && anonymous_ping_enabled);
 

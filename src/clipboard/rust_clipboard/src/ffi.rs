@@ -207,7 +207,7 @@ pub unsafe extern "C" fn t3k_clip_move_pinned_item(
         slice::from_raw_parts(visible_pinned_ids, visible_count as usize)
     };
     if let Ok(mut guard) = store_slot().lock() {
-        if let Some(store) = guard.as_mut() {
+        if let Some(store) = guard.store.as_mut() {
             return if store.move_pinned_item(id, action, visible) {
                 1
             } else {
@@ -225,7 +225,7 @@ pub extern "C" fn t3k_clip_reorder_pinned_item(
     insert_after: i32,
 ) -> i32 {
     if let Ok(mut guard) = store_slot().lock() {
-        if let Some(store) = guard.as_mut() {
+        if let Some(store) = guard.store.as_mut() {
             return if store.reorder_pinned_item(drag_id, target_id, insert_after != 0) {
                 1
             } else {

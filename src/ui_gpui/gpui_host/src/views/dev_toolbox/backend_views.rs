@@ -181,7 +181,7 @@ impl Toolbox {
             h_flex()
                 .w_full()
                 .gap(px(8.))
-                .child(div().flex_1().child(Input::new(&self.backend.cron_input)))
+                .child(div().flex_1().child(crate::ui_primitives::t3k_input(&self.backend.cron_input, crate::ui_primitives::BTN_H_STANDARD)))
                 .child(
                     view::button("cron-copy-expr", "copy", t("devToolboxBackend.copyExpr"), p, false)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -579,7 +579,7 @@ impl Toolbox {
             h_flex()
                 .w_full()
                 .gap(px(6.))
-                .child(div().flex_1().child(Input::new(&self.backend.regex_pattern)))
+                .child(div().flex_1().child(crate::ui_primitives::t3k_input(&self.backend.regex_pattern, crate::ui_primitives::BTN_H_STANDARD)))
                 .child(
                     view::button("re-i", "", "i", p, self.backend.regex_case_i).on_click(
                         cx.listener(|this, _, _, cx| {
@@ -627,7 +627,7 @@ impl Toolbox {
             h_flex()
                 .w_full()
                 .gap(px(6.))
-                .child(div().flex_1().child(Input::new(&self.backend.regex_replace)))
+                .child(div().flex_1().child(crate::ui_primitives::t3k_input(&self.backend.regex_replace, crate::ui_primitives::BTN_H_STANDARD)))
                 .child(
                     view::button("re-copy-rep", "copy", t("devToolboxBackend.copyReplaced"), p, false)
                         .on_click(cx.listener(|this, _, _, cx| {

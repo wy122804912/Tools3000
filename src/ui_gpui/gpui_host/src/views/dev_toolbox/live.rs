@@ -82,7 +82,7 @@ impl Toolbox {
                 v_flex()
                     .gap(px(8.))
                     .child(tr("数学表达式"))
-                    .child(Input::new(&self.expression).cleanable(true)),
+                    .child(crate::ui_primitives::t3k_input(&self.expression, crate::ui_primitives::BTN_H_STANDARD).cleanable(true)),
             );
             let mut result = v_flex()
                 .w_full()

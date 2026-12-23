@@ -5840,7 +5840,7 @@ impl SettingsAppView {
                     .text_size(fpx(crate::typography::TYPE_CAPTION))
                     .text_color(pal.text_muted)
                     .child(ltr_isolate(&format!("{}–{}", def.min_val, def.max_val)))
-                    .child(div().w(px(88.0)).child(Input::new(&input)))
+                    .child(div().w(px(88.0)).child(t3k_input(&input, BTN_H_COMPACT)))
                     .into_any_element()
             }
             ControlKind::IntStepper => {
@@ -7051,16 +7051,6 @@ impl SettingsAppView {
                     ),
             )
             .into_any_element()
-    }
-
-    pub(super) fn open_onboarding_modal(&mut self, cx: &mut Context<Self>) {
-        self.toast_text = None;
-        self.onboarding_view_mode = self.view_mode;
-        self.onboarding_theme = self.theme_mode.clone();
-        self.onboarding_accent = normalize_accent_id(&self.accent).to_string();
-        self.onboarding_material = self.surface_material;
-        self.active_modal = Some(ActiveModal::Onboarding { step: 0 });
-        cx.notify();
     }
 
     // ── 页面专属工作台路由分发（全部 25 页 0 空屏） ────────────────────────

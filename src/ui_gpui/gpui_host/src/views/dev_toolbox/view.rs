@@ -642,7 +642,7 @@ impl Toolbox {
                     targets = targets.child(
                         div()
                             .w(px(152.))
-                            .child(Input::new(&self.custom_delimiter).cleanable(true)),
+                            .child(crate::ui_primitives::t3k_input(&self.custom_delimiter, crate::ui_primitives::BTN_H_STANDARD).cleanable(true)),
                     );
                 }
                 row = row.child(sources).child(targets);
@@ -724,7 +724,7 @@ impl Toolbox {
                                 .child(hint),
                         ),
                     )
-                    .child(Input::new(field)),
+                    .child(crate::ui_primitives::t3k_input(field, crate::ui_primitives::BTN_H_STANDARD)),
             );
         }
         let mut choices = h_flex().flex_wrap().w_full().gap(px(6.));
@@ -861,7 +861,7 @@ impl Toolbox {
                     .gap(px(2.))
                     .w_full()
                     .flex_shrink_0()
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.search)))
+                    .child(div().flex_1().min_w_0().child(crate::ui_primitives::t3k_input(&self.search, crate::ui_primitives::BTN_H_STANDARD)))
                     .child(
                         button("prev", "chevron-up", "", p, false)
                             .on_click(cx.listener(|this, _, _, cx| this.find(true, cx))),
@@ -1397,7 +1397,7 @@ impl Toolbox {
             return row
                 .child(header)
                 .child(
-                    Input::new(&self.remark)
+                    crate::ui_primitives::t3k_input(&self.remark, crate::ui_primitives::BTN_H_STANDARD)
                         .cleanable(true)
                         .disabled(self.changing_history),
                 )
@@ -1538,7 +1538,7 @@ impl Toolbox {
                     cx.notify()
                 })),
             ))
-            .child(Input::new(&self.filter));
+            .child(crate::ui_primitives::t3k_input(&self.filter, crate::ui_primitives::BTN_H_STANDARD));
         if !json && self.options.tool != Tool::Curl {
             let mut choices = h_flex().flex_wrap().gap(px(2.));
             for (ix, k) in [

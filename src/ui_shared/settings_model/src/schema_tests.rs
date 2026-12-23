@@ -3,7 +3,7 @@
     /// 自动化契约守卫：确保 0 重复 ID、0 裸 config.set 猜键名、0 禁用营销字样、25 页完整覆盖
     #[test]
     fn schema_enforces_real_rpc_contracts_zero_geek_wording_and_24_pages() {
-        assert_eq!(PAGES.len(), 25);
+        assert_eq!(PAGES.len(), 26);
         assert!(find_page_by_id("workflows").is_some());
         assert!(find_page_by_id("backup").is_some());
         assert_eq!(find_setting_by_id("gen-act-config-io").unwrap().page_id, "backup");
