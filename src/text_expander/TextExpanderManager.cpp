@@ -13,6 +13,7 @@
 #include "core/ipc/MessageBridge.h"
 #include "core/logger/Logger.h"
 #include "common/PrivateClipboard.h"
+#include "core/stats/StatsManager.h"
 #include "core/utils/WinUtils.h"
 
 #include <bcrypt.h>
@@ -773,6 +774,8 @@ void TextExpanderManager::saveSettingsToConfigLocked() const {
             {"excludedProcesses", m_settings.excludedProcesses},
         }},
     };
+    // RFC 7396 语义安全（Issue #416 审计）：仅写入固定布尔标量与 excludedProcesses JSON 数组
+    // （RFC 7396 对数组整数组替换），且双键 enabled 同步落盘，无动态键 Map。
     cfg.mergePatch(patch, "/textExpander");
 }
 
@@ -1238,7 +1241,8 @@ void TextExpanderManager::executeExpansionJob(const ExpansionJob& job) {
         }
     }
 
-    // 5. 递增规则命中计数并持久化通知前端
+    // 5. 递增规则命中计数并持久化通知前端（位于后台异步工作线程，绝不在键盘钩子内执行）
+    tools3000::core::StatsManager::instance().recordFeatureUsage("use_te");
     recordRuleHitAndNotify(job.ruleId);
 }
 

@@ -19,11 +19,11 @@ pub(in self) use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 pub(in self) use std::sync::{Arc, Mutex};
 pub(in self) use std::time::{Duration, Instant};
 
-pub(in self) use gpui_kit::component::button::{Button, ButtonVariants};
-pub(in self) use gpui_kit::component::input::{Input, InputEvent, InputState};
+pub(in self) use gpui_kit::component::button::ButtonVariants;
+pub(in self) use gpui_kit::component::input::{InputEvent, InputState};
 pub(in self) use gpui_kit::component::scroll::ScrollableElement;
 pub(in self) use gpui_kit::component::spinner::Spinner;
-pub(in self) use gpui_kit::component::{v_flex, Sizable, TitleBar};
+pub(in self) use gpui_kit::component::{v_flex, TitleBar};
 pub(in self) use gpui_kit::prelude::FluentBuilder;
 pub(in self) use gpui_kit::{
     div, hsla, img, px, rgb, AppContext, ClipboardItem, Context, Entity, Focusable, FontWeight,
@@ -55,6 +55,7 @@ mod folder_scope;
 mod model;
 mod pinned_categories;
 mod pinned_items;
+mod pinned_launch_guard;
 mod query_guards;
 mod query_pipeline;
 mod render;
@@ -79,6 +80,7 @@ pub(in self) use pinned_items::{
     infer_pinned_item_kind, normalize_home_section_order, HomeSectionDrag, PinnedItemCardDrag,
     PinnedItemContextMenuState, PinnedItemEditorModalState, DEFAULT_HOME_SECTIONS,
 };
+pub(in self) use pinned_launch_guard::try_acquire_pinned_launch_guard;
 pub use query_guards::{query_requests_path_match, should_dismiss_on_escape};
 
 #[cfg(test)]
@@ -154,8 +156,8 @@ pub(in self) use crate::typography::{
 pub(in self) use crate::ui_primitives::{
     clear_search_capsule, desktop_status_bar, flat_divider, floating_shadows, kbd_cap_compact,
     kbd_combo_compact, menu_shortcut_hint, pulsing_status_pill, svg_squircle, t3k_btn_icon,
-    titlebar_clickable, tools3000_brand_logo, BTN_H_COMPACT, BTN_H_STANDARD, R_CARD, R_CHIP,
-    R_CONTROL, R_OVERLAY, TITLEBAR_H,
+    t3k_button, t3k_input, t3k_input_bare, t3k_textarea, titlebar_clickable, tools3000_brand_logo,
+    BTN_H_COMPACT, BTN_H_STANDARD, R_CARD, R_CHIP, R_CONTROL, R_OVERLAY, TITLEBAR_H,
 };
 pub(in self) use crate::window_shell::{
     find_own_window_by_title, hide_own_window_by_title, is_foreground_exempt_from_search_blur,
@@ -275,6 +277,7 @@ enum AsyncUiUpdate {
         ok: bool,
         not_found: bool,
     },
+    MicroGuidesLoaded(crate::views::micro_guide::MicroGuideStore),
 }
 
 #[derive(Debug, Clone)]
@@ -346,6 +349,7 @@ pub struct SearchAppView {
     pending_pitem_target_from_picker: Option<String>,
     home_section_drag: Option<HomeSectionDrag>,
     pinned_item_card_drag: Option<PinnedItemCardDrag>,
+    last_pinned_launch_guard: Option<(String, Instant)>,
     active_pinned_category_id: String,
     pinned_category_drag: Option<PinnedCategoryDrag>,
     pinned_category_ctx_menu: Option<PinnedCategoryContextMenuState>,
@@ -448,6 +452,11 @@ pub struct SearchAppView {
     icon_cache: HashMap<String, Option<Arc<Image>>>,
     icon_cache_lru: VecDeque<String>,
     icon_in_flight: HashSet<String>,
+
+    // 上下文微引导状态（与 C++ MicroGuideState.h 共享 /onboarding/microGuides）
+    micro_guides: crate::views::micro_guide::MicroGuideStore,
+    search_home_guide_visible: bool,
+    search_home_guide_counted: bool,
 
     // 异步回包队列
     async_queue: Arc<Mutex<VecDeque<AsyncUiUpdate>>>,
@@ -1021,6 +1030,7 @@ impl SearchAppView {
             pending_pitem_target_from_picker: None,
             home_section_drag: None,
             pinned_item_card_drag: None,
+            last_pinned_launch_guard: None,
             active_pinned_category_id: String::new(),
             pinned_category_drag: None,
             pinned_category_ctx_menu: None,
@@ -1109,6 +1119,9 @@ impl SearchAppView {
             icon_cache: HashMap::new(),
             icon_cache_lru: VecDeque::new(),
             icon_in_flight: HashSet::new(),
+            micro_guides: crate::views::micro_guide::MicroGuideStore::default(),
+            search_home_guide_visible: !is_ipc_connected(),
+            search_home_guide_counted: false,
             async_queue,
             pump_active: false,
             query_input,
@@ -1143,6 +1156,7 @@ impl SearchAppView {
         view.fetch_search_history(cx);
         view.fetch_db_stats(cx);
         view.fetch_system_drives(cx);
+        view.fetch_micro_guides(cx);
         view.start_live_watch_loop(cx);
         // Issue #318：联机冷启且当前为空输入无目录作用域时，等待首次 search.getSettings 回包后再决定
         // 展示「快捷启动页」还是「全部文件」，彻底杜绝本地默认值 empty_query_show_all=true 抢跑拉全盘列表！
@@ -1253,6 +1267,8 @@ impl SearchAppView {
         self.fetch_pinned_state(cx);
         self.fetch_db_stats(cx);
         self.fetch_search_history(cx);
+        self.search_home_guide_counted = false;
+        self.fetch_micro_guides(cx);
 
         let mut had_non_empty_initial_query = false;
         if let Some(q) = initial_query {

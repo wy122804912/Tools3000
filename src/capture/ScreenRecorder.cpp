@@ -3164,7 +3164,7 @@ void ScreenRecorder::cleanupEncoder(bool& closeOk) {
     }
     m_stream = nullptr;
     m_audioStream = nullptr;
-    m_audioInput.clear();
+    std::vector<float>{}.swap(m_audioInput);
     m_audioEncodingFailed = false;
     m_headerWritten = false;
     m_gifOptimizer.reset();

@@ -6,10 +6,11 @@
 //   维度 1 [零卡顿拓扑快照] : 冻屏瞬间 1 次预采集全桌面可见窗口 Z-Order、精确无阴影
 //                             外框 (DWMWA_EXTENDED_FRAME_BOUNDS)、内容客户区、深层
 //                             递归子 HWND 与真实圆角偏好；鼠标移动 0ms 纯内存命中。
-//   维度 2 [懒缓存空间剪枝 UIA] : 独立后台 MTA 线程 + UIA2 60ms 硬超时防卡死；基于
-//                             维度 1 命中的底层真实 HWND，调用 ElementFromHandle +
-//                             CacheRequest 自顶向下按点裁剪展开并会话级缓存，彻底免
-//                             疫全屏遮罩遮挡，二次移动 0.05ms 纯内存微秒级命中。
+//   维度 2 [混合直达 + 空间剪枝 UIA] : 独立后台 MTA 线程 + UIA2 80ms 事务超时防卡死；
+//                             未遮罩时走 ElementFromPointBuildCache + 向上父链回溯；全屏遮罩
+//                             态下基于维度 1 锁定的底层真实 HWND（浏览器优先切入渲染子窗），
+//                             结合目标句柄 MSAA accHitTest 桥接 ElementFromIAccessibleBuildCache
+//                             反向父链回溯与懒缓存空间剪枝 DFS，彻底免疫遮罩遮挡并直达深层 DOM。
 //   维度 3 [视觉卡片补全]   : 当鼠标落入纯图像/Canvas/游戏/远控等无障碍盲区时，在冻结
 //                             画布局部 ROI 内检测高置信度闭合矩形卡片作为补充层级。
 //   维度 4 [归一化与动效]   : 面积严格升序、IoU/边差智能去重、语义优先级仲裁、自适应
@@ -56,6 +57,7 @@ struct DetectedElementCandidate {
     DetectedCandidateKind kind = DetectedCandidateKind::WindowFrame;
     int zPriority = 0;         // 近似重合合并时的语义仲裁权重，越大越优先
     bool isContainerFallback = false; // true: 通用布局容器/文档/客户区/整窗/全屏，用于非对称防闪烁扩张滞后判定
+    long uiaControlType = 0;   // UIA ControlTypeId (0 表示非 UIA 或未分类)，供标准区块粒度默认层过滤微碎片使用
 };
 
 /// 异步细化结果载荷（由 UI 线程在收到 WM_CAPTURE_ELEMENT_REFINED 时消费）
@@ -114,6 +116,10 @@ struct FrozenSurfaceLease {
 /// 此类窗口应跳过深层 UIA 网格遍历并降级为顶层窗口/客户区 + 轻量视觉边缘探测。
 bool isGiantVirtualGridWindow(HWND hwnd, const std::wstring& className = {});
 
+/// 判断指定窗口是否应跳过深层子 HWND / UIA / MSAA 跨进程探测（覆盖巨型虚拟网格电子表格与
+/// CAXA/AutoCAD/SolidWorks/UG/CATIA 等工业 CAD / 3D DCC 进程），降级为纯只读顶层几何 + 冻屏视觉检测。
+bool shouldSkipDeepAccessibilityProbeForWindow(HWND hwnd, const std::wstring& className = {});
+
 /// 会话级窗口与现代控件自动捕捉引擎
 class WindowElementDetector {
 public:
@@ -160,8 +166,14 @@ private:
     struct CachedChildHwnd {
         HWND hwnd = nullptr;
         RECT localRect{};
+        std::wstring className;
         std::wstring description;
         float cornerRadius = 4.0f;
+    };
+
+    struct BrowserContentChild {
+        HWND hwnd = nullptr;
+        RECT localRect{};
     };
 
     struct WindowSnapshot {
@@ -179,13 +191,20 @@ private:
         bool skipDeepUia = false;
         bool childrenScanned = false;
         std::vector<CachedChildHwnd> children;
+        std::vector<BrowserContentChild> browserContentChildren;
     };
 
     struct AsyncRequest {
         uint64_t generation = 0;
         HWND notifyHwnd = nullptr;
+        HWND excludeOverlayHwnd = nullptr;
         HWND topHwnd = nullptr;
+        HWND preferredEntryHwnd = nullptr;
         POINT screenPt{};
+        int originX = 0;
+        int originY = 0;
+        int screenW = 0;
+        int screenH = 0;
         RECT topLocalBounds{};
         bool skipDeepUia = false;
         std::vector<DetectedElementCandidate> baseSyncCandidates;

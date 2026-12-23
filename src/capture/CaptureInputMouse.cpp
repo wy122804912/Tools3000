@@ -8,6 +8,7 @@
 #include "capture/CaptureInputInternal.h"
 #include "capture/CaptureOverlay.h"
 #include "capture/CaptureHistory.h"
+#include "capture/CaptureHistoryRecallHelper.h"
 #include "capture/ClipboardUtils.h"
 #include "capture/PinWindow.h"
 #include "capture/ScrollCapture.h"
@@ -37,6 +38,7 @@
 #include "capture/TextAnnotationHelper.h"
 #include "ocr/OcrEngine.h"
 #include "core/config/ConfigManager.h"
+#include "core/config/MicroGuideState.h"
 #include "core/ipc/MessageBridge.h"
 #include "core/events/MainThreadDispatcher.h"
 #include "core/accessibility/OverlayAnnouncement.h"
@@ -197,12 +199,18 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
         case WM_LBUTTONDOWN: {
             if (!this) break;
+            m_state->firstClickMarkupArtifact.reset();
             CaptureShortcutPolicy::cancelShiftTapCandidate(m_state->shiftTapCandidate);
             SetForegroundWindow(hwnd);
             SetFocus(hwnd);
             POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
 
             if ((int)m_state->state.load() == (int)OverlayState::Selected || (int)m_state->state.load() == (int)OverlayState::Marking) {
+                if (m_state->historyMode && capture_history_recall::isPointInHistoryRecallBar(*m_state, point)) {
+                    const int hb = capture_history_recall::hitTestHistoryRecallBarButton(*m_state, point);
+                    if (hb == 0) enterOrStepHistoryRecall(hwnd, +1); else if (hb == 1) enterOrStepHistoryRecall(hwnd, -1); else if (hb == 2) exitHistoryRecallToLive(hwnd);
+                    return 0;
+                }
                 // 0. 如果滑块微浮岛弹窗处于展开状态，优先响应无级滑块轨道点击与拖拽
                 if (m_state->sliderPopup.type != SliderPopupType::None) {
                     float px = static_cast<float>(point.x);
@@ -218,92 +226,10 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                                 resetCoalescedUndo(*m_state);
                             }
                             m_state->sliderPopup.isDragging = true;
-                            float pct = std::clamp((px - tr.left) / (tr.right - tr.left), 0.0f, 1.0f);
-                            int val = m_state->sliderPopup.minValue + static_cast<int>(std::round(pct * (m_state->sliderPopup.maxValue - m_state->sliderPopup.minValue)));
-                            if (m_state->sliderPopup.type == SliderPopupType::SelectionCornerRadius) {
-                                if (m_state->beautyShell.enabled) {
-                                    m_state->beautyShell.cornerRadius = static_cast<float>(val);
-                                    tools3000::core::ConfigManager::instance().set<int>("/capture/beautyShellRadius", val);
-                                } else {
-                                    m_state->cornerRadius = static_cast<float>(val);
-                                    tools3000::core::ConfigManager::instance().set<double>("/screenshot/cornerRadius", static_cast<double>(val));
-                                }
-                                prepareMarkupBase();
-                            } else if (m_state->sliderPopup.type == SliderPopupType::CornerRadius) {
-                                m_state->currentElementCornerRadius = static_cast<float>(val);
-                            } else if (m_state->sliderPopup.type == SliderPopupType::SpotlightDim) {
-                                m_state->currentSpotlightDimAlpha = static_cast<float>(std::clamp(val, 15, 85)) / 100.0f;
-                                tools3000::core::ConfigManager::instance().set<int>("/capture/markup/spotlightDim", std::clamp(val, 15, 85));
-                            } else if (m_state->sliderPopup.type == SliderPopupType::TextFontSize) {
-                                if (m_state->activeElement && m_state->activeElement->tool == MarkupTool::Text) {
-                                    m_state->activeElement->fontSize = static_cast<float>(val);
-                                    ensureActiveTextBoundsAfterEdit(*m_state->activeElement);
-                                }
-                                const float curDpi = m_state->dpiScale > 0.0f ? m_state->dpiScale : 1.0f;
-                                tools3000::core::ConfigManager::instance().set<double>("/capture/markup/text/fontSize", static_cast<double>(val) / curDpi);
-                            } else if (m_state->sliderPopup.type == SliderPopupType::OutlineWidth) {
-                                const int clampedW = std::clamp(val, 0, 12);
-                                if (m_state->currentTool == MarkupTool::Arrow) {
-                                    m_state->currentArrowOutlineWidth = clampedW;
-                                } else if (m_state->currentTool == MarkupTool::Rectangle || m_state->currentTool == MarkupTool::Ellipse) {
-                                    m_state->currentShapeBorderWidth = clampedW;
-                                } else {
-                                    m_state->currentOutlineWidth = clampedW;
-                                    if (m_state->currentTool == MarkupTool::Text) {
-                                        m_state->currentTextOutline = (clampedW > 0);
-                                    }
-                                }
-                            } else {
-                                m_state->currentStrokeWidth = val;
-                            }
-                            if (m_state->activeElement) {
-                                if (m_state->sliderPopup.type == SliderPopupType::CornerRadius) {
-                                    m_state->activeElement->cornerRadius = static_cast<float>(val);
-                                } else if (m_state->sliderPopup.type == SliderPopupType::SpotlightDim) {
-                                    if (m_state->activeElement->tool == MarkupTool::Spotlight) {
-                                        m_state->activeElement->spotlightDimAlpha = m_state->currentSpotlightDimAlpha;
-                                    }
-                                } else if (m_state->sliderPopup.type == SliderPopupType::TextFontSize) {
-                                    m_state->activeElement->fontSize = static_cast<float>(val);
-                                    m_state->activeElement->textRenderSize = cv::Size(0, 0);
-                                } else if (m_state->sliderPopup.type == SliderPopupType::OutlineWidth) {
-                                    const int clampedW = std::clamp(val, 0, 12);
-                                    m_state->activeElement->outlineThickness = static_cast<float>(clampedW);
-                                    if (m_state->activeElement->tool == MarkupTool::Arrow) {
-                                        m_state->activeElement->hasCustomOutline = (clampedW > 0);
-                                        if (clampedW > 0 && m_state->activeElement->textOutlineColor.isAuto()) {
-                                            m_state->activeElement->textOutlineColor = m_state->currentArrowOutlineColor;
-                                        }
-                                    } else {
-                                        m_state->activeElement->hasCustomOutline = true;
-                                        if (m_state->activeElement->tool == MarkupTool::Text) {
-                                            m_state->activeElement->textOutline = (clampedW > 0);
-                                            m_state->activeElement->textRenderSize = cv::Size(0, 0);
-                                        }
-                                    }
-                                } else if (m_state->sliderPopup.type != SliderPopupType::SelectionCornerRadius) {
-                                    m_state->activeElement->thickness = static_cast<float>(val);
-                                    if ((m_state->activeElement->tool == MarkupTool::Rectangle ||
-                                         m_state->activeElement->tool == MarkupTool::Ellipse) &&
-                                        m_state->activeElement->fill && m_state->currentShapeBorderEnabled) {
-                                        m_state->activeElement->hasCustomOutline = true;
-                                        m_state->activeElement->outlineThickness = static_cast<float>(val);
-                                    } else if (m_state->activeElement->tool == MarkupTool::Mosaic) {
-                                        m_state->activeElement->mosaicBlockSize = (std::max)(4, val * 2);
-                                    } else if (m_state->activeElement->tool == MarkupTool::Blur) {
-                                        m_state->activeElement->mosaicBlockSize = (std::max)(5, val * 3);
-                                    } else if (m_state->activeElement->tool == MarkupTool::Inpaint) {
-                                        m_state->activeElement->inpaintRadius = std::clamp(val, 2, 16);
-                                    } else if (m_state->activeElement->tool == MarkupTool::Watermark) {
-                                        const float curDpi = m_state->dpiScale > 0.0f ? m_state->dpiScale : 1.0f;
-                                        m_state->activeElement->fontSize = std::clamp(12.0f + static_cast<float>(val) * 1.5f, 12.0f, 64.0f) * curDpi;
-                                    }
-                                }
-                                m_state->saveCurrentToToolFamily(m_state->currentTool);
-                                m_renderer->markMarkupDirty();
-                            }
-                            m_state->toolbarLayoutValid = false;
-                            m_renderer->invalidate();
+                            applySliderPopupPointerDownValue(
+                                *m_state, m_renderer, px,
+                                [this]() { prepareMarkupBase(); },
+                                [this](MarkupElement& elem) { ensureActiveTextBoundsAfterEdit(elem); });
                             return 0;
                         }
                         return 0;
@@ -585,6 +511,24 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                                 py >= cmRect.top && py <= cmRect.bottom) {
                                 return 0;
                             }
+                        }
+                    }
+
+                    if (m_state->dropdownMenu.hasEmbeddedSlider &&
+                        m_state->dropdownMenu.type == DropdownType::BeautyShellPadding) {
+                        const auto& sr = m_state->dropdownMenu.sliderSectionRect;
+                        const auto& tr = m_state->dropdownMenu.sliderTrackRect;
+                        const bool hitSliderSection =
+                            (sr.right > sr.left && px >= sr.left && px <= sr.right && py >= sr.top && py <= sr.bottom) ||
+                            (tr.right > tr.left && px >= tr.left - 10.0f && px <= tr.right + 10.0f &&
+                             py >= tr.top - 12.0f && py <= tr.bottom + 12.0f);
+                        if (hitSliderSection) {
+                            m_state->dropdownMenu.isDraggingSlider = true;
+                            m_state->hoverMenu.openedByHover = false;
+                            applyDropdownEmbeddedPaddingSlider(*m_state, px);
+                            saveBeautyShellPreferences(m_state->beautyShell);
+                            m_renderer->invalidate();
+                            return 0;
                         }
                     }
 
@@ -1183,6 +1127,7 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                                     break;
                                 case ArrowStyle::Tech:
                                 case ArrowStyle::HollowTapered:
+                                case ArrowStyle::SolidTapered:
                                     m_state->currentStartCap = LineCapStyle::None;
                                     m_state->currentEndCap = LineCapStyle::StealthArrow;
                                     break;
@@ -1478,10 +1423,29 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 }
             }
 
+            if (m_state->mode == OverlayMode::Screenshot && m_state->firstRunGuide.activeInSession) {
+                const auto hit = hitTestFirstRunGuide(m_state->firstRunGuide, static_cast<float>(point.x), static_cast<float>(point.y));
+                if (hit != FirstRunGuideHit::None) {
+                    const auto outcome = applyFirstRunGuideClick(hit, m_state->options, m_state->firstRunGuide, tools3000::core::isUiLanguageChinese());
+                    if (outcome.granularityChanged) {
+                        tools3000::core::ConfigManager::instance().set<std::string>("/capture/elementDetectGranularity", outcome.newGranularity);
+                        tools3000::core::MessageBridge::instance().pushEvent("capture:settingsChanged", {{"elementDetectGranularity", outcome.newGranularity}});
+                        reapplyDetectionGranularity(hwnd);
+                    } else if (outcome.afterActionChanged) {
+                        tools3000::core::ConfigManager::instance().set<std::string>("/capture/afterSelectionAction", outcome.newAfterAction);
+                        tools3000::core::MessageBridge::instance().pushEvent("capture:settingsChanged", {{"afterSelectionAction", outcome.newAfterAction}});
+                    } else if (outcome.dismissed) {
+                        (void)tools3000::core::MicroGuideState::markDismissed(kCaptureFirstRunGuideTipId);
+                    }
+                    if (!outcome.toastMessage.empty()) { m_state->loupeToastMessage = outcome.toastMessage; m_state->loupeToastUntil = GetTickCount() + 1800; }
+                    m_renderer->invalidate(); updateHoverCursor(point);
+                    return 0;
+                }
+            }
+
             // 若在 32ms 跨窗粗框宽限期内用户直接点击了新窗口，先把该粗框落位再进入拖拽/点选，防止误吸附旧窗口；
             // 同窗口 135ms 缝隙扩张滞后与高速扫屏探针直接取消，严格保证“眼前亮哪框就点哪框” (WYSIWYG)。
-            cancelPendingExpansionDwell(hwnd);
-            cancelPendingFastSweepProbe(hwnd);
+            cancelPendingExpansionDwell(hwnd); cancelPendingFastSweepProbe(hwnd); cancelPendingHoverDebounce(hwnd);
             flushPendingCoarseDetection(hwnd, /*requirePointMatch=*/true, point);
 
             // 防御性清除任何残留的非预选态交互标志，确保 Selecting 态按住左键 100% 可自由拖拉选区
@@ -1566,6 +1530,10 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 if (gripHover != m_state->isToolbarGripHovered) {
                     m_state->isToolbarGripHovered = gripHover;
                     m_renderer->invalidate();
+                }
+                if (m_state->historyMode) {
+                    const int nh = capture_history_recall::hitTestHistoryRecallBarButton(*m_state, m_state->currentCursor);
+                    if (nh != m_state->historyRecall.hoveredBtn) { m_state->historyRecall.hoveredBtn = nh; m_renderer->invalidate(); }
                 }
 
                 if (m_state->isLongImageMode()) {
@@ -1728,65 +1696,8 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 }
             }
 
-            if (m_state->dropdownMenu.type != DropdownType::None) {
-                const float mx = static_cast<float>(m_state->currentCursor.x);
-                const float my = static_cast<float>(m_state->currentCursor.y);
-                const auto cmRect = m_state->dropdownMenu.childMenuRect;
-                const bool inChildMenu =
-                    cmRect.right > cmRect.left &&
-                    mx >= cmRect.left && mx <= cmRect.right &&
-                    my >= cmRect.top && my <= cmRect.bottom;
-                if (inChildMenu &&
-                    m_state->dropdownMenu.activeParentIndex >= 0 &&
-                    m_state->dropdownMenu.activeParentIndex < static_cast<int>(m_state->dropdownMenu.items.size())) {
-                    int hoverChild = -1;
-                    const auto& cItems = m_state->dropdownMenu.items[m_state->dropdownMenu.activeParentIndex].childItems;
-                    for (int c = 0; c < static_cast<int>(cItems.size()); ++c) {
-                        const auto& ci = cItems[c];
-                        if (mx >= ci.rect.left && mx <= ci.rect.right &&
-                            my >= ci.rect.top && my <= ci.rect.bottom) {
-                            hoverChild = c;
-                            break;
-                        }
-                    }
-                    m_state->dropdownMenu.hoveredChildIndex = hoverChild;
-                    tools3000::capture::updateDropdownHover(*m_state, m_state->dropdownMenu.activeParentIndex);
-                } else {
-                    int hoverItem = -1;
-                    for (int i = 0; i < static_cast<int>(m_state->dropdownMenu.items.size()); ++i) {
-                        const auto& item = m_state->dropdownMenu.items[i];
-                        if (item.isSeparator || item.rect.right <= item.rect.left) continue;
-                        if (mx >= item.rect.left && mx <= item.rect.right &&
-                            my >= item.rect.top && my <= item.rect.bottom) {
-                            hoverItem = i;
-                            break;
-                        }
-                    }
-                    if (hoverItem >= 0) {
-                        m_state->dropdownMenu.hoveredChildIndex = -1;
-                        m_state->dropdownMenu.activeParentIndex =
-                            m_state->dropdownMenu.items[hoverItem].hasChildMenu ? hoverItem : -1;
-                        tools3000::capture::updateDropdownHover(*m_state, hoverItem);
-                    } else {
-                        // 主菜单与子菜单之间的横向跨越桥接防抖走廊，避免移向子菜单途中闪断收起
-                        bool inBridgeGap = false;
-                        if (cmRect.right > cmRect.left && m_state->dropdownMenu.activeParentIndex >= 0) {
-                            const auto dmRect = m_state->dropdownMenu.menuRect;
-                            const float gapLeft = (std::min)(dmRect.left, cmRect.left) - 4.0f;
-                            const float gapRight = (std::max)(dmRect.right, cmRect.right) + 4.0f;
-                            const float gapTop = (std::min)(dmRect.top, cmRect.top) - 4.0f;
-                            const float gapBottom = (std::max)(dmRect.bottom, cmRect.bottom) + 4.0f;
-                            if (mx >= gapLeft && mx <= gapRight && my >= gapTop && my <= gapBottom) {
-                                inBridgeGap = true;
-                            }
-                        }
-                        if (!inBridgeGap) {
-                            m_state->dropdownMenu.hoveredChildIndex = -1;
-                            tools3000::capture::updateDropdownHover(*m_state, -1);
-                        }
-                    }
-                }
-                m_renderer->invalidate();
+            if (handleDropdownMenuMouseMove(*m_state, m_renderer, wParam)) {
+                return 0;
             }
 
             if (m_state->stylePopover.isDraggingSlider) {
@@ -1806,94 +1717,10 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             }
 
             if (m_state->sliderPopup.isDragging) {
-                float px = static_cast<float>(m_state->currentCursor.x);
-                auto tr = m_state->sliderPopup.trackRect;
-                float pct = std::clamp((px - tr.left) / (tr.right - tr.left), 0.0f, 1.0f);
-                int val = m_state->sliderPopup.minValue + static_cast<int>(std::round(pct * (m_state->sliderPopup.maxValue - m_state->sliderPopup.minValue)));
-                if (m_state->sliderPopup.type == SliderPopupType::SelectionCornerRadius) {
-                    if (m_state->beautyShell.enabled) {
-                        m_state->beautyShell.cornerRadius = static_cast<float>(val);
-                        tools3000::core::ConfigManager::instance().set<int>("/capture/beautyShellRadius", val);
-                    } else {
-                        m_state->cornerRadius = static_cast<float>(val);
-                        tools3000::core::ConfigManager::instance().set<double>("/screenshot/cornerRadius", static_cast<double>(val));
-                    }
-                    prepareMarkupBase();
-                } else if (m_state->sliderPopup.type == SliderPopupType::CornerRadius) {
-                    m_state->currentElementCornerRadius = static_cast<float>(val);
-                } else if (m_state->sliderPopup.type == SliderPopupType::SpotlightDim) {
-                    m_state->currentSpotlightDimAlpha = static_cast<float>(std::clamp(val, 15, 85)) / 100.0f;
-                    tools3000::core::ConfigManager::instance().set<int>("/capture/markup/spotlightDim", std::clamp(val, 15, 85));
-                } else if (m_state->sliderPopup.type == SliderPopupType::TextFontSize) {
-                    if (m_state->activeElement && m_state->activeElement->tool == MarkupTool::Text) {
-                        m_state->activeElement->fontSize = static_cast<float>(val);
-                        ensureActiveTextBoundsAfterEdit(*m_state->activeElement);
-                    }
-                    const float curDpi = m_state->dpiScale > 0.0f ? m_state->dpiScale : 1.0f;
-                    tools3000::core::ConfigManager::instance().set<double>("/capture/markup/text/fontSize", static_cast<double>(val) / curDpi);
-                } else if (m_state->sliderPopup.type == SliderPopupType::OutlineWidth) {
-                    const int clampedW = std::clamp(val, 0, 12);
-                    if (m_state->currentTool == MarkupTool::Arrow) {
-                        m_state->currentArrowOutlineWidth = clampedW;
-                    } else if (m_state->currentTool == MarkupTool::Rectangle || m_state->currentTool == MarkupTool::Ellipse) {
-                        m_state->currentShapeBorderWidth = clampedW;
-                    } else {
-                        m_state->currentOutlineWidth = clampedW;
-                        if (m_state->currentTool == MarkupTool::Text) {
-                            m_state->currentTextOutline = (clampedW > 0);
-                        }
-                    }
-                } else {
-                    m_state->currentStrokeWidth = val;
-                    m_state->saveCurrentToToolFamily(m_state->currentTool);
-                }
-                if (m_state->activeElement) {
-                    if (m_state->sliderPopup.type == SliderPopupType::CornerRadius) {
-                        m_state->activeElement->cornerRadius = static_cast<float>(val);
-                    } else if (m_state->sliderPopup.type == SliderPopupType::SpotlightDim) {
-                        if (m_state->activeElement->tool == MarkupTool::Spotlight) {
-                            m_state->activeElement->spotlightDimAlpha = m_state->currentSpotlightDimAlpha;
-                        }
-                    } else if (m_state->sliderPopup.type == SliderPopupType::TextFontSize) {
-                        m_state->activeElement->fontSize = static_cast<float>(val);
-                        m_state->activeElement->textRenderSize = cv::Size(0, 0);
-                    } else if (m_state->sliderPopup.type == SliderPopupType::OutlineWidth) {
-                        const int clampedW = std::clamp(val, 0, 12);
-                        m_state->activeElement->outlineThickness = static_cast<float>(clampedW);
-                        if (m_state->activeElement->tool == MarkupTool::Arrow) {
-                            m_state->activeElement->hasCustomOutline = (clampedW > 0);
-                            if (clampedW > 0 && m_state->activeElement->textOutlineColor.isAuto()) {
-                                m_state->activeElement->textOutlineColor = m_state->currentArrowOutlineColor;
-                            }
-                        } else {
-                            m_state->activeElement->hasCustomOutline = true;
-                            if (m_state->activeElement->tool == MarkupTool::Text) {
-                                m_state->activeElement->textOutline = (clampedW > 0);
-                                m_state->activeElement->textRenderSize = cv::Size(0, 0);
-                            }
-                        }
-                    } else if (m_state->sliderPopup.type != SliderPopupType::SelectionCornerRadius) {
-                        m_state->activeElement->thickness = static_cast<float>(val);
-                        if ((m_state->activeElement->tool == MarkupTool::Rectangle ||
-                             m_state->activeElement->tool == MarkupTool::Ellipse) &&
-                            m_state->activeElement->fill && m_state->currentShapeBorderEnabled) {
-                            m_state->activeElement->hasCustomOutline = true;
-                            m_state->activeElement->outlineThickness = static_cast<float>(val);
-                        } else if (m_state->activeElement->tool == MarkupTool::Mosaic) {
-                            m_state->activeElement->mosaicBlockSize = (std::max)(4, val * 2);
-                        } else if (m_state->activeElement->tool == MarkupTool::Blur) {
-                            m_state->activeElement->mosaicBlockSize = (std::max)(5, val * 3);
-                        } else if (m_state->activeElement->tool == MarkupTool::Inpaint) {
-                            m_state->activeElement->inpaintRadius = std::clamp(val, 2, 16);
-                        } else if (m_state->activeElement->tool == MarkupTool::Watermark) {
-                            const float curDpi = m_state->dpiScale > 0.0f ? m_state->dpiScale : 1.0f;
-                            m_state->activeElement->fontSize = std::clamp(12.0f + static_cast<float>(val) * 1.5f, 12.0f, 64.0f) * curDpi;
-                        }
-                    }
-                    m_renderer->markMarkupDirty();
-                }
-                m_state->toolbarLayoutValid = false;
-                m_renderer->invalidate();
+                applySliderPopupPointerDragValue(
+                    *m_state, m_renderer, static_cast<float>(m_state->currentCursor.x),
+                    [this]() { prepareMarkupBase(); },
+                    [this](MarkupElement& elem) { ensureActiveTextBoundsAfterEdit(elem); });
                 return 0;
             }
 
@@ -2215,75 +2042,54 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                             return 0;
                         }
                     }
+                    if (m_state->mode == OverlayMode::Screenshot && m_state->firstRunGuide.activeInSession) {
+                        const auto hit = hitTestFirstRunGuide(m_state->firstRunGuide, static_cast<float>(m_state->currentCursor.x), static_cast<float>(m_state->currentCursor.y));
+                        if (hit != m_state->firstRunGuide.hovered) { m_state->firstRunGuide.hovered = hit; m_renderer->invalidate(); }
+                        if (hit != FirstRunGuideHit::None) {
+                            m_state->lastMousePos = m_state->currentCursor; m_renderer->invalidate(); updateHoverCursor(m_state->currentCursor);
+                            return 0;
+                        }
+                    }
                     if (m_state->options.autoDetectWindow) {
-                        POINT screenPt = m_state->currentCursor;
-                        int offX = GetSystemMetrics(SM_XVIRTUALSCREEN);
-                        int offY = GetSystemMetrics(SM_YVIRTUALSCREEN);
-                        screenPt.x += offX;
-                        screenPt.y += offY;
-
-                        // 光标防抖锁定：
-                        // 1. 距离上次有效探测点微移 < 3px 时跳过重复探测，彻底消除 1~2px 手抖触发边缘高频跳变；
-                        // 2. 已处于滚轮/Tab 手动锁定的高层级且仍在选区包围盒内（含 6px 容差），保留当前层级。
-                        bool preserveHierarchy = false;
-                        const bool withinMicroJitter =
-                            !m_state->detectedWindowHierarchy.empty() &&
-                            m_lastDetectScreenPt.x != INT_MIN &&
-                            (std::abs(screenPt.x - m_lastDetectScreenPt.x) +
-                             std::abs(screenPt.y - m_lastDetectScreenPt.y)) < 3;
-                        if (withinMicroJitter ||
-                            (m_state->currentCursor.x == m_state->lastMousePos.x &&
-                             m_state->currentCursor.y == m_state->lastMousePos.y &&
-                             !m_state->detectedWindowHierarchy.empty())) {
-                            preserveHierarchy = true;
-                        } else if (m_state->detectedWindowHierarchyIndex > 0 &&
-                            m_state->detectedWindow.right > m_state->detectedWindow.left &&
-                            m_state->detectedWindow.bottom > m_state->detectedWindow.top) {
-                            RECT guardRect = m_state->detectedWindow;
-                            guardRect.left -= 6;
-                            guardRect.top -= 6;
-                            guardRect.right += 6;
-                            guardRect.bottom += 6;
-                            POINT clientPt = m_state->currentCursor;
-                            if (PtInRect(&guardRect, clientPt)) {
-                                preserveHierarchy = true;
-                            }
+                        POINT screenPt = {m_state->currentCursor.x + GetSystemMetrics(SM_XVIRTUALSCREEN), m_state->currentCursor.y + GetSystemMetrics(SM_YVIRTUALSCREEN)};
+                        const float effScale = std::clamp(m_state->dpiScale > 0.0f ? m_state->dpiScale : 1.0f, 1.0f, 5.0f);
+                        const int microJitterPx = (std::max)(3, static_cast<int>(std::lround(kHoverMicroJitterDip * effScale)));
+                        const bool withinMicroJitter = !m_state->detectedWindowHierarchy.empty() && m_lastDetectScreenPt.x != INT_MIN &&
+                            (std::abs(screenPt.x - m_lastDetectScreenPt.x) + std::abs(screenPt.y - m_lastDetectScreenPt.y)) < microJitterPx;
+                        bool preserveHierarchy = withinMicroJitter ||
+                            (m_state->currentCursor.x == m_state->lastMousePos.x && m_state->currentCursor.y == m_state->lastMousePos.y && !m_state->detectedWindowHierarchy.empty());
+                        if (!preserveHierarchy && m_state->detectedWindowHierarchyUserLocked) {
+                            preserveHierarchy = shouldPreserveUserLockedHierarchy(
+                                true, m_state->currentCursor, m_state->detectedWindow, screenPt, m_state->detectedWindowHierarchyLockAnchorScreenPt, effScale);
+                            if (!preserveHierarchy) m_state->detectedWindowHierarchyUserLocked = false;
                         }
 
                         if (!preserveHierarchy) {
                             const double nowMs = steadyClockNowMs();
-                            m_cursorVelocity.update(screenPt, nowMs);
-                            const bool hasActiveVisualRect =
-                                (m_state->detectedWindow.right > m_state->detectedWindow.left &&
-                                 m_state->detectedWindow.bottom > m_state->detectedWindow.top);
+                            const float speed = m_cursorVelocity.update(screenPt, nowMs);
+                            const bool hasActiveVisualRect = (m_state->detectedWindow.right > m_state->detectedWindow.left && m_state->detectedWindow.bottom > m_state->detectedWindow.top);
                             if (m_cursorVelocity.fastSweeping && hasActiveVisualRect) {
-                                // 第 2 层高速扫屏节流：大跨度甩鼠标横穿密集 DOM 时暂停沿途逐帧抢切，
-                                // 仅保活 48ms 减速落地探针（不重置已有计时器防饥饿），停手即精准锁定。
+                                cancelPendingHoverDebounce(hwnd);
                                 const bool alreadyWaitingSettle = m_hasPendingFastSweepProbe;
-                                m_pendingFastSweepScreenPt = screenPt;
-                                m_hasPendingFastSweepProbe = true;
-                                m_lastDetectScreenPt = screenPt;
-                                if (!alreadyWaitingSettle && hwnd && IsWindow(hwnd)) {
-                                    SetTimer(hwnd, DETECT_FAST_SWEEP_SETTLE_TIMER_ID, kFastSweepSettleMs, nullptr);
-                                }
-                            } else {
+                                m_pendingFastSweepScreenPt = screenPt; m_hasPendingFastSweepProbe = true; m_lastDetectScreenPt = screenPt;
+                                if (!alreadyWaitingSettle && hwnd && IsWindow(hwnd)) SetTimer(hwnd, DETECT_FAST_SWEEP_SETTLE_TIMER_ID, kFastSweepSettleMs, nullptr);
+                            } else if (shouldDebounceHoverProbe(speed, effScale, hasActiveVisualRect, m_lastHoverProbeMs > 0.0 ? (nowMs - m_lastHoverProbeMs) : -1.0)) {
                                 cancelPendingFastSweepProbe(hwnd);
+                                m_pendingHoverDebounceScreenPt = screenPt; m_hasPendingHoverDebounce = true; m_lastDetectScreenPt = screenPt;
+                                if (hwnd && IsWindow(hwnd)) SetTimer(hwnd, DETECT_HOVER_DEBOUNCE_TIMER_ID, kHoverProbeDebounceMs, nullptr);
+                            } else {
+                                cancelPendingFastSweepProbe(hwnd); cancelPendingHoverDebounce(hwnd);
+                                m_lastHoverProbeMs = nowMs;
                                 updateWindowDetectionAtCursor(hwnd, screenPt, /*allowAsyncRefine=*/true);
                             }
                         }
                     } else {
-                        cancelAllDetectionStabilizers(hwnd);
-                        m_cursorVelocity.reset();
-                        m_state->detectedWindow = {};
-                        m_state->detectedWindowCornerRadius = 0.0f;
-                        m_state->animDetectedWindowRect = {};
-                        m_state->targetDetectedWindowRect = {};
-                        m_state->isHierarchyAnimating = false;
-                        m_state->hierarchyAnimFastExpansion = false;
-                        m_lastHierarchyAnimQpc = 0;
-                        m_state->detectedWindowHierarchy.clear();
-                        m_state->detectedWindowHierarchyDescriptions.clear();
-                        m_state->detectedWindowHierarchyRadii.clear();
+                        cancelAllDetectionStabilizers(hwnd); m_cursorVelocity.reset();
+                        m_state->detectedWindow = {}; m_state->detectedWindowCornerRadius = 0.0f;
+                        m_state->animDetectedWindowRect = {}; m_state->targetDetectedWindowRect = {};
+                        m_state->isHierarchyAnimating = false; m_state->hierarchyAnimFastExpansion = false; m_lastHierarchyAnimQpc = 0;
+                        m_state->detectedWindowHierarchy.clear(); m_state->detectedWindowHierarchyDescriptions.clear(); m_state->detectedWindowHierarchyRadii.clear(); m_state->detectedWindowCandidates.clear();
+                        m_state->detectedWindowHierarchyUserLocked = false;
                     }
                 }
 
@@ -2396,6 +2202,19 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 return 0;
             }
 
+            if (m_state->dropdownMenu.isDraggingSlider) {
+                m_state->dropdownMenu.isDraggingSlider = false;
+                saveBeautyShellPreferences(m_state->beautyShell);
+                const std::wstring padStr = std::to_wstring(m_state->beautyShell.padding);
+                m_state->loupeToastUntil = GetTickCount() + 1200;
+                m_state->loupeToastMessage = tools3000::core::trFmtW(
+                    L"外壳留白: {0} px", L"Shell Padding: {0} px", {padStr});
+                updateHoverMenuStateOnMouseMove(hwnd, m_state->currentCursor, false);
+                m_renderer->invalidate();
+                updateHoverCursor(m_state->currentCursor);
+                return 0;
+            }
+
             if (m_state->stylePopover.isDraggingSlider) {
                 m_state->stylePopover.isDraggingSlider = false;
                 saveUserMarkupPreferences(*m_state);
@@ -2406,16 +2225,26 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             }
 
             if (m_state->isErasingStroke) {
+                const POINT releasePt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                const bool didMutate = m_state->eraserMutated;
                 m_state->isErasingStroke = false;
                 m_state->hasLastEraserPt = false;
                 if (m_state->hasEraserSnapshot) {
                     m_state->hasEraserSnapshot = false;
-                    if (m_state->eraserMutated) {
+                    if (didMutate) {
                         m_state->markup.commitUndoSnapshot(std::move(m_state->eraserStartSnapshot));
                         m_renderer->markMarkupDirty();
                     }
                 }
                 m_state->eraserMutated = false;
+                m_state->firstClickMarkupArtifact.reset();
+                if (didMutate && m_state->doubleClickCopyWhileMarking) {
+                    m_state->firstClickMarkupArtifact.active = true;
+                    m_state->firstClickMarkupArtifact.erasedContent = true;
+                    m_state->firstClickMarkupArtifact.screenPt = releasePt;
+                    m_state->firstClickMarkupArtifact.timestampMs = GetTickCount();
+                    m_state->firstClickMarkupArtifact.tool = MarkupTool::Eraser;
+                }
                 m_renderer->invalidate();
                 updateHoverCursor(m_state->currentCursor);
                 return 0;
@@ -2433,8 +2262,7 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             if (m_state->isAdjustingCornerRadius) {
                 m_state->isAdjustingCornerRadius = false;
                 if (m_state->beautyShell.enabled) {
-                    tools3000::core::ConfigManager::instance().set<int>(
-                        "/capture/beautyShellRadius", static_cast<int>(std::round(m_state->beautyShell.cornerRadius)));
+                    saveBeautyShellPreferences(m_state->beautyShell);
                 } else {
                     tools3000::core::ConfigManager::instance().set<double>(
                         "/screenshot/cornerRadius", static_cast<double>(m_state->cornerRadius));
@@ -2541,7 +2369,58 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     updateHoverCursor(m_state->currentCursor);
                     return 0;
                 }
-                finishMarkup({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+                const POINT releasePt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                const bool trackFirstClickArtifact =
+                    m_state->doubleClickCopyWhileMarking &&
+                    m_state->isMarkupToolActive &&
+                    isDragDrawnMarkupTool(m_state->currentTool);
+                const size_t prevElemCount = m_state->markup.elementCount();
+                const uint32_t prevLastId =
+                    (prevElemCount > 0 && m_state->markup.elements().back())
+                        ? m_state->markup.elements().back()->id
+                        : 0u;
+                const bool prevWasMultiPoint = m_state->isDrawingMultiPointLine;
+                const MarkupTool toolBefore = m_state->currentTool;
+                const POINT startDocPt = m_state->markupStart;
+                const POINT endDocPt = m_state->screenToDocPoint(releasePt);
+                const int gestureSpan = trackFirstClickArtifact
+                    ? computeMarkupGestureMaxSpan(startDocPt, endDocPt, m_state->penPoints)
+                    : 0;
+
+                finishMarkup(releasePt);
+
+                m_state->firstClickMarkupArtifact.reset();
+                if (trackFirstClickArtifact) {
+                    const int sysDblX = (std::max)(4, GetSystemMetrics(SM_CXDOUBLECLK));
+                    const int sysDblY = (std::max)(4, GetSystemMetrics(SM_CYDOUBLECLK));
+                    const float zoom = m_state->isLongImageMode() ? (std::max)(0.15f, m_state->longCanvas.zoom) : 1.0f;
+                    const int microSpanThreshold = (std::max)(
+                        6,
+                        static_cast<int>(std::ceil(static_cast<float>((std::max)(sysDblX, sysDblY) + 2) / zoom)));
+
+                    if (!prevWasMultiPoint &&
+                        m_state->isDrawingMultiPointLine &&
+                        m_state->multiPointDocVertices.size() == 1 &&
+                        gestureSpan <= microSpanThreshold) {
+                        m_state->firstClickMarkupArtifact.active = true;
+                        m_state->firstClickMarkupArtifact.createdMultiPointDraft = true;
+                        m_state->firstClickMarkupArtifact.committedElementId = 0u;
+                        m_state->firstClickMarkupArtifact.screenPt = releasePt;
+                        m_state->firstClickMarkupArtifact.timestampMs = GetTickCount();
+                        m_state->firstClickMarkupArtifact.tool = toolBefore;
+                    } else if (m_state->markup.elementCount() == prevElemCount + 1 &&
+                               gestureSpan <= microSpanThreshold) {
+                        const auto& backElem = m_state->markup.elements().back();
+                        if (backElem && backElem->id != prevLastId) {
+                            m_state->firstClickMarkupArtifact.active = true;
+                            m_state->firstClickMarkupArtifact.createdMultiPointDraft = false;
+                            m_state->firstClickMarkupArtifact.committedElementId = backElem->id;
+                            m_state->firstClickMarkupArtifact.screenPt = releasePt;
+                            m_state->firstClickMarkupArtifact.timestampMs = GetTickCount();
+                            m_state->firstClickMarkupArtifact.tool = toolBefore;
+                        }
+                    }
+                }
                 m_renderer->invalidate();
                 updateHoverCursor(m_state->currentCursor);
                 return 0;
@@ -2623,18 +2502,24 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 syncDpiToCurrentSelectionMonitor(hwnd, true);
                 const bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
                 const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                const bool hasCustomImageCallback = static_cast<bool>(m_state->options.onImageCaptured);
+                const bool allowAutoConfirmCustomCallback = m_state->options.autoConfirmOnRelease;
                 const auto releaseAction = resolveSelectionReleaseAction(
                     m_state->options.afterSelectionAction,
                     m_state->mode,
-                    static_cast<bool>(m_state->options.onImageCaptured),
+                    hasCustomImageCallback,
                     m_state->isLongImageMode(),
                     CaptureOverlay::instance().isEditingPinned(),
                     altDown,
-                    ctrlDown);
+                    ctrlDown,
+                    allowAutoConfirmCustomCallback);
                 if (releaseAction == SelectionReleaseAction::CopyAndExit) {
-                    // 跳过二维码后台扫描与快捷键 HUD，0 延迟直接复制并退出（遵循自动保存开关）
+                    // 跳过二维码后台扫描与快捷键 HUD，0 延迟直接完成并退出：
+                    // 常规截图走 Copy（遵循自动保存开关），自定义回调直达模式（如框选动作流）走 Default 防原图覆写剪贴板
                     if (m_confirmCb) {
-                        m_confirmCb({CaptureCompletionAction::Copy});
+                        m_confirmCb({resolveCopyAndExitCompletionAction(
+                            hasCustomImageCallback,
+                            allowAutoConfirmCustomCallback)});
                     }
                     return;
                 }
@@ -2643,6 +2528,18 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     ToolbarButton pinBtn{};
                     pinBtn.command = ToolbarCommand::PinWindow;
                     executeToolbarCommand(pinBtn);
+                    return;
+                }
+                if (releaseAction == SelectionReleaseAction::OcrImmediate) {
+                    ToolbarButton ocrBtn{};
+                    ocrBtn.command = ToolbarCommand::ExtractText;
+                    executeToolbarCommand(ocrBtn);
+                    return;
+                }
+                if (releaseAction == SelectionReleaseAction::TranslateImmediate) {
+                    ToolbarButton trBtn{};
+                    trBtn.command = ToolbarCommand::Translate;
+                    executeToolbarCommand(trBtn);
                     return;
                 }
                 if (releaseAction == SelectionReleaseAction::EnterCollage && m_state->canStartCollage()) {
@@ -2763,9 +2660,34 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     return 0;
                 }
                 auto* hitBtn = hitTestToolbar(pt);
-                if (m_state->isDrawingMultiPointLine && hitBtn == nullptr &&
+
+                const DWORD nowTick = GetTickCount();
+                const DWORD dblClickWindowMs = (std::max<DWORD>)(250u, GetDoubleClickTime());
+                const int dblTolX = (std::max)(8, GetSystemMetrics(SM_CXDOUBLECLK) * 2);
+                const int dblTolY = (std::max)(8, GetSystemMetrics(SM_CYDOUBLECLK) * 2);
+                const bool matchedFirstClickArtifact =
+                    m_state->doubleClickCopyWhileMarking &&
+                    isMatchingFirstClickMarkupArtifact(
+                        m_state->firstClickMarkupArtifact, pt, nowTick, dblClickWindowMs, dblTolX, dblTolY);
+
+                // 橡皮擦第一击若刚刚擦除了图元，原地紧随第二击视为连续擦除，绝不误退
+                if (matchedFirstClickArtifact && m_state->firstClickMarkupArtifact.erasedContent) {
+                    m_state->firstClickMarkupArtifact.reset();
+                    return handleMessage(hwnd, WM_LBUTTONDOWN, wParam, lParam);
+                }
+
+                const bool isFirstClickMultiPointDraft =
+                    matchedFirstClickArtifact &&
+                    m_state->firstClickMarkupArtifact.createdMultiPointDraft &&
+                    m_state->isDrawingMultiPointLine &&
+                    m_state->multiPointDocVertices.size() == 1;
+                const uint32_t ghostElementIdToIgnore =
+                    matchedFirstClickArtifact ? m_state->firstClickMarkupArtifact.committedElementId : 0u;
+
+                if (m_state->isDrawingMultiPointLine && !isFirstClickMultiPointDraft && hitBtn == nullptr &&
                     !isPointInsideRectF(pt, m_state->primaryToolbarRect) &&
                     !isPointInsideRectF(pt, m_state->secondaryToolbarRect)) {
+                    m_state->firstClickMarkupArtifact.reset();
                     finalizeMultiPointLine(m_state->multiPointDocVertices.size() >= 2);
                     updateHoverCursor(pt);
                     return 0;
@@ -2779,19 +2701,26 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     static_cast<int>(std::lround(rawDocPt.x - selRectF.left)),
                     static_cast<int>(std::lround(rawDocPt.y - selRectF.top)));
                 const cv::Point local = inSel ? toMarkupPoint(pt) : rawLocal;
+                const bool ignoreActiveGhost =
+                    (ghostElementIdToIgnore != 0u && m_state->activeElement &&
+                     m_state->activeElement->id == ghostElementIdToIgnore);
                 const HitArea activeElemDblHit =
-                    (m_state->activeElement && m_state->activeElement->isActive)
-                        ? m_state->activeElement->hitTestEx(local, 5, markupHandleScale)
+                    (m_state->activeElement && m_state->activeElement->isActive && !ignoreActiveGhost)
+                        ? MarkupEngine::hitTestElementForDoubleClick(
+                              *m_state->activeElement, local, 5, markupHandleScale)
                         : HitArea::None;
                 if (selBoxHit == HitArea::CornerRadius &&
                     activeElemDblHit == HitArea::CornerRadius &&
-                    m_state->activeElement && m_state->activeElement->supportsCornerRadiusHandles()) {
+                    m_state->activeElement && !ignoreActiveGhost &&
+                    m_state->activeElement->supportsCornerRadiusHandles()) {
                     selBoxHit = HitArea::None;
                 }
 
                 // 双击棒棒糖旋转柄（即使伸出选区边界）：一键无损归零 0°
-                if (m_state->activeElement && m_state->activeElement->isActive && m_state->activeElement->supportsRotation()) {
+                if (m_state->activeElement && m_state->activeElement->isActive &&
+                    !ignoreActiveGhost && m_state->activeElement->supportsRotation()) {
                     if (activeElemDblHit == HitArea::Rotate) {
+                        m_state->firstClickMarkupArtifact.reset();
                         if (transform2d::isRotated(m_state->activeElement->rotationDeg)) {
                             auto snapBefore = m_state->markup.captureSnapshot();
                             m_state->activeElement->rotationDeg = 0.0f;
@@ -2811,11 +2740,26 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
 
                 const bool activeElemHit = inSel && (activeElemDblHit != HitArea::None);
                 HitResult hit = (inSel && !activeElemHit)
-                    ? m_state->markup.getElementAtEx(local, 5, markupHandleScale)
+                    ? m_state->markup.getElementAtForDoubleClick(
+                          local, 5, markupHandleScale, ghostElementIdToIgnore)
                     : HitResult{};
 
+                // 若本次双击匹配直线工具第一击刚种下的单点草稿，临时掩蔽该单点草稿位以准确评估确认意图；
+                // 已成型（>=2 顶点）或多点延后双击绝不进入此路径，100% 保护多点折线功能。
+                bool maskedFirstClickMultiPointDraft = false;
+                if (isFirstClickMultiPointDraft) {
+                    m_state->isDrawingMultiPointLine = false;
+                    maskedFirstClickMultiPointDraft = true;
+                }
                 const DoubleClickIntent intent = resolveDoubleClickIntent(
                     *m_state, pt, inSel, selBoxHit, activeElemHit || (hit.element != nullptr), hitBtn);
+                if (maskedFirstClickMultiPointDraft && intent != DoubleClickIntent::ConfirmSelectionAndCopy) {
+                    m_state->isDrawingMultiPointLine = true;
+                    finalizeMultiPointLine(false);
+                }
+                if (intent != DoubleClickIntent::ConfirmSelectionAndCopy) {
+                    m_state->firstClickMarkupArtifact.reset();
+                }
 
                 switch (intent) {
                     case DoubleClickIntent::ForwardPointerDown:
@@ -2974,6 +2918,7 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                                         break;
                                     case ArrowStyle::Tech:
                                     case ArrowStyle::HollowTapered:
+                                    case ArrowStyle::SolidTapered:
                                         m_state->currentStartCap = LineCapStyle::None;
                                         m_state->currentEndCap = LineCapStyle::StealthArrow;
                                         break;
@@ -3058,6 +3003,9 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                         return 0;
 
                     case DoubleClickIntent::ConfirmSelectionAndCopy:
+                        if (cleanupFirstClickArtifactsBeforeConfirm(*m_state, ghostElementIdToIgnore)) {
+                            m_renderer->markMarkupDirty();
+                        }
                         if (m_confirmCb) m_confirmCb({CaptureCompletionAction::Default});
                         return 0;
                 }
@@ -3067,6 +3015,7 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
 
         case WM_RBUTTONUP: {
             if (!this) break;
+            m_state->firstClickMarkupArtifact.reset();
             m_state->pressedToolbarButton.cancel();
             CaptureShortcutPolicy::cancelShiftTapCandidate(m_state->shiftTapCandidate);
 
@@ -3134,10 +3083,12 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 return 0;
             }
 
-            // 1. 正在拖拽选区中：右键取消本次拖拽
+            // 1. 正在拖拽选区中：右键取消本次拖拽（贴图二次编辑态绝不退回 Selecting 态）
             if (m_state->dragging) {
                 m_state->dragging = false;
-                m_state->state = OverlayState::Selecting;
+                if (!m_state->modelessPinEdit && !CaptureOverlay::instance().isEditingPinned()) {
+                    m_state->state = OverlayState::Selecting;
+                }
                 m_renderer->invalidate();
                 syncShortcutHintContext();
                 return 0;
@@ -3179,11 +3130,23 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 return 0;
             }
 
-            // 4. 处于选区态（Selected/Marking）：长图模式下右键保持在浏览裁切态（绝不清空长图或标注），普通截图下重置选区
+            // 4. 处于选区态（Selected/Marking）：按模式 SSOT 裁决（长图保持、贴图二次编辑干净退出还原贴图防黑框、普通截图重置选区）
             if ((int)m_state->state.load() == (int)OverlayState::Selected || (int)m_state->state.load() == (int)OverlayState::Marking) {
-                if (m_state->isLongImageMode()) {
+                const auto rightAction = resolveSelectedRightClickAction(
+                    m_state->isLongImageMode(),
+                    CaptureOverlay::instance().isEditingPinned(),
+                    m_state->modelessPinEdit);
+                if (rightAction == SelectedRightClickAction::KeepSelection) {
                     return 0;
                 }
+                if (rightAction == SelectedRightClickAction::CancelOverlay) {
+                    ShortcutHintOverlay::instance().hide();
+                    if (m_cancelCb) {
+                        m_cancelCb();
+                    }
+                    return 0;
+                }
+                if (m_state->historyMode) { exitHistoryRecallToLive(hwnd); return 0; }
                 cancelPendingCoarseDetection(hwnd);
                 m_state->state = OverlayState::Selecting;
                 m_state->dragStart = {0, 0};
@@ -3215,26 +3178,6 @@ LRESULT CaptureInput::handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-
-void CaptureInput::handleToolbarRightClick(HWND hwnd, POINT rpt) {
-    (void)hwnd;
-    D2D1_RECT_F anchorRc = m_state->primaryToolbarRect;
-    for (const auto& btn : m_state->toolbarButtons) {
-        if (!isPointInsideRectF(rpt, btn.rect)) continue;
-        const auto rightAction = resolveToolbarCompletionAction(btn.command, /*isRightClick=*/true);
-        if (rightAction == CaptureCompletionAction::QuickSave) { triggerQuickSave(); return; }
-        anchorRc = btn.rect; break;
-    }
-    if (m_state->mode != OverlayMode::Screenshot) return;
-    {
-        closeAllCapturePopups(*m_state, false);
-        const D2D1_SIZE_F surf = (m_renderer && m_renderer->getRenderTarget()) ? m_renderer->getRenderTarget()->GetSize() : D2D1::SizeF(1920.0f, 1080.0f);
-        const D2D1_RECT_F vp = resolveCaptureViewportBounds(*m_state, anchorRc, surf);
-        openToolbarCustomizerPopover(*m_state, anchorRc, surf, &vp);
-        updateHoverCursor(rpt);
-    }
-    if (m_renderer) m_renderer->invalidate();
 }
 
 } // namespace tools3000::capture

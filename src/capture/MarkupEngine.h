@@ -14,6 +14,7 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <opencv2/opencv.hpp>
 #include "capture/NumberBadgeFormatter.h"
 #include <string>
@@ -96,8 +97,37 @@ enum class ArrowStyle {
     DoubleEnded = 3,      // 双向对称箭头 (Double-ended Arrow)
     SweepFade = 4,        // 弧形渐隐扫掠箭头 (Quadratic Bezier Sweep-Fade Arrow，宽尾渐窄渐隐 + 单柄弧度)
     CubicRibbon = 5,      // S 形双柄丝带燕尾箭头 (Cubic Bezier Ribbon Swallowtail Arrow，双绿柄防自交丝带)
-    HollowTapered = 6     // PixPin 同款空心渐变锥形尖尾箭头 (6 顶点尖尾渐宽倒钩闭合描边，内部 100% 镂空透明)
+    HollowTapered = 6,    // PixPin 同款空心渐变锥形尖尾箭头 (6 顶点尖尾渐宽倒钩闭合描边，内部 100% 镂空透明)
+    SolidTapered = 7      // 实心渐变锥形尖尾箭头 (6 顶点尖尾渐宽倒钩轮廓，100% 实心填充 + 可选柔和投影与外描边)
 };
+
+/// 是否为锥形尖尾闭合轮廓箭头（空心锥形 / 实心锥形）
+inline constexpr bool isTaperedArrowStyle(ArrowStyle style) noexcept {
+    return style == ArrowStyle::HollowTapered || style == ArrowStyle::SolidTapered;
+}
+
+/// 截图标注逻辑/物理 DPI 换算单一事实源 (SSOT)：
+///   - UI 工具栏、滑块与 config.json 始终保存 DPI 无关的逻辑 DIP 值；
+///   - 画布渲染与命中测试按元素捕获时的 dpiScale 等比映射为物理像素，100% 屏为 1:1，150%/200% 屏等比饱满清晰。
+inline constexpr float kDefaultTextLogicalFontSize = 22.0f;
+
+inline float resolveElementDpiScale(float dpiScale) noexcept {
+    return std::clamp(dpiScale > 0.0f ? dpiScale : 1.0f, 1.0f, 4.0f);
+}
+
+inline float resolvePhysicalStrokeWidth(float logicalThickness, float dpiScale, float minPx = 1.0f) noexcept {
+    return (std::max)(minPx, logicalThickness * resolveElementDpiScale(dpiScale));
+}
+
+inline float resolveLogicalFontSizeFromPhysical(float physicalFontSize, float dpiScale) noexcept {
+    const float eff = resolveElementDpiScale(dpiScale);
+    return std::clamp(physicalFontSize / eff, 10.0f, 144.0f);
+}
+
+inline float resolvePhysicalFontSizeFromLogical(float logicalFontSize, float dpiScale) noexcept {
+    const float eff = resolveElementDpiScale(dpiScale);
+    return std::clamp(logicalFontSize, 10.0f, 144.0f) * eff;
+}
 
 /// 局部放大镜引出线样式（对标 Nature / CVPR / ISO 工程图谱四大经典范式）
 enum class MagnifierCalloutStyle {
@@ -352,6 +382,12 @@ struct MarkupElement {
                (tool == MarkupTool::Spotlight && !spotlightEllipse);
     }
 
+    /// 判断当前标注图元是否为无实心背景填充的空心几何形状（矩形/椭圆且未开启实心填充或填充 Alpha 为 0）
+    [[nodiscard]] bool isHollowShape() const noexcept {
+        return (tool == MarkupTool::Rectangle || tool == MarkupTool::Ellipse) &&
+               (!fill || color.a == 0);
+    }
+
     cv::Rect getBoundingBox() const;
     HitArea hitTestEx(cv::Point pt, int padding = 5, float handleScale = 0.0f) const;
     bool hitTest(cv::Point pt, int padding = 5, float handleScale = 0.0f) const {
@@ -592,6 +628,84 @@ public:
     /// 获取位于某点的元素
     MarkupElement* getElementAt(cv::Point pt, int padding = 5, float handleScale = 0.0f) const {
         return getElementAtEx(pt, padding, handleScale).element;
+    }
+
+    /// 判断点是否落在无填充空心矩形/椭圆的边框轮廓带上（排除透明内部，供双击穿透复用）
+    [[nodiscard]] static bool isPointOnHollowShapeBorder(
+        const MarkupElement& elem, cv::Point pt, int padding = 5) noexcept {
+        if (!elem.isHollowShape()) {
+            return false;
+        }
+        const cv::Rect bbox = elem.getBoundingBox();
+        if (bbox.width <= 0 || bbox.height <= 0) {
+            return false;
+        }
+        const float cx = static_cast<float>(bbox.x) + static_cast<float>(bbox.width) * 0.5f;
+        const float cy = static_cast<float>(bbox.y) + static_cast<float>(bbox.height) * 0.5f;
+        float lx = static_cast<float>(pt.x);
+        float ly = static_cast<float>(pt.y);
+        if (std::abs(elem.rotationDeg) > 0.05f) {
+            const float rad = -elem.rotationDeg * (3.14159265358979323846f / 180.0f);
+            const float c = std::cos(rad);
+            const float s = std::sin(rad);
+            const float dx = lx - cx;
+            const float dy = ly - cy;
+            lx = cx + dx * c - dy * s;
+            ly = cy + dx * s + dy * c;
+        }
+        const float physThick = resolvePhysicalStrokeWidth(elem.thickness, elem.dpiScale, 1.0f);
+        const int p = (std::max)(padding, (std::max)(6, static_cast<int>(std::ceil(physThick * 0.5f)) + 4));
+
+        if (elem.tool == MarkupTool::Rectangle) {
+            const cv::Point localPt(static_cast<int>(std::lround(lx)), static_cast<int>(std::lround(ly)));
+            const cv::Rect outer(bbox.x - p, bbox.y - p, bbox.width + p * 2, bbox.height + p * 2);
+            const cv::Rect inner(bbox.x + p, bbox.y + p,
+                                 (std::max)(0, bbox.width - p * 2),
+                                 (std::max)(0, bbox.height - p * 2));
+            return outer.contains(localPt) && !inner.contains(localPt);
+        }
+
+        const double rx = static_cast<double>(bbox.width) * 0.5;
+        const double ry = static_cast<double>(bbox.height) * 0.5;
+        if (rx < 1e-4 || ry < 1e-4) {
+            return false;
+        }
+        const double nx = (static_cast<double>(lx) - static_cast<double>(cx)) / rx;
+        const double ny = (static_cast<double>(ly) - static_cast<double>(cy)) / ry;
+        const double distNorm = std::sqrt(nx * nx + ny * ny);
+        const double minR = (std::min)(rx, ry);
+        const double tol = static_cast<double>(p) / minR;
+        return std::abs(distNorm - 1.0) <= tol;
+    }
+
+    /// 面向双击语义的单个图元命中测试：
+    /// - 空心矩形/椭圆命中控制手柄（8 向缩放/圆角/旋转）或边框轮廓带 -> 返回对应 HitArea；
+    /// - 落在空心矩形/椭圆透明内部 -> 返回 HitArea::None，使其穿透到底层元素或选区空白区；
+    /// - 实心填充形状、文本框及其他所有图元 -> 与标准 hitTestEx 100% 一致（不改变普通左键拖拽行为）。
+    [[nodiscard]] static HitArea hitTestElementForDoubleClick(
+        const MarkupElement& elem, cv::Point pt, int padding = 5, float handleScale = 0.0f) {
+        const HitArea area = elem.hitTestEx(pt, padding, handleScale);
+        if (area == HitArea::None) {
+            return HitArea::None;
+        }
+        if (area == HitArea::Body && elem.isHollowShape()) {
+            return isPointOnHollowShapeBorder(elem, pt, padding) ? HitArea::Body : HitArea::None;
+        }
+        return area;
+    }
+
+    /// 面向双击语义的画布倒序命中测试（空心形状透明内部自动穿透至下层元素，并支持跳过第一击待回滚的幽灵微点图元）
+    [[nodiscard]] HitResult getElementAtForDoubleClick(
+        cv::Point pt, int padding = 5, float handleScale = 0.0f, uint32_t ignoreElementId = 0) const {
+        for (auto it = m_elements.rbegin(); it != m_elements.rend(); ++it) {
+            if (!*it) continue;
+            if (ignoreElementId != 0 && (*it)->id == ignoreElementId) continue;
+            const HitArea area = hitTestElementForDoubleClick(**it, pt, padding, handleScale);
+            if (area != HitArea::None) {
+                return { it->get(), area };
+            }
+        }
+        return { nullptr, HitArea::None };
     }
 
     /// 获取指定 ID 的元素

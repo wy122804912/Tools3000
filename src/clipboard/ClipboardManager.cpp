@@ -22,6 +22,7 @@ extern "C" void t3k_clip_set_dedup_enabled(int32_t enabled);
 #include "core/backup/ConfigBackupService.h"
 #include "core/config/ConfigManager.h"
 #include "core/events/EventBus.h"
+#include "core/stats/StatsManager.h"
 #include "core/events/MainThreadDispatcher.h"
 #include "core/hotkey/KeyboardHook.h"
 #include "core/i18n/UiI18n.h"
@@ -1117,62 +1118,7 @@ bool ClipboardManager::initialize(
     m_storeLoadRequested.store(false, std::memory_order_release);
 
     // 1. 加载单一事实源配置
-    auto& cfg = tools3000::core::ConfigManager::instance();
-    ClipboardSettings loaded{};
-    loaded.enabled = cfg.has("/plugins/clipboard/enabled")
-        ? cfg.get<bool>("/plugins/clipboard/enabled", true)
-        : cfg.get<bool>("/clipboard/enabled", true);
-    loaded.hotkey = cfg.get<std::string>("/hotkeys/Toggle Clipboard", "Alt+V");
-    loaded.maxItems = std::clamp(
-        cfg.get<int>("/clipboard/maxItems", kDefaultClipboardMaxItems),
-        kMinClipboardMaxItems,
-        kMaxClipboardMaxItems);
-    loaded.maxDays = std::clamp(cfg.get<int>("/clipboard/maxDays", 30), 0, 3650); syncTrashSettingsOnLoad(loaded);
-    loaded.maxImageMb = std::clamp(cfg.get<int>("/clipboard/maxImageMb", 16), 1, 64);
-    loaded.autoPaste = cfg.get<bool>("/clipboard/autoPaste", true);
-    loaded.plainTextByDefault = cfg.get<bool>("/clipboard/plainTextByDefault", false);
-    loaded.captureImages = cfg.get<bool>("/clipboard/captureImages", true);
-    loaded.captureFiles = cfg.get<bool>("/clipboard/captureFiles", true);
-    loaded.dedupEnabled = cfg.get<bool>("/clipboard/dedupEnabled", true);
-    loaded.promoteOnPaste = cfg.get<bool>("/clipboard/promoteOnPaste", false);
-    loaded.hidePinnedInOtherCategories = cfg.get<bool>("/clipboard/hidePinnedInOtherCategories", false);
-    loaded.hideOnBlur = cfg.get<bool>("/clipboard/hideOnBlur", true);
-    loaded.hideOnPaste = cfg.get<bool>("/clipboard/hideOnPaste", true);
-    loaded.keepOpenAfterDrag = cfg.get<bool>("/clipboard/keepOpenAfterDrag", true);
-    loaded.singleClickPaste = cfg.get<bool>("/clipboard/singleClickPaste", false);
-    loaded.autoFocusSearchOnShow = cfg.get<bool>("/clipboard/autoFocusSearchOnShow", false);
-    loaded.clearQueryOnShow = cfg.get<bool>("/clipboard/clearQueryOnShow", false);
-    loaded.listDensity = normalizeListDensity(cfg.get<std::string>("/clipboard/listDensity", "comfortable"));
-    loaded.showPreviewPane = cfg.get<bool>("/clipboard/showPreviewPane", true);
-    loaded.minimalMode = cfg.get<bool>("/clipboard/minimalMode", false);
-    loaded.hoverPreviewMode = normalizeHoverPreviewMode(cfg.get<std::string>("/clipboard/hoverPreviewMode", "single_only"));
-    loaded.windowPositionMode = cfg.get<std::string>("/clipboard/windowPositionMode", "follow_mouse");
-    if (loaded.windowPositionMode != "follow_mouse" &&
-        loaded.windowPositionMode != "remember_last" &&
-        loaded.windowPositionMode != "fixed") {
-        loaded.windowPositionMode = "follow_mouse";
-    }
-    loaded.windowWidthDip = std::clamp(cfg.get<int>("/clipboard/windowWidthDip", 760), 380, 2400);
-    loaded.singlePaneWidthDip = std::clamp(cfg.get<int>("/clipboard/singlePaneWidthDip", 420), 380, 1200);
-    loaded.splitPaneWidthDip = std::clamp(
-        cfg.has("/clipboard/splitPaneWidthDip") ? cfg.get<int>("/clipboard/splitPaneWidthDip", 760) : loaded.windowWidthDip,
-        560, 2400);
-    loaded.windowHeightDip = std::clamp(cfg.get<int>("/clipboard/windowHeightDip", 560), 360, 1600);
-    loaded.hasFixedAnchor = cfg.get<bool>("/clipboard/hasFixedAnchor", false);
-    loaded.fixedX = cfg.get<int>("/clipboard/fixedX", 0);
-    loaded.fixedY = cfg.get<int>("/clipboard/fixedY", 0);
-    loaded.fixedRelX = std::clamp(cfg.get<double>("/clipboard/fixedRelX", 0.5), 0.0, 1.0);
-    loaded.fixedRelY = std::clamp(cfg.get<double>("/clipboard/fixedRelY", 0.38), 0.0, 1.0);
-    loaded.fixedMonitorDevice = cfg.get<std::string>("/clipboard/fixedMonitorDevice", "");
-    loaded.lockWindowBounds = cfg.get<bool>("/clipboard/lockWindowBounds", false);
-    loaded.excludedApps = cfg.get<std::string>(
-        "/clipboard/excludedApps", loaded.excludedApps);
-    loaded.pasteQueuePasteHotkey = cfg.get<std::string>("/hotkeys/Paste Queue Next", "Alt+Q");
-    loaded.pasteQueueRecordHotkey = cfg.get<std::string>("/hotkeys/Toggle Paste Queue Recording", "Alt+Shift+Q");
-    loaded.pasteQueueAutoFillHotkey = cfg.get<std::string>("/hotkeys/Paste Queue Auto-Fill Tab", "");
-    loaded.pasteQueueHijackCtrlV = cfg.get<bool>("/clipboard/pasteQueueHijackCtrlV", false);
-    loaded.pasteQueueShowOverlay = cfg.get<bool>("/clipboard/pasteQueueShowOverlay", true);
-    loaded.pasteQueueTabDelayMs = std::clamp(cfg.get<int>("/clipboard/pasteQueueTabDelayMs", 65), 25, 500);
+    const ClipboardSettings loaded = loadSettings();
 
     {
         std::lock_guard<std::mutex> lock(m_settingsMutex);
@@ -1390,18 +1336,75 @@ void ClipboardManager::notifyPopupVisibilityHint(bool visible, uint64_t showEpoc
     }
 }
 
+ClipboardSettings ClipboardManager::loadSettings() const {
+    auto& cfg = tools3000::core::ConfigManager::instance();
+    ClipboardSettings loaded{};
+    loaded.enabled = cfg.has("/plugins/clipboard/enabled") ? cfg.get<bool>("/plugins/clipboard/enabled", true) : cfg.get<bool>("/clipboard/enabled", true);
+    loaded.hotkey = cfg.get<std::string>("/hotkeys/Toggle Clipboard", "Alt+V");
+    loaded.maxItems = std::clamp(cfg.get<int>("/clipboard/maxItems", kDefaultClipboardMaxItems), kMinClipboardMaxItems, kMaxClipboardMaxItems);
+    loaded.maxDays = std::clamp(cfg.get<int>("/clipboard/maxDays", 30), 0, 3650); syncTrashSettingsOnLoad(loaded);
+    loaded.maxImageMb = std::clamp(cfg.get<int>("/clipboard/maxImageMb", 16), 1, 64);
+    loaded.autoPaste = cfg.get<bool>("/clipboard/autoPaste", true);
+    loaded.plainTextByDefault = cfg.get<bool>("/clipboard/plainTextByDefault", false);
+    loaded.captureImages = cfg.get<bool>("/clipboard/captureImages", true);
+    loaded.captureFiles = cfg.get<bool>("/clipboard/captureFiles", true);
+    loaded.dedupEnabled = cfg.get<bool>("/clipboard/dedupEnabled", true);
+    loaded.promoteOnPaste = cfg.get<bool>("/clipboard/promoteOnPaste", false);
+    loaded.hidePinnedInOtherCategories = cfg.get<bool>("/clipboard/hidePinnedInOtherCategories", false);
+    loaded.hideOnBlur = cfg.get<bool>("/clipboard/hideOnBlur", true);
+    loaded.hideOnPaste = cfg.get<bool>("/clipboard/hideOnPaste", true);
+    loaded.keepOpenAfterDrag = cfg.get<bool>("/clipboard/keepOpenAfterDrag", true);
+    loaded.singleClickPaste = cfg.get<bool>("/clipboard/singleClickPaste", false);
+    loaded.autoFocusSearchOnShow = cfg.get<bool>("/clipboard/autoFocusSearchOnShow", false);
+    loaded.clearQueryOnShow = cfg.get<bool>("/clipboard/clearQueryOnShow", false);
+    loaded.listDensity = normalizeListDensity(cfg.get<std::string>("/clipboard/listDensity", "comfortable"));
+    loaded.rememberDensityPerCategory = cfg.get<bool>("/clipboard/rememberDensityPerCategory", false);
+    loaded.densityScopeHintDismissed = cfg.get<bool>("/clipboard/densityScopeHintDismissed", false) || loaded.rememberDensityPerCategory;
+    loaded.listDensityByCategory = parseListDensityByCategoryJson(cfg.get<nlohmann::json>("/clipboard/listDensityByCategory", nlohmann::json::object()));
+    loaded.showPreviewPane = cfg.get<bool>("/clipboard/showPreviewPane", true);
+    loaded.minimalMode = cfg.get<bool>("/clipboard/minimalMode", false);
+    loaded.hoverPreviewMode = normalizeHoverPreviewMode(cfg.get<std::string>("/clipboard/hoverPreviewMode", "single_only"));
+    loaded.windowPositionMode = cfg.get<std::string>("/clipboard/windowPositionMode", "follow_mouse");
+    if (loaded.windowPositionMode != "follow_mouse" && loaded.windowPositionMode != "remember_last" && loaded.windowPositionMode != "fixed") {
+        loaded.windowPositionMode = "follow_mouse";
+    }
+    loaded.windowWidthDip = std::clamp(cfg.get<int>("/clipboard/windowWidthDip", 760), 380, 2400);
+    loaded.singlePaneWidthDip = std::clamp(cfg.get<int>("/clipboard/singlePaneWidthDip", 420), 380, 1200);
+    loaded.splitPaneWidthDip = std::clamp(cfg.has("/clipboard/splitPaneWidthDip") ? cfg.get<int>("/clipboard/splitPaneWidthDip", 760) : loaded.windowWidthDip, 560, 2400);
+    loaded.windowHeightDip = std::clamp(cfg.get<int>("/clipboard/windowHeightDip", 560), 360, 1600);
+    loaded.hasFixedAnchor = cfg.get<bool>("/clipboard/hasFixedAnchor", false);
+    loaded.fixedX = cfg.get<int>("/clipboard/fixedX", 0);
+    loaded.fixedY = cfg.get<int>("/clipboard/fixedY", 0);
+    loaded.fixedRelX = std::clamp(cfg.get<double>("/clipboard/fixedRelX", 0.5), 0.0, 1.0);
+    loaded.fixedRelY = std::clamp(cfg.get<double>("/clipboard/fixedRelY", 0.38), 0.0, 1.0);
+    loaded.fixedMonitorDevice = cfg.get<std::string>("/clipboard/fixedMonitorDevice", "");
+    loaded.hasLastAnchor = cfg.get<bool>("/clipboard/hasLastAnchor", false);
+    loaded.lastX = cfg.get<int>("/clipboard/lastX", 0);
+    loaded.lastY = cfg.get<int>("/clipboard/lastY", 0);
+    loaded.lastRelX = std::clamp(cfg.get<double>("/clipboard/lastRelX", 0.5), 0.0, 1.0);
+    loaded.lastRelY = std::clamp(cfg.get<double>("/clipboard/lastRelY", 0.38), 0.0, 1.0);
+    loaded.lastMonitorDevice = cfg.get<std::string>("/clipboard/lastMonitorDevice", "");
+    if (!loaded.hasLastAnchor && loaded.hasFixedAnchor && loaded.windowPositionMode == "remember_last") {
+        loaded.hasLastAnchor = true; loaded.lastX = loaded.fixedX; loaded.lastY = loaded.fixedY;
+        loaded.lastRelX = loaded.fixedRelX; loaded.lastRelY = loaded.fixedRelY; loaded.lastMonitorDevice = loaded.fixedMonitorDevice;
+    }
+    loaded.lockWindowBounds = cfg.get<bool>("/clipboard/lockWindowBounds", false);
+    loaded.excludedApps = cfg.get<std::string>("/clipboard/excludedApps", loaded.excludedApps);
+    loaded.pasteQueuePasteHotkey = cfg.get<std::string>("/hotkeys/Paste Queue Next", "Alt+Q");
+    loaded.pasteQueueRecordHotkey = cfg.get<std::string>("/hotkeys/Toggle Paste Queue Recording", "Alt+Shift+Q");
+    loaded.pasteQueueAutoFillHotkey = cfg.get<std::string>("/hotkeys/Paste Queue Auto-Fill Tab", "");
+    loaded.pasteQueueHijackCtrlV = cfg.get<bool>("/clipboard/pasteQueueHijackCtrlV", false);
+    loaded.pasteQueueShowOverlay = cfg.get<bool>("/clipboard/pasteQueueShowOverlay", true);
+    loaded.pasteQueueTabDelayMs = std::clamp(cfg.get<int>("/clipboard/pasteQueueTabDelayMs", 65), 25, 500);
+    return loaded;
+}
+
 ClipboardSettings ClipboardManager::getSettings() const {
     std::lock_guard<std::mutex> lock(m_settingsMutex);
     return m_settings;
 }
 
-std::string ClipboardManager::normalizeListDensity(std::string_view raw) {
-    const std::string lower = toLowerAscii(trimAscii(raw));
-    if (lower == "standard" || lower == "compact") {
-        return lower;
-    }
-    return "comfortable";
-}
+nlohmann::json ClipboardManager::getSettingsJson() const { return settingsToJson(getSettings()); }
 
 bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
     ClipboardSettings clamped = next;
@@ -1409,6 +1412,8 @@ bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
     clamped.maxDays = std::clamp(clamped.maxDays, 0, 3650); clamped.trashRetentionDays = std::clamp(clamped.trashRetentionDays, 0, kMaxClipboardTrashRetentionDays);
     clamped.maxImageMb = std::clamp(clamped.maxImageMb, 1, 64);
     clamped.listDensity = normalizeListDensity(clamped.listDensity);
+    if (clamped.rememberDensityPerCategory) clamped.densityScopeHintDismissed = true;
+    clamped.listDensityByCategory = normalizeListDensityByCategory(clamped.listDensityByCategory);
     clamped.hoverPreviewMode = normalizeHoverPreviewMode(clamped.hoverPreviewMode);
     if (clamped.windowPositionMode != "follow_mouse" &&
         clamped.windowPositionMode != "remember_last" &&
@@ -1421,7 +1426,10 @@ bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
     clamped.windowHeightDip = std::clamp(clamped.windowHeightDip, 360, 1600);
     clamped.fixedRelX = std::clamp(clamped.fixedRelX, 0.0, 1.0);
     clamped.fixedRelY = std::clamp(clamped.fixedRelY, 0.0, 1.0);
+    clamped.lastRelX = std::clamp(clamped.lastRelX, 0.0, 1.0);
+    clamped.lastRelY = std::clamp(clamped.lastRelY, 0.0, 1.0);
     clamped.pasteQueueTabDelayMs = std::clamp(clamped.pasteQueueTabDelayMs, 25, 500);
+    const nlohmann::json densityByCategoryJson = listDensityByCategoryToJson(clamped.listDensityByCategory);
 
     {
         std::lock_guard<std::mutex> lock(m_settingsMutex);
@@ -1430,51 +1438,38 @@ bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
     m_enabled.store(clamped.enabled, std::memory_order_release);
     m_pasteQueueHijackCtrlVFast.store(clamped.pasteQueueHijackCtrlV, std::memory_order_release);
 
-    auto& cfg = tools3000::core::ConfigManager::instance();
+    auto& cfg = tools3000::core::ConfigManager::instance(); // Issue #416 审计：此处仅写固定标量键，动态映射 listDensityByCategory 下方以 cfg.set 整棵替换，杜绝 RFC 7396 mergePatch 无法清空旧键
     const bool saved = cfg.mergePatch({
         {"clipboard", {
-            {"enabled", clamped.enabled},
-            {"maxItems", clamped.maxItems},
-            {"maxDays", clamped.maxDays}, {"trashRetentionDays", clamped.trashRetentionDays},
-            {"maxImageMb", clamped.maxImageMb},
-            {"autoPaste", clamped.autoPaste},
-            {"plainTextByDefault", clamped.plainTextByDefault},
-            {"captureImages", clamped.captureImages},
-            {"captureFiles", clamped.captureFiles},
-            {"dedupEnabled", clamped.dedupEnabled},
-            {"promoteOnPaste", clamped.promoteOnPaste},
+            {"enabled", clamped.enabled}, {"maxItems", clamped.maxItems}, {"maxDays", clamped.maxDays},
+            {"trashRetentionDays", clamped.trashRetentionDays}, {"maxImageMb", clamped.maxImageMb},
+            {"autoPaste", clamped.autoPaste}, {"plainTextByDefault", clamped.plainTextByDefault},
+            {"captureImages", clamped.captureImages}, {"captureFiles", clamped.captureFiles},
+            {"dedupEnabled", clamped.dedupEnabled}, {"promoteOnPaste", clamped.promoteOnPaste},
             {"hidePinnedInOtherCategories", clamped.hidePinnedInOtherCategories},
-            {"hideOnBlur", clamped.hideOnBlur},
-            {"hideOnPaste", clamped.hideOnPaste},
-            {"keepOpenAfterDrag", clamped.keepOpenAfterDrag},
-            {"singleClickPaste", clamped.singleClickPaste},
+            {"hideOnBlur", clamped.hideOnBlur}, {"hideOnPaste", clamped.hideOnPaste},
+            {"keepOpenAfterDrag", clamped.keepOpenAfterDrag}, {"singleClickPaste", clamped.singleClickPaste},
             {"autoFocusSearchOnShow", clamped.autoFocusSearchOnShow},
             {"clearQueryOnShow", clamped.clearQueryOnShow},
-            {"listDensity", clamped.listDensity},
-            {"showPreviewPane", clamped.showPreviewPane},
-            {"minimalMode", clamped.minimalMode},
-            {"hoverPreviewMode", clamped.hoverPreviewMode},
-            {"windowPositionMode", clamped.windowPositionMode},
-            {"windowWidthDip", clamped.windowWidthDip},
-            {"singlePaneWidthDip", clamped.singlePaneWidthDip},
-            {"splitPaneWidthDip", clamped.splitPaneWidthDip},
-            {"windowHeightDip", clamped.windowHeightDip},
-            {"hasFixedAnchor", clamped.hasFixedAnchor},
-            {"fixedX", clamped.fixedX},
-            {"fixedY", clamped.fixedY},
-            {"fixedRelX", clamped.fixedRelX},
-            {"fixedRelY", clamped.fixedRelY},
-            {"fixedMonitorDevice", clamped.fixedMonitorDevice},
-            {"lockWindowBounds", clamped.lockWindowBounds},
-            {"excludedApps", clamped.excludedApps},
-            {"pasteQueueHijackCtrlV", clamped.pasteQueueHijackCtrlV},
-            {"pasteQueueShowOverlay", clamped.pasteQueueShowOverlay},
+            {"listDensity", clamped.listDensity}, {"rememberDensityPerCategory", clamped.rememberDensityPerCategory},
+            {"densityScopeHintDismissed", clamped.densityScopeHintDismissed},
+            {"showPreviewPane", clamped.showPreviewPane}, {"minimalMode", clamped.minimalMode},
+            {"hoverPreviewMode", clamped.hoverPreviewMode}, {"windowPositionMode", clamped.windowPositionMode},
+            {"windowWidthDip", clamped.windowWidthDip}, {"singlePaneWidthDip", clamped.singlePaneWidthDip},
+            {"splitPaneWidthDip", clamped.splitPaneWidthDip}, {"windowHeightDip", clamped.windowHeightDip},
+            {"hasFixedAnchor", clamped.hasFixedAnchor}, {"fixedX", clamped.fixedX}, {"fixedY", clamped.fixedY},
+            {"fixedRelX", clamped.fixedRelX}, {"fixedRelY", clamped.fixedRelY}, {"fixedMonitorDevice", clamped.fixedMonitorDevice},
+            {"hasLastAnchor", clamped.hasLastAnchor}, {"lastX", clamped.lastX}, {"lastY", clamped.lastY},
+            {"lastRelX", clamped.lastRelX}, {"lastRelY", clamped.lastRelY}, {"lastMonitorDevice", clamped.lastMonitorDevice},
+            {"lockWindowBounds", clamped.lockWindowBounds}, {"excludedApps", clamped.excludedApps},
+            {"pasteQueueHijackCtrlV", clamped.pasteQueueHijackCtrlV}, {"pasteQueueShowOverlay", clamped.pasteQueueShowOverlay},
             {"pasteQueueTabDelayMs", clamped.pasteQueueTabDelayMs}
         }},
         {"plugins", {
             {"clipboard", {{"enabled", clamped.enabled}}}
         }}
     }, "/clipboard");
+    const bool densityMapSaved = cfg.set("/clipboard/listDensityByCategory", densityByCategoryJson);
 
     tools3000::core::MainThreadDispatcher::instance().post([this, en = clamped.enabled]() {
         ensureListenerRegistered(en);
@@ -1499,7 +1494,8 @@ bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
             {"singleClickPaste", clamped.singleClickPaste},
             {"autoFocusSearchOnShow", clamped.autoFocusSearchOnShow},
             {"clearQueryOnShow", clamped.clearQueryOnShow},
-            {"listDensity", clamped.listDensity},
+            {"listDensity", clamped.listDensity}, {"rememberDensityPerCategory", clamped.rememberDensityPerCategory},
+            {"densityScopeHintDismissed", clamped.densityScopeHintDismissed}, {"listDensityByCategory", densityByCategoryJson},
             {"showPreviewPane", clamped.showPreviewPane},
             {"minimalMode", clamped.minimalMode},
             {"hoverPreviewMode", clamped.hoverPreviewMode},
@@ -1508,10 +1504,8 @@ bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
             {"singlePaneWidthDip", clamped.singlePaneWidthDip},
             {"splitPaneWidthDip", clamped.splitPaneWidthDip},
             {"windowHeightDip", clamped.windowHeightDip},
-            {"hasFixedAnchor", clamped.hasFixedAnchor},
-            {"fixedX", clamped.fixedX},
-            {"fixedY", clamped.fixedY},
-            {"fixedMonitorDevice", clamped.fixedMonitorDevice},
+            {"hasFixedAnchor", clamped.hasFixedAnchor}, {"fixedX", clamped.fixedX}, {"fixedY", clamped.fixedY}, {"fixedMonitorDevice", clamped.fixedMonitorDevice},
+            {"hasLastAnchor", clamped.hasLastAnchor}, {"lastX", clamped.lastX}, {"lastY", clamped.lastY}, {"lastMonitorDevice", clamped.lastMonitorDevice},
             {"lockWindowBounds", clamped.lockWindowBounds},
             {"pasteQueuePasteHotkey", clamped.pasteQueuePasteHotkey},
             {"pasteQueueRecordHotkey", clamped.pasteQueueRecordHotkey},
@@ -1520,7 +1514,7 @@ bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
             {"pasteQueueShowOverlay", clamped.pasteQueueShowOverlay},
             {"pasteQueueTabDelayMs", clamped.pasteQueueTabDelayMs}
         });
-    return saved;
+    return saved && densityMapSaved;
 }
 
 void ClipboardManager::setEnabled(bool enabled) {
@@ -3732,9 +3726,7 @@ bool ClipboardManager::activateItem(uint64_t id, bool plainTextOnly, bool autoPa
         }
     }
 
-    if (ok && autoPaste) {
-        sendCtrlVPasteAsync(targetHwnd, recoveredFromFocusLoss);
-    }
+    if (ok) { tools3000::core::StatsManager::instance().recordFeatureUsage("use_clp"); if (autoPaste) sendCtrlVPasteAsync(targetHwnd, recoveredFromFocusLoss); }
     return ok;
 }
 
@@ -3781,9 +3773,7 @@ bool ClipboardManager::activateItemsBatch(
             notifyChanged({{"batchTouched", true}});
         }
     }
-    if (ok && autoPaste) {
-        sendCtrlVPasteAsync(targetHwnd, recoveredFromFocusLoss);
-    }
+    if (ok) { tools3000::core::StatsManager::instance().recordFeatureUsage("use_clp"); if (autoPaste) sendCtrlVPasteAsync(targetHwnd, recoveredFromFocusLoss); }
     return ok;
 }
 

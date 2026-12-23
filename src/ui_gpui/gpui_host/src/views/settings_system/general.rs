@@ -118,15 +118,6 @@ impl SettingsAppView {
             }
         }
 
-        // 首次进入常规页若尚未拿到后端备份设置，经唯一通道 `_backup_settings` 补发一次
-        if is_ipc_connected()
-            && self.backup_settings_cached().is_none()
-            && !self.ui_flags.get("backup_settings_requested").copied().unwrap_or(false)
-        {
-            self.ui_flags.insert("backup_settings_requested".into(), true);
-            self.fetch_rpc_into("_backup_settings", "backup.getSettings", json!({}), cx);
-        }
-
         let theme_cards = [
             ("system", i18n::tr_zh_str("跟随系统"), false, true),
             ("light", i18n::tr_zh_str("浅色模式"), false, false),
@@ -155,7 +146,6 @@ impl SettingsAppView {
         let open_fm = !is_simple || self.ui_flags.get("gen_simple_open_fm").copied().unwrap_or(false);
         let open_i18n = !is_simple || self.ui_flags.get("gen_simple_open_i18n").copied().unwrap_or(false);
         let open_engine = !is_simple || self.ui_flags.get("gen_simple_open_engine").copied().unwrap_or(false);
-        let open_backup = !is_simple || self.ui_flags.get("gen_simple_open_backup").copied().unwrap_or(false);
         let open_privacy = !is_simple || self.ui_flags.get("gen_simple_open_privacy").copied().unwrap_or(false);
         let open_excl = !is_simple || self.ui_flags.get("gen_simple_open_excl").copied().unwrap_or(false);
 
@@ -166,14 +156,7 @@ impl SettingsAppView {
             self.render_engine_and_data_dir_card(pal, is_portable, data_dir.clone(), cx)
                 .into_any_element()
         });
-        let backup_card_el = open_backup.then(|| {
-            v_flex()
-                .w_full()
-                .gap(px(12.0))
-                .child(self.render_drive_sync_card(pal, window, cx))
-                .child(self.render_cloud_backup_card(pal, is_narrow, cx))
-                .into_any_element()
-        });
+
         let privacy_card_el = open_privacy.then(|| self.render_privacy_transparency_card(pal, is_narrow, cx).into_any_element());
         let excl_card_el = open_excl.then(|| self.render_global_exclusions_card(pal, cx).into_any_element());
 
@@ -195,15 +178,6 @@ impl SettingsAppView {
             },
             if is_portable { i18n::tr_zh_str("便携模式") } else { i18n::tr_zh_str("标准模式") }
         );
-        let backup_summary = if self.backup_enabled {
-            match self.backup_provider.as_str() {
-                "webdav" => i18n::tr_zh_str("已启用 · WebDAV 网盘"),
-                "s3" => i18n::tr_zh_str("已启用 · S3 对象存储"),
-                _ => i18n::tr_zh_str("已启用 · 本地同步盘"),
-            }
-        } else {
-            i18n::tr_zh_str("未启用云端同步")
-        };
         let privacy_ping_on = self
             .privacy_ping_preview
             .get("anonymousPingEnabled")
@@ -522,16 +496,20 @@ impl SettingsAppView {
                                                     )
                                                     .child(
                                                         div()
-                                                            .px(px(5.0))
+                                                            .px(px(7.0))
                                                             .py(px(1.0))
-                                                            .rounded(px(4.0))
+                                                            .rounded(px(999.0))
                                                             .bg(if active {
-                                                                pal.accent_soft
+                                                                pal.surface_bg
                                                             } else {
                                                                 pal.control_track
                                                             })
+                                                            .when(active, |el| {
+                                                                el.border_1().border_color(pal.accent_border)
+                                                            })
                                                             .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                             .font_weight(FontWeight::MEDIUM)
+                                                            .whitespace_nowrap()
                                                             .text_color(if active {
                                                                 pal.accent_text
                                                             } else {
@@ -640,14 +618,6 @@ impl SettingsAppView {
                     engine_card_el,
                 ),
                 (
-                    "gen_simple_open_backup",
-                    "cloud",
-                    i18n::tr_zh_str("数据备份、云同步与本地迁移 (.t3kpack)"),
-                    backup_summary,
-                    open_backup,
-                    backup_card_el,
-                ),
-                (
                     "gen_simple_open_privacy",
                     "shield",
                     i18n::tr_zh_str("隐私与数据透明 · 3 槽脱钩心跳预览"),
@@ -707,6 +677,14 @@ impl SettingsAppView {
                                                 .icon(t3k_btn_icon("command"))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.navigate("hotkeys", None, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            std_button("gen-q-backup", i18n::tr_zh_str("备份与同步"), BTN_H_COMPACT)
+                                                .outline()
+                                                .icon(t3k_btn_icon("cloud"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.navigate("backup", None, cx);
                                                 })),
                                         )
                                         .child(
@@ -798,7 +776,6 @@ impl SettingsAppView {
                 .when_some(fm_card_el, |c, el| c.child(el))
                 .when_some(i18n_card_el, |c, el| c.child(el))
                 .when_some(engine_card_el, |c, el| c.child(el))
-                .when_some(backup_card_el, |c, el| c.child(el))
                 .when_some(privacy_card_el, |c, el| c.child(el))
                 .when_some(excl_card_el, |c, el| c.child(el));
         }
@@ -1355,7 +1332,7 @@ impl SettingsAppView {
                                 h_dir()
                                     .gap(px(8.0))
                                     .items_center()
-                                    .child(div().flex_1().min_w_0().child(Input::new(&exe_inp).cleanable(true)))
+                                    .child(div().flex_1().min_w_0().child(t3k_input(&exe_inp, BTN_H_STANDARD).cleanable(true)))
                                     .child(
                                         std_button("fm-browse-custom-exe", i18n::tr_zh_str("浏览 EXE..."), BTN_H_STANDARD)
                                             .outline()
@@ -1396,7 +1373,7 @@ impl SettingsAppView {
                                             .text_color(pal.text_secondary)
                                             .child(i18n::tr_zh_str("打开目录启动参数")),
                                     )
-                                    .child(Input::new(&folder_args_inp).cleanable(true)),
+                                    .child(t3k_input(&folder_args_inp, BTN_H_STANDARD).cleanable(true)),
                             )
                             .child(
                                 v_flex()
@@ -1410,7 +1387,7 @@ impl SettingsAppView {
                                             .text_color(pal.text_secondary)
                                             .child(i18n::tr_zh_str("定位选中文件启动参数")),
                                     )
-                                    .child(Input::new(&select_args_inp).cleanable(true)),
+                                    .child(t3k_input(&select_args_inp, BTN_H_STANDARD).cleanable(true)),
                             ),
                     )
                     .child(
@@ -1510,6 +1487,56 @@ impl SettingsAppView {
             })
     }
 
+    /// 统一处理拖入「常规设置」自定义语言包的文件路径（原生 OLE on_drop 与管理员 UIPI 穿透桥共享 SSOT）
+    pub(in crate::views::settings_view) fn handle_general_langpack_dropped_paths(
+        &mut self,
+        dropped: &[std::path::PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        if dropped.is_empty() {
+            return;
+        }
+        let json_path = dropped.iter().find(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("json"))
+                .unwrap_or(false)
+        });
+        let Some(target) = json_path else {
+            self.toast_text = Some((
+                i18n::tr_zh_str("请拖入 .json 或 .t3klang.json 格式的自定义语言包文件"),
+                true,
+            ));
+            cx.notify();
+            return;
+        };
+        if !is_ipc_connected() {
+            self.toast_text = Some((i18n::tr_zh_str("独立预览模式无法导入本地语言包"), true));
+            cx.notify();
+            return;
+        }
+        let path_str = target.to_string_lossy().to_string();
+        let fname = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| i18n::tr_zh_str("语言包文件"));
+        self.toast_text = Some((
+            i18n::tr_zh_fmt_str(
+                "正在校验并导入语言包：{{fname}}...",
+                &[("fname", &format!("{}", fname))],
+            ),
+            false,
+        ));
+        self.fetch_rpc_into(
+            "__i18n_action_res",
+            "i18n.importLanguagePack",
+            json!({ "filePath": path_str, "activate": true }),
+            cx,
+        );
+        cx.notify();
+    }
+
     fn render_custom_lang_packs_card(
         &mut self,
         pal: GpuiPalette,
@@ -1550,43 +1577,7 @@ impl SettingsAppView {
             .gap(px(12.0))
             // 原生支持直接拖放 .json / .t3klang.json 自定义语言包文件安装并热切换
             .on_drop(cx.listener(|this, paths: &gpui_kit::ExternalPaths, _, cx| {
-                let dropped = paths.paths();
-                if dropped.is_empty() {
-                    return;
-                }
-                let json_path = dropped.iter().find(|p| {
-                    p.extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("json"))
-                        .unwrap_or(false)
-                });
-                let Some(target) = json_path else {
-                    this.toast_text = Some((
-                        i18n::tr_zh_str("请拖入 .json 或 .t3klang.json 格式的自定义语言包文件"),
-                        true,
-                    ));
-                    cx.notify();
-                    return;
-                };
-                if !is_ipc_connected() {
-                    this.toast_text = Some((i18n::tr_zh_str("独立预览模式无法导入本地语言包"), true));
-                    cx.notify();
-                    return;
-                }
-                let path_str = target.to_string_lossy().to_string();
-                let fname = target
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| i18n::tr_zh_str("语言包文件"));
-                this.toast_text = Some((i18n::tr_zh_fmt_str("正在校验并导入语言包：{{fname}}...", &[("fname", &format!("{}", fname))]), false));
-                this.fetch_rpc_into(
-                    "__i18n_action_res",
-                    "i18n.importLanguagePack",
-                    json!({ "filePath": path_str, "activate": true }),
-                    cx,
-                );
-                cx.notify();
+                this.handle_general_langpack_dropped_paths(paths.paths(), cx);
             }))
             .child(
                 h_dir()
@@ -2187,23 +2178,104 @@ impl SettingsAppView {
                 .and_then(Value::as_array)
             {
                 for item in arr.iter().filter_map(Value::as_str).take(8) {
-                    s3_mods.push(item.to_string());
+                    s3_mods.push(ltr_isolate(item).to_string());
                 }
             } else if let Some(fields_obj) = s3_obj.get("fields").and_then(Value::as_object) {
-                if let Some(f_str) = fields_obj.get("f").and_then(Value::as_str) {
-                    for tok in f_str.split(',').map(str::trim).filter(|s| !s.is_empty()).take(6) {
-                        s3_mods.push(tok.to_string());
+                if let Some(f_arr) = fields_obj.get("f").and_then(Value::as_array) {
+                    let toks: Vec<&str> = f_arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).collect();
+                    for tok in toks.iter().take(8) {
+                        s3_mods.push(ltr_isolate(tok).to_string());
+                    }
+                    if toks.len() > 8 {
+                        s3_mods.push(ltr_isolate(&format!("+{}", toks.len() - 8)).to_string());
+                    }
+                } else if let Some(f_str) = fields_obj.get("f").and_then(Value::as_str) {
+                    for tok in f_str.split(',').map(str::trim).filter(|s| !s.is_empty()).take(8) {
+                        s3_mods.push(ltr_isolate(tok).to_string());
                     }
                 }
                 if let Some(ocr) = fields_obj.get("ocr").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    s3_mods.push(format!("ocr={ocr}"));
+                    s3_mods.push(ltr_isolate(&format!("ocr={ocr}")).to_string());
                 }
                 if let Some(idx) = fields_obj.get("idx").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    s3_mods.push(format!("idx={idx}"));
+                    s3_mods.push(ltr_isolate(&format!("idx={idx}")).to_string());
                 }
             }
         }
 
+        let s4_counted = s4
+            .and_then(|o| {
+                o.get("sentThisMonth")
+                    .or_else(|| o.get("alreadyCountedThisMonth"))
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false);
+        let s4_waiting = s4
+            .and_then(|o| o.get("waitingSteadyState").and_then(Value::as_bool))
+            .unwrap_or(s3_waiting);
+        let s4_status_text = if !check_updates_enabled {
+            i18n::tr_zh_str("自动更新检查已关闭，本月零外联请求")
+        } else if !anonymous_ping_enabled || !s4_active {
+            i18n::tr_zh_str("匿名心跳已关闭，本槽保持零外联请求")
+        } else if s4_counted {
+            i18n::tr_zh_str("本月已完成一次低熵默认偏好与粗粒度区域汇总，本周期不再重复上报")
+        } else if s4_waiting {
+            if let Some(rem) = s3_ready_hours.filter(|r| *r > 0.05) {
+                i18n::tr_zh_fmt_str("72 小时稳态门限蓄积中（还需约 {{rem}} 小时）", &[("rem", &format!("{:.0}", rem))])
+            } else {
+                i18n::tr_zh_str("72 小时稳态门限蓄积中，达标后每月仅汇总一次")
+            }
+        } else {
+            i18n::tr_zh_str("独立低熵偏好与粗粒度系统区域桶（Top 20 + other），剥离版本/硬件/语言，每月仅汇总一次")
+        };
+        let format_pref_chip = |k: &str, vs: &str| -> String {
+            let label = match (k, vs) {
+                ("sh", "files") => Some(i18n::tr_zh_str("全盘文件")),
+                ("sh", "launcher") => Some(i18n::tr_zh_str("启动器")),
+                ("sh", "recent") => Some(i18n::tr_zh_str("最近历史")),
+                ("cp", "toolbar") => Some(i18n::tr_zh_str("停在工具栏")),
+                ("cp", "pin") => Some(i18n::tr_zh_str("立即贴图")),
+                ("cp", "copy") => Some(i18n::tr_zh_str("立即复制")),
+                ("cp", "ocr") => Some(i18n::tr_zh_str("立即识字")),
+                ("cp", "translate") => Some(i18n::tr_zh_str("立即翻译")),
+                ("cg", "std") => Some(i18n::tr_zh_str("标准区块")),
+                ("cg", "fine") => Some(i18n::tr_zh_str("精细控件")),
+                ("cg", "off") => Some(i18n::tr_zh_str("关闭探测")),
+                ("sw", "1") => Some(i18n::tr_zh_str("接管 Win+S")),
+                ("sw", "0") => Some(i18n::tr_zh_str("不接管 Win+S")),
+                ("tm", "free") => Some(i18n::tr_zh_str("免费翻译")),
+                ("tm", "byok") => Some(i18n::tr_zh_str("自带密钥")),
+                ("tm", "local") => Some(i18n::tr_zh_str("本地翻译")),
+                ("sm", "full") => Some(i18n::tr_zh_str("内存常驻")),
+                ("sm", "trim") => Some(i18n::tr_zh_str("闲置收缩")),
+                ("sm", "stop") => Some(i18n::tr_zh_str("闲置停服")),
+                ("mat", "mica") => Some(i18n::tr_zh_str("云母材质")),
+                ("mat", "acrylic") => Some(i18n::tr_zh_str("亚克力材质")),
+                ("mat", "solid") => Some(i18n::tr_zh_str("实底纸面")),
+                ("rg", "other") => Some(i18n::tr_zh_str("其余区域")),
+                _ => None,
+            };
+            let kv = ltr_isolate(&format!("{k}={vs}"));
+            label.map(|txt| format!("{kv} · {txt}")).unwrap_or_else(|| kv.to_string())
+        };
+        let s4_fields: Vec<String> = if !s4_active {
+            vec![i18n::tr_zh_str("已停用 · 0 请求")]
+        } else {
+            s4.and_then(|o| o.get("fields").or_else(|| o.get("params")).and_then(Value::as_object))
+                .map(|obj| {
+                    const ORDER: [&str; 8] = ["sh", "cp", "cg", "sw", "tm", "sm", "mat", "rg"];
+                    let mut keys: Vec<&str> = ORDER.into_iter().filter(|k| obj.contains_key(*k)).collect();
+                    keys.extend(obj.keys().map(String::as_str).filter(|k| !ORDER.contains(k)));
+                    keys.into_iter()
+                        .map(|k| {
+                            let v = &obj[k];
+                            let vs = v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
+                            format_pref_chip(k, &vs)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         let render_slot_card = |slot_id: &'static str,
                                 badge: String,
                                 title: String,
@@ -2277,14 +2349,15 @@ impl SettingsAppView {
                         ),
                 )
                 .when(!chips.is_empty(), |c| {
-                    c.child(h_dir().gap(px(4.0)).flex_wrap().children(chips.into_iter().map(|ch| {
+                    c.child(h_dir().gap(px(4.5)).flex_wrap().children(chips.into_iter().map(|ch| {
                         div()
-                            .px(px(6.5))
+                            .px(px(8.0))
                             .py(px(1.5))
-                            .rounded(px(R_CHIP))
+                            .rounded(px(999.0))
                             .bg(pal.control_track)
                             .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                             .font_weight(FontWeight::MEDIUM)
+                            .whitespace_nowrap()
                             .text_color(pal.text_secondary)
                             .child(ch)
                     })))
@@ -2476,15 +2549,15 @@ impl SettingsAppView {
                     .flex_wrap()
                     .children(redlines.into_iter().map(|line| {
                         h_dir()
-                            .px(px(8.0))
-                            .py(px(3.5))
-                            .rounded(px(R_CHIP))
+                            .px(px(9.5))
+                            .py(px(3.0))
+                            .rounded(px(999.0))
                             .bg(pal.surface_elevated)
                             .border_1()
                             .border_color(pal.border_hairline)
                             .gap(px(5.0))
                             .items_center()
-                            .child(lucide_svg("check", 11.5).text_color(pal.success))
+                            .child(lucide_svg("check", 11.5).flex_shrink_0().text_color(pal.success))
                             .child(
                                 div()
                                     .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
@@ -2598,7 +2671,8 @@ impl SettingsAppView {
             .child(
                 h_dir()
                     .gap(px(8.0))
-                    .child(div().flex_1().min_w_0().child(Input::new(self.lazy_input(super::LazyInputSlot::GlobalExcl)).cleanable(true)))
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(t3k_input(self.lazy_input(super::LazyInputSlot::GlobalExcl), BTN_H_STANDARD).cleanable(true)))
                     .child(
                         std_button("add-global-excl", i18n::tr_zh_str("添加排除进程"), BTN_H_STANDARD)
                             .outline()

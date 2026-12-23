@@ -9,11 +9,14 @@ import worker, {
   ALLOWED_OS_LANG,
   ALLOWED_PREF_SEARCH_HOME,
   ALLOWED_PREF_CAPTURE_POST,
+  ALLOWED_PREF_CAPTURE_GRAN,
   ALLOWED_PREF_WIN_S,
   ALLOWED_PREF_TRANSLATE_MODE,
   ALLOWED_PREF_SEARCH_MEM,
+  ALLOWED_PREF_SURFACE_MATERIAL,
   ALLOWED_PREF_REGION,
   CURRENT_MODULE_CATALOG_REV,
+  MAX_MODULES_PER_REQUEST,
   MODULE_CATALOG,
   FEEDBACK_ASSET_CHUNK_CHARS,
   FEEDBACK_MAX_ISSUE_BODY_CHARS,
@@ -43,6 +46,8 @@ import worker, {
   summarizeFeedbackReplyBody,
   pickLatestHumanReply,
   handleFeedbackStatusGet,
+  resolveLatestReleasePayload,
+  handleAdminRefreshRelease,
 } from '../src/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -340,7 +345,9 @@ test('aggregateStatsRows exposes daily active versions and previousBuckets along
 
   assert.deepEqual(stats.previousBuckets, {
     day: '2026-12-01',
+    dayBeforeYesterday: '2026-11-30',
     week: '2026-W48',
+    twoWeeksAgoWeek: '2026-W47',
     month: '2026-11',
   });
   assert.deepEqual(stats.breakdowns.versionToday, [
@@ -2020,7 +2027,7 @@ test('GET /v1/feedback/status aggregates public issue states, skips PRs/404, fet
 });
 
 test('MODULE_CATALOG v5 adds 9 granular feature-usage codes (c>=5), expands MAX_MODULES_PER_REQUEST, supports cu=1 delta, and isolates denominators', () => {
-  assert.equal(CURRENT_MODULE_CATALOG_REV, 5);
+  assert.ok(CURRENT_MODULE_CATALOG_REV >= 5);
   const v5Expected = {
     use_pin:       { zh: '桌面贴图 (F3)', en: 'Desktop Pin (F3)' },
     use_scroll:    { zh: '长截图与全向拼接', en: 'Scrolling & 2D Pan Capture' },
@@ -2034,7 +2041,10 @@ test('MODULE_CATALOG v5 adds 9 granular feature-usage codes (c>=5), expands MAX_
   };
   const v5Codes = Object.keys(v5Expected);
   assert.equal(v5Codes.length, 9);
-  assert.equal(Object.keys(MODULE_CATALOG).length, 40);
+  const upToV5Codes = Object.entries(MODULE_CATALOG)
+    .filter(([, meta]) => meta.since <= 5)
+    .map(([code]) => code);
+  assert.equal(upToV5Codes.length, 40);
   for (const [code, labels] of Object.entries(v5Expected)) {
     const meta = MODULE_CATALOG[code];
     assert.ok(meta, `Missing MODULE_CATALOG entry for ${code}`);
@@ -2046,10 +2056,9 @@ test('MODULE_CATALOG v5 adds 9 granular feature-usage codes (c>=5), expands MAX_
 
   const now = new Date('2026-12-21T08:00:00Z');
 
-  // 1. Regular monthly c=5 report accepts all 40 catalog modules without truncation (MAX_MODULES_PER_REQUEST=64)
-  const allCatalogCodes = Object.keys(MODULE_CATALOG);
+  // 1. Regular monthly c=5 report accepts all 40 catalog modules (since<=5) without truncation
   const fullKeys = extractModIncrements(
-    new URLSearchParams(`f=${allCatalogCodes.join(',')},bogus_v5&ocr=winml_gpu&idx=500k_2m&c=5`),
+    new URLSearchParams(`f=${upToV5Codes.join(',')},bogus_v5&ocr=winml_gpu&idx=500k_2m&c=5`),
     now
   );
   assert.ok(fullKeys.includes('mod_sample:2026-12'));
@@ -2057,7 +2066,7 @@ test('MODULE_CATALOG v5 adds 9 granular feature-usage codes (c>=5), expands MAX_
   assert.ok(fullKeys.includes('ocr:2026-12:winml_gpu'));
   assert.ok(fullKeys.includes('idx:2026-12:500k_2m'));
   assert.equal(fullKeys.includes('mod:2026-12:bogus_v5'), false);
-  for (const code of allCatalogCodes) {
+  for (const code of upToV5Codes) {
     assert.ok(fullKeys.includes(`mod:2026-12:${code}`), `Expected mod bucket for ${code}`);
   }
 
@@ -2123,12 +2132,14 @@ test('MODULE_CATALOG v5 adds 9 granular feature-usage codes (c>=5), expands MAX_
 });
 
 test('Slot 4 (/v1/pref) enforces strict whitelists, ignores cross-slot fields, writes D1, and aggregates into /v1/public-stats', async () => {
-  // 1. Whitelist contract exact verification
-  assert.deepEqual([...ALLOWED_PREF_SEARCH_HOME], ['files', 'launcher']);
-  assert.deepEqual([...ALLOWED_PREF_CAPTURE_POST], ['toolbar', 'pin', 'copy']);
+  // 1. Whitelist contract exact verification (Slot 4 v2: 8 dimensions, 100% backward compatible)
+  assert.deepEqual([...ALLOWED_PREF_SEARCH_HOME], ['files', 'launcher', 'recent']);
+  assert.deepEqual([...ALLOWED_PREF_CAPTURE_POST], ['toolbar', 'pin', 'copy', 'ocr', 'translate']);
+  assert.deepEqual([...ALLOWED_PREF_CAPTURE_GRAN], ['std', 'fine', 'off']);
   assert.deepEqual([...ALLOWED_PREF_WIN_S], ['0', '1']);
   assert.deepEqual([...ALLOWED_PREF_TRANSLATE_MODE], ['free', 'byok', 'local']);
   assert.deepEqual([...ALLOWED_PREF_SEARCH_MEM], ['full', 'trim', 'stop']);
+  assert.deepEqual([...ALLOWED_PREF_SURFACE_MATERIAL], ['mica', 'acrylic', 'solid']);
   assert.deepEqual([...ALLOWED_PREF_REGION], [
     'cn', 'us', 'tw', 'hk', 'jp', 'kr', 'de', 'fr', 'gb', 'ru',
     'br', 'es', 'it', 'pl', 'tr', 'vn', 'id', 'in', 'ca', 'au', 'other',
@@ -2336,4 +2347,593 @@ test('Slot 4 (/v1/pref) enforces strict whitelists, ignores cross-slot fields, w
   assert.ok(dashHtml.includes('中国大陆 (cn)'));
   assert.equal(dashHtml.includes('NaN'), false);
   assert.equal(/\p{Extended_Pictographic}/u.test(dashHtml), false);
+});
+
+test('POST /v1/admin/refresh-release enforces auth, refreshes D1 release_cache, purges edge caches, and reflects immediately in /v1/public-stats', async () => {
+  // 1. Method guard (GET -> 405) & auth guard (missing STATS_TOKEN -> 503, wrong token -> 401)
+  const getMethodResp = await worker.fetch(
+    new Request('https://api.tools3000.org/v1/admin/refresh-release', { method: 'GET' }),
+    { STATS_TOKEN: 'admin-secret' },
+    { waitUntil() {} }
+  );
+  assert.equal(getMethodResp.status, 405);
+
+  const missingSecretResp = await worker.fetch(
+    new Request('https://api.tools3000.org/v1/admin/refresh-release', { method: 'POST' }),
+    {},
+    { waitUntil() {} }
+  );
+  assert.equal(missingSecretResp.status, 503);
+
+  const wrongTokenResp = await worker.fetch(
+    new Request('https://api.tools3000.org/v1/admin/refresh-release', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer wrong-token' },
+    }),
+    { STATS_TOKEN: 'admin-secret' },
+    { waitUntil() {} }
+  );
+  assert.equal(wrongTokenResp.status, 401);
+
+  // 2. Authorized POST force-refreshes D1 release_cache, purges release + public-stats-v3 edge caches,
+  //    and subsequent GET /v1/public-stats immediately exposes the new officialLatestVersion
+  const releaseStore = new Map([
+    [
+      'latest_release_v1',
+      {
+        payload: JSON.stringify({ tag_name: 'v1.7.15', name: 'Tools3000 v1.7.15', assets: [] }),
+        etag: '"old-etag"',
+        updated_at: Math.floor(Date.now() / 1000) - 30,
+      },
+    ],
+  ]);
+  const mockDb = {
+    prepare(sql) {
+      return {
+        async all() {
+          return {
+            results: [
+              { bucket_key: 'ver_day:2026-12-21:1.7.15', count: 120 },
+              { bucket_key: 'ver_day:2026-12-21:1.7.16', count: 2 },
+            ],
+          };
+        },
+        bind(...args) {
+          return {
+            async first() {
+              if (sql.includes('FROM release_cache')) {
+                return releaseStore.get(args[0]) || null;
+              }
+              return null;
+            },
+            async run() {
+              if (sql.includes('INSERT INTO release_cache')) {
+                const [cacheKey, payload, etag, updatedAt] = args;
+                releaseStore.set(cacheKey, { payload, etag, updated_at: updatedAt });
+              }
+              return { success: true };
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const edgeEntries = new Map([
+    ['https://api.tools3000.org/__internal/release-cache/yuan278501381/Tools3000', new Response('stale-release')],
+    ['https://api.tools3000.org/__internal/release-cache/yuan278501381/Tools3000/r2', new Response('stale-release-r2')],
+    [
+      'https://api.tools3000.org/__internal/public-stats-v3',
+      new Response(JSON.stringify({ public: true, officialLatestVersion: '1.7.15' }), {
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+      }),
+    ],
+  ]);
+  const deletedEdgeUrls = [];
+  const fakeCaches = {
+    default: {
+      async match(req) {
+        const hit = edgeEntries.get(req.url);
+        return hit ? hit.clone() : undefined;
+      },
+      async put(req, resp) {
+        edgeEntries.set(req.url, resp.clone());
+      },
+      async delete(req) {
+        deletedEdgeUrls.push(req.url);
+        return edgeEntries.delete(req.url);
+      },
+    },
+  };
+
+  const seenFetchHeaders = [];
+  const origFetch = globalThis.fetch;
+  const origCaches = globalThis.caches;
+  globalThis.caches = fakeCaches;
+  globalThis.fetch = async (url, init) => {
+    seenFetchHeaders.push({ url, headers: init?.headers || {} });
+    if (String(url).includes('/repos/yuan278501381/Tools3000/releases/latest')) {
+      return new Response(
+        JSON.stringify({
+          tag_name: 'v1.7.16',
+          name: 'Tools3000 v1.7.16',
+          html_url: 'https://github.com/yuan278501381/Tools3000/releases/tag/v1.7.16',
+          body: 'Release notes',
+          published_at: '2026-12-21T10:00:00Z',
+          assets: [
+            {
+              name: 'Tools3000-v1.7.16-Setup.exe',
+              size: 18000000,
+              browser_download_url:
+                'https://github.com/yuan278501381/Tools3000/releases/download/v1.7.16/Tools3000-v1.7.16-Setup.exe',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json', etag: '"etag-1716"' } }
+      );
+    }
+    return new Response('Not Found', { status: 404 });
+  };
+
+  try {
+    const env = {
+      STATS_DB: mockDb,
+      STATS_TOKEN: 'admin-secret',
+      R2_PUBLIC_ORIGIN: 'https://dl.tools3000.org',
+    };
+    const refreshResp = await worker.fetch(
+      new Request('https://api.tools3000.org/v1/admin/refresh-release', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer admin-secret' },
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(refreshResp.status, 200);
+    const refreshBody = await refreshResp.json();
+    assert.equal(refreshBody.ok, true);
+    assert.equal(refreshBody.latestVersion, '1.7.16');
+    assert.match(refreshBody.refreshedAtUtc, /^\d{4}-\d{2}-\d{2}T/);
+
+    // Force-refresh must bypass If-None-Match so GitHub returns full latest metadata
+    assert.equal(seenFetchHeaders[0].headers['If-None-Match'], undefined);
+    // Both release edge caches and public-stats-v3 must be purged immediately
+    assert.ok(deletedEdgeUrls.includes('https://api.tools3000.org/__internal/release-cache/yuan278501381/Tools3000'));
+    assert.ok(deletedEdgeUrls.includes('https://api.tools3000.org/__internal/release-cache/yuan278501381/Tools3000/r2'));
+    assert.ok(deletedEdgeUrls.includes('https://api.tools3000.org/__internal/public-stats-v3'));
+
+    // Subsequent GET /v1/public-stats sees 1.7.16 immediately instead of stale 1.7.15
+    const pendingStats = [];
+    const statsResp = await worker.fetch(
+      new Request('https://api.tools3000.org/v1/public-stats'),
+      env,
+      { waitUntil(p) { pendingStats.push(p); } }
+    );
+    assert.equal(statsResp.status, 200);
+    const statsBody = await statsResp.json();
+    assert.equal(statsBody.officialLatestVersion, '1.7.16');
+    await Promise.all(pendingStats);
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.caches = origCaches;
+  }
+});
+
+test('GET /v1/public-stats triggers background release_cache refresh via ctx.waitUntil when D1 updated_at exceeds ttlSec', async () => {
+  const staleUpdatedAt = Math.floor(Date.now() / 1000) - 900;
+  const releaseStore = new Map([
+    [
+      'latest_release_v1',
+      {
+        payload: JSON.stringify({ tag_name: 'v1.7.15', name: 'Tools3000 v1.7.15', assets: [] }),
+        etag: '"etag-1715"',
+        updated_at: staleUpdatedAt,
+      },
+    ],
+  ]);
+  const mockDb = {
+    prepare(sql) {
+      return {
+        async all() {
+          return {
+            results: [
+              { bucket_key: 'ver_day:2026-12-21:1.7.15', count: 50 },
+              { bucket_key: 'ver_day:2026-12-21:1.7.16', count: 3 },
+            ],
+          };
+        },
+        bind(...args) {
+          return {
+            async first() {
+              if (sql.includes('FROM release_cache')) {
+                return releaseStore.get(args[0]) || null;
+              }
+              return null;
+            },
+            async run() {
+              if (sql.includes('INSERT INTO release_cache')) {
+                const [cacheKey, payload, etag, updatedAt] = args;
+                releaseStore.set(cacheKey, { payload, etag, updated_at: updatedAt });
+              }
+              return { success: true };
+            },
+          };
+        },
+      };
+    },
+  };
+
+  let upstreamCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    upstreamCalls += 1;
+    if (String(url).includes('/repos/yuan278501381/Tools3000/releases/latest')) {
+      return new Response(
+        JSON.stringify({
+          tag_name: 'v1.7.16',
+          name: 'Tools3000 v1.7.16',
+          html_url: 'https://github.com/yuan278501381/Tools3000/releases/tag/v1.7.16',
+          body: '',
+          published_at: '2026-12-21T10:00:00Z',
+          assets: [],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json', etag: '"etag-1716"' } }
+      );
+    }
+    return new Response('Not Found', { status: 404 });
+  };
+
+  try {
+    const pending = [];
+    const ctx = { waitUntil(p) { pending.push(p); } };
+    const env = { STATS_DB: mockDb, CACHE_TTL_SECONDS: '300' };
+
+    const firstResp = await worker.fetch(
+      new Request('https://api.tools3000.org/v1/public-stats'),
+      env,
+      ctx
+    );
+    assert.equal(firstResp.status, 200);
+    const firstBody = await firstResp.json();
+    assert.equal(firstBody.officialLatestVersion, '1.7.15');
+    assert.ok(pending.length >= 1);
+
+    // Wait for background refresh scheduled via ctx.waitUntil to finish writing D1
+    await Promise.all(pending);
+    assert.ok(upstreamCalls >= 1);
+    const updatedRow = releaseStore.get('latest_release_v1');
+    assert.ok(updatedRow);
+    assert.equal(JSON.parse(updatedRow.payload).tag_name, 'v1.7.16');
+    assert.ok(updatedRow.updated_at > staleUpdatedAt);
+
+    // Next /v1/public-stats read returns fresh 1.7.16 without re-hitting upstream
+    const callsBeforeSecond = upstreamCalls;
+    const secondPending = [];
+    const secondResp = await worker.fetch(
+      new Request('https://api.tools3000.org/v1/public-stats'),
+      env,
+      { waitUntil(p) { secondPending.push(p); } }
+    );
+    assert.equal(secondResp.status, 200);
+    const secondBody = await secondResp.json();
+    assert.equal(secondBody.officialLatestVersion, '1.7.16');
+    await Promise.all(secondPending);
+    assert.equal(upstreamCalls, callsBeforeSecond);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('MODULE_CATALOG v6 adds 19 Wave-3 usage codes (total 59), annotates coreModule/primaryUsageOf, supports cu=1 delta, and isolates c>=6 denominators', () => {
+  assert.equal(CURRENT_MODULE_CATALOG_REV, 6);
+  assert.equal(MAX_MODULES_PER_REQUEST, 96);
+  assert.equal(Object.keys(MODULE_CATALOG).length, 59);
+
+  const v6Expected = {
+    use_sch:        { coreModule: 'sch', primaryUsageOf: 'sch', zh: '全局快速搜索使用', en: 'Omni Search Usage' },
+    use_clp:        { coreModule: 'clp', primaryUsageOf: 'clp', zh: '剪贴板历史呼出与粘贴', en: 'Clipboard History Usage' },
+    use_gst:        { coreModule: 'gst', primaryUsageOf: 'gst', zh: '鼠标手势触发', en: 'Mouse Gestures Trigger' },
+    use_dlg:        { coreModule: 'dlg', primaryUsageOf: 'dlg', zh: '文件对话框快捷跳转', en: 'Dialog Enhancer Jump' },
+    use_te:         { coreModule: 'te', primaryUsageOf: 'te', zh: '文本扩展器短语展开', en: 'Text Expander Trigger' },
+    use_ql:         { coreModule: 'ql', primaryUsageOf: 'ql', zh: '空格快速预览文件', en: 'QuickLook File Preview' },
+    use_pv:         { coreModule: 'pv', primaryUsageOf: 'pv', zh: 'Picasa 看图器打开', en: 'Picasa Viewer Open' },
+    use_td:         { coreModule: 'td', primaryUsageOf: 'td', zh: '待办清单 (To Do) 使用', en: 'To Do List Usage' },
+    use_cl:         { coreModule: 'cl', primaryUsageOf: 'cl', zh: '键盘映射规则触发', en: 'Keyboard Remapper Trigger' },
+    use_fl:         { coreModule: 'fl', primaryUsageOf: 'fl', zh: '文件占用解锁查询', en: 'File Locksmith Inspect' },
+    use_sp:         { coreModule: 'sp', primaryUsageOf: 'sp', zh: '聚光灯与鼠标特效触发', en: 'Spotlight & Mouse FX Trigger' },
+    use_kc:         { coreModule: 'kc', primaryUsageOf: 'kc', zh: '屏幕按键回显触发', en: 'Keycast OSD Trigger' },
+    use_rb:         { coreModule: 'rb', primaryUsageOf: 'rb', zh: '远程协助增强生效', en: 'Remote Boost Activation' },
+    use_inpaint:    { coreModule: 'cap', primaryUsageOf: undefined, zh: 'AI 无痕擦除 (MI-GAN)', en: 'AI Inpaint Eraser (MI-GAN)' },
+    use_cap_beauty: { coreModule: 'cap', primaryUsageOf: undefined, zh: '截图美化外壳导出', en: 'Screenshot Beauty Frame' },
+    use_pin_live:   { coreModule: 'cap', primaryUsageOf: undefined, zh: '贴图原位实况选字', en: 'Pin Live Text Selection' },
+    use_ev_ipc:     { coreModule: 'sch', primaryUsageOf: undefined, zh: 'Everything 1.4 外部协议桥接', en: 'Everything 1.4 External IPC Bridge' },
+    use_superpanel: { coreModule: undefined, primaryUsageOf: undefined, zh: '上下文超级面板呼出', en: 'Context Super Panel' },
+    use_backup:     { coreModule: undefined, primaryUsageOf: undefined, zh: '云端/本地配置自动备份', en: 'Auto Config Backup' },
+  };
+  assert.equal(Object.keys(v6Expected).length, 19);
+
+  for (const [code, spec] of Object.entries(v6Expected)) {
+    const meta = MODULE_CATALOG[code];
+    assert.ok(meta, `Missing MODULE_CATALOG entry for ${code}`);
+    assert.equal(meta.since, 6);
+    assert.equal(meta.kind, 'usage');
+    assert.equal(meta.parent, undefined, `Usage entry ${code} must not set parent`);
+    assert.equal(meta.coreModule, spec.coreModule);
+    assert.equal(meta.primaryUsageOf, spec.primaryUsageOf);
+    assert.equal(meta.zh, spec.zh);
+    assert.equal(meta.en, spec.en);
+  }
+
+  // Verify coreModule & primaryUsageOf retrofitted onto Wave 1 / Wave 2 usage entries
+  assert.equal(MODULE_CATALOG.use_cap.coreModule, 'cap');
+  assert.equal(MODULE_CATALOG.use_cap.primaryUsageOf, 'cap');
+  for (const capSub of ['use_pin', 'use_scroll', 'use_collage', 'use_rec', 'use_draw', 'use_ocr', 'use_tr']) {
+    assert.equal(MODULE_CATALOG[capSub].coreModule, 'cap', `${capSub} should map to coreModule cap`);
+    assert.equal(MODULE_CATALOG[capSub].primaryUsageOf, undefined);
+  }
+  assert.equal(MODULE_CATALOG.use_sch_ft.coreModule, 'sch');
+  assert.equal(MODULE_CATALOG.use_sch_pin.coreModule, 'sch');
+  assert.equal(MODULE_CATALOG.use_pq.coreModule, 'clp');
+  assert.equal(MODULE_CATALOG.use_clp_trash.coreModule, 'clp');
+  assert.equal(MODULE_CATALOG.use_hc.coreModule, 'gst');
+
+  // Verify exactly 8 wm_* entries carry parent='wm' and zero usage entries carry parent
+  const wmSubCodes = Object.entries(MODULE_CATALOG).filter(([, m]) => m.parent === 'wm').map(([k]) => k);
+  assert.equal(wmSubCodes.length, 8);
+  for (const [code, meta] of Object.entries(MODULE_CATALOG)) {
+    if (meta.kind === 'usage') {
+      assert.equal(meta.parent, undefined, `Usage code ${code} must never mix into wm parent group`);
+    }
+  }
+
+  const now = new Date('2026-12-22T08:00:00Z');
+
+  // 1. Regular monthly c=6 report accepts all 59 catalog entries without truncation
+  const allCodes = Object.keys(MODULE_CATALOG);
+  const fullKeys = extractModIncrements(
+    new URLSearchParams(`f=${allCodes.join(',')},bogus_v6&ocr=winml_gpu&idx=gt2m&c=6`),
+    now
+  );
+  assert.ok(fullKeys.includes('mod_sample:2026-12'));
+  assert.ok(fullKeys.includes('mod_cat:2026-12:6'));
+  assert.equal(fullKeys.includes('mod:2026-12:bogus_v6'), false);
+  for (const code of allCodes) {
+    assert.ok(fullKeys.includes(`mod:2026-12:${code}`), `Expected mod bucket for ${code}`);
+  }
+
+  // 2. Legacy c=5 declaration drops since=6 entries to preserve strict denominator alignment
+  const legacyC5Keys = extractModIncrements(
+    new URLSearchParams('f=cap,use_cap,use_pin,use_sch,use_inpaint,use_backup&ocr=none&idx=off&c=5'),
+    now
+  );
+  assert.ok(legacyC5Keys.includes('mod:2026-12:cap'));
+  assert.ok(legacyC5Keys.includes('mod:2026-12:use_cap'));
+  assert.ok(legacyC5Keys.includes('mod:2026-12:use_pin'));
+  assert.equal(legacyC5Keys.includes('mod:2026-12:use_sch'), false);
+  assert.equal(legacyC5Keys.includes('mod:2026-12:use_inpaint'), false);
+  assert.equal(legacyC5Keys.includes('mod:2026-12:use_backup'), false);
+
+  // 3. Same-month catalog upgrade delta (c=6&cu=1) increments ONLY mod_cat:6 and since===6 items
+  const deltaKeys = extractModIncrements(
+    new URLSearchParams('f=cap,wm_sz,td,use_cap,use_pin,use_sch,use_clp,use_inpaint,use_cap_beauty,use_pin_live,use_ev_ipc,use_superpanel,use_backup,use_sch&ocr=winml_gpu&idx=500k_2m&c=6&cu=1'),
+    now
+  );
+  assert.deepEqual(deltaKeys, [
+    'mod_cat:2026-12:6',
+    'mod:2026-12:use_sch',
+    'mod:2026-12:use_clp',
+    'mod:2026-12:use_inpaint',
+    'mod:2026-12:use_cap_beauty',
+    'mod:2026-12:use_pin_live',
+    'mod:2026-12:use_ev_ipc',
+    'mod:2026-12:use_superpanel',
+    'mod:2026-12:use_backup',
+  ]);
+
+  // 4. Aggregation exposes coreModule/primaryUsageOf on moduleMeta & insights.modules and isolates c>=4/c>=5/c>=6 denominators
+  const stats = aggregateStatsRows([
+    { bucket_key: 'mod_sample:2026-12', count: 120 },
+    { bucket_key: 'mod_cat:2026-12:3', count: 40 },
+    { bucket_key: 'mod_cat:2026-12:4', count: 30 },
+    { bucket_key: 'mod_cat:2026-12:5', count: 25 },
+    { bucket_key: 'mod_cat:2026-12:6', count: 25 },
+    { bucket_key: 'mod:2026-12:cap', count: 108 },
+    { bucket_key: 'mod:2026-12:wm_sz', count: 40 },
+    { bucket_key: 'mod:2026-12:use_cap', count: 64 },
+    { bucket_key: 'mod:2026-12:use_pin', count: 30 },
+    { bucket_key: 'mod:2026-12:use_sch', count: 20 },
+    { bucket_key: 'mod:2026-12:use_inpaint', count: 5 },
+    { bucket_key: 'mod:2026-12:use_backup', count: 10 },
+  ], now);
+
+  const useCapRow = stats.insights.modules.find((m) => m.label === 'use_cap');
+  const usePinRow = stats.insights.modules.find((m) => m.label === 'use_pin');
+  const useSchRow = stats.insights.modules.find((m) => m.label === 'use_sch');
+  const useInpaintRow = stats.insights.modules.find((m) => m.label === 'use_inpaint');
+  const useBackupRow = stats.insights.modules.find((m) => m.label === 'use_backup');
+
+  // c>=4 = 30+25+25 = 80, c>=5 = 25+25 = 50, c>=6 = 25
+  assert.equal(useCapRow.eligibleSamples, 80);
+  assert.equal(useCapRow.coreModule, 'cap');
+  assert.equal(useCapRow.primaryUsageOf, 'cap');
+  assert.equal(usePinRow.eligibleSamples, 50);
+  assert.equal(usePinRow.coreModule, 'cap');
+  assert.equal(usePinRow.primaryUsageOf, null);
+  assert.equal(useSchRow.eligibleSamples, 25);
+  assert.equal(useSchRow.coreModule, 'sch');
+  assert.equal(useSchRow.primaryUsageOf, 'sch');
+  assert.equal(useSchRow.parent, null);
+  assert.equal(useInpaintRow.eligibleSamples, 25);
+  assert.equal(useInpaintRow.coreModule, 'cap');
+  assert.equal(useInpaintRow.primaryUsageOf, null);
+  assert.equal(useBackupRow.eligibleSamples, 25);
+  assert.equal(useBackupRow.coreModule, null);
+  assert.equal(useBackupRow.primaryUsageOf, null);
+
+  assert.equal(stats.moduleMeta.use_sch.coreModule, 'sch');
+  assert.equal(stats.moduleMeta.use_sch.primaryUsageOf, 'sch');
+  assert.equal(stats.moduleMeta.use_sch.eligibleSamples, 25);
+  assert.equal(stats.moduleMeta.use_ev_ipc.coreModule, 'sch');
+  assert.equal(stats.moduleMeta.use_ev_ipc.primaryUsageOf, null);
+  assert.equal(stats.moduleMeta.cap.coreModule, null);
+  assert.equal(stats.moduleMeta.cap.primaryUsageOf, null);
+
+  const html = renderDashboardHtml(stats);
+  assert.ok(html.includes('c>=4 基数: 80 台'));
+  assert.ok(html.includes('c>=5 基数: 50 台'));
+  assert.ok(html.includes('c>=6 基数: 25 台'));
+  assert.ok(html.includes('20/25 (80.0%)'));
+  assert.ok(html.includes('5/25 (20.0%)'));
+  assert.equal(/\p{Extended_Pictographic}/u.test(html), false);
+});
+
+test('Slot 4 v2 (/v1/pref) supports 8 whitelisted dimensions (sh 3-state, cp 5-state, cg, mat) while preserving 6-param compatibility', async () => {
+  const now = new Date('2026-12-22T09:00:00Z');
+
+  // 1. Full 8-param payload with new enum values (sh=recent, cp=ocr/translate, cg=fine, mat=acrylic)
+  const keys8 = extractPrefIncrements(
+    new URLSearchParams('sh=recent&cp=translate&cg=fine&sw=1&tm=byok&sm=stop&mat=acrylic&rg=jp&v=1.7.15&f=use_sch'),
+    now
+  );
+  assert.deepEqual(keys8, [
+    'pref_sample:2026-12',
+    'pref_sh:2026-12:recent',
+    'pref_cp:2026-12:translate',
+    'pref_cg:2026-12:fine',
+    'pref_sw:2026-12:1',
+    'pref_tm:2026-12:byok',
+    'pref_sm:2026-12:stop',
+    'pref_mat:2026-12:acrylic',
+    'pref_rg:2026-12:jp',
+  ]);
+
+  // 2. Verify every individual allowed state of sh (3), cp (5), cg (3), mat (3)
+  for (const sh of ['files', 'launcher', 'recent']) {
+    assert.deepEqual(extractPrefIncrements(new URLSearchParams(`sh=${sh}`), now), ['pref_sample:2026-12', `pref_sh:2026-12:${sh}`]);
+  }
+  for (const cp of ['toolbar', 'pin', 'copy', 'ocr', 'translate']) {
+    assert.deepEqual(extractPrefIncrements(new URLSearchParams(`cp=${cp}`), now), ['pref_sample:2026-12', `pref_cp:2026-12:${cp}`]);
+  }
+  for (const cg of ['std', 'fine', 'off']) {
+    assert.deepEqual(extractPrefIncrements(new URLSearchParams(`cg=${cg}`), now), ['pref_sample:2026-12', `pref_cg:2026-12:${cg}`]);
+  }
+  for (const mat of ['mica', 'acrylic', 'solid']) {
+    assert.deepEqual(extractPrefIncrements(new URLSearchParams(`mat=${mat}`), now), ['pref_sample:2026-12', `pref_mat:2026-12:${mat}`]);
+  }
+
+  // 3. Invalid cg/mat values rejected cleanly without poisoning valid sibling keys
+  assert.deepEqual(extractPrefIncrements(new URLSearchParams('cg=ultra&mat=glass'), now), []);
+  assert.deepEqual(
+    extractPrefIncrements(new URLSearchParams('sh=recent&cp=ocr&cg=ultra&mat=mica'), now),
+    ['pref_sample:2026-12', 'pref_sh:2026-12:recent', 'pref_cp:2026-12:ocr', 'pref_mat:2026-12:mica']
+  );
+
+  // 4. End-to-end /v1/pref writes all 8 dimensions and /v1/public-stats exposes captureGranularity & surfaceMaterial
+  const curMonth = getUtcCalendarBuckets(new Date()).month;
+  const mockDb = {
+    prepare(sql) {
+      return {
+        async all() {
+          return {
+            results: [
+              { bucket_key: `pref_sample:${curMonth}`, count: 50 },
+              { bucket_key: `pref_sh:${curMonth}:recent`, count: 12 },
+              { bucket_key: `pref_cp:${curMonth}:ocr`, count: 9 },
+              { bucket_key: `pref_cp:${curMonth}:translate`, count: 6 },
+              { bucket_key: `pref_cg:${curMonth}:std`, count: 28 },
+              { bucket_key: `pref_cg:${curMonth}:fine`, count: 16 },
+              { bucket_key: `pref_cg:${curMonth}:off`, count: 6 },
+              { bucket_key: `pref_mat:${curMonth}:mica`, count: 31 },
+              { bucket_key: `pref_mat:${curMonth}:acrylic`, count: 11 },
+              { bucket_key: `pref_mat:${curMonth}:solid`, count: 8 },
+            ],
+          };
+        },
+        bind() {
+          return {
+            async first() {
+              if (sql.includes('FROM release_cache')) {
+                return { payload: JSON.stringify({ tag_name: 'v1.7.15' }) };
+              }
+              return null;
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const resp = await worker.fetch(
+    new Request('https://api.tools3000.org/v1/public-stats'),
+    { STATS_DB: mockDb },
+    { waitUntil() {} }
+  );
+  assert.equal(resp.status, 200);
+  const data = await resp.json();
+  assert.deepEqual(data.insights.pref.captureGranularity, [
+    { label: 'std', count: 28 },
+    { label: 'fine', count: 16 },
+    { label: 'off', count: 6 },
+  ]);
+  assert.deepEqual(data.insights.pref.surfaceMaterial, [
+    { label: 'mica', count: 31 },
+    { label: 'acrylic', count: 11 },
+    { label: 'solid', count: 8 },
+  ]);
+
+  const html = renderDashboardHtml(data);
+  assert.ok(html.includes('最近使用与历史 (recent)'));
+  assert.ok(html.includes('直接 OCR 识字 (ocr)'));
+  assert.ok(html.includes('直接截屏翻译 (translate)'));
+  assert.ok(html.includes('标准窗口识别 (std)'));
+  assert.ok(html.includes('Mica 云母材质 (mica)'));
+  assert.equal(html.includes('NaN'), false);
+  assert.equal(/\p{Extended_Pictographic}/u.test(html), false);
+});
+
+test('aggregateStatsRows exposes 12-week ISO weeklySeries, dauDayBeforeYesterday, wauTwoWeeksAgo, and handles 53-week ISO year boundary', () => {
+  // 2027-01-04 (Monday) -> 2027-W01; previous week -> 2026-W53; two weeks ago -> 2026-W52
+  const boundaryNow = new Date('2027-01-04T10:00:00Z');
+  const rows = [
+    { bucket_key: 'dau:2027-01-04', count: 150 },
+    { bucket_key: 'dau:2027-01-03', count: 140 },
+    { bucket_key: 'dau:2027-01-02', count: 125 },
+    { bucket_key: 'wau:2027-W01', count: 520 },
+    { bucket_key: 'wau:2026-W53', count: 480 },
+    { bucket_key: 'wau:2026-W52', count: 410 },
+    { bucket_key: 'wau:2026-W43', count: 210 },
+  ];
+
+  const stats = aggregateStatsRows(rows, boundaryNow);
+  assert.equal(stats.currentBuckets.day, '2027-01-04');
+  assert.equal(stats.currentBuckets.week, '2027-W01');
+  assert.equal(stats.previousBuckets.day, '2027-01-03');
+  assert.equal(stats.previousBuckets.dayBeforeYesterday, '2027-01-02');
+  assert.equal(stats.previousBuckets.week, '2026-W53');
+  assert.equal(stats.previousBuckets.twoWeeksAgoWeek, '2026-W52');
+
+  assert.equal(stats.summary.dauToday, 150);
+  assert.equal(stats.summary.dauYesterday, 140);
+  assert.equal(stats.summary.dauDayBeforeYesterday, 125);
+  assert.equal(stats.summary.wauThisWeek, 520);
+  assert.equal(stats.summary.wauLastWeek, 480);
+  assert.equal(stats.summary.wauTwoWeeksAgo, 410);
+
+  assert.equal(Array.isArray(stats.weeklySeries), true);
+  assert.equal(stats.weeklySeries.length, 12);
+  // All 12 ISO weeks must be strictly distinct and chronologically ascending ending at 2027-W01
+  const weekLabels = stats.weeklySeries.map((item) => item.week);
+  assert.equal(new Set(weekLabels).size, 12);
+  assert.deepEqual(weekLabels.slice(-3), ['2026-W52', '2026-W53', '2027-W01']);
+  assert.equal(weekLabels[0], '2026-W43');
+  assert.equal(stats.weeklySeries[0].count, 210);
+  assert.equal(stats.weeklySeries[9].count, 410);
+  assert.equal(stats.weeklySeries[10].count, 480);
+  assert.equal(stats.weeklySeries[11].count, 520);
+
+  const html = renderDashboardHtml(stats);
+  assert.ok(html.includes('近 12 周 WAU 趋势'));
+  assert.ok(html.includes('前日: 125'));
+  assert.ok(html.includes('上上周: 410'));
+  assert.equal(/\p{Extended_Pictographic}/u.test(html), false);
 });

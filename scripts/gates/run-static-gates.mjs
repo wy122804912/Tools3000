@@ -1,5 +1,5 @@
 /**
- * run-static-gates.mjs — 并发执行 Tools3000 仓库级 8 重原生、架构、DPI 与多语言静态质量门禁
+ * run-static-gates.mjs — 并发执行 Tools3000 仓库级 10 重原生、架构、DPI、资产边界与多语言静态质量门禁
  */
 import { spawn } from 'node:child_process';
 import path from 'node:path';
@@ -17,6 +17,8 @@ const STATIC_GATE_SCRIPTS = [
   'check-module-insights-sync.mjs',
   'check-architecture-boundaries.mjs',
   'check-dpi-scale-ssot.mjs',
+  'check-resilience.mjs',
+  'check-asset-boundaries.mjs',
 ];
 
 function runGateScript(scriptName) {

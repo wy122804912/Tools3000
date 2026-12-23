@@ -16,8 +16,8 @@ use std::collections::HashSet;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
@@ -36,20 +36,22 @@ use crate::host_router::{is_ipc_connected, push_host_command, HostUiCommand};
 use crate::i18n::{self, h_dir, is_rtl, ltr_isolate, RtlStyledExt};
 use crate::ipc_errors::friendly_backend_error;
 use crate::theme_bridge::{
-    cached_mono_font_family, current_surface_material, hex_alpha, GpuiPalette, SurfaceMaterial,
+    apply_gpui_theme, cached_mono_font_family, current_surface_material, hex_alpha, GpuiPalette,
+    SurfaceMaterial,
 };
 use crate::typography::{
     TypographyExt, LH_CAPTION, TYPE_BODY, TYPE_CAPTION, TYPE_DISPLAY, TYPE_SUBHEAD,
 };
 use crate::ui_primitives::{
     compute_popover_list_height, elevated_card, flat_divider, floating_shadows,
-    opaque_popover_shell, pill_shadows, segmented_item, segmented_track, t3k_btn_icon,
-    titlebar_clickable, tools3000_brand_logo, BTN_H_COMPACT, BTN_H_STANDARD, R_CHIP,
-    R_CONTROL, R_OVERLAY, TITLEBAR_H,
+    opaque_popover_shell, pill_shadows, segmented_item, segmented_track, t3k_btn_icon, t3k_button,
+    t3k_input, t3k_textarea, titlebar_clickable, tools3000_brand_logo, BTN_H_COMPACT,
+    BTN_H_STANDARD, R_CHIP, R_CONTROL, R_OVERLAY, TITLEBAR_H,
 };
 use crate::window_shell::{
-    hide_own_window_by_title, is_own_window_visible, set_own_window_topmost,
-    sync_own_window_backdrop_by_title,
+    hide_own_window_by_title, is_own_window_visible, save_translator_window_placement,
+    set_own_window_topmost, sync_color_profile_for_window_title, sync_own_window_backdrop_by_title,
+    sync_ui_scale_for_window_title,
 };
 
 pub const TRANSLATOR_WINDOW_TITLE: &str = "Tools3000 翻译";
@@ -820,9 +822,32 @@ impl TranslatorAppView {
             }
         }));
 
-        // 4. 拦截关闭按钮：托管模式温和隐藏并停掉朗读（0ms 秒开复用 + 纳入内存空闲回收）；独立预览模式正常关闭退出
+        // 4. 跨屏拖动实时同步 ICC 色彩与高分屏 UI 缩放；失焦时冷路径持久化跨屏几何位置与尺寸
+        subs.push(cx.observe_window_bounds(window, |this, window, cx| {
+            let color_changed = sync_color_profile_for_window_title(TRANSLATOR_WINDOW_TITLE);
+            let scale_changed = sync_ui_scale_for_window_title(TRANSLATOR_WINDOW_TITLE);
+            if color_changed || scale_changed {
+                apply_gpui_theme(this.dark, &this.accent, Some(window), cx);
+                cx.notify();
+            }
+        }));
+        subs.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                let color_changed = sync_color_profile_for_window_title(TRANSLATOR_WINDOW_TITLE);
+                let scale_changed = sync_ui_scale_for_window_title(TRANSLATOR_WINDOW_TITLE);
+                if color_changed || scale_changed {
+                    apply_gpui_theme(this.dark, &this.accent, Some(window), cx);
+                    cx.notify();
+                }
+            } else {
+                save_translator_window_placement(TRANSLATOR_WINDOW_TITLE);
+            }
+        }));
+
+        // 5. 拦截关闭按钮：托管模式先落盘跨屏位置再温和隐藏并停掉朗读（0ms 秒开复用 + 纳入内存空闲回收）；独立预览模式正常关闭退出
         let weak_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
+            save_translator_window_placement(TRANSLATOR_WINDOW_TITLE);
             if !is_ipc_connected() {
                 return true;
             }
@@ -1022,6 +1047,7 @@ impl TranslatorAppView {
     }
 
     pub fn hide_self(&mut self, cx: &mut Context<Self>) {
+        save_translator_window_placement(TRANSLATOR_WINDOW_TITLE);
         self.lang_dropdown = None;
         if self.speaking_tag.is_some() {
             self.stop_tts(cx);
@@ -2102,8 +2128,8 @@ impl TranslatorAppView {
                             .id("tr-lang-src-btn")
                             .flex_1()
                             .min_w_0()
-                            .h(px(32.0))
-                            .px(px(10.0))
+                            .h(crate::typography::spx(BTN_H_STANDARD))
+                            .px(crate::typography::spx(10.0))
                             .rounded(px(R_CONTROL))
                             .bg(pal.surface_bg)
                             .border_1()
@@ -2155,7 +2181,7 @@ impl TranslatorAppView {
                     .child(
                         div()
                             .id("tr-lang-swap-btn")
-                            .size(px(32.0))
+                            .size(crate::typography::spx(BTN_H_STANDARD))
                             .flex_shrink_0()
                             .rounded(px(99.0))
                             .bg(pal.surface_bg)
@@ -2178,8 +2204,8 @@ impl TranslatorAppView {
                             .id("tr-lang-tgt-btn")
                             .flex_1()
                             .min_w_0()
-                            .h(px(32.0))
-                            .px(px(10.0))
+                            .h(crate::typography::spx(BTN_H_STANDARD))
+                            .px(crate::typography::spx(10.0))
                             .rounded(px(R_CONTROL))
                             .bg(pal.surface_bg)
                             .border_1()
@@ -2450,7 +2476,7 @@ impl TranslatorAppView {
             .w_full()
             .p(px(12.0))
             .gap(px(8.0))
-            .child(div().w_full().min_w_0().child(Textarea::new(&self.source_input)))
+            .child(div().w_full().min_w_0().child(t3k_textarea(&self.source_input)))
             .child(
                 h_dir()
                     .w_full()
@@ -2623,21 +2649,23 @@ impl TranslatorAppView {
                                     .child(ltr_isolate("Ctrl+Enter")),
                             )
                             .child(
-                                Button::new("tr-run-now")
-                                    .primary()
-                                    .h(crate::typography::spx(BTN_H_COMPACT + 2.0))
-                                    .px(crate::typography::spx(12.0))
-                                    .rounded(px(R_CONTROL))
-                                    .icon(t3k_btn_icon("sparkles"))
-                                    .label(if self.translating {
+                                t3k_button(
+                                    "tr-run-now",
+                                    if self.translating {
                                         i18n::t_or("", "翻译中...", "Translating...")
                                     } else {
                                         i18n::t_or("", "翻译", "Translate")
-                                    })
-                                    .disabled(!has_text)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_translate_now(cx);
-                                    })),
+                                    },
+                                    BTN_H_COMPACT + 2.0,
+                                )
+                                .primary()
+                                .px(crate::typography::spx(12.0))
+                                .rounded(px(R_CONTROL))
+                                .icon(t3k_btn_icon("sparkles"))
+                                .disabled(!has_text)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_translate_now(cx);
+                                })),
                             ),
                     ),
             )
@@ -3216,30 +3244,36 @@ impl TranslatorAppView {
                             .gap(px(6.0))
                             .when(needs_key, |r| {
                                 r.child(
-                                    Button::new(SharedString::from(format!("tr-cfg-key-{idx}")))
-                                        .outline()
-                                        .h(crate::typography::spx(BTN_H_COMPACT)).text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
-                                        .px(crate::typography::spx(9.0))
-                                        .rounded(px(R_CONTROL))
-                                        .icon(t3k_btn_icon("settings"))
-                                        .label(i18n::t_or("", "去配置 Key", "Configure Key"))
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            this.open_translate_settings();
-                                        })),
+                                    t3k_button(
+                                        SharedString::from(format!("tr-cfg-key-{idx}")),
+                                        i18n::t_or("", "去配置 Key", "Configure Key"),
+                                        BTN_H_COMPACT,
+                                    )
+                                    .outline()
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                    .px(crate::typography::spx(9.0))
+                                    .rounded(px(R_CONTROL))
+                                    .icon(t3k_btn_icon("settings"))
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.open_translate_settings();
+                                    })),
                                 )
                             })
                             .child({
                                 let retry_eid = item.provider_id.clone();
-                                Button::new(SharedString::from(format!("tr-retry-{idx}")))
-                                    .ghost()
-                                    .h(crate::typography::spx(BTN_H_COMPACT)).text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
-                                    .px(crate::typography::spx(8.0))
-                                    .rounded(px(R_CONTROL))
-                                    .icon(t3k_btn_icon("refresh-cw"))
-                                    .label(i18n::t_or("", "重试", "Retry"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.retry_single_engine(&retry_eid, cx);
-                                    }))
+                                t3k_button(
+                                    SharedString::from(format!("tr-retry-{idx}")),
+                                    i18n::t_or("", "重试", "Retry"),
+                                    BTN_H_COMPACT,
+                                )
+                                .ghost()
+                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                .px(crate::typography::spx(8.0))
+                                .rounded(px(R_CONTROL))
+                                .icon(t3k_btn_icon("refresh-cw"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.retry_single_engine(&retry_eid, cx);
+                                }))
                             }),
                     )
                     .into_any_element()
@@ -3455,7 +3489,7 @@ impl TranslatorAppView {
             .child(
                 div()
                     .w_full()
-                    .child(Input::new(&self.drawer_filter_input).cleanable(true)),
+                    .child(t3k_input(&self.drawer_filter_input, BTN_H_STANDARD).cleanable(true)),
             )
             // 列表主体
             .child(
@@ -3684,47 +3718,53 @@ impl TranslatorAppView {
             // 底部操作条（清空历史 / 导出 CSV & Anki）
             .child(flat_divider(pal))
             .child(if is_history {
-                Button::new("tr-drawer-clear-hist")
-                    .outline()
-                    .w_full()
-                    .h(crate::typography::spx(BTN_H_STANDARD)).text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
-                    .rounded(px(R_CONTROL))
-                    .icon(t3k_btn_icon("trash-2"))
-                    .label(i18n::t_or("", "清空历史", "Clear History"))
-                    .disabled(self.history_items.is_empty())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.clear_history(cx);
-                    }))
-                    .into_any_element()
+                t3k_button(
+                    "tr-drawer-clear-hist",
+                    i18n::t_or("", "清空历史", "Clear History"),
+                    BTN_H_STANDARD,
+                )
+                .outline()
+                .w_full()
+                .rounded(px(R_CONTROL))
+                .icon(t3k_btn_icon("trash-2"))
+                .disabled(self.history_items.is_empty())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.clear_history(cx);
+                }))
+                .into_any_element()
             } else {
                 h_dir()
                     .w_full()
                     .gap(px(6.0))
                     .child(
-                        Button::new("tr-vocab-exp-csv")
-                            .outline()
-                            .flex_1()
-                            .h(crate::typography::spx(BTN_H_STANDARD))
-                            .rounded(px(R_CONTROL))
-                            .icon(t3k_btn_icon("download"))
-                            .label(i18n::t_or("", "导出 CSV", "CSV"))
-                            .disabled(self.vocab_items.is_empty())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.export_vocab("csv", cx);
-                            })),
+                        t3k_button(
+                            "tr-vocab-exp-csv",
+                            i18n::t_or("", "导出 CSV", "CSV"),
+                            BTN_H_STANDARD,
+                        )
+                        .outline()
+                        .flex_1()
+                        .rounded(px(R_CONTROL))
+                        .icon(t3k_btn_icon("download"))
+                        .disabled(self.vocab_items.is_empty())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.export_vocab("csv", cx);
+                        })),
                     )
                     .child(
-                        Button::new("tr-vocab-exp-anki")
-                            .primary()
-                            .flex_1()
-                            .h(crate::typography::spx(BTN_H_STANDARD))
-                            .rounded(px(R_CONTROL))
-                            .icon(t3k_btn_icon("download"))
-                            .label(i18n::t_or("", "导出 Anki", "Anki"))
-                            .disabled(self.vocab_items.is_empty())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.export_vocab("anki", cx);
-                            })),
+                        t3k_button(
+                            "tr-vocab-exp-anki",
+                            i18n::t_or("", "导出 Anki", "Anki"),
+                            BTN_H_STANDARD,
+                        )
+                        .primary()
+                        .flex_1()
+                        .rounded(px(R_CONTROL))
+                        .icon(t3k_btn_icon("download"))
+                        .disabled(self.vocab_items.is_empty())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.export_vocab("anki", cx);
+                        })),
                     )
                     .into_any_element()
             })
@@ -3796,7 +3836,7 @@ impl Render for TranslatorAppView {
             });
         }
 
-        let pal = GpuiPalette::from_tokens(self.dark, &self.accent);
+        let pal = crate::window_shell::palette_for_main_window(self.dark, &self.accent, window);
         let vp_w = window.viewport_size().width;
         let compact_titlebar = vp_w < px(580.0);
 

@@ -58,8 +58,25 @@ struct EnvInsightSnapshot {
     bool elevated = false;
 };
 
-/// 槽 3（/v1/mod）内置模块目录修订号单一事实源（随新增模块/子模块递增，供服务端分母精准统计零稀释）
-inline constexpr int kBuiltinModuleCatalogRev = 5;
+/// 镜像/官方更新源并发探测样本
+struct DownloadSourceProbe {
+    std::string url;
+    bool isMirror = false;
+    bool ok = false;
+    uint32_t statusCode = 0;
+    uint64_t contentLength = 0;
+    int64_t latencyMs = 0;
+    uint64_t bytesPerSecond = 0;
+};
+
+/// 有序更新包下载候选条目
+struct DownloadCandidate {
+    std::string url;
+    bool isMirror = false;
+};
+
+/// 槽 3（/v1/mod）内置模块目录修订号单一事实源（随新增模块/子模块/子功能递增，供服务端分母精准统计零稀释）
+inline constexpr int kBuiltinModuleCatalogRev = 6;
 
 /// 槽 3（/v1/mod）稳态内置模块与引擎粗桶快照（满 72h 生效，不含版本/硬件/OS）
 struct ModInsightSnapshot {
@@ -235,6 +252,38 @@ public:
         std::string_view previousVersion,
         std::string_view currentVersion);
     static bool isTrustedReleaseDownloadUrl(std::string_view url) noexcept;
+    static bool isOfficialGitHubDownloadUrl(std::string_view url) noexcept;
+    static bool isTrustedMirrorDownloadUrl(std::string_view url) noexcept;
+    static std::string buildCandidateMirrorDownloadUrl(
+        std::string_view releaseTag,
+        std::string_view assetName);
+    static std::vector<DownloadCandidate> rankDownloadCandidates(
+        std::string_view officialUrl,
+        std::string_view mirrorUrl,
+        bool mirrorEnabled,
+        const std::vector<DownloadSourceProbe>& probes = {});
+    static bool verifyDownloadedAssetIntegrity(
+        const std::filesystem::path& filePath,
+        std::string_view assetName,
+        std::string_view expectedSha256Hex,
+        bool requireAuthenticodeForExe,
+        std::string& outFailReason);
+    /// 新版单调信任棘轮校验（支持 Ed25519 发布清单签名 + 公信 CA 防降级 + 确定性熔断判定 + .sig 瞬态超时保包）
+    static bool verifyDownloadedAssetWithPolicy(
+        const std::filesystem::path& filePath,
+        std::string_view assetName,
+        std::string_view expectedSha256Hex,
+        bool requireSignature,
+        bool ed25519SigPresent,
+        bool ed25519SigValid,
+        std::string_view ed25519FailReason,
+        std::string& outFailReason,
+        std::string& outDetail,
+        bool& outTerminalFailure,
+        std::string* outTrustMode = nullptr,
+        const std::filesystem::path& referenceHostPath = {},
+        bool ed25519SigFetchTransientFailure = false,
+        bool* outPreserveDownloadedAsset = nullptr);
     static std::string parseReleaseTagFromRedirectLocation(std::string_view location);
     static std::string parseLatestVersionFromScoopManifest(std::string_view manifestJson);
     static std::string buildStandardReleaseAssetName(std::string_view version, bool portableMode, bool arm64);
@@ -285,6 +334,24 @@ private:
     UpdateChecker(const UpdateChecker&) = delete;
     UpdateChecker& operator=(const UpdateChecker&) = delete;
 
+    static bool fetchSmallHttpsText(
+        std::string_view url,
+        std::stop_token stopToken,
+        std::mutex& reqMutex,
+        void*& activeReqSlot,
+        std::string& outBody,
+        DWORD* outHttpStatus = nullptr,
+        int timeoutMs = 8000);
+    static void ensureAuthoritativeReleaseManifest(
+        struct AuthoritativeManifestState& state,
+        std::string_view officialChecksumUrl,
+        std::string_view targetVersion,
+        std::string_view assetName,
+        bool mirrorEnabled,
+        bool preferMirrorFirst,
+        std::stop_token stopToken,
+        std::mutex& reqMutex,
+        void*& activeReqSlot);
     void workerMain(std::stop_token stopToken, bool autoDownloadIfAvailable);
     void downloadWorkerMain(std::stop_token stopToken, bool isAutoTriggered);
     bool startDownloadInternal(bool isAutoTriggered);
@@ -306,6 +373,7 @@ private:
     int64_t m_nextAutoDownloadRetryUnix = 0;
     std::string m_downloadRetryVersion;
     std::atomic<bool> m_busy{false};
+    std::atomic<bool> m_inPostCheckInsights{false};
     std::atomic<bool> m_downloading{false};
     std::atomic<bool> m_launchingInstaller{false};
     std::atomic<bool> m_stopping{false};

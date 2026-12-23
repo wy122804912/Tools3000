@@ -26,7 +26,7 @@ impl Render for SearchAppView {
         }
         // The window material may be transparent. Mount only the active page
         // so the search controls cannot paint or receive input below the editor.
-        let pal = GpuiPalette::from_tokens(self.dark, &self.accent);
+        let pal = crate::window_shell::palette_for_main_window(self.dark, &self.accent, window);
         if let Some(batch) = self.batch.as_ref() {
             return v_flex()
                 .id("search-batch-root")
@@ -929,9 +929,8 @@ impl Render for SearchAppView {
                             .text_size(fpx(TYPE_TITLE))
                             .text_start_dir()
                             .child(
-                                Input::new(&self.query_input)
-                                    .appearance(false)
-                                    .large(),
+                                t3k_input_bare(&self.query_input)
+                                    .text_size(fpx(TYPE_TITLE)),
                             ),
                     )
                     .when(!self.query.is_empty(), |row| {
@@ -1238,6 +1237,30 @@ impl Render for SearchAppView {
                     )
                 },
             )
+            // 4b. 裸空输入且切换为「全部文件」预览态时，保持首次启动页偏好微引导可见以便随时实时切回对比
+            .when_some(
+                if !is_empty_home
+                    && self.query.trim().is_empty()
+                    && self.folder_scope.is_none()
+                    && self.active_web_engine_id.is_none()
+                    && self.calc_result.is_none()
+                {
+                    self.render_search_home_mode_guide_bar(pal, cx)
+                } else {
+                    None
+                },
+                |col, guide_bar| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .px(spx(14.0))
+                            .pt(spx(8.0))
+                            .pb(spx(4.0))
+                            .bg(canvas_bg)
+                            .child(guide_bar),
+                    )
+                },
+            )
             // 5. 全宽无缝纯白主舞台（0 外套框！逻辑末端 14px 4 态自适应滚动条物理贴齐窗口边缘！）
             .child(
                 h_dir()
@@ -1347,42 +1370,46 @@ impl Render for SearchAppView {
                                             .justify_center()
                                             .when(show_web_cta, |row| {
                                                 row.child(
-                                                    Button::new("empty-web-search-btn")
-                                                        .primary()
-                                                        .h(spx(BTN_H_STANDARD))
-                                                        .px(spx(14.0))
-                                                        .icon(t3k_btn_icon("globe"))
-                                                        .label(i18n::tr_zh_fmt(
+                                                    t3k_button(
+                                                        "empty-web-search-btn",
+                                                        i18n::tr_zh_fmt(
                                                             "用 {{engine}} 浏览器搜索 (Shift+Enter)",
                                                             &[("engine", def_name.as_str())],
-                                                        ))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.open_web_search_with_engine(
-                                                                    def_id.as_deref(),
-                                                                    &q_btn,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
+                                                        ),
+                                                        BTN_H_STANDARD,
+                                                    )
+                                                    .primary()
+                                                    .px(spx(14.0))
+                                                    .icon(t3k_btn_icon("globe"))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.open_web_search_with_engine(
+                                                                def_id.as_deref(),
+                                                                &q_btn,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
                                                 )
                                             })
                                             .when(show_content_cta, |row| {
                                                 row.child(
-                                                    Button::new("empty-switch-content")
-                                                        .outline()
-                                                        .h(spx(BTN_H_STANDARD)).text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
-                                                        .px(spx(14.0))
-                                                        .icon(t3k_btn_icon("file-text"))
-                                                        .label(i18n::tr_zh("按需穿透全文内容 (Enter)"))
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.set_category(
-                                                                    "content", window, cx,
-                                                                );
-                                                            },
-                                                        )),
+                                                    t3k_button(
+                                                        "empty-switch-content",
+                                                        i18n::tr_zh("按需穿透全文内容 (Enter)"),
+                                                        BTN_H_STANDARD,
+                                                    )
+                                                    .outline()
+                                                    .px(spx(14.0))
+                                                    .icon(t3k_btn_icon("file-text"))
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.set_category(
+                                                                "content", window, cx,
+                                                            );
+                                                        },
+                                                    )),
                                                 )
                                             }),
                                     )

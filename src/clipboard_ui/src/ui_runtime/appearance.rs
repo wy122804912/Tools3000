@@ -128,6 +128,9 @@ pub(super) fn apply_i18n_and_theme_to_window(win: &ClipboardPopupWindow) {
     tr.set_density_standard(SharedString::from(locale.tr("densityStandard")));
     tr.set_density_compact(SharedString::from(locale.tr("densityCompact")));
     tr.set_tooltip_list_density(SharedString::from(locale.tr("tooltipListDensity")));
+    tr.set_density_scope_hint_text(SharedString::from(locale.tr("densityScopeHintText")));
+    tr.set_density_scope_hint_enable_btn(SharedString::from(locale.tr("densityScopeHintEnableBtn")));
+    tr.set_density_scope_hint_keep_btn(SharedString::from(locale.tr("densityScopeHintKeepBtn")));
     tr.set_tip_show_preview_pane(SharedString::from(locale.tr("tipShowPreviewPane")));
     tr.set_tip_hide_preview_pane(SharedString::from(locale.tr("tipHidePreviewPane")));
     tr.set_tip_enable_minimal_mode(SharedString::from(locale.tr("tipEnableMinimalMode")));
@@ -160,4 +163,5 @@ pub(super) fn apply_i18n_and_theme_to_window(win: &ClipboardPopupWindow) {
     sync_queue_bar_to_window(win, &locale, &settings, &queue);
     sync_selection_bar_to_window(win, &locale, sel_cnt);
     crate::trash_ops::sync_trash_i18n_and_chrome(win);
+    crate::pin_order::sync_pin_order_i18n(win);
 }

@@ -67,38 +67,60 @@ export const MODULE_CATALOG = Object.freeze({
   wm_fb:   { since: 2, parent: 'wm', zh: '焦点窗口高亮边框', en: 'Focus Border' },
   wm_mm:   { since: 2, parent: 'wm', zh: '多屏与新窗自动居中', en: 'Multi-Monitor & Auto-Center' },
   // 细粒度子功能真实月活分布（since: 4，按 c>=4 样本独立计算分母，仅记录当月是否真实触发过）
-  use_cap:   { since: 4, kind: 'usage', zh: '截图 (区域/窗口/长截屏/贴图)', en: 'Screenshot & Pin' },
-  use_rec:   { since: 4, kind: 'usage', zh: '屏幕录制 (视频/GIF)', en: 'Screen Recording' },
-  use_ocr:   { since: 4, kind: 'usage', zh: 'OCR 文字识别', en: 'OCR Text Recognition' },
-  use_tr:    { since: 4, kind: 'usage', zh: '划词与截屏原位翻译', en: 'In-Place & Capture Translate' },
-  use_pq:    { since: 4, kind: 'usage', zh: '剪贴板粘贴队列', en: 'Clipboard Paste Queue' },
+  use_cap:   { since: 4, kind: 'usage', coreModule: 'cap', primaryUsageOf: 'cap', zh: '截图 (区域/窗口/长截屏/贴图)', en: 'Screenshot & Pin' },
+  use_rec:   { since: 4, kind: 'usage', coreModule: 'cap', zh: '屏幕录制 (视频/GIF)', en: 'Screen Recording' },
+  use_ocr:   { since: 4, kind: 'usage', coreModule: 'cap', zh: 'OCR 文字识别', en: 'OCR Text Recognition' },
+  use_tr:    { since: 4, kind: 'usage', coreModule: 'cap', zh: '划词与截屏原位翻译', en: 'In-Place & Capture Translate' },
+  use_pq:    { since: 4, kind: 'usage', coreModule: 'clp', zh: '剪贴板粘贴队列', en: 'Clipboard Paste Queue' },
   use_fm_3p: { since: 4, kind: 'usage', zh: '第三方文件管理器适配', en: '3rd-Party File Manager Integration' },
-  use_draw:  { since: 4, kind: 'usage', zh: '屏幕实时画图与标注', en: 'Screen Drawing & Annotation' },
+  use_draw:  { since: 4, kind: 'usage', coreModule: 'cap', zh: '屏幕实时画图与标注', en: 'Screen Drawing & Annotation' },
   use_wf:    { since: 4, kind: 'usage', zh: '动作流与超级面板', en: 'Workflows & Super Panel' },
   // 细粒度子功能真实月活分布二期（since: 5，按 c>=5 样本独立计算分母，仅记录当月是否真实触发过）
-  use_pin:       { since: 5, kind: 'usage', zh: '桌面贴图 (F3)', en: 'Desktop Pin (F3)' },
-  use_scroll:    { since: 5, kind: 'usage', zh: '长截图与全向拼接', en: 'Scrolling & 2D Pan Capture' },
-  use_collage:   { since: 5, kind: 'usage', zh: '多图拼图工作台', en: 'Collage Workbench' },
-  use_sch_ft:    { since: 5, kind: 'usage', zh: '正文全文检索 (content:)', en: 'Full-Text Content Search' },
-  use_sch_pin:   { since: 5, kind: 'usage', zh: '搜索快捷启动固定项', en: 'Search Quick-Launch Pins' },
-  use_hc:        { since: 5, kind: 'usage', zh: '屏幕触发角与贴边', en: 'Hot Corners & Edges' },
+  use_pin:       { since: 5, kind: 'usage', coreModule: 'cap', zh: '桌面贴图 (F3)', en: 'Desktop Pin (F3)' },
+  use_scroll:    { since: 5, kind: 'usage', coreModule: 'cap', zh: '长截图与全向拼接', en: 'Scrolling & 2D Pan Capture' },
+  use_collage:   { since: 5, kind: 'usage', coreModule: 'cap', zh: '多图拼图工作台', en: 'Collage Workbench' },
+  use_sch_ft:    { since: 5, kind: 'usage', coreModule: 'sch', zh: '正文全文检索 (content:)', en: 'Full-Text Content Search' },
+  use_sch_pin:   { since: 5, kind: 'usage', coreModule: 'sch', zh: '搜索快捷启动固定项', en: 'Search Quick-Launch Pins' },
+  use_hc:        { since: 5, kind: 'usage', coreModule: 'gst', zh: '屏幕触发角与贴边', en: 'Hot Corners & Edges' },
   use_tr_win:    { since: 5, kind: 'usage', zh: '独立多引擎翻译工作台', en: 'Standalone Multi-Engine Translator' },
   use_cli_mcp:   { since: 5, kind: 'usage', zh: '外部 CLI 与 AI MCP 管道', en: 'External CLI & AI MCP Pipe' },
-  use_clp_trash: { since: 5, kind: 'usage', zh: '剪贴板回收站还原', en: 'Clipboard Trash Restore' },
+  use_clp_trash: { since: 5, kind: 'usage', coreModule: 'clp', zh: '剪贴板回收站还原', en: 'Clipboard Trash Restore' },
+  // 细粒度子功能真实月活分布三期（since: 6，按 c>=6 样本独立计算分母，覆盖全 14 核心模块真实使用 + 进阶功能）
+  use_sch:        { since: 6, kind: 'usage', coreModule: 'sch', primaryUsageOf: 'sch', zh: '全局快速搜索使用', en: 'Omni Search Usage' },
+  use_clp:        { since: 6, kind: 'usage', coreModule: 'clp', primaryUsageOf: 'clp', zh: '剪贴板历史呼出与粘贴', en: 'Clipboard History Usage' },
+  use_gst:        { since: 6, kind: 'usage', coreModule: 'gst', primaryUsageOf: 'gst', zh: '鼠标手势触发', en: 'Mouse Gestures Trigger' },
+  use_dlg:        { since: 6, kind: 'usage', coreModule: 'dlg', primaryUsageOf: 'dlg', zh: '文件对话框快捷跳转', en: 'Dialog Enhancer Jump' },
+  use_te:         { since: 6, kind: 'usage', coreModule: 'te', primaryUsageOf: 'te', zh: '文本扩展器短语展开', en: 'Text Expander Trigger' },
+  use_ql:         { since: 6, kind: 'usage', coreModule: 'ql', primaryUsageOf: 'ql', zh: '空格快速预览文件', en: 'QuickLook File Preview' },
+  use_pv:         { since: 6, kind: 'usage', coreModule: 'pv', primaryUsageOf: 'pv', zh: 'Picasa 看图器打开', en: 'Picasa Viewer Open' },
+  use_td:         { since: 6, kind: 'usage', coreModule: 'td', primaryUsageOf: 'td', zh: '待办清单 (To Do) 使用', en: 'To Do List Usage' },
+  use_cl:         { since: 6, kind: 'usage', coreModule: 'cl', primaryUsageOf: 'cl', zh: '键盘映射规则触发', en: 'Keyboard Remapper Trigger' },
+  use_fl:         { since: 6, kind: 'usage', coreModule: 'fl', primaryUsageOf: 'fl', zh: '文件占用解锁查询', en: 'File Locksmith Inspect' },
+  use_sp:         { since: 6, kind: 'usage', coreModule: 'sp', primaryUsageOf: 'sp', zh: '聚光灯与鼠标特效触发', en: 'Spotlight & Mouse FX Trigger' },
+  use_kc:         { since: 6, kind: 'usage', coreModule: 'kc', primaryUsageOf: 'kc', zh: '屏幕按键回显触发', en: 'Keycast OSD Trigger' },
+  use_rb:         { since: 6, kind: 'usage', coreModule: 'rb', primaryUsageOf: 'rb', zh: '远程协助增强生效', en: 'Remote Boost Activation' },
+  use_inpaint:    { since: 6, kind: 'usage', coreModule: 'cap', zh: 'AI 无痕擦除 (MI-GAN)', en: 'AI Inpaint Eraser (MI-GAN)' },
+  use_cap_beauty: { since: 6, kind: 'usage', coreModule: 'cap', zh: '截图美化外壳导出', en: 'Screenshot Beauty Frame' },
+  use_pin_live:   { since: 6, kind: 'usage', coreModule: 'cap', zh: '贴图原位实况选字', en: 'Pin Live Text Selection' },
+  use_ev_ipc:     { since: 6, kind: 'usage', coreModule: 'sch', zh: 'Everything 1.4 外部协议桥接', en: 'Everything 1.4 External IPC Bridge' },
+  use_superpanel: { since: 6, kind: 'usage', zh: '上下文超级面板呼出', en: 'Context Super Panel' },
+  use_backup:     { since: 6, kind: 'usage', zh: '云端/本地配置自动备份', en: 'Auto Config Backup' },
 });
-export const CURRENT_MODULE_CATALOG_REV = 5;
+export const CURRENT_MODULE_CATALOG_REV = 6;
 export const ALLOWED_MODULES = new Set(Object.keys(MODULE_CATALOG));
 export const ALLOWED_OCR = new Set(['none', 'winml_gpu', 'winml_cpu', 'opencv']);
 export const ALLOWED_INDEX = new Set(['off', 'lt500k', '500k_2m', 'gt2m']);
-const MAX_MODULES_PER_REQUEST = 64;
+export const MAX_MODULES_PER_REQUEST = 96;
 const MAX_MODULE_CATALOG_REV = 99;
 
 // Slot 4 (/v1/pref) strict whitelists — 72h steady-state core default preferences & coarse Windows Region
-export const ALLOWED_PREF_SEARCH_HOME = new Set(['files', 'launcher']);
-export const ALLOWED_PREF_CAPTURE_POST = new Set(['toolbar', 'pin', 'copy']);
+export const ALLOWED_PREF_SEARCH_HOME = new Set(['files', 'launcher', 'recent']);
+export const ALLOWED_PREF_CAPTURE_POST = new Set(['toolbar', 'pin', 'copy', 'ocr', 'translate']);
+export const ALLOWED_PREF_CAPTURE_GRAN = new Set(['std', 'fine', 'off']);
 export const ALLOWED_PREF_WIN_S = new Set(['0', '1']);
 export const ALLOWED_PREF_TRANSLATE_MODE = new Set(['free', 'byok', 'local']);
 export const ALLOWED_PREF_SEARCH_MEM = new Set(['full', 'trim', 'stop']);
+export const ALLOWED_PREF_SURFACE_MATERIAL = new Set(['mica', 'acrylic', 'solid']);
 export const ALLOWED_PREF_REGION = new Set([
   'cn', 'us', 'tw', 'hk', 'jp', 'kr', 'de', 'fr', 'gb', 'ru',
   'br', 'es', 'it', 'pl', 'tr', 'vn', 'id', 'in', 'ca', 'au', 'other',
@@ -245,7 +267,20 @@ const DEFAULT_REPO = 'Tools3000';
 const DEFAULT_CACHE_TTL_SEC = 300;
 const PUBLIC_STATS_CACHE_TTL_SEC = 300;
 const RELEASE_CACHE_KEY = 'latest_release_v1';
+const PUBLIC_STATS_CACHE_URL = 'https://api.tools3000.org/__internal/public-stats-v3';
 const MAX_RELEASE_BODY_CHARS = 8192;
+
+function getReleaseCacheTtlSec(env) {
+  return Math.max(
+    60,
+    Number.parseInt((env && env.CACHE_TTL_SECONDS) || String(DEFAULT_CACHE_TTL_SEC), 10) || DEFAULT_CACHE_TTL_SEC
+  );
+}
+
+function getReleaseEdgeCacheUrls(owner, repo) {
+  const base = `https://api.tools3000.org/__internal/release-cache/${owner}/${repo}`;
+  return [base, `${base}/r2`];
+}
 
 function pad2(n) {
   return String(n).padStart(2, '0');
@@ -500,16 +535,18 @@ export function extractModIncrements(searchParams, now = new Date()) {
 /**
  * Slot 4 (/v1/pref): 校验满 72 小时稳态核心默认偏好与粗粒度 Windows 区域白名单，立即拆散为独立单维月度计数。
  * - 严格忽略任何跨槽字段 (v/a/o/l/ol/p/f/ocr/idx/s/m/dpi/ram/th/adm) 与任何不在白名单的未知值；
- * - 只要 6 个参数中至少有 1 个命中白名单，即生成当月 pref_sample 与对应单维计数器增量，零 IP 读取、零原报文留存。
+ * - 只要 8 个参数中至少有 1 个命中白名单（100% 向下兼容旧客户端 6 参数请求），即生成当月 pref_sample 与对应单维计数器增量，零 IP 读取、零原报文留存。
  */
 export function extractPrefIncrements(searchParams, now = new Date()) {
   const { month } = getUtcCalendarBuckets(now);
 
   const sh = (searchParams.get('sh') || '').trim().toLowerCase();
   const cp = (searchParams.get('cp') || '').trim().toLowerCase();
+  const cg = (searchParams.get('cg') || '').trim().toLowerCase();
   const sw = (searchParams.get('sw') || '').trim().toLowerCase();
   const tm = (searchParams.get('tm') || '').trim().toLowerCase();
   const sm = (searchParams.get('sm') || '').trim().toLowerCase();
+  const mat = (searchParams.get('mat') || '').trim().toLowerCase();
   const rg = (searchParams.get('rg') || '').trim().toLowerCase();
 
   const dimKeys = [];
@@ -519,6 +556,9 @@ export function extractPrefIncrements(searchParams, now = new Date()) {
   if (ALLOWED_PREF_CAPTURE_POST.has(cp)) {
     dimKeys.push(`pref_cp:${month}:${cp}`);
   }
+  if (ALLOWED_PREF_CAPTURE_GRAN.has(cg)) {
+    dimKeys.push(`pref_cg:${month}:${cg}`);
+  }
   if (ALLOWED_PREF_WIN_S.has(sw)) {
     dimKeys.push(`pref_sw:${month}:${sw}`);
   }
@@ -527,6 +567,9 @@ export function extractPrefIncrements(searchParams, now = new Date()) {
   }
   if (ALLOWED_PREF_SEARCH_MEM.has(sm)) {
     dimKeys.push(`pref_sm:${month}:${sm}`);
+  }
+  if (ALLOWED_PREF_SURFACE_MATERIAL.has(mat)) {
+    dimKeys.push(`pref_mat:${month}:${mat}`);
   }
   if (ALLOWED_PREF_REGION.has(rg)) {
     dimKeys.push(`pref_rg:${month}:${rg}`);
@@ -726,6 +769,15 @@ function listRecentDays(now, count) {
   return days;
 }
 
+function listRecentWeeks(now, count) {
+  const weeks = [];
+  for (let i = count - 1; i >= 0; i--) {
+    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - i * 7));
+    weeks.push(getUtcCalendarBuckets(d).week);
+  }
+  return weeks;
+}
+
 function listRecentMonths(now, count) {
   const months = [];
   for (let i = count - 1; i >= 0; i--) {
@@ -750,8 +802,14 @@ export function aggregateStatsRows(rows, now = new Date()) {
   const yesterday = getUtcCalendarBuckets(
     new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1))
   ).day;
+  const dayBeforeYesterday = getUtcCalendarBuckets(
+    new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 2))
+  ).day;
   const prevWeek = getUtcCalendarBuckets(
     new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 7))
+  ).week;
+  const twoWeeksAgoWeek = getUtcCalendarBuckets(
+    new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 14))
   ).week;
   const prevMonth = getUtcCalendarBuckets(
     new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1))
@@ -760,6 +818,11 @@ export function aggregateStatsRows(rows, now = new Date()) {
   const dailySeries = listRecentDays(now, 30).map((day) => ({
     day,
     count: map.get(`dau:${day}`) || 0,
+  }));
+
+  const weeklySeries = listRecentWeeks(now, 12).map((week) => ({
+    week,
+    count: map.get(`wau:${week}`) || 0,
   }));
 
   const monthlySeries = listRecentMonths(now, 12).map((month) => ({
@@ -821,6 +884,8 @@ export function aggregateStatsRows(rows, now = new Date()) {
       since,
       parent: meta?.parent || null,
       kind: meta?.kind || 'module',
+      coreModule: meta?.coreModule || null,
+      primaryUsageOf: meta?.primaryUsageOf || null,
       eligibleSamples: since <= 1
         ? (eligibleSamples > 0 ? eligibleSamples : modSamplesThisMonth)
         : eligibleSamples,
@@ -835,6 +900,8 @@ export function aggregateStatsRows(rows, now = new Date()) {
       since: meta.since,
       parent: meta.parent || null,
       kind: meta.kind || 'module',
+      coreModule: meta.coreModule || null,
+      primaryUsageOf: meta.primaryUsageOf || null,
       eligibleSamples: computeEligibleSamples(meta.since),
     };
   }
@@ -851,18 +918,23 @@ export function aggregateStatsRows(rows, now = new Date()) {
     currentBuckets: cur,
     previousBuckets: {
       day: yesterday,
+      dayBeforeYesterday,
       week: prevWeek,
+      twoWeeksAgoWeek,
       month: prevMonth,
     },
     summary: {
       dauToday: map.get(`dau:${cur.day}`) || 0,
       dauYesterday: map.get(`dau:${yesterday}`) || 0,
+      dauDayBeforeYesterday: map.get(`dau:${dayBeforeYesterday}`) || 0,
       wauThisWeek: map.get(`wau:${cur.week}`) || 0,
       wauLastWeek: map.get(`wau:${prevWeek}`) || 0,
+      wauTwoWeeksAgo: map.get(`wau:${twoWeeksAgoWeek}`) || 0,
       mauThisMonth: map.get(`mau:${cur.month}`) || 0,
       mauLastMonth: map.get(`mau:${prevMonth}`) || 0,
     },
     dailySeries,
+    weeklySeries,
     monthlySeries,
     breakdowns: {
       version: extractBreakdown('ver'),
@@ -894,9 +966,11 @@ export function aggregateStatsRows(rows, now = new Date()) {
         sample: prefSamplesThisMonth,
         searchHome: extractBreakdown('pref_sh'),
         capturePost: extractBreakdown('pref_cp'),
+        captureGranularity: extractBreakdown('pref_cg'),
         takeoverWinS: extractBreakdown('pref_sw'),
         translateMode: extractBreakdown('pref_tm'),
         searchMem: extractBreakdown('pref_sm'),
+        surfaceMaterial: extractBreakdown('pref_mat'),
         region: extractBreakdown('pref_rg'),
       },
     },
@@ -1035,11 +1109,19 @@ const ENV_LABEL_MAPS = Object.freeze({
   prefSearchHome: {
     files: '文件搜索视图 (files)',
     launcher: '快捷启动页 (launcher)',
+    recent: '最近使用与历史 (recent)',
   },
   prefCapturePost: {
     toolbar: '展开标注工具栏 (toolbar)',
     pin: '直接贴图到桌面 (pin)',
     copy: '直接复制到剪贴板 (copy)',
+    ocr: '直接 OCR 识字 (ocr)',
+    translate: '直接截屏翻译 (translate)',
+  },
+  prefCaptureGran: {
+    std: '标准窗口识别 (std)',
+    fine: '精细控件识别 (fine)',
+    off: '关闭智能识别 (off)',
   },
   prefWinS: {
     '1': '接管系统 Win+S (1)',
@@ -1054,6 +1136,11 @@ const ENV_LABEL_MAPS = Object.freeze({
     full: '全量常驻极速响应 (full)',
     trim: '闲置自动收缩工作集 (trim)',
     stop: '闲置自动停服释放 (stop)',
+  },
+  prefSurfaceMaterial: {
+    mica: 'Mica 云母材质 (mica)',
+    acrylic: 'Acrylic 亚克力材质 (acrylic)',
+    solid: '纯色不透明表面 (solid)',
   },
   prefRegion: {
     cn: '中国大陆 (cn)',
@@ -1132,7 +1219,7 @@ function renderModuleAdoptionCard(title, items, sampleDenominator, moduleMeta = 
   }
   const getKind = (it) => it.kind || moduleMeta?.[it.label]?.kind || 'module';
   const topItems = items.filter((it) => !(it.parent || moduleMeta?.[it.label]?.parent) && getKind(it) !== 'usage');
-  const wmItems = items.filter((it) => (it.parent || moduleMeta?.[it.label]?.parent) === 'wm');
+  const wmItems = items.filter((it) => (it.parent || moduleMeta?.[it.label]?.parent) === 'wm' && getKind(it) !== 'usage');
   const usageItems = items.filter((it) => getKind(it) === 'usage');
 
   const renderRows = (list, fallbackDenom) => list.map((it) => {
@@ -1154,7 +1241,7 @@ function renderModuleAdoptionCard(title, items, sampleDenominator, moduleMeta = 
   if (wmEligible > 0 || wmItems.length > 0) {
     const wmCountMap = new Map(wmItems.map((it) => [it.label, it.count]));
     const fullWmRows = Object.entries(MODULE_CATALOG)
-      .filter(([, meta]) => meta.parent === 'wm')
+      .filter(([, meta]) => meta.parent === 'wm' && meta.kind !== 'usage')
       .map(([code, meta]) => ({
         label: code,
         count: wmCountMap.get(code) || 0,
@@ -1171,7 +1258,8 @@ function renderModuleAdoptionCard(title, items, sampleDenominator, moduleMeta = 
 
   const usageV4Eligible = Number(moduleMeta?.use_cap?.eligibleSamples || 0);
   const usageV5Eligible = Number(moduleMeta?.use_pin?.eligibleSamples || 0);
-  const usageEligible = Math.max(usageV4Eligible, usageV5Eligible);
+  const usageV6Eligible = Number(moduleMeta?.use_sch?.eligibleSamples || 0);
+  const usageEligible = Math.max(usageV4Eligible, usageV5Eligible, usageV6Eligible);
   let usageSubHtml = '';
   if (usageEligible > 0 || usageItems.length > 0) {
     const usageCountMap = new Map(usageItems.map((it) => [it.label, it.count]));
@@ -1180,7 +1268,7 @@ function renderModuleAdoptionCard(title, items, sampleDenominator, moduleMeta = 
       .map(([code, meta]) => {
         const metaDenom = moduleMeta && moduleMeta[code] && Number.isFinite(Number(moduleMeta[code].eligibleSamples))
           ? Number(moduleMeta[code].eligibleSamples)
-          : (meta.since >= 5 ? usageV5Eligible : usageV4Eligible);
+          : (meta.since >= 6 ? usageV6Eligible : (meta.since >= 5 ? usageV5Eligible : usageV4Eligible));
         return {
           label: code,
           count: usageCountMap.get(code) || 0,
@@ -1195,8 +1283,11 @@ function renderModuleAdoptionCard(title, items, sampleDenominator, moduleMeta = 
         const rb = b.eligibleSamples > 0 ? b.count / b.eligibleSamples : -1;
         return rb - ra || b.count - a.count || a.label.localeCompare(b.label);
       });
-    const usageDenomSummary = usageV5Eligible > 0
-      ? `c>=4 基数: ${usageV4Eligible} 台 · c>=5 基数: ${usageV5Eligible} 台`
+    const denomParts = [`c>=4 基数: ${usageV4Eligible} 台`];
+    if (usageV5Eligible > 0) denomParts.push(`c>=5 基数: ${usageV5Eligible} 台`);
+    if (usageV6Eligible > 0) denomParts.push(`c>=6 基数: ${usageV6Eligible} 台`);
+    const usageDenomSummary = denomParts.length > 1
+      ? denomParts.join(' · ')
       : `c>=4 · 有效稳态基数: ${usageV4Eligible} 台`;
     usageSubHtml = `<div class="bd-subgroup bd-subgroup--sep">
       <div class="bd-subhead">细粒度子功能真实月活分布 (${usageDenomSummary}，按各自目录基数独立计算，仅记录当月真实触发过的内置功能)</div>
@@ -1229,9 +1320,11 @@ export function renderDashboardHtml(stats) {
       sample: 0,
       searchHome: [],
       capturePost: [],
+      captureGranularity: [],
       takeoverWinS: [],
       translateMode: [],
       searchMem: [],
+      surfaceMaterial: [],
       region: [],
     },
   };
@@ -1239,9 +1332,11 @@ export function renderDashboardHtml(stats) {
     sample: Number(ins.prefSamplesThisMonth) || 0,
     searchHome: [],
     capturePost: [],
+    captureGranularity: [],
     takeoverWinS: [],
     translateMode: [],
     searchMem: [],
+    surfaceMaterial: [],
     region: [],
   };
   const prefSampleCount = Number(prefIns.sample || ins.prefSamplesThisMonth || 0);
@@ -1369,12 +1464,12 @@ export function renderDashboardHtml(stats) {
       <article class="card">
         <div class="kpi-label">今日活跃 DAU (${dayLabel})</div>
         <div class="kpi-num">${s.dauToday}</div>
-        <div class="kpi-sub">昨日: ${s.dauYesterday}</div>
+        <div class="kpi-sub">昨日: ${s.dauYesterday}${Number.isFinite(s.dauDayBeforeYesterday) ? ` · 前日: ${s.dauDayBeforeYesterday}` : ''}</div>
       </article>
       <article class="card">
         <div class="kpi-label">本周活跃 WAU (${weekLabel})</div>
         <div class="kpi-num">${s.wauThisWeek}</div>
-        <div class="kpi-sub">上周: ${s.wauLastWeek}</div>
+        <div class="kpi-sub">上周: ${s.wauLastWeek}${Number.isFinite(s.wauTwoWeeksAgo) ? ` · 上上周: ${s.wauTwoWeeksAgo}` : ''}</div>
       </article>
       <article class="card">
         <div class="kpi-label">本月活跃 MAU (${monthLabel})</div>
@@ -1387,6 +1482,11 @@ export function renderDashboardHtml(stats) {
       <h2>近 30 天 DAU 趋势</h2>
       ${renderBarSvg(stats.dailySeries, 'day')}
     </section>
+
+    ${Array.isArray(stats.weeklySeries) && stats.weeklySeries.length > 0 ? `<section class="card">
+      <h2>近 12 周 WAU 趋势</h2>
+      ${renderBarSvg(stats.weeklySeries, 'week')}
+    </section>` : ''}
 
     <section class="card">
       <h2>近 12 个月 MAU 趋势</h2>
@@ -1440,12 +1540,14 @@ export function renderDashboardHtml(stats) {
         { label: '界面外观主题', items: ins.theme, labelMap: ENV_LABEL_MAPS.theme },
         { label: '离线 OCR 推理后端', items: ins.ocr, labelMap: ENV_LABEL_MAPS.ocr },
       ], `环境样本基数: ${ins.envSamplesThisMonth} 台 · OCR 样本基数: ${ins.modSamplesThisMonth} 台`)}
-      ${renderGroupedBreakdownCard(`搜索启动页与后台内存策略 (${monthLabel})`, [
+      ${renderGroupedBreakdownCard(`搜索启动页、后台内存策略与窗口材质 (${monthLabel})`, [
         { label: '搜索空态启动页 (sh)', items: prefIns.searchHome || [], labelMap: ENV_LABEL_MAPS.prefSearchHome },
         { label: '搜索服务内存策略 (sm)', items: prefIns.searchMem || [], labelMap: ENV_LABEL_MAPS.prefSearchMem },
+        { label: '窗口背景材质 (mat)', items: prefIns.surfaceMaterial || [], labelMap: ENV_LABEL_MAPS.prefSurfaceMaterial },
       ], `偏好样本基数 (Slot 4 · 满 72h): ${prefSampleCount} 台`)}
-      ${renderGroupedBreakdownCard(`截图后默认动作、Win+S 与翻译模式 (${monthLabel})`, [
+      ${renderGroupedBreakdownCard(`截图默认动作、识别粒度、Win+S 与翻译模式 (${monthLabel})`, [
         { label: '截图框选后默认动作 (cp)', items: prefIns.capturePost || [], labelMap: ENV_LABEL_MAPS.prefCapturePost },
+        { label: '截图智能识别粒度 (cg)', items: prefIns.captureGranularity || [], labelMap: ENV_LABEL_MAPS.prefCaptureGran },
         { label: '接管系统 Win+S (sw)', items: prefIns.takeoverWinS || [], labelMap: ENV_LABEL_MAPS.prefWinS },
         { label: '翻译引擎模式 (tm)', items: prefIns.translateMode || [], labelMap: ENV_LABEL_MAPS.prefTranslateMode },
       ], `偏好样本基数 (Slot 4 · 满 72h): ${prefSampleCount} 台`)}
@@ -1510,18 +1612,24 @@ function applyMirrorOriginToSerializedPayload(payloadText, owner, repo, r2Public
   }
 }
 
-async function fetchLatestReleaseWithCache(env, ctx) {
-  const owner = env.GITHUB_OWNER || DEFAULT_OWNER;
-  const repo = env.GITHUB_REPO || DEFAULT_REPO;
+export async function resolveLatestReleasePayload(env, ctx, options = {}) {
+  const { forceRefresh = false, fetchImpl = fetch } = options || {};
+  const owner = (env && env.GITHUB_OWNER) || DEFAULT_OWNER;
+  const repo = (env && env.GITHUB_REPO) || DEFAULT_REPO;
   const r2PublicOrigin = resolveTrustedR2PublicOrigin(env);
-  const ttlSec = Math.max(60, Number.parseInt(env.CACHE_TTL_SECONDS || String(DEFAULT_CACHE_TTL_SEC), 10) || DEFAULT_CACHE_TTL_SEC);
+  const ttlSec = getReleaseCacheTtlSec(env);
   const nowSec = Math.floor(Date.now() / 1000);
+  const waitUntil = (promise) => {
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(promise);
+    }
+  };
 
   // 1. Cloudflare Edge Cache（内存级零 D1 读取开销，按镜像开关隔离键）
   const edgeCache = typeof caches !== 'undefined' ? caches.default : null;
   const cacheSuffix = r2PublicOrigin ? '/r2' : '';
   const cacheReq = new Request(`https://api.tools3000.org/__internal/release-cache/${owner}/${repo}${cacheSuffix}`);
-  if (edgeCache) {
+  if (!forceRefresh && edgeCache) {
     const hit = await edgeCache.match(cacheReq);
     if (hit) {
       return applyMirrorOriginToSerializedPayload(await hit.text(), owner, repo, r2PublicOrigin);
@@ -1530,7 +1638,7 @@ async function fetchLatestReleaseWithCache(env, ctx) {
 
   // 2. D1 持久缓存（跨边缘节点共享，防冷启反复打 GitHub）
   let d1Row = null;
-  if (env.STATS_DB) {
+  if (!forceRefresh && env && env.STATS_DB) {
     try {
       d1Row = await env.STATS_DB
         .prepare('SELECT payload, etag, updated_at FROM release_cache WHERE cache_key = ?1')
@@ -1540,7 +1648,7 @@ async function fetchLatestReleaseWithCache(env, ctx) {
         const adapted = applyMirrorOriginToSerializedPayload(d1Row.payload, owner, repo, r2PublicOrigin);
         if (edgeCache) {
           const ttlLeft = Math.max(30, ttlSec - (nowSec - Number(d1Row.updated_at || 0)));
-          ctx.waitUntil(
+          waitUntil(
             edgeCache.put(
               cacheReq,
               new Response(adapted, {
@@ -1556,26 +1664,26 @@ async function fetchLatestReleaseWithCache(env, ctx) {
     }
   }
 
-  // 3. 回源链路 A：GitHub Releases API（携带 If-None-Match 与可选 GITHUB_TOKEN）
+  // 3. 回源链路 A：GitHub Releases API（常规模式携带 If-None-Match；强刷模式跳过 ETag 直取最新）
   const headers = {
     'Accept': 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
     'User-Agent': 'Tools3000-Release-Gateway/1.0 (+https://tools3000.org)',
   };
-  if (d1Row?.etag) {
+  if (!forceRefresh && d1Row?.etag) {
     headers['If-None-Match'] = d1Row.etag;
   }
-  if (env.GITHUB_TOKEN) {
+  if (env && env.GITHUB_TOKEN) {
     headers['Authorization'] = `Bearer ${env.GITHUB_TOKEN}`;
   }
 
   const upstreamUrl = `https://api.github.com/repos/${owner}/${repo}/releases/latest`;
   let payloadText = null;
-  let newEtag = d1Row?.etag || '';
+  let newEtag = (!forceRefresh && d1Row?.etag) ? d1Row.etag : '';
 
   try {
-    const resp = await fetch(upstreamUrl, { headers });
-    if (resp.status === 304 && d1Row?.payload) {
+    const resp = await fetchImpl(upstreamUrl, { headers });
+    if (!forceRefresh && resp.status === 304 && d1Row?.payload) {
       payloadText = applyMirrorOriginToSerializedPayload(d1Row.payload, owner, repo, r2PublicOrigin);
     } else if (resp.status === 200) {
       const rawJson = await resp.json();
@@ -1593,7 +1701,7 @@ async function fetchLatestReleaseWithCache(env, ctx) {
   // 4. 回源链路 B（永久免 API 限流）：GitHub /releases/latest 302 Location + SHA256SUMS.txt 静态资产清单
   if (!payloadText) {
     try {
-      const webResp = await fetch(`https://github.com/${owner}/${repo}/releases/latest`, {
+      const webResp = await fetchImpl(`https://github.com/${owner}/${repo}/releases/latest`, {
         redirect: 'manual',
         headers: { 'User-Agent': 'Tools3000-Release-Gateway/1.0 (+https://tools3000.org)' },
       });
@@ -1602,7 +1710,7 @@ async function fetchLatestReleaseWithCache(env, ctx) {
       if (resolvedTag) {
         let sumsText = '';
         try {
-          const sumsResp = await fetch(
+          const sumsResp = await fetchImpl(
             `https://github.com/${owner}/${repo}/releases/download/${resolvedTag}/SHA256SUMS.txt`,
             { headers: { 'User-Agent': 'Tools3000-Release-Gateway/1.0 (+https://tools3000.org)' } }
           );
@@ -1627,7 +1735,7 @@ async function fetchLatestReleaseWithCache(env, ctx) {
   // 5. 回源链路 C（永久免 API 限流）：raw.githubusercontent.com Scoop 清单兜底
   if (!payloadText) {
     try {
-      const scoopResp = await fetch(
+      const scoopResp = await fetchImpl(
         `https://raw.githubusercontent.com/${owner}/${repo}/main/bucket/tools3000.json`,
         { headers: { 'User-Agent': 'Tools3000-Release-Gateway/1.0 (+https://tools3000.org)' } }
       );
@@ -1646,35 +1754,82 @@ async function fetchLatestReleaseWithCache(env, ctx) {
     }
   }
 
-  if (!payloadText && d1Row?.payload) {
+  if (!payloadText && !forceRefresh && d1Row?.payload) {
     return applyMirrorOriginToSerializedPayload(d1Row.payload, owner, repo, r2PublicOrigin);
   }
   if (!payloadText) {
     return null;
   }
 
-  if (env.STATS_DB) {
-    ctx.waitUntil(
-      env.STATS_DB
-        .prepare(
-          'INSERT INTO release_cache (cache_key, payload, etag, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(cache_key) DO UPDATE SET payload = excluded.payload, etag = excluded.etag, updated_at = excluded.updated_at'
-        )
-        .bind(RELEASE_CACHE_KEY, payloadText, newEtag, nowSec)
-        .run()
-        .catch(() => undefined)
-    );
+  if (env && env.STATS_DB) {
+    const upsertPromise = env.STATS_DB
+      .prepare(
+        'INSERT INTO release_cache (cache_key, payload, etag, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(cache_key) DO UPDATE SET payload = excluded.payload, etag = excluded.etag, updated_at = excluded.updated_at'
+      )
+      .bind(RELEASE_CACHE_KEY, payloadText, newEtag, nowSec)
+      .run();
+    if (forceRefresh) {
+      await upsertPromise;
+    } else {
+      waitUntil(upsertPromise.catch(() => undefined));
+    }
   }
   if (edgeCache) {
-    ctx.waitUntil(
-      edgeCache.put(
-        cacheReq,
-        new Response(payloadText, {
-          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': `public, max-age=${ttlSec}` },
-        })
-      )
-    );
+    if (forceRefresh) {
+      const purgeTargets = [
+        ...getReleaseEdgeCacheUrls(owner, repo),
+        PUBLIC_STATS_CACHE_URL,
+      ];
+      await Promise.all(
+        purgeTargets.map((targetUrl) => edgeCache.delete(new Request(targetUrl)).catch(() => false))
+      );
+    } else {
+      waitUntil(
+        edgeCache.put(
+          cacheReq,
+          new Response(payloadText, {
+            headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': `public, max-age=${ttlSec}` },
+          })
+        )
+      );
+    }
   }
   return payloadText;
+}
+
+async function fetchLatestReleaseWithCache(env, ctx) {
+  return await resolveLatestReleasePayload(env, ctx, { forceRefresh: false });
+}
+
+export async function handleAdminRefreshRelease(request, url, env, ctx, fetchImpl = fetch) {
+  const auth = isAuthorizedStatsRequest(request, url, env);
+  if (!auth.ok) {
+    return jsonResponse({ ok: false, error: auth.message }, auth.status);
+  }
+  let payloadText = null;
+  try {
+    payloadText = await resolveLatestReleasePayload(env, ctx, {
+      forceRefresh: true,
+      fetchImpl,
+    });
+  } catch {
+    return jsonResponse({ ok: false, error: 'storage_error' }, 503);
+  }
+  if (!payloadText) {
+    return jsonResponse({ ok: false, error: 'upstream_unavailable' }, 502);
+  }
+  let latestVersion = '';
+  try {
+    const parsed = JSON.parse(payloadText);
+    latestVersion = parsePlausibleSemVer(parsed && parsed.tag_name);
+  } catch {
+    latestVersion = '';
+  }
+  return jsonResponse({
+    ok: true,
+    latestVersion,
+    refreshedAtUtc: new Date().toISOString(),
+  }, 200);
 }
 
 function isAuthorizedStatsRequest(request, url, env) {
@@ -2869,21 +3024,27 @@ export async function handleFeedbackStatusGet(request, url, env, ctx, fetchImpl 
 }
 
 /**
- * 从 D1 官方发布缓存读取权威最新正式版本号（去除前导 v），供公开统计看板锚定「最新版本占比」，
- * 彻底杜绝第三方自编译/伪造超前版本号（如 v1.7.7）劫持官方最新版本标签。
+ * 从 D1 官方发布缓存读取权威最新正式版本号（去除前导 v）及其 TTL 过期状态，
+ * 供公开统计看板锚定「最新版本占比」，并在无人访问 /v1/latest 导致缓存过期时顺带触发异步刷新。
  */
-async function readOfficialLatestVersionFromD1(db) {
-  if (!db) return '';
+async function readOfficialLatestReleaseFromD1(db, ttlSec = DEFAULT_CACHE_TTL_SEC, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!db) return { version: '', stale: false };
   try {
     const row = await db
-      .prepare('SELECT payload FROM release_cache WHERE cache_key = ?1')
+      .prepare('SELECT payload, updated_at FROM release_cache WHERE cache_key = ?1')
       .bind(RELEASE_CACHE_KEY)
       .first();
-    if (!row || typeof row.payload !== 'string') return '';
+    if (!row || typeof row.payload !== 'string') {
+      return { version: '', stale: true };
+    }
     const parsed = JSON.parse(row.payload);
-    return parsePlausibleSemVer(parsed && parsed.tag_name);
+    const version = parsePlausibleSemVer(parsed && parsed.tag_name);
+    const hasUpdatedAt = row.updated_at !== undefined && row.updated_at !== null;
+    const updatedAt = hasUpdatedAt ? Number(row.updated_at) : nowSec;
+    const stale = !version || (hasUpdatedAt && (!Number.isFinite(updatedAt) || (nowSec - updatedAt) >= ttlSec));
+    return { version, stale };
   } catch {
-    return '';
+    return { version: '', stale: false };
   }
 }
 
@@ -2932,17 +3093,38 @@ export default {
     }
 
     if (pathname === '/v1/feedback/status') {
-      if (request.method !== 'GET' && request.method !== 'HEAD') {
+      if (pathname === '/v1/admin/refresh-release') {
+      if (request.method !== 'POST') {
+        return jsonResponse({ ok: false, error: 'method_not_allowed' }, 405, { allow: 'POST, OPTIONS' });
+      }
+      return await handleAdminRefreshRelease(request, url, env, ctx);
+    }
+
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
         return jsonResponse({ ok: false, error: 'method_not_allowed' }, 405, { allow: 'GET, HEAD, OPTIONS' });
       }
       return await handleFeedbackStatusGet(request, url, env, ctx);
     }
 
     if (pathname.startsWith('/v1/feedback/asset/')) {
-      if (request.method !== 'GET' && request.method !== 'HEAD') {
+      if (pathname === '/v1/admin/refresh-release') {
+      if (request.method !== 'POST') {
+        return jsonResponse({ ok: false, error: 'method_not_allowed' }, 405, { allow: 'POST, OPTIONS' });
+      }
+      return await handleAdminRefreshRelease(request, url, env, ctx);
+    }
+
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
         return jsonResponse({ ok: false, error: 'method_not_allowed' }, 405, { allow: 'GET, HEAD, OPTIONS' });
       }
       return await handleFeedbackAssetGet(request, pathname, env, ctx);
+    }
+
+    if (pathname === '/v1/admin/refresh-release') {
+      if (request.method !== 'POST') {
+        return jsonResponse({ ok: false, error: 'method_not_allowed' }, 405, { allow: 'POST, OPTIONS' });
+      }
+      return await handleAdminRefreshRelease(request, url, env, ctx);
     }
 
     if (request.method !== 'GET' && request.method !== 'HEAD') {
@@ -3021,17 +3203,20 @@ export default {
         });
       }
       const edgeCache = typeof caches !== 'undefined' ? caches.default : null;
-      const cacheReq = new Request('https://api.tools3000.org/__internal/public-stats-v3');
+      const cacheReq = new Request(PUBLIC_STATS_CACHE_URL);
       if (edgeCache) {
         const hit = await edgeCache.match(cacheReq);
         if (hit) {
           return hit;
         }
       }
-      const [{ results }, officialLatestVersion] = await Promise.all([
+      const releaseTtlSec = getReleaseCacheTtlSec(env);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const [{ results }, releaseState] = await Promise.all([
         env.STATS_DB.prepare('SELECT bucket_key, count FROM stat_counters').all(),
-        readOfficialLatestVersionFromD1(env.STATS_DB),
+        readOfficialLatestReleaseFromD1(env.STATS_DB, releaseTtlSec, nowSec),
       ]);
+      const officialLatestVersion = releaseState.version;
       const summary = {
         public: true,
         cacheTtlSeconds: PUBLIC_STATS_CACHE_TTL_SEC,
@@ -3051,6 +3236,24 @@ export default {
       if (edgeCache) {
         ctx.waitUntil(edgeCache.put(cacheReq, response.clone()).catch(() => undefined));
       }
+      if (releaseState.stale && ctx && typeof ctx.waitUntil === 'function') {
+        ctx.waitUntil(
+          resolveLatestReleasePayload(env, ctx)
+            .then((refreshedText) => {
+              if (!refreshedText || !edgeCache) return;
+              try {
+                const parsed = JSON.parse(refreshedText);
+                const nextVer = parsePlausibleSemVer(parsed && parsed.tag_name);
+                if (nextVer && nextVer !== officialLatestVersion) {
+                  return edgeCache.delete(cacheReq);
+                }
+              } catch {
+                // ignore parse error
+              }
+            })
+            .catch(() => undefined)
+        );
+      }
       return response;
     }
 
@@ -3062,10 +3265,16 @@ export default {
       if (!env.STATS_DB) {
         return jsonResponse({ error: 'STATS_DB binding unavailable' }, 503);
       }
-      const [{ results }, officialLatestVersion] = await Promise.all([
+      const releaseTtlSec = getReleaseCacheTtlSec(env);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const [{ results }, releaseState] = await Promise.all([
         env.STATS_DB.prepare('SELECT bucket_key, count FROM stat_counters').all(),
-        readOfficialLatestVersionFromD1(env.STATS_DB),
+        readOfficialLatestReleaseFromD1(env.STATS_DB, releaseTtlSec, nowSec),
       ]);
+      const officialLatestVersion = releaseState.version;
+      if (releaseState.stale && ctx && typeof ctx.waitUntil === 'function') {
+        ctx.waitUntil(resolveLatestReleasePayload(env, ctx).catch(() => undefined));
+      }
       const summary = {
         ...(officialLatestVersion ? { officialLatestVersion } : {}),
         ...aggregateStatsRows(results, new Date()),

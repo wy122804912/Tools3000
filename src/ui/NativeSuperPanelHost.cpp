@@ -5,6 +5,7 @@
 #include "ui/NativeSuperPanelHost.h"
 #include "ui/InPlaceTextReplacer.h"
 #include "ui/NativeUiHostClient.h"
+#include "ui/QuickRegionMarqueeOverlay.h"
 #include "ui/QuickTranslatePopupWindow.h"
 #include "ui/QuickTranslateZhConvertHelper.h"
 #include "clipboard/ClipboardManager.h"
@@ -23,6 +24,7 @@
 #include "core/utils/WinUtils.h"
 
 #include <shellapi.h>
+#include <shlobj.h>
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -56,9 +58,20 @@ std::string queryProcessBaseName(HWND hwnd) noexcept {
 std::string queryWindowTitleUtf8(HWND hwnd) noexcept {
     if (!hwnd || !IsWindow(hwnd)) return {};
     wchar_t buf[256] = {};
-    const int n = GetWindowTextW(hwnd, buf, static_cast<int>(std::size(buf)));
-    if (n <= 0) return {};
-    return tools3000::core::WinUtils::wstringToUtf8(std::wstring(buf, static_cast<size_t>(n)));
+    // 严禁对跨线程/外部目标窗直接调用无超时 GetWindowTextW（同进程跨线程假死窗会同步发 WM_GETTEXT 永久卡死），
+    // 统一使用 SendMessageTimeoutW + SMTO_ABORTIFHUNG 80ms 有界探测
+    DWORD_PTR copied = 0;
+    const LRESULT ok = SendMessageTimeoutW(
+        hwnd,
+        WM_GETTEXT,
+        static_cast<WPARAM>(std::size(buf)),
+        reinterpret_cast<LPARAM>(buf),
+        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+        80,
+        &copied);
+    if (ok == 0 || copied == 0) return {};
+    const size_t len = (std::min)(static_cast<size_t>(copied), std::size(buf) - 1);
+    return tools3000::core::WinUtils::wstringToUtf8(std::wstring(buf, len));
 }
 
 void writeUtf8ToClipboardPublic(const std::string& utf8) noexcept {
@@ -211,6 +224,151 @@ tools3000::core::TextTransformResult runOcrOnImagePathViaBridge(const std::strin
     return {true, text, {}, "deepocr"};
 }
 
+tools3000::core::TextTransformResult runVlmOnImagePathViaBridge(const std::string& imagePathUtf8) {
+    if (!tools3000::core::MessageBridge::instance().hasHandler("ocr.recognizeVlm")) {
+        return {false, {}, "ocr_plugin_disabled", {}};
+    }
+    const auto resp = tools3000::core::MessageBridge::instance().invokeHandler(
+        "ocr.recognizeVlm",
+        nlohmann::json{{"imagePath", imagePathUtf8}, {"mode", "general"}});
+    const bool ok = resp.is_object() && resp.value("success", false);
+    const std::string text = resp.is_object() ? resp.value("text", std::string{}) : std::string{};
+    if (!ok || trimWhitespaceSimple(text).empty()) {
+        const std::string errCode = resp.is_object() ? resp.value("errorCode", std::string{"vlm_model_required"}) : std::string{"vlm_model_required"};
+        return {false, {}, errCode.empty() ? "vlm_model_required" : errCode, {}};
+    }
+    return {true, text, {}, resp.value("provider", std::string{"vlm"})};
+}
+
+tools3000::core::TextTransformResult runQrDecodeOnImagePathViaBridge(const std::string& imagePathUtf8) {
+    if (!tools3000::core::MessageBridge::instance().hasHandler("capture.decodeQrImageFile")) {
+        return {false, {}, "ocr_plugin_disabled", {}};
+    }
+    const auto resp = tools3000::core::MessageBridge::instance().invokeHandler(
+        "capture.decodeQrImageFile",
+        nlohmann::json{{"path", imagePathUtf8}});
+    const bool ok = resp.is_object() && resp.value("success", false);
+    const std::string text = resp.is_object() ? resp.value("text", std::string{}) : std::string{};
+    if (!ok || trimWhitespaceSimple(text).empty()) {
+        return {false, {}, "qr_not_found", {}};
+    }
+    return {true, text, {}, "qr"};
+}
+
+std::string saveWorkflowTextOutputToFile(const std::string& utf8Text) {
+    std::filesystem::path baseDir;
+    const std::string cfgDir = tools3000::core::ConfigManager::instance().get<std::string>(
+        "/capture/saveDirectory",
+        tools3000::core::ConfigManager::instance().get<std::string>("/capture/savePath", ""));
+    if (!cfgDir.empty()) {
+        std::error_code ec;
+        const auto p = tools3000::core::WinUtils::utf8ToPath(cfgDir);
+        if (std::filesystem::is_directory(p, ec) && !ec) {
+            baseDir = p;
+        }
+    }
+    if (baseDir.empty()) {
+        PWSTR docsPath = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docsPath)) && docsPath) {
+            baseDir = std::filesystem::path(docsPath) / L"Tools3000";
+            CoTaskMemFree(docsPath);
+        } else {
+            baseDir = tools3000::core::WinUtils::getAppDataDirectory() / L"Exports";
+        }
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(baseDir, ec);
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t nameBuf[96]{};
+    swprintf_s(nameBuf, L"Tools3000_Workflow_%04u%02u%02u_%02u%02u%02u_%03u.txt",
+               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    const std::filesystem::path fullPath = baseDir / nameBuf;
+    if (!tools3000::core::WinUtils::atomicWriteFileWithFlush(fullPath.wstring(), utf8Text)) {
+        return {};
+    }
+    return tools3000::core::WinUtils::pathToUtf8(fullPath);
+}
+
+std::string joinLinesUtf8(const std::vector<std::string>& items) {
+    std::string out;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) out.push_back('\n');
+        out += items[i];
+    }
+    return out;
+}
+
+std::string firstNonEmptyLine(std::string_view text) {
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t end = text.find('\n', pos);
+        if (end == std::string_view::npos) end = text.size();
+        std::string line = trimWhitespaceSimple(text.substr(pos, end - pos));
+        if (!line.empty()) return line;
+        pos = (end < text.size()) ? (end + 1) : text.size();
+    }
+    return {};
+}
+
+/// 有界等待外部目标窗口恢复为系统前景焦点，消除超级面板收起与原位替换之间的竞态
+bool waitForForegroundWindowReady(HWND target, DWORD maxWaitMs = 220, DWORD stepMs = 15) noexcept {
+    if (!target || !IsWindow(target)) {
+        return false;
+    }
+    if (GetForegroundWindow() == target) {
+        return true;
+    }
+    SetForegroundWindow(target);
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(maxWaitMs);
+    while (true) {
+        if (!IsWindow(target)) {
+            return false;
+        }
+        if (GetForegroundWindow() == target) {
+            return true;
+        }
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) {
+            break;
+        }
+        const DWORD remaining = static_cast<DWORD>(deadline - now);
+        Sleep(remaining < stepMs ? remaining : stepMs);
+    }
+    return IsWindow(target) && GetForegroundWindow() == target;
+}
+
+nlohmann::json buildRegionWorkflowPayload(
+    const tools3000::core::WorkflowDefinition& wf,
+    const RECT* rect = nullptr,
+    const std::string& tempBmpPath = {},
+    bool interactive = false) {
+    nlohmann::json payload{
+        {"workflowId", wf.id},
+        {"steps", wf.steps},
+        {"outputAction", wf.outputAction},
+        {"targetLang", wf.targetLang},
+        {"stepPattern", wf.stepPattern},
+        {"stepReplacement", wf.stepReplacement},
+        {"luaScript", wf.luaScript},
+        {"externalScript", tools3000::core::externalScriptSpecToJson(wf.externalScript)},
+        {"externalInterpreterPath", wf.externalInterpreterPath},
+        {"category", wf.category},
+        {"interactive", interactive},
+    };
+    if (rect) {
+        payload["x"] = static_cast<int>(rect->left);
+        payload["y"] = static_cast<int>(rect->top);
+        payload["width"] = static_cast<int>(rect->right - rect->left);
+        payload["height"] = static_cast<int>(rect->bottom - rect->top);
+    }
+    if (!tempBmpPath.empty()) {
+        payload["tempImagePath"] = tempBmpPath;
+    }
+    return payload;
+}
+
 }  // namespace
 
 NativeSuperPanelHost& NativeSuperPanelHost::instance() {
@@ -225,35 +383,89 @@ NativeSuperPanelHost::~NativeSuperPanelHost() {
 void NativeSuperPanelHost::initialize() {
     ensureSubscriptions();
     auto& engine = tools3000::core::ActionPipelineEngine::instance();
-    // 依赖倒置注册离线 OCR 文本变换步骤（支持图片文件路径与剪贴板截图，零反向依赖 capture/ocr 模块）
-    engine.registerTextStep(
-        "ocr",
-        [](const std::string& input, const tools3000::core::WorkflowDefinition&) -> tools3000::core::TextTransformResult {
-            const std::string trimmed = trimWhitespaceSimple(input);
-            if (trimmed == kClipboardImageOcrSentinel) {
+
+    auto makeImageBridgeStep = [](auto bridgeFn) {
+        return [bridgeFn](const std::string& input, const tools3000::core::WorkflowDefinition&) -> tools3000::core::TextTransformResult {
+            const std::string firstLine = firstNonEmptyLine(input);
+            if (firstLine == kClipboardImageOcrSentinel) {
                 std::filesystem::path tmpBmp;
                 if (!saveClipboardDibToTempBmp(tmpBmp)) {
                     return {false, {}, "ocr_requires_image", {}};
                 }
-                const auto res = runOcrOnImagePathViaBridge(tools3000::core::WinUtils::pathToUtf8(tmpBmp));
+                const auto res = bridgeFn(tools3000::core::WinUtils::pathToUtf8(tmpBmp));
                 std::error_code ec;
                 std::filesystem::remove(tmpBmp, ec);
                 return res;
             }
-            if (!trimmed.empty() && isImageFilePath(trimmed)) {
+            if (!firstLine.empty() && isImageFilePath(firstLine)) {
                 std::error_code ec;
-                if (std::filesystem::is_regular_file(tools3000::core::WinUtils::utf8ToWstring(trimmed), ec) && !ec) {
-                    return runOcrOnImagePathViaBridge(trimmed);
+                if (std::filesystem::is_regular_file(tools3000::core::WinUtils::utf8ToWstring(firstLine), ec) && !ec) {
+                    return bridgeFn(firstLine);
                 }
             }
             return {false, {}, "ocr_requires_image", {}};
-        });
+        };
+    };
+
+    // 依赖倒置注册离线 OCR / 多模态 VLM / 二维码识别步骤（零反向依赖 capture/ocr 模块）
+    engine.registerTextStep("ocr", makeImageBridgeStep(runOcrOnImagePathViaBridge));
+    engine.registerTextStep("ocr_extract", makeImageBridgeStep(runOcrOnImagePathViaBridge));
+    engine.registerTextStep("ocr_vlm", makeImageBridgeStep(runVlmOnImagePathViaBridge));
+    engine.registerTextStep("qr_decode", makeImageBridgeStep(runQrDecodeOnImagePathViaBridge));
+
     engine.setWorkflowDispatchSink(
         [this](const tools3000::core::WorkflowDefinition& wf,
                const tools3000::core::DetectedContextSnapshot& ctx) -> bool {
             executeWorkflowWithContext(wf, ctx);
             return true;
         });
+    engine.setWorkflowsChangedCallback([this]() {
+        refreshRegionDragTriggers();
+    });
+
+    RegionDragTriggerController::instance().initialize(
+        [this](const std::string& wfId, const RECT& regionRect, const std::string& tempBmpPath) {
+            handleRegionDragCommit(wfId, regionRect, tempBmpPath);
+        });
+}
+
+void NativeSuperPanelHost::refreshRegionDragTriggers() {
+    RegionDragTriggerController::instance().reloadFromEngine();
+}
+
+void NativeSuperPanelHost::handleRegionDragCommit(
+    const std::string& workflowId,
+    const RECT& regionRect,
+    const std::string& tempBmpPath) {
+    std::thread([workflowId, regionRect, tempBmpPath]() {
+        auto cleanupTemp = [&]() {
+            if (!tempBmpPath.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(tools3000::core::WinUtils::utf8ToPath(tempBmpPath), ec);
+            }
+        };
+
+        tools3000::core::WorkflowDefinition wf;
+        if (!tools3000::core::ActionPipelineEngine::instance().findWorkflowById(workflowId, wf) || !wf.enabled) {
+            cleanupTemp();
+            return;
+        }
+        auto& bridge = tools3000::core::MessageBridge::instance();
+        if (!bridge.hasHandler("capture.runRegionWorkflow")) {
+            cleanupTemp();
+            tools3000::core::EventBus::instance().publish(tools3000::core::ShowToastEvent{
+                tools3000::core::UiI18n::trW(
+                    L"请先在「功能模块」中开启「截图、贴图与录屏」后再执行框选动作流",
+                    L"Enable Capture & OCR module first to run region capture workflows")});
+            return;
+        }
+
+        const auto payload = buildRegionWorkflowPayload(wf, &regionRect, tempBmpPath, false);
+        const auto resp = bridge.invokeHandler("capture.runRegionWorkflow", payload);
+        if (resp.is_object() && resp.value("success", false)) {
+            tools3000::core::StatsManager::instance().recordFeatureUsage("use_wf");
+        }
+    }).detach();
 }
 
 void NativeSuperPanelHost::ensureSubscriptions() {
@@ -286,6 +498,66 @@ void NativeSuperPanelHost::ensureSubscriptions() {
                 }
             }
         });
+
+    // 升级版编辑器内联试跑 IPC：支持已保存 id 与未保存草稿字段，返回 stderr/exitCode/elapsedMs/failedStep 详细诊断
+    tools3000::core::MessageBridge::instance().registerAsyncHostHandler(
+        "workflow.dryRun",
+        [](const nlohmann::json& params) -> nlohmann::json {
+            return tools3000::core::ActionPipelineEngine::instance().dryRunFromJson(params);
+        });
+
+    // 超级面板内置项显隐持久化 IPC：接收 { hiddenBuiltinIds: [...] } 并持久化至 /superPanel/hiddenBuiltinIds
+    tools3000::core::MessageBridge::instance().registerHostHandler(
+        "workflow.setSuperPanelBuiltins",
+        [](const nlohmann::json& params) -> nlohmann::json {
+            if (!params.is_object() || !params.contains("hiddenBuiltinIds") || !params["hiddenBuiltinIds"].is_array()) {
+                return {{"success", false}, {"error", "invalid_hidden_builtin_ids"}};
+            }
+            std::vector<std::string> hiddenIds;
+            hiddenIds.reserve(params["hiddenBuiltinIds"].size());
+            for (const auto& item : params["hiddenBuiltinIds"]) {
+                if (item.is_string()) {
+                    hiddenIds.push_back(item.get<std::string>());
+                }
+            }
+            auto& engine = tools3000::core::ActionPipelineEngine::instance();
+            const bool ok = engine.setSuperPanelHiddenBuiltinIds(hiddenIds);
+            const bool isZh = tools3000::core::isUiLanguageChinese();
+            return {
+                {"success", ok},
+                {"hiddenBuiltinIds", engine.getSuperPanelHiddenBuiltinIds()},
+                {"superPanelBuiltins", engine.buildSuperPanelBuiltinsJson(isZh)},
+            };
+        });
+
+    // 供 capture/RegionWorkflowBridge 零反向依赖回调原生划词翻译浮窗
+    tools3000::core::MessageBridge::instance().registerHostHandler(
+        "superpanel.showQuickTranslate",
+        [](const nlohmann::json& params) -> nlohmann::json {
+            if (!params.is_object()) return {{"success", false}};
+            const std::string text = params.value("text", std::string{});
+            if (trimWhitespaceSimple(text).empty()) return {{"success", false}};
+            POINT pt{};
+            if (params.contains("x") && params.contains("y")) {
+                pt.x = params.value("x", 0);
+                pt.y = params.value("y", 0);
+            } else {
+                GetCursorPos(&pt);
+            }
+            const std::string targetLang = params.value("targetLang", std::string{});
+            const std::string langOverride = (targetLang == "auto") ? std::string{} : targetLang;
+            tools3000::core::MainThreadDispatcher::instance().post([text, pt, langOverride]() {
+                QuickTranslatePopupWindow::instance().translateTextAsync(text, false, pt, false, langOverride);
+            });
+            return {{"success", true}};
+        });
+
+    // 监听 /workflows/* 配置变更（含 workflow.save / workflow.delete / 外部热加载），自动热刷新直框触发器
+    m_configChangeId = tools3000::core::ConfigManager::instance().onChange([this](const std::string& key) {
+        if (key == "*" || key.empty() || key.rfind("/workflows", 0) == 0) {
+            refreshRegionDragTriggers();
+        }
+    });
 
     // 系统深浅色与外观变更由主进程统一的完整 appearance:changed 广播同步至 GPUI 全窗，
     // 不在此处向 superpanel 单独推送缺少解析语种字段的残缺 setAppearance。
@@ -373,6 +645,7 @@ void NativeSuperPanelHost::toggleAtCursor(POINT cursorPt, HWND preferredHwnd) {
             if (client.sendCommand("superpanel", "show", payload)) {
                 m_visible.store(true, std::memory_order_release);
                 tools3000::core::StatsManager::instance().recordFeatureUsage("use_wf");
+                tools3000::core::StatsManager::instance().recordFeatureUsage("use_superpanel");
             }
         } catch (const std::exception& ex) {
             LOG_ERROR("NativeSuperPanelHost: failed to show super panel: {}", ex.what());
@@ -392,8 +665,17 @@ void NativeSuperPanelHost::hide() {
 void NativeSuperPanelHost::destroy() {
     m_visible.store(false, std::memory_order_release);
     m_hwnd.store(nullptr, std::memory_order_release);
+    tools3000::core::ActionPipelineEngine::instance().setWorkflowsChangedCallback(nullptr);
+    RegionDragTriggerController::instance().shutdown();
     if (m_subscribed.exchange(false, std::memory_order_acq_rel)) {
         NativeUiHostClient::gpuiInstance().unregisterTargetEventListener("superpanel");
+        tools3000::core::MessageBridge::instance().unregisterHandler("superpanel.showQuickTranslate");
+        tools3000::core::MessageBridge::instance().unregisterHandler("workflow.dryRun");
+        tools3000::core::MessageBridge::instance().unregisterHandler("workflow.setSuperPanelBuiltins");
+        if (m_configChangeId != 0) {
+            tools3000::core::ConfigManager::instance().removeOnChange(m_configChangeId);
+            m_configChangeId = 0;
+        }
         if (m_themeSubId != 0) {
             tools3000::core::EventBus::instance().unsubscribe(m_themeSubId);
             m_themeSubId = 0;
@@ -409,7 +691,23 @@ void NativeSuperPanelHost::executeWorkflowWithContext(
     const tools3000::core::DetectedContextSnapshot& ctx) {
     if (wf.inputSource == "region_capture") {
         auto& bus = tools3000::core::EventBus::instance();
-        const bool wantsTranslate = std::find(wf.steps.begin(), wf.steps.end(), "translate") != wf.steps.end();
+        auto& bridge = tools3000::core::MessageBridge::instance();
+        if (bridge.hasHandler("capture.runRegionWorkflow")) {
+            const bool isLegacySimpleOcrPreset =
+                (wf.id == "preset.capture_ocr_copy") &&
+                wf.steps.size() == 1 && (wf.steps[0] == "ocr" || wf.steps[0] == "ocr_extract") &&
+                wf.outputAction == "copy_clipboard";
+            if (isLegacySimpleOcrPreset && bridge.hasHandler("capture.triggerOcr")) {
+                (void)bridge.invokeHandler("capture.triggerOcr", json{{"presentation", "silent_copy"}});
+                return;
+            }
+            const auto payload = buildRegionWorkflowPayload(wf, nullptr, {}, true);
+            (void)bridge.invokeHandler("capture.runRegionWorkflow", payload);
+            return;
+        }
+        const bool wantsTranslate =
+            std::find(wf.steps.begin(), wf.steps.end(), "translate") != wf.steps.end() ||
+            std::find(wf.steps.begin(), wf.steps.end(), "image_translate") != wf.steps.end();
         const bool hasSub = wantsTranslate
             ? (bus.subscriberCount<tools3000::core::ActionTriggerCaptureTranslateEvent>() > 0)
             : (bus.subscriberCount<tools3000::core::ActionTriggerOcrEvent>() > 0);
@@ -424,7 +722,6 @@ void NativeSuperPanelHost::executeWorkflowWithContext(
         } else {
             const bool forceSilentCopy =
                 (wf.id == "preset.capture_ocr_copy") || (wf.outputAction == "copy_clipboard");
-            auto& bridge = tools3000::core::MessageBridge::instance();
             if (forceSilentCopy && bridge.hasHandler("capture.triggerOcr")) {
                 (void)bridge.invokeHandler("capture.triggerOcr", json{{"presentation", "silent_copy"}});
             } else {
@@ -488,41 +785,51 @@ void NativeSuperPanelHost::executeWorkflowWithContext(
                         tools3000::core::UiI18n::trW(
                             L"已在设置页试运行并写入剪贴板（在外部输入框触发时将静默原位替换）",
                             L"Executed on clipboard text and copied (replaces in-place in target editors)")});
+                } else {
+                    const std::wstring errMsg = InPlaceTextReplacer::formatTransformFailureToastW(
+                        res, /*isPureTranslate=*/false, tools3000::core::isUiLanguageChinese());
+                    tools3000::core::EventBus::instance().publish(tools3000::core::ShowToastEvent{errMsg});
                 }
             }).detach();
             return;
         }
         std::thread([wf, pt, savedExternalHwnd]() {
             if (savedExternalHwnd && IsWindow(savedExternalHwnd) && GetForegroundWindow() != savedExternalHwnd) {
-                SetForegroundWindow(savedExternalHwnd);
-                Sleep(50);
+                (void)waitForForegroundWindowReady(savedExternalHwnd);
             }
             if (QuickTranslateZhConvertHelper::dispatchPresetIfMatched(wf.id, pt, savedExternalHwnd)) {
                 return;
             }
+            const bool isPureTranslate =
+                wf.id == "preset.translate_replace" ||
+                wf.id == "preset.translate_inplace" ||
+                (wf.steps.size() == 1 && wf.steps[0] == "translate");
             InPlaceTextReplacer::instance().runTransformAndReplaceAsync(
                 [wf](const std::string& selectedUtf8) {
                     return tools3000::core::ActionPipelineEngine::instance().runTextSteps(wf, selectedUtf8);
                 },
                 pt,
                 savedExternalHwnd,
-                /*fallbackPopupOnReadOnly=*/true);
+                /*fallbackPopupOnReadOnly=*/true,
+                isPureTranslate);
         }).detach();
         return;
     }
 
-    const bool hasOcrStep = std::find(wf.steps.begin(), wf.steps.end(), "ocr") != wf.steps.end();
+    const bool hasImageVisionStep = std::any_of(wf.steps.begin(), wf.steps.end(), [](const std::string& s) {
+        return s == "ocr" || s == "ocr_extract" || s == "ocr_vlm" || s == "qr_decode";
+    });
     std::string rawInput;
     if (wf.inputSource == "clipboard") {
-        if (hasOcrStep && ctx.hasClipboardImage) {
+        if (hasImageVisionStep && ctx.hasClipboardImage) {
             rawInput = kClipboardImageOcrSentinel;
         } else {
             rawInput = ctx.clipboardText;
         }
     } else if (wf.inputSource == "selected_files") {
         if (!ctx.selectedFiles.empty()) {
-            rawInput = ctx.selectedFiles[0];
-        } else if (hasOcrStep && ctx.hasClipboardImage) {
+            rawInput = joinLinesUtf8(ctx.selectedFiles);
+        } else if (hasImageVisionStep && ctx.hasClipboardImage) {
             rawInput = kClipboardImageOcrSentinel;
         } else {
             rawInput = ctx.clipboardText;
@@ -530,9 +837,9 @@ void NativeSuperPanelHost::executeWorkflowWithContext(
     } else {
         rawInput = ctx.selectedText;
         if (rawInput.empty() && !ctx.selectedFiles.empty()) {
-            rawInput = ctx.selectedFiles[0];
+            rawInput = joinLinesUtf8(ctx.selectedFiles);
         }
-        if (rawInput.empty() && hasOcrStep && ctx.hasClipboardImage) {
+        if (rawInput.empty() && hasImageVisionStep && ctx.hasClipboardImage) {
             rawInput = kClipboardImageOcrSentinel;
         }
         if (rawInput.empty()) {
@@ -541,16 +848,21 @@ void NativeSuperPanelHost::executeWorkflowWithContext(
     }
 
     if (trimWhitespaceSimple(rawInput).empty()) {
-        tools3000::core::EventBus::instance().publish(tools3000::core::ShowToastEvent{
-            tools3000::core::UiI18n::trW(
-                L"当前未检测到选中文本或剪贴板内容，请先选中或复制后再运行",
-                L"No selected text or clipboard content found to run this workflow")});
+        if (wf.outputAction != "silent") {
+            tools3000::core::EventBus::instance().publish(tools3000::core::ShowToastEvent{
+                tools3000::core::UiI18n::trW(
+                    L"当前未检测到选中文本或剪贴板内容，请先选中或复制后再运行",
+                    L"No selected text or clipboard content found to run this workflow")});
+        }
         return;
     }
 
     std::thread([wf, rawInput, ctx]() {
         const auto res = tools3000::core::ActionPipelineEngine::instance().runTextSteps(wf, rawInput);
         if (!res.success || trimWhitespaceSimple(res.output).empty()) {
+            if (wf.outputAction == "silent") {
+                return;
+            }
             std::wstring msg;
             if (res.error == "ocr_requires_image") {
                 msg = tools3000::core::UiI18n::trW(
@@ -568,12 +880,71 @@ void NativeSuperPanelHost::executeWorkflowWithContext(
                 msg = tools3000::core::UiI18n::trW(
                     L"输入内容不是有效的 Base64 编码",
                     L"Input is not valid Base64 data");
+            } else if (res.error == "invalid_json") {
+                msg = tools3000::core::UiI18n::trW(
+                    L"输入内容不是合法的 JSON 格式",
+                    L"Input content is not valid JSON");
+            } else if (res.error == "invalid_timestamp") {
+                msg = tools3000::core::UiI18n::trW(
+                    L"无法识别为有效的 Unix 时间戳或日期时间",
+                    L"Input is not a valid Unix timestamp or date-time string");
+            } else if (res.error == "regex_pattern_empty" || res.error.rfind("regex_error", 0) == 0) {
+                msg = tools3000::core::UiI18n::trW(
+                    L"正则表达式模式为空或语法无效",
+                    L"Regular expression pattern is empty or invalid");
+            } else if (res.error == "no_file_paths" || res.error == "file_not_found_or_unreadable") {
+                msg = tools3000::core::UiI18n::trW(
+                    L"未找到可读取的目标文件，请先选中有效文件",
+                    L"Target file not found or unreadable; select a valid file first");
+            } else if (res.error == "file_too_large") {
+                msg = tools3000::core::UiI18n::trW(
+                    L"目标文件超过 256 MB 哈希计算上限",
+                    L"Target file exceeds the 256 MB hashing safety limit");
+            } else if (res.error == "qr_not_found") {
+                msg = tools3000::core::UiI18n::trW(
+                    L"未在图像中检测到二维码或条码",
+                    L"No QR code or barcode detected in the image");
+            } else if (res.error == "vlm_model_required" || res.error == "missing_api_key") {
+                msg = tools3000::core::UiI18n::trW(
+                    L"请先在翻译或 OCR 设置中配置多模态视觉模型后再使用 AI 识图",
+                    L"Configure a vision-capable multimodal model first to use AI VLM OCR");
+            } else if (!res.error.empty() || !res.stderrOutput.empty() || res.exitCode != 0) {
+                msg = InPlaceTextReplacer::formatTransformFailureToastW(
+                    res, /*isPureTranslate=*/false, tools3000::core::isUiLanguageChinese());
             } else {
                 msg = tools3000::core::UiI18n::trW(
                     L"动作流执行未产生有效输出",
                     L"Action workflow produced no output");
             }
             tools3000::core::EventBus::instance().publish(tools3000::core::ShowToastEvent{msg});
+            return;
+        }
+
+        if (wf.outputAction == "silent") {
+            return;
+        }
+
+        if (wf.outputAction == "open_translator") {
+            tools3000::core::EventBus::instance().publish(
+                tools3000::core::ActionOpenTranslatorEvent{res.output, true});
+            return;
+        }
+
+        if (wf.outputAction == "save_file") {
+            const std::string savedPath = saveWorkflowTextOutputToFile(res.output);
+            if (savedPath.empty()) {
+                tools3000::core::EventBus::instance().publish(tools3000::core::ShowToastEvent{
+                    tools3000::core::UiI18n::trW(
+                        L"动作流输出文本保存失败",
+                        L"Failed to save workflow output to file")});
+                return;
+            }
+            const std::wstring fileNameW = tools3000::core::WinUtils::utf8ToPath(savedPath).filename().wstring();
+            tools3000::core::EventBus::instance().publish(tools3000::core::ShowToastEvent{
+                tools3000::core::trFmtW(
+                    L"已保存动作流结果至 {0}",
+                    L"Saved workflow output to {0}",
+                    {fileNameW})});
             return;
         }
 
@@ -599,7 +970,7 @@ void NativeSuperPanelHost::executeWorkflowWithContext(
             const std::wstring url = tools3000::core::buildWebSearchUrl(
                 tools3000::core::WinUtils::utf8ToWstring(res.output));
             if (!url.empty()) {
-                ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                (void)tools3000::core::WinUtils::openUrl(url);
             }
             return;
         }
@@ -640,10 +1011,11 @@ void NativeSuperPanelHost::executeWorkflowWithContext(
 }
 
 void NativeSuperPanelHost::executeActionId(
-    const std::string& actionId,
+    const std::string& rawActionId,
     const tools3000::core::DetectedContextSnapshot& ctx) {
     using tools3000::core::BuiltinCommand;
     auto& bus = tools3000::core::BuiltinCommandBus::instance();
+    const std::string actionId = tools3000::core::ActionPipelineEngine::resolveSuperPanelBuiltinActionId(rawActionId);
 
     if (actionId.rfind("preset.", 0) == 0 || actionId.rfind("workflow.", 0) == 0) {
         (void)tools3000::core::ActionPipelineEngine::instance().dispatchWorkflow(actionId, ctx);
@@ -724,7 +1096,11 @@ void NativeSuperPanelHost::executeActionId(
         std::error_code ec;
         if (std::filesystem::is_regular_file(viewerExe, ec) && !ec) {
             const std::wstring arg = L"\"" + fileW + L"\"";
-            ShellExecuteW(nullptr, L"open", viewerExe.c_str(), arg.c_str(), viewerExe.parent_path().c_str(), SW_SHOWNORMAL);
+            const HINSTANCE hInst = ShellExecuteW(
+                nullptr, L"open", viewerExe.c_str(), arg.c_str(), viewerExe.parent_path().c_str(), SW_SHOWNORMAL);
+            if (reinterpret_cast<intptr_t>(hInst) > 32) {
+                tools3000::core::StatsManager::instance().recordFeatureUsage("use_pv");
+            }
         } else {
             tools3000::core::WinUtils::openFile(fileW);
         }

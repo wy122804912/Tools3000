@@ -40,6 +40,8 @@ inline bool isHoverExpandableToolbarButton(const ToolbarButton& btn, const Captu
         case ToolbarCommand::CycleBeautyBg:
         case ToolbarCommand::CycleBeautyPadding:
         case ToolbarCommand::CycleBeautyRadius:
+        case ToolbarCommand::CycleBeautyTornEdges:
+        case ToolbarCommand::CycleBeautyMinimalStyle:
         case ToolbarCommand::CycleStrokeWidth:
         case ToolbarCommand::CycleElementCornerRadius:
         case ToolbarCommand::SideToggleCornerRadius:
@@ -50,8 +52,6 @@ inline bool isHoverExpandableToolbarButton(const ToolbarButton& btn, const Captu
         case ToolbarCommand::RecordCycleClickEffect:
         case ToolbarCommand::RecordToggleSettingsMenu:
             return true;
-        case ToolbarCommand::ScrollCapture:
-            return !state.isLongImageMode() && state.mode == OverlayMode::Screenshot;
         case ToolbarCommand::RecordSelectMicSource:
             return state.recordSetup.format != RecordFormat::GIF;
         default:
@@ -131,6 +131,10 @@ inline bool isHoverMenuCurrentlyOpenForButton(const CaptureState& state, const T
             return state.dropdownMenu.type == DropdownType::BeautyShellPadding;
         case ToolbarCommand::CycleBeautyRadius:
             return state.dropdownMenu.type == DropdownType::BeautyShellRadius;
+        case ToolbarCommand::CycleBeautyTornEdges:
+            return state.dropdownMenu.type == DropdownType::BeautyShellTornEdges;
+        case ToolbarCommand::CycleBeautyMinimalStyle:
+            return state.dropdownMenu.type == DropdownType::BeautyShellMinimalStyle;
         case ToolbarCommand::CycleStrokeWidth:
             return state.sliderPopup.type == SliderPopupType::StrokeWidth ||
                    state.sliderPopup.type == SliderPopupType::TextFontSize ||
@@ -153,8 +157,6 @@ inline bool isHoverMenuCurrentlyOpenForButton(const CaptureState& state, const T
             return state.dropdownMenu.type == DropdownType::RecordMicSource;
         case ToolbarCommand::RecordToggleSettingsMenu:
             return state.dropdownMenu.type == DropdownType::RecordMoreSettings;
-        case ToolbarCommand::ScrollCapture:
-            return state.dropdownMenu.type == DropdownType::ScrollCaptureMode;
         default:
             return false;
     }

@@ -1,13 +1,796 @@
 {
   "schemaVersion": 2,
-  "totalKnownReleases": 103,
+  "totalKnownReleases": 107,
   "bundledCount": 50,
   "releases": [
+    {
+      "version": "1.7.17",
+      "tag": "v1.7.17",
+      "kind": "patch",
+      "publishedAt": "2026-12-23T11:55:35+08:00",
+      "zh": {
+        "summary": "欢迎升级至 **Tools3000 v1.7.17**（以已正式发布的 **v1.7.16** 为对比基线）。本次版本重点推出 **最小权限 Medium-IL 纯原生 UI 架构（彻底恢复管理员模式下全局原生拖拽）**、**框选类动作流松手一步直达**、**OCR 慢 GPU 自动降级与进程常驻控制**、**搜索自定义多级快捷方式目录**、**WPS 自定义文件对话框助手**、**Directory Opus 13 与 360 桌面助手空格预览**、**超级面板内置项单一事实源与 4 语言脚本模板**，并对截图、剪贴板、翻译与设置页控件体系进行了全面精修：",
+        "counts": {
+          "feature": 1,
+          "improvement": 6,
+          "fix": 0,
+          "total": 7
+        },
+        "sections": [
+          {
+            "title": "最小权限 Medium-IL GPUI 宿主架构，彻底恢复全局原生拖放",
+            "category": "improvement",
+            "items": [
+              "**管理员提权态 100% 恢复原生拖入体验**：当 `Tools3000.exe` 以管理员身份运行时，纯界面宿主 `Tools3000_GpuiHost.exe` 现自动通过交互 Shell 令牌降权至标准 **Medium IL** 运行，经受保护的命名管道与安全前台焦点交接协议与内核通信；从此无论搜索「快速启动」拖入快捷方式/目录、待办拖入附件还是设置页拖入备份包均原生显示 `+` 号并即拖即加，重复拖入时自动给出温和去重提示。"
+            ]
+          },
+          {
+            "title": "框选动作流松手一步直达、标注态双击复制（`#449`）、手势包围盒截图（`#445`）与 CAD 安全护航",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 448,
+              "label": "#448"
+            },
+            "items": [
+              "**框选类动作流松手即执行**：通过快捷键或面板触发交互式框选动作流（如「框选 OCR -> 翻译 -> 写入剪贴板」）时，鼠标拉框松手（或单击吸附窗口）即直接启动后续识别/翻译/复制管线，不再停留在截图工具栏步骤，也不会用原始截图污染剪贴板；如需临时二次标注，松手时按住 `Alt` 键即可停留在工具栏微调。",
+              "**截图标注中支持双击空白/空心区直接复制完成（`#449`）**：使用拖拽绘制类标注工具（矩形、椭圆、直线、箭头、画笔、马赛克等）时，双击空白区域或空心图形内部可直接复制并结束截图，同时原子撤回首次点击误产生的微痕；点击盖章类工具（文字、序号、聚光灯、放大镜）保持原位编辑防误触；可在 `设置 -> 截图与录屏 -> 标注工具激活时双击空白区直接复制完成` 随时开关。",
+              "**鼠标手势空间包围盒截图（`#445`）**：新增 2 项可选内置命令——「手势框选区域截图」与「手势框选区域静默 OCR 并复制」，可直接以鼠标手势划过的最小包围盒作为截图/识字区域。",
+              "**工业 CAD / 3D 软件安全截图与异常退出诊断（`#448`）**：自动识别 CAXA 2021 等传统工业 CAD / 3D 软件窗口并降级为纯几何安全探测模式（跳过易触发旧版视口崩溃的 UIA/MSAA 探针）；同步新增异常退出前尾部面包屑日志（`crashes/last_unclean_tail.log`）与只读脱敏版 Windows 事件日志 WER `1000/1001` 摘要，大幅提升疑难崩溃排障效率。"
+            ]
+          },
+          {
+            "title": "OCR 冷启加速、慢 GPU 自动降级、计算后端与工作进程驻留策略",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 454,
+              "label": "#454"
+            },
+            "items": [
+              "**告别数十秒卡顿与隐形慢卡陷阱**：将 OCR 冷启动超时收紧至 `30s` 且单次超时即安全回退 CPU；新增基于真实推理耗时的慢 DirectML GPU 自动降级探测并持久化至 `OcrProbeCache`，老旧核显/慢速显卡不再拖慢单行识字。",
+              "**精细化后端与驻留配置**：`设置 -> 文本识别与翻译` 新增 **计算后端**（`自动 / GPU 加速 / 纯 CPU`）与 **OCR 工作进程空闲回收时长**（`自动`、`本次会话常驻` 搭配柔化内存修剪，或自定义 `1~1440` 分钟）。"
+            ]
+          },
+          {
+            "title": "搜索自定义多级快捷方式目录（`#452`，感谢 `@qianginfo`）与 WPS 自定义文件对话框助手",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 446,
+              "label": "#446"
+            },
+            "items": [
+              "**自定义快捷方式目录索引（`#452`）**：`设置 -> 文件搜索` 新增「自定义快捷方式目录」管理卡片，支持最多 32 个目录、最大 6 层子目录递归与最多 2,048 个 `.lnk`/`.url` 快捷方式；离线索引零唤醒后台 MFT 服务，并享受与系统开始菜单同等的 Launcher-First 置顶优先权。",
+              "**WPS Office 自定义文件对话框助手（`#446`）**：架构级解耦文件对话框宿主识别，原生适配 WPS Office 自定义打开/保存弹窗，内建三层防误判护栏、有界 UIA 导航、快捷路径条与内联检索。"
+            ]
+          },
+          {
+            "title": "剪贴板固定坐标防覆写（`#453`）与可选按分类独立记忆列表密度",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 450,
+              "label": "#450"
+            },
+            "items": [
+              "**固定坐标与记住上次位置彻底解耦（`#453`）**：将 `固定位置`（`fixedX/Y`）与 `记住上次位置`（`lastX/Y`）物理隔离，固定模式下临时拖动窗口绝不再覆盖你在设置中保存的固定坐标。",
+              "**可选按分类记忆各自列表密度（`#450`）**：`设置 -> 剪贴板历史` 新增「按分类独立记忆列表密度」开关（默认关闭保持全局统一）；开启后「全部 / 置顶 / 文本 / 图片 / 文件 / 颜色」6 大分类可各自记住舒适/标准/紧凑视图；首次在剪贴板中切换密度时顶部将展示一次非阻塞微引导条一键选择，设置页亦支持一键重置各分类密度。"
+            ]
+          },
+          {
+            "title": "QuickLook 空格快速预览新增 Directory Opus 13 与 360 桌面助手适配",
+            "category": "feature",
+            "attribution": {
+              "issueNumber": 333,
+              "label": "#333，感谢 @iverjun"
+            },
+            "items": [
+              "新增 **Directory Opus 13**（经 Medium-IL 官方 `dopusrt.exe /info <xml>,listsel` 零干扰读取选中项并配 UIA 兜底）与 **360 桌面助手**（三层零剪贴板污染选中项探针）空格预览适配器，均可在 `设置 -> 功能模块 -> 空格快速预览 (QuickLook)` 中独立启停。"
+            ]
+          },
+          {
+            "title": "超级面板单一事实源与脚本模板",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 404,
+              "label": "#404，感谢 @EyoungShieh1992）、翻译渠道持久化（#447）与全站表单/胶囊精修（#451，感谢 @LiangDongXing-cn"
+            },
+            "items": [
+              "**超级面板与动作流脚本升级（`#404`）**：清理超级面板内置目录中 6 项重复 `preset.*` 条目，统一收敛为 16 项纯净内置动作并标注 6 类触发场景；修复清空显示项后误回退显示已禁用动作流的问题；严格过滤 `enabled: false` 动作流；放开 Base64/URL 编解码覆盖任意选中文本；将固定 `Sleep(50)` 替换为 `220ms` 有界前台窗口就绪等待；动作流脚本编辑器内置 **PowerShell (UTF-8)**、**Python**、**Node.js** 与 **AHK v2** 四套开箱即用标准输入模板。",
+              "**翻译渠道切换防回弹（`#447`）**：以 C++ 后端 `activeProfileId` 为唯一事实源统一持久化对齐，彻底解决切换翻译渠道后自动跳回原渠道的问题，并移除相互冲突的旧版底部三场景工作台。",
+              "**全站表单基线统一与克制精雕胶囊体系（`#451`）**：将全站 130+ 处表单输入框、多行文本框与按钮统一收口至标准高宽与垂直居中原语，并在测试中落地永久静态源码门禁杜绝裸控件回退；同步将动作流卡片与全站设置页的触发场景/状态标签升级为圆润柔和的全胶囊样式，物理按键键帽与等宽代码徽章继续保持利落圆角矩形以便一眼区分。"
+            ]
+          }
+        ]
+      },
+      "en": {
+        "summary": "Welcome to **Tools3000 v1.7.17** (compared against **v1.7.16**). This release delivers a **Least-Privilege Medium-IL GPUI UI Architecture** restoring native drag-and-drop even in elevated mode, **One-Shot Region Workflows**, **Latency-Aware OCR GPU Auto-Demotion & Residency Controls**, **Custom Multi-Level Shortcut Directories**, **WPS Custom File Dialog Assistant**, **Directory Opus 13 & 360 Desktop QuickLook Preview**, **Super Panel SSOT & External Script Stdin Templates**, and comprehensive reliability and UI craft upgrades across Capture, Clipboard, Translation, and Settings:",
+        "counts": {
+          "feature": 1,
+          "improvement": 6,
+          "fix": 0,
+          "total": 7
+        },
+        "sections": [
+          {
+            "title": "Least-Privilege Medium-IL GPUI Host & Native Drag-and-Drop Restoration",
+            "category": "improvement",
+            "items": [
+              "**Native Drag-and-Drop Under Admin Mode**: When `Tools3000.exe` runs elevated, the pure-UI `Tools3000_GpuiHost.exe` now launches at standard **Medium IL** via the interactive shell token over a hardened Named Pipe channel with explicit foreground-window handoff—restoring full native OLE drag-and-drop across Search Quick Launch, To Do attachments, and Settings without UIPI blocks, plus a gentle duplicate-drop notice when an item is already pinned."
+            ]
+          },
+          {
+            "title": "One-Shot Region Workflows, Double-Click Copy While Annotating (`#449`), Spatial Gesture Capture (`#445`) & CAD Safe Capture",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 448,
+              "label": "#448"
+            },
+            "items": [
+              "**One-Shot Region Workflows**: Interactive region-capture workflows (such as Region OCR, Region Translate, or custom screen-region pipelines) now run immediately upon mouse release (or single-click window snap) without pausing on the capture toolbar or polluting the clipboard with an intermediate raw screenshot. Hold `Alt` on release whenever you want to stay on the toolbar to annotate first.",
+              "**Double-Click Copy & Exit While Annotating (`#449`)**: Drag-drawn annotation tools (rectangle, ellipse, line, arrow, brush, mosaic, etc.) now support double-clicking empty canvas areas or hollow shape interiors to copy and finish immediately—atomically removing any accidental first-click micro-stroke—while click-stamp tools (text, step counter, spotlight, magnifier) remain guarded. Configurable via `Settings -> Capture -> Double-click copies while annotating`.",
+              "**Gesture Spatial Bounds Capture (`#445`)**: Added two optional gesture builtin commands (`Screenshot from Gesture Bounds` and `Silent OCR & Copy from Gesture Bounds`) that capture the exact screen bounding box swept by your mouse gesture.",
+              "**Industrial CAD/3D Safe Capture & Unclean-Shutdown Diagnostics (`#448`)**: Automatically detects legacy industrial CAD/3D DCC windows (such as CAXA 2021) and downgrades window probing to geometry-only safe mode (bypassing invasive UIA/MSAA queries); added previous-session unclean-shutdown tail breadcrumbs (`crashes/last_unclean_tail.log`) and redacted local Windows Event Log WER `1000/1001` summaries to feedback diagnostics."
+            ]
+          },
+          {
+            "title": "OCR Cold-Start Speedup, Slow-GPU Auto-Demotion, Compute Backend & Worker Idle Residency",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 454,
+              "label": "#454"
+            },
+            "items": [
+              "**Fast Failover & Slow-GPU Auto-Demotion**: Tightened OCR cold-start timeout to `30s` with single-timeout CPU fallback and added latency-aware slow-DirectML GPU auto-demotion (cached in `OcrProbeCache`) so sluggish integrated/older GPUs automatically switch to fast CPU inference instead of stalling single-line recognition.",
+              "**Explicit Compute & Residency Controls**: Added **OCR Compute Backend** (`Auto / GPU / CPU`) and **OCR Worker Idle Lifetime** (`Auto`, `Session Resident` with soft memory trim, or custom `1–1440` minutes) under `Settings -> OCR & Translate`."
+            ]
+          },
+          {
+            "title": "Custom Multi-Level Shortcut Directories (`#452`, thanks `@qianginfo`) & WPS Custom File Dialog Assistant",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 446,
+              "label": "#446"
+            },
+            "items": [
+              "**Custom Shortcut Directories (`#452`)**: Added `Settings -> File Search -> Custom Shortcut Directories` supporting up to 32 custom directories (recursive up to 6 levels, max 2,048 `.lnk`/`.url` shortcuts), indexed offline with full Launcher-First priority and zero waking of the background MFT search service.",
+              "**WPS Office Custom File Dialog Assistant (`#446`)**: Decoupled File Dialog Assistant host discovery with a dedicated WPS Office custom open/save dialog adapter featuring 3-layer false-positive guards, bounded UIA navigation, quick folder ribbon, and inline search."
+            ]
+          },
+          {
+            "title": "Clipboard Fixed Anchor Protection (`#453`) & Optional Per-Category List Density",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 450,
+              "label": "#450"
+            },
+            "items": [
+              "**Strict Fixed-Position Isolation (`#453`)**: Physically separated `Fixed Position` (`fixedX/Y`) from `Remember Last Position` (`lastX/Y`); dragging the clipboard window in Fixed mode never overwrites your configured anchor coordinates.",
+              "**Optional Per-Category Density Memory (`#450`)**: Added an opt-in setting (`Settings -> Clipboard -> Remember list density per category`, off by default) so each tab (`All / Pinned / Text / Image / Files / Color`) can keep its own Comfortable/Standard/Compact density, paired with a non-blocking one-time inline micro-guide on first density switch and a one-click reset button in Settings."
+            ]
+          },
+          {
+            "title": "QuickLook Support for Directory Opus 13 & 360 Desktop Assistant",
+            "category": "feature",
+            "attribution": {
+              "issueNumber": 333,
+              "label": "#333 · thanks @iverjun"
+            },
+            "items": [
+              "Added Space-bar quick preview adapters for **Directory Opus 13** (using official `dopusrt.exe /info <xml>,listsel` at Medium IL with UIA fallback) and **360 Desktop Assistant** (3-tier zero-clipboard selection detection), each individually toggleable under `Settings -> Modules -> QuickLook`."
+            ]
+          },
+          {
+            "title": "Super Panel SSOT & Script Stdin Templates (`#404`, thanks `@EyoungShieh1992`), Translate Channel Persistence (`#447`) & Settings Craft",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 451,
+              "label": "#451 · thanks @LiangDongXing-cn"
+            },
+            "items": [
+              "**Super Panel SSOT & Workflow Scripting (`#404`)**: Deduplicated 6 redundant `preset.*` items from the Super Panel builtin catalog (converging to 16 canonical builtins with trigger-scene badges), prevented empty visibility sets from falling back to disabled workflows, enforced `enabled: false` hard filtering, enabled Base64/URL tools for all selected text, replaced fixed `Sleep(50)` with bounded foreground-window readiness checks (`220ms`), and added ready-to-run stdin templates for **PowerShell (UTF-8)**, **Python**, **Node.js**, and **AutoHotkey v2**.",
+              "**Translation Channel Persistence (`#447`)**: Unified backend `activeProfileId` as the single source of truth so switching translation providers persists reliably without bouncing back, and removed the conflicting legacy bottom 3-scene panel.",
+              "**Form Control Alignment & Quiet Precision Badges (`#451`)**: Standardized every Settings input, textarea, and button onto unified height and baseline primitives (enforced by a permanent static source-tree gate) and refined scene/status tags across Workflows and Settings into clean full-pill capsules while keeping physical keycaps and code badges crisp."
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "version": "1.7.16",
+      "tag": "v1.7.16",
+      "kind": "patch",
+      "publishedAt": "2026-12-22T20:46:08Z",
+      "zh": {
+        "summary": "欢迎升级至 **Tools3000 v1.7.16**（以已正式发布的 **v1.7.15** 为对比基线）。本次版本重点推出 **SMB/NAS 网络盘与自定义目录索引**、**滚动截图 2.0（全模式回头补帧 + 静态侧栏无痕抑制 + 迷你视口雷达）**、**Win11 最大化/全屏浅色 Mica 变黑根治**、**进程外无阻塞快捷方式/文件启动隔离**，并对录屏演播室、截图美化外壳、工具栏/颜色面板、触发角显示器舞台、8 向光标、录屏倒计时与快捷键 HUD 智能躲避进行了全维度工业级视觉重塑：",
+        "counts": {
+          "feature": 1,
+          "improvement": 5,
+          "fix": 0,
+          "total": 6
+        },
+        "sections": [
+          {
+            "title": "SMB/NAS 网络驱动器、UNC 共享路径与自定义目录索引",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 363,
+              "label": "#363，感谢 @Heathcliff-third-space、@xchongwong"
+            },
+            "items": [
+              "**Everything 级双轨架构，本地与网络盘 100% 统一秒搜**：彻底突破 Windows Session 0 系统服务无法读取用户映射网盘与 NAS 凭据的限制——网络盘与自定义目录在交互用户会话中安全采集（原样继承 `Z:`/`Y:` 映射盘与群晖/威联通/fnOS/Samba 凭据），再汇入统一的 40 字节压缩内存引擎，完整享受拼音/首字母、正则、`ext:`/`path:`、大小与时间排序及虚拟视口瞬时滚动。",
+              "**实时监听 + 定时校准双保险**：通过异步 `ReadDirectoryChangesW` 配合防抖批合并，秒级同步 NAS 文件新增、删除与重命名；同时支持可配定时校准周期（`每 1/6/24 小时` 或 `仅手动`），兼容不推送变更事件的老式 Samba/NFS 共享。",
+              "**离线保留缓存 + 断网重连自动恢复**：独立双校验二进制快照（`T3KFIDX1`）按目录隔离持久化；NAS 休眠或断网时**绝不清空已建索引**（状态标注为「离线 · 缓存可用」，仍可秒搜历史文件），重连后自动恢复监听并增量校准；搜索击键热路径严格 0 网络 I/O，全文内容搜索默认跳过网络盘防拖慢 NAS，且严格恪守 `DEMAND_START` 未呼出搜索前 0 MB 驻留。",
+              "**设置页全新网络盘管理**：`文件搜索 -> 服务与索引` 的「索引驱动器范围」自动识别 Windows 映射网络盘（默认不强制勾选，勾选即启用，带远程 UNC 路径与在线/离线状态）；同步新增「**网络路径 (UNC / NAS) 与自定义目录索引**」卡片，支持直填 `\\\\服务器\\共享目录` 或浏览选择任意目录。"
+            ]
+          },
+          {
+            "title": "滚动截图 2.0：纵向/横向/全向回头补帧、左右静态侧栏抑制与迷你视口雷达",
+            "category": "improvement",
+            "items": [
+              "**全模式支持“先下滑/右滑，再回头向上/左补帧”**：纵向模式升级为双向世界坐标追踪，回头穿过已截区域时零重复拼接且平滑重定位，继续向上越过初始顶边时自动前插补全顶部内容（内存与磁盘溢出双路径完整兼容，原位裁切点自动锚定平移）。",
+              "**横向/全向首次写入保护与多尺度全局重定位**：引入覆盖掩膜（First-Write-Wins）与接缝窄带防污染羽化，回头经过已截区域绝不会被悬停提示/光标盖脏好图；快速大幅回拖丢帧时通过 `0.25x` 全画布多尺度重定位自动重新咬合。",
+              "**纵向左右静态侧栏自动无痕抑制**：自动识别聊天列表、导航侧栏与固定滚动条并从匹配区剥离，首帧完整保留原窗构图，后续分段以采样主底色自然延续并保留 1px 竖分隔线，彻底告别左侧栏文字/图标纵向重复平铺。",
+              "**侧边胶片舱实时视口雷达**：在缩略全景胶片上实时绘制通透的主题色视口追踪框与四角微晶角标，回头补帧时一眼看清当前屏幕处在整张长图中的精确位置。"
+            ]
+          },
+          {
+            "title": "Windows 11 最大化/全屏浅色 Mica 变黑根治",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 444,
+              "label": "#444，感谢 @0o-0"
+            },
+            "items": [
+              "**全 5 大主窗 + 3 大材质浮窗统一根治**：为设置、搜索、待办、QuickLook、独立翻译、托盘、超级面板与速记窗统一挂载 GPUI 专属最大化与材质守护，最大化时精准收敛至目标屏安全工作区（支持四边常驻任务栏、自动隐藏任务栏 2px 退让与无任务栏副屏避让），杜绝溢出覆盖任务栏；拦截系统 `ImmersiveColorSet` 广播冲翻应用锁定明暗；进入真物理整屏全屏时自动切换同明暗不透明瓷纸色板杜绝露纯黑底，退出瞬间无损恢复 Mica/Acrylic。"
+            ]
+          },
+          {
+            "title": "美化外壳新增细线预设、连续滑块、配置记忆、极简边影与撕裂边缘",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 443,
+              "label": "#443"
+            },
+            "items": [
+              "**新增 `4px 超细线` / `6px 细线` 预设与 `0~96px` 手动连续滑块**：保留既有全部画布渐变预设原汁原味不变，细线留白下自动优化同心圆角与去脏黑影，菜单内嵌连续滑块实时微调，所有外壳配置自动记忆跨会话沿用。",
+              "**新增「极简边影」白底防粘连模式**：零彩色大画布、零假标题栏，自动采样四边亮度叠加 1px 抗锯齿冷灰发丝描边与柔和透明悬浮阴影，白底截图贴进 Word / 飞书 / Notion 边界清晰分明。",
+              "**新增「撕裂边缘」现代纸张撕口模式**：支持底边、上下、左右、四边预设及四边独立勾选，采用确定性抗锯齿纸张锯齿波形与随齿透明落影，实时 Direct2D 预览与导出 100% 一致。"
+            ]
+          },
+          {
+            "title": "截图视觉、实心锥形箭头（`#436`）、高 DPI 标注比例、Figma/macOS 光标与 HUD 智能躲避",
+            "category": "improvement",
+            "items": [
+              "**新增实心锥形箭头（`#436`）**：箭头样式下拉菜单新增「实心锥形 (`Solid Tapered`)」（严格保留原有默认初始样式不变），预览、导出、命中与持久化全链路打通。",
+              "**彻底修复高 DPI 截图标注初始尺寸**：统一几何线宽、箭头尺寸与文本框字号的逻辑 DIP / 物理像素转换（150%/200% 高分屏不再出现蚂蚁箭头或发丝细线），根治调节滑块/滚轮导致字号二次缩水的问题，并将默认逻辑字号提升至更易读的 `22 DIP` 与舒展空框尺寸。",
+              "**全方位视觉与动效精雕**：选区框升级为 Apple / CleanShot 极简微晶双细线；常规截图工具栏质感对齐长截图控制栏并重塑颜色/线型/粗细面板（同心留白聚焦环 + 分段控制器 + 可视圆点粗细）；8 向缩放与旋转光标重绘为 Figma / macOS 实心锐利矢量双箭头；录屏倒计时重构为 Screen Studio 级极简磨砂数字脉冲（去除繁杂进度环）。",
+              "**HUD 智能躲避分级逃逸 + 零残影兜底**：将样式弹窗、滑块、菜单与所有交互浮层统一纳入高优先级硬禁区，强制压倒选区框触发丝滑逃逸；极窄屏幕确实无处躲避时平滑淡出至完全透明（消除残留灰雾），弹窗关闭后自动浮现。"
+            ]
+          },
+          {
+            "title": "录屏演播室去塑料感重塑、触发角同源显示器舞台与防连坐无阻塞启动加固",
+            "category": "feature",
+            "items": [
+              "**录屏演播室无缝精密工作台重塑**：继续跟随系统明暗主题，浅/深双主题同步废除 4 块白圆角塑料盒套娃，升级为 1px 发丝无缝拼接的原生 NLE 工作台，重塑精密滑块、分段控制器、居中圆形主播放走带、纯净空轨道与统一导出/关闭弹窗。",
+              "**触发角舞台复用同源 Studio Display 硬件显示器**：直接复用窗口分屏同款铝合金窄边显示器与支架底座，移除挡在屏幕中央的大白卡、外部杂乱引线与多余 `1` 圆球，8 热区严格像素对称内嵌屏幕内缘，清晰区分「当前编辑（唯一主题高亮）」与「已配置（翡翠绿点）」。",
+              "**根治 `.lnk` 目录快捷方式卡死与防连坐隔离加固**：新增纯只读二进制 MS-SHLLINK 解析器，指向本地目录的快捷方式毫秒直达目录打开路径；彻底移除跨进程 COM `IShellDispatch2` 1500ms 阻塞与 `std::thread::detach()` 游离 COM 线程隐患，改用原生 Medium IL 令牌 `CreateProcessWithTokenW` 进程外隔离启动；快速启动卡片新增 500ms 幂等防连点，并在发布门禁 `check-resilience.mjs` 新增零容忍 `[Rule-R6-NoDetachedComThread]` 规则永久锁死防回退。"
+            ]
+          }
+        ]
+      },
+      "en": {
+        "summary": "Welcome to **Tools3000 v1.7.16** (compared against **v1.7.15**). This release introduces **SMB/NAS Network Drive & Custom Folder Indexing**, **Scrolling Capture 2.0 (Bidirectional/Omni Backtrack & Fill + Static Sidebar Suppression + Live Viewport Radar)**, **Win11 Fullscreen/Maximized Mica Fix**, **Out-of-Process Non-Blocking Shell Launching**, and a comprehensive **UI Craft Overhaul** across the Recording Studio, Screenshot Toolbar & Beauty Shell, Hot Corners Display Stage, 8-Way Resize Cursors, Countdown Motion, and Smart HUD Avoidance:",
+        "counts": {
+          "feature": 1,
+          "improvement": 5,
+          "fix": 0,
+          "total": 6
+        },
+        "sections": [
+          {
+            "title": "SMB/NAS Network Drive, UNC Share & Custom Folder Indexing",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 363,
+              "label": "#363 · thanks @Heathcliff-third-space & @xchongwong"
+            },
+            "items": [
+              "**Dual-Track Everything-Grade Architecture**: Runs network and custom folder crawling inside your interactive Windows user session—inheriting mapped drive letters (`Z:`, `Y:`) and Synology / QNAP / fnOS / Samba credentials cleanly—while streaming compact entries into the unified 40-byte in-memory search engine alongside local NTFS MFT volumes.",
+              "**Real-Time Watching + Scheduled Sync**: Uses asynchronous `ReadDirectoryChangesW` with debounced batching for near-instant create/delete/rename updates, paired with configurable periodic rescan intervals (`1h / 6h / 24h / Manual`) for Samba/NFS shares that do not emit change events.",
+              "**Offline Cache Retention & Auto-Reconnect**: Stores independent dual-checksum snapshots (`T3KFIDX1`) per folder; when a NAS sleeps or Wi-Fi disconnects, indexed entries remain searchable (`Offline · Cached`) instead of being wiped, and automatically resume watching and re-sync upon reconnection—with zero synchronous network I/O on the search typing hot path and strict `DEMAND_START` zero-RAM standby.",
+              "**Dedicated Settings UI**: Mapped network drives now appear directly under **Indexed Drives** (opt-in by default to avoid saturating NAS bandwidth) with remote UNC subtitles and online/offline badges, accompanied by a new **Network Paths (UNC / NAS) & Custom Folder Indexing** management card."
+            ]
+          },
+          {
+            "title": "Scrolling Capture 2.0 — Bidirectional/Omni Backtrack & Fill, Static Sidebar Suppression & Live Viewport Radar",
+            "category": "improvement",
+            "items": [
+              "**Backtrack & Prepend in All Modes**: Scrolling down (or right) and then rolling back up (or left) past the starting edge now seamlessly extends the top/left/all four canvas boundaries instead of discarding backward frames. Backtracking across already-captured areas tracks position cleanly without duplicate slices.",
+              "**First-Write-Wins Protection & Multi-Scale Global Re-Anchor**: Horizontal and 2D Omni modes now maintain a coverage mask so hover tooltips or cursors on return passes never overwrite already-clean pixels, backed by 0.25x global re-localization when fast panning temporarily loses local overlap.",
+              "**Automatic Left/Right Static Sidebar Suppression**: Detects static navigation rails and scrollbars alongside vertically scrolling chat/code panes, isolates them from match scoring, preserves the original sidebar once at the top, and extends its sampled background cleanly below—eliminating repeated sidebar tiling.",
+              "**Live Minimap Viewport Radar**: Displays a translucent accent tracking frame inside the filmstrip dock showing exactly where your live screen viewport sits within the stitched panorama."
+            ]
+          },
+          {
+            "title": "Windows 11 Maximized / Fullscreen Light Mica Blackout Fix",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 444,
+              "label": "#444 · thanks @0o-0"
+            },
+            "items": [
+              "**Zero Black Mica Voids & Zero Taskbar Overflow**: Added a dedicated GPUI maximize & backdrop guard across all 5 main windows and 3 material popups (`Settings`, `Search`, `To Do`, `QuickLook`, `Translator`, `Tray`, `Super Panel`, `Quick Add`) that clamps maximized bounds accurately to monitor work areas (including auto-hide taskbar insets and secondary monitors), prevents system `ImmersiveColorSet` broadcasts from overriding locked Light/Dark themes, and seamlessly transitions translucent materials to matching opaque porcelain surfaces during true full-monitor fullscreen before restoring native Mica/Acrylic on exit."
+            ]
+          },
+          {
+            "title": "Beauty Shell Thin-Line Presets, Manual Slider, Persistence, Minimal Frame & Torn Edge",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 443,
+              "label": "#443"
+            },
+            "items": [
+              "**4px / 6px Hairline & Thin Presets + 0–96px Manual Slider**: Added `4px` and `6px` thin-border presets alongside an inline `0–96 px` continuous padding slider with concentric corner convergence and clean low-bleed thin borders; all Beauty Shell preferences now persist automatically across sessions.",
+              "**Minimal Frame (Anti-Blend White-on-White Mode)**: Zero colored canvas and zero fake titlebar—applies an adaptive 1px antialiased hairline border plus soft transparent drop shadow so light screenshots stand out cleanly on white documents.",
+              "**Torn Edge Mode (Modern FastStone-Style Paper Cutout)**: Deterministic antialiased organic paper-tear contour with per-edge toggles (`Bottom`, `Top & Bottom`, `Left & Right`, `All`, or individual edges), matching torn-contour drop shadow, and 1:1 live Direct2D preview."
+            ]
+          },
+          {
+            "title": "Screenshot Visuals, Solid Tapered Arrow (`#436`), High-DPI Annotation Sizing, Figma/macOS Cursors & Smart HUD Avoidance",
+            "category": "improvement",
+            "items": [
+              "**Solid Tapered Arrow (`#436`)**: Added `Solid Tapered` to the arrow style menu (preserving the existing default arrow style unchanged), with 1:1 Direct2D preview, GDI+ export, hit testing, and preference persistence.",
+              "**True High-DPI Annotation Proportions**: Fixed geometric strokes, arrow heads, and text box sizes so 150%/200% displays render crisp, balanced annotations without shrinking text font sizes on slider/wheel edits; raised default logical text size to `22 DIP` with a comfortable initial box.",
+              "**Craft Visual Polish**: Upgraded selection frames to an Apple/CleanShot minimalist double hairline, aligned regular capture toolbar geometry with the Scrolling Capture bar, redesigned the color/line-style/width popover with concentric focus rings and Apple-style segmented controls, replaced blunt resize cursors with crisp Figma/macOS solid vector double-headed arrows (plus matching rotate cursors), and rebuilt the recording countdown into a minimalist frosted-glass digit pulse (no noisy progress ring).",
+              "**Tiered Smart HUD Avoidance**: Shortcut hints now track `StylePopover` and all active overlays as hard obstacles with strict priority over selection rectangles, smoothly escaping to free corners and fading cleanly to zero opacity (no gray ghost fog) on ultra-narrow screens."
+            ]
+          },
+          {
+            "title": "Recording Studio Seamless Workspace, Hot Corners Studio Display Reuse & Non-Blocking Shell Launch Isolation",
+            "category": "feature",
+            "items": [
+              "**Recording Studio UI Overhaul**: Replaced nested white rounded card boxes and chunky sliders with a seamless borderless NLE workspace across both Light and Dark themes (following system theme), featuring precision sliders, segmented controls, a centered circular transport playhead, clean empty tracks, and unified export/close dialogs.",
+              "**Hot Corners Studio Display Stage**: Reused the exact same aluminum Studio Display hardware frame from Window Management, removed the center-blocking popup card, outer leader lines, and redundant `1` badges, and embedded 8 strictly symmetrical corner/edge capsules with unmistakable Selected (accent) vs. Configured (emerald) semantics.",
+              "**Non-Blocking `.lnk` Launch & Anti-Cascading Hardening**: Added a zero-COM pure binary MS-SHLLINK parser so desktop directory shortcuts (e.g., `Folder.lnk`) route straight to `openDirectory` in milliseconds; eliminated cross-process COM `IShellDispatch2` 1500ms stalls and detached STA COM threads in favor of Medium-IL token process creation (`CreateProcessWithTokenW`) and bounded worker queues; added 500ms idempotent anti-double-click guards on Quick Launch cards and enforced `[Rule-R6-NoDetachedComThread]` in the release resilience gate."
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "version": "1.7.15",
+      "tag": "v1.7.15",
+      "kind": "patch",
+      "publishedAt": "2026-12-22T13:47:33Z",
+      "zh": {
+        "summary": "欢迎升级至 **Tools3000 v1.7.15**（以已正式发布的 **v1.7.14** 为对比基线）。本次版本聚焦**高频实机崩溃与日常痛点彻底根治**、**滚动长截图全景交互与画质重塑**、**通用上下文微引导体系**以及**发版流水线 4 层防连坐与防阻塞质量门禁**，全面覆盖多屏窗口切换、Picasa 看图器打印、Directory Opus 13.19 子目录搜索、截屏原位译图排版、长截图冻结窗格拼接与零闪烁裁切、待办清单与表单布局、剪贴板置顶防误删、手势关闭标签策略与独立「备份与同步」页面：",
+        "counts": {
+          "feature": 2,
+          "improvement": 7,
+          "fix": 0,
+          "total": 9
+        },
+        "sections": [
+          {
+            "title": "双屏窗口管理切换必崩根治与全仓防崩溃加固",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 430,
+              "label": "#430"
+            },
+            "items": [
+              "**根治双屏最小化窗口切换崩溃与卡顿**：修复副屏最小化窗口因坐标归一边界反转触发 `f32::clamp(0.10, 0.08)` 导致 `WindowKit` 进程崩溃熔断的问题；改为先提取 `GetWindowPlacement` 真实还原矩形再匹配归属显示器，并对 `src/window_kit/` 全仓动态 `clamp` 统一升级为有限值零 panic 安全原语。"
+            ]
+          },
+          {
+            "title": "Picasa 极速看图器打印彻底修复",
+            "category": "feature",
+            "attribution": {
+              "issueNumber": 423,
+              "label": "#423，感谢 @420024"
+            },
+            "items": [
+              "**告别「Windows 无法找到此图片。请检查此位置，然后重试。」**：实证定位并彻底修复 Windows 原生照片打印向导（`photowiz.dll`）异步线程跨 STA 访问已销毁代理的根因——补齐 `SHSetInstanceExplorer` 进程引用托管与 COM STA 消息泵；同步叠加文件头魔数校验（自动识别伪装扩展名，如 `.jpg` 实为 WebP）、超长路径/UNC/特殊字符（`#%?`）/云盘占位文件自动安全短路径 PNG 物化，以及 Shell `print` 动词自回环拦截。"
+            ]
+          },
+          {
+            "title": "全新非阻断上下文微引导底座与首批 2 大高频场景",
+            "category": "feature",
+            "items": [
+              "**首次 `F1` 截图顶部微晶引导胶囊**：普通截图首次触发时在屏幕顶部中央非阻断浮现微晶玻璃胶囊（0 抢焦、自适应深浅主题/高 DPI/全 16 语种），支持一键即时切换**元素吸附**（`标准区块` / `精细控件`）与**框选松手后动作**（`截图标注` / `截图并复制` / `直接 OCR` / `直接翻译`）；点「知道了」永久关闭，正常使用 3 次后自动静默毕业。",
+              "**搜索首页启动态微引导条与清晰命名体系**：首次呼出搜索时原地提供 **`快捷启动页`** / **`全部文件`** / **`最近搜索`** 所见即所得实时切换，全程保持搜索框输入焦点不打断敲键；同步将启动页两大区块清晰梳理为 **`快速启动`**（明确引导支持直接拖入软件、快捷方式、文件或文件夹）与 **`常用搜索`**，彻底消除命名歧义；在 `设置 -> 引导` 弹窗可随时一键重置全部首次微引导。"
+            ]
+          },
+          {
+            "title": "Directory Opus 13.19 子目录文件夹内搜索全线打通",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 408,
+              "label": "#408，感谢 @EyoungShieh1992"
+            },
+            "items": [
+              "**盘符根与深层子目录同样稳准**：根治高权限 Tools3000 调标准权限 `dopus.exe` 时 `dopusrt.exe /info` 被 Windows UIPI 拦截的底层问题（自动对齐非提权令牌运行）；完整兼容 DOpus 13 官方 XML 的 `tab_state=\"1\"/\"2\"`、双栏右窗 `active_tab=\"2\"` 与嵌套 `<lister>` 结构，并补齐 UIA 面包屑组装、双栏标题消歧与 Bidi 隐形控制符清洗兜底。"
+            ]
+          },
+          {
+            "title": "截屏原位译图列表与更新日志排版重建",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 428,
+              "label": "#428，感谢 @HenryTaoTao"
+            },
+            "items": [
+              "**告别 Commit/列表粘连成团与行尾蓝底残影**：引入左侧孤立圆点守卫、ISO 日期 / 时间戳 / Conventional Commits / `[Tag]` 标签 / `key: value` 短键值结构化分段守卫，以及行尾 PR/Commit Hash 超链接小块吸收与完整擦净机制，13 条更新日志逐条精准独立成段、背景擦除干净无叠字。"
+            ]
+          },
+          {
+            "title": "浏览器智能吸附粒度分级、贴图标注调用剪贴板与动作流追评闭环",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 403,
+              "label": "#403、#422、#404，感谢 @its-lis、@0xseven7、@EyoungShieh1992"
+            },
+            "items": [
+              "**照顾日常用户的智能吸附粒度（`#403`）**：新增「元素探测粒度」设置，默认采用 **`标准区块`**（自动过滤极小碎控件、稳停在完整卡片/输入框/内容区块，避免非前端用户频繁被小控件干扰），同时保留 **`精细控件`** 模式与滚轮随时上下钻，并新增 40ms 滞回防抖与滚轮层级锁定。",
+              "**贴图/截图标注文字框内直接唤出剪贴板历史（`#422`）**：在贴图二次编辑或截图文字标注输入态下精细放行剪贴板历史快捷键，窗口置顶弹出于覆盖层之上，点选条目原地插入光标或替换选区，按 `Esc` 仅关闭剪贴板并保留当前闪烁光标与标注状态。",
+              "**动作流脚本报错透传、自定义解释器、内联试跑与超级面板分类显隐（`#404`）**：告别脚本失败误报「静默翻译失败」，精准透传 Lua/外部脚本错误、`stderr` 与真实退出码（修复 Windows PowerShell 5.1 退出码透传）；新增经安全校验的「自定义解释器路径」与编辑器未保存草稿一键「测试脚本」；新增动作流自定义分组、超级面板 22 项内置项显隐开关及顶部多级分类与 `Tab` 速切。"
+            ]
+          },
+          {
+            "title": "翻译凭据防连坐、桌面图标去重、管理员拖放、悬停零抖动与 4 层防连坐/防阻塞发版门禁",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 425,
+              "label": "#425、#429、#424、#421"
+            },
+            "items": [
+              "**翻译服务配置 UTF-8 防截断连坐（`#425`）**：修复 `maskApiKeyForUi` 按字节截断劈断中文/全角/掩码点触发 `type_error.316` 导致整页设置无法保存退回默认 3 勾的缺陷，并加固坏槽位隔离与防误覆盖真实密钥守卫。",
+              "**跨双桌面快捷方式去重与静默更新幂等（`#429`）**：安装与更新时跨用户桌面（含 OneDrive 重定向）与公共桌面自动去重，原地刷新现有图标并尊重用户已删除桌面图标的选择，彻底杜绝升级出现双图标。",
+              "**管理员权限下 To Do 与设置中心无缝拖放文件（`#424`）**：全面接入 UIPI 拖放穿透桥，管理员态运行 Tools3000 也可直接从普通权限资源管理器/Arke 拖拽文件挂载至待办任务（未选中任务时自动建任务挂载）及设置页各拖放区。",
+              "**剪贴板多条置顶自定义上下排序与防误删空间不变性（`#81`，感谢 `@idesign2018`）**：全面支持多条置顶内容自由调序与持久化保存（V4 快照无缝兼容旧数据），再次粘贴/复用置顶条目绝不打乱已排顺序；提供**三重零遮挡交互**（最左侧独立 6 点拖拽排序把手 + 右键菜单移至最顶/上移/下移 + 无焦点零蜂鸣 `Alt+↑/↓/Home`）；同步重塑舒适卡片悬停交互，确保鼠标移至蓝色置顶图钉时原地 0px 零位移切换为「取消置顶」、操作条向左展开并保留行内删除（彻底杜绝手快点偏误删），清理未置顶卡片右侧歧义把手并修复预览底栏窄宽截断。",
+              "**数据统计趋势图零抖动 & 触发角现代悬浮玻璃显示器舞台（`#421`）**：锁定统计页趋势图头部与 X 轴定高消除悬停跳动并修复全仓审计检出的 2 处同类抖动；同步将「触发角」显示器模拟器全面重塑为**悬浮星光钛银/深空石墨窄边玻璃屏 + 极光氛围桌面 + 屏内纯几何发光折角与贴边光轨 + 屏外四向无截断标注胶囊**，彻底告别厚黑框、T 字灰杠与角内省略号截断。",
+              "**零隐私公开数据统计 2.0 五端升级与 `stats.html` 2.0 全面重构**：在严守零 PII、零设备 ID、零频次、四槽物理脱钩与可抓包审计红线的前提下，将 Slot 3 稳态目录升级至 `catalogRev=6`（新增 19 项纳秒去重/无锁纯布尔月活，补齐核心工具真实月活与 AI 无痕擦除、美化外壳、贴图实况选字、Everything 协议桥、超级面板与自动备份），Slot 4 升级至 8 项低熵枚举（补齐框选后 `ocr`/`translate`、搜索启动页 `recent`，新增**截图元素探测粒度 `std/fine/off`** 与**界面材质 `mica/acrylic/solid`**）；同步重构公开看板 tools3000.org/stats.html（消灭进行中时段假红跌与空白月活沙漠，升级纯 SVG 平滑面积曲线、环形图 Donut、「启用率 vs 真实月活」双轨对照与底部抓包审计实验室）。",
+              "**4 层「防连坐 & 防阻塞」质量门禁接入发版流水线**：新增第 9 重并发静态门禁 `check-resilience.mjs`（钩子热路径零阻塞、跨进程 `SendMessageW` / `INFINITE` 等待棘轮、Rust 浮点安全 `clamp` 守卫、锁内外部回调 ABBA 防死锁、UTF-8 防连坐守护）、跨端毒丸隔离合约单测、真实 Win32 假死窗口抗阻塞实测（已顺手根治超级面板抓取标题的 `GetWindowTextW` 阻塞隐患），并在本地与云端发版实机冒烟中植入 Win32 UI 消息泵心跳看门狗。"
+            ]
+          },
+          {
+            "title": "滚动长截图交互与视觉重塑、静态边栏识别改进与零闪烁四边裁切",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 434,
+              "label": "#434，感谢 @its-lis"
+            },
+            "items": [
+              "**一步直入 + 极简纯图标单行悬浮控制栏**：取消截图工具栏长截图前置 4 项下拉菜单，点击即直入「纵向 · 手动就绪态」；全新设计极简纯图标控制栏（清理表面快捷键键帽与双行冗长状态字，快捷键全收进悬停 Tooltip），内置 **`纵向 / 横向 / 全向`** 3 选 1 方向切换胶囊、独立 **`自动滚动`** 矢量图标开关（默认关闭；纵向自动下滚、横向双通道 `HWHEEL` + `Shift+Wheel` 自动右滚、全向自动优雅置灰提示），以及标注 / OCR / 贴图 / 保存 / 取消 / 完成复制与 `···` 速度菜单。",
+              "**横向/全向静态边栏识别、4K 性能减负与水印配准改进（`#434`）**：改进 Excel / WPS 等固定边栏、表头与滚动条场景下的拼接分离与最多 8 步 `Ctrl+Z` 撤回；升级多峰互功率谱相位相关与非背景静态层掩膜以提升半透明桌面水印场景的帧捕捉稳定性；同步将长截图边框窗收缩为紧贴选区的最小包围盒、钩子热路径无锁化，大幅降低 4K 重绘与置顶层竞争卡顿（复杂滚动与极限手滑拼接场景将在后续版本持续打磨）。",
+              "**右侧胶片舱降噪 + 零闪烁四边 1:1 裁切放大带**：移除右侧胶片舱底部重复的 2×2 大按钮区（统一收口至底部单一控制栏，预览面积更大）、未裁切时隐藏 `0px` 徽章；根治 1:1 裁切放大带 3 重闪烁根因（拖拽期锁定跨轴锚点、缓存窗口/画刷、防低清图闪切），跟随明暗主题渲染微晶玻璃外框、移除遮挡文字的红绿标签、采用 1px 标尺刀锋裁切线，截选框升级取景器角标，并打通纵向/横向/全向四边实时裁切与 `Shift` 精细拖拽 / 方向键逐像素微调。"
+            ]
+          },
+          {
+            "title": "待办清单与表单布局全面升级、鼠标手势关闭标签页策略、独立「备份与同步」一级页面与截图历史活画布回溯",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 432,
+              "label": "#432、#435、#437，感谢 @LiangDongXing-cn、@GH-HYL、@woniu2020-byte"
+            },
+            "items": [
+              "**待办清单与 GPUI 表单/侧栏布局重塑（`#432`）**：根治 Taffy 滚动容器子项 `flex-shrink` 压扁通病（导入 48+ 清单时左上角智能清单始终保持饱满呼吸感），将待办底部 `+ 添加任务` 栏升级为高质感悬浮玻璃录入舱，统一全站 `T3kButton` 与 `t3k_input` 垂直居中对齐与组件高度。",
+              "**鼠标手势「关闭标签页」可切换策略（`#435`）**：默认保持安全稳妥的 `仅关闭标签页 (Ctrl+W)`，同时在 `设置 -> 鼠标手势 -> 防误触与兼容` 新增 **`智能关闭（非多标签直关窗口）`** 选项，精准识别现代多标签应用，满足不同操作习惯。",
+              "**「备份与同步」升级为独立一级设置页**：将本地 `.t3kpack` 迁移包导入导出、三通道云端同步（同步盘 / WebDAV / S3·R2·OSS）、AES-256-GCM 端到端加密、云端快照与整页拖拽预检还原从「通用设置」中正式独立为左侧 `系统设置` 下的 **`备份与同步`** 一级工作台（顶部配齐实时状态与数据目录速览条，通用设置同步减负 40%）。",
+              "**截图覆盖层历史回溯（`,` / `.` / `/`）升级为全功能活画布（`#437`）**：彻底告别旧版回放历史截图时“无工具栏、十字光标卡死、所有编辑/复制快捷键被屏蔽”的只读死胡同；在 `F1` 截屏态按 `,` / `.` / `/` 调出历史截图后直接进入真实可编辑选区态，完整开放全套标注、8 控点边界内二次裁切、美化外壳、OCR、原位翻译、扫码、贴图、另存与复制（`Enter` / `Ctrl+C` / `Ctrl+T` / `Ctrl+O` / `Ctrl+S` 全放行），配套顶部中央微晶玻璃回溯条（`< | 历史回溯 N / N | > | 返回实时截屏`）、超屏长图未裁未标直出 100% 无损原分辨率，以及按 `/`、`Esc`、右键或点按钮零重捕瞬间还原实时桌面。"
+            ]
+          }
+        ]
+      },
+      "en": {
+        "summary": "Welcome to **Tools3000 v1.7.15** (compared against **v1.7.14**). This stability, precision, and UX overhaul release resolves high-impact real-world crashes and daily workflow pain points across multi-monitor WindowKit switching, Picasa Viewer printing, Directory Opus 13.19 subfolder search, in-place image translation layouts, Scrolling Capture stitching & floating controls, To Do & GPUI form ergonomics, Clipboard Pin interaction safety, Gesture CloseTab fallback policy, and standalone Backup & Sync navigation—while introducing a **non-intrusive First-Run Contextual Micro-Guide system** and a **4-layer Anti-Cascading & Anti-Blocking quality gate** across the release pipeline:",
+        "counts": {
+          "feature": 1,
+          "improvement": 7,
+          "fix": 1,
+          "total": 9
+        },
+        "sections": [
+          {
+            "title": "Multi-Monitor WindowKit Crash Fix & Full-Crate Zero-Panic Clamp Hardening",
+            "category": "fix",
+            "attribution": {
+              "issueNumber": 430,
+              "label": "#430"
+            },
+            "items": [
+              "**No More Dual-Monitor Switcher Crashes or Freezes**: Fixed a fatal `f32::clamp(0.10, 0.08)` panic triggered when switching or previewing minimized windows on secondary monitors, corrected minimized window monitor attribution via `GetWindowPlacement` normal bounds before normalizing coordinates, and replaced dynamic `.clamp()` expressions across `window_kit` with finite, inversion-safe math primitives."
+            ]
+          },
+          {
+            "title": "Picasa Viewer Native Printing Reliability Fix",
+            "category": "feature",
+            "attribution": {
+              "issueNumber": 423,
+              "label": "#423 · thanks @420024"
+            },
+            "items": [
+              "**Eliminated \"Windows cannot find this picture\" Errors**: Properly hosted the Windows Photo Printing Wizard (`photowiz.dll`) asynchronous COM STA lifetime using `SHSetInstanceExplorer` and a live STA RPC message pump so the marshaled `IDataObject` never disconnects prematurely. Added true file-header magic sniffing (catching disguised extensions such as WebP saved as `.jpg`), automatic safe short-path PNG materialization for long paths / UNC / special characters (`#%?`) / OneDrive cloud placeholders, and self-loop protection for shell `print` verbs."
+            ]
+          },
+          {
+            "title": "Non-Intrusive Contextual Micro-Guide System (First-Run Screenshot & Search Home)",
+            "category": "improvement",
+            "items": [
+              "**First-Run `F1` Capture Micro-Crystal Capsule**: On your first regular screenshot, a non-blocking Direct2D glass bar at the top center lets you tune **Element Snap** (`Standard` vs `Fine`) and **After Select** (`Annotate` / `Copy` / `Direct OCR` / `Direct Translate`) live with zero modal interruption, auto-graduating after 3 uses or one click on **Got it**.",
+              "**First-Run Search Home Preference Bar**: Instantly preview and switch between **Quick Start Page** (with clear **Quick Launch** drag-and-drop apps/shortcuts/files + **Saved Searches** sections), **All Files**, and **Recent Searches** directly inside the Search window without stealing search box focus. Reset all first-run tips anytime from `Settings -> Guide`."
+            ]
+          },
+          {
+            "title": "Directory Opus 13.19 Subfolder In-Folder Search Fix",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 408,
+              "label": "#408 · thanks @EyoungShieh1992"
+            },
+            "items": [
+              "**Subfolders Work Just Like Drive Roots**: Fixed elevated Tools3000 -> medium-integrity `dopus.exe` UIPI communication by launching `dopusrt.exe` with an aligned non-elevated user token, upgraded DOpus 13 XML parsing for `tab_state=\"1\"/\"2\"` and dual-pane `active_tab=\"2\"` plus nested `<lister>` tags, and wired full UIA breadcrumb assembly with dual-pane title disambiguation and Bidi control-character stripping."
+            ]
+          },
+          {
+            "title": "In-Place Image Translation List & Changelog Layout Rebuild",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 428,
+              "label": "#428 · thanks @HenryTaoTao"
+            },
+            "items": [
+              "**Zero Collapsed Commit Lists or Blue Pill Ghosting**: Added standalone left-margin bullet guards, structured line-head/tail segmentation (ISO dates, timestamps, Conventional Commits, `[Tag]` badges, short `key: value` rows, PR/Commit refs), and inline trailing badge absorption so 13-row changelogs stay 13 crisp individual rows with spotless background erasure."
+            ]
+          },
+          {
+            "title": "Smart Screenshot Snap Granularity, Pin Text-Box Clipboard Insertion & Action Workflows Polish",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 403,
+              "label": "#403 · #422 · #404 · thanks @its-lis · @0xseven7 · @EyoungShieh1992"
+            },
+            "items": [
+              "**User-Friendly Default Snap Granularity (`#403`)**: Browser and app UI auto-detection now defaults to **Standard Blocks** (skipping tiny sub-pixel fragments for everyday users while keeping **Fine Controls** and scroll-wheel drill-down one click away), backed by 40ms hover hysteresis debounce and wheel-locked hierarchy stability.",
+              "**Paste Clipboard History Directly Inside Pin/Capture Text Annotations (`#422`)**: Opening Clipboard History while typing in a Pin or Capture text box now bypasses capture hotkey suspension, floats topmost above the overlay, inserts selected text directly at your caret (or replaces the selection), and restores your blinking caret cleanly on `Esc`.",
+              "**Action Workflows & Super Panel Upgrade (`#404`)**: Replaced generic \"silent translate failed\" toasts with exact Lua/external script error & exit-code reporting (including Windows PowerShell 5.1 `$LASTEXITCODE` propagation), added validated **Custom Interpreter Path** support, built-in inline **Test Script** dry-runs on unsaved drafts, workflow **Categories**, and **Super Panel Built-in Visibility** toggles + multi-level category filtering."
+            ]
+          },
+          {
+            "title": "Translation UTF-8 Safety, Installer Shortcut Deduplication, Elevated Drag-and-Drop, Hover Stability & 4-Layer Anti-Blocking Pipeline Gates",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 425,
+              "label": "#425 · #429 · #424 · #421"
+            },
+            "items": [
+              "**Translation Settings UTF-8 Isolation (`#425`)**: Fixed multi-byte UTF-8 truncation in `maskApiKeyForUi` (`type_error.316`) that prevented saving custom translation services, guarded accidental masked-key overwrites, and isolated corrupt profile entries so one bad record never resets the page.",
+              "**Idempotent Single Desktop Shortcut Across Upgrades (`#429`)**: Deduplicated shortcuts across user desktop (including OneDrive redirection) and public desktop while respecting user-deleted icons during silent auto-updates.",
+              "**Elevated UIPI Drag-and-Drop Across To Do & Settings (`#424`)**: Enabled dragging local files from standard-privilege Explorer/Arke directly into elevated To Do (attaching to selected tasks or quick-creating a task) and Settings drop zones.",
+              "**Zero-Reflow Stats Chart Hover, Studio Glass Hot Corners Stage & Clipboard Pinned Reordering (`#421`, `#81`, thanks `@idesign2018`)**: Eliminated vertical jitter when hovering the 7-day trend chart in Stats Studio (plus two similar hover reflows found across GPUI views); redesigned the Hot Corners monitor stage into a floating aluminum-glass display with aurora desktop ambience, pure geometric glowing corner/edge rails, and truncation-free outer callout pills; added full custom reordering for multiple pinned clipboard entries across all three density modes (Comfortable / Standard / Compact) via left-side drag grip handles, context menu (**Move to Top / Move Up / Move Down**), and `Alt+Up`/`Alt+Down`/`Alt+Home` shortcuts with persistent V4 snapshot order; and enforced **0px spatial invariance** on Comfortable cards (hovering the blue Pin morphs in-place into Unpin while expanding inline actions leftward, preventing accidental clicks on Delete, and eliminating truncation in the preview footer).",
+              "**Open Public Stats 2.0 & Zero-PII Fine-Grained Insights (`catalogRev=6`, `Slot 4 v2`)**: Expanded zero-PII steady-state insights with 19 lock-free boolean monthly activity codes (13 core tool true-usage counterparts plus AI Inpaint, Beauty Frame, Pin Live Text, Everything IPC Bridge, Super Panel, and Auto Backup) and 2 low-entropy preference dimensions (Screenshot Element Snap Granularity `std/fine/off` and UI Surface Material `mica/acrylic/solid`), while redesigning `tools3000.org/stats.html` with smooth SVG area curves, interactive Donut charts, Enablement vs. Real Monthly Usage dual-track comparisons, and in-progress day/week badges (eliminating false red intraday drop warnings).",
+              "**4-Layer Anti-Cascading & Anti-Blocking Release Gates**: Added static hook/blocking/clamp/UTF-8 resilience scanning (`check-resilience.mjs`), cross-domain poison-pill isolation contracts, real Win32 hung-window anti-blocking tests (eliminating a blocking `GetWindowTextW` call in `NativeSuperPanelHost`), and a live Win32 UI Heartbeat Watchdog inside the packaged smoke gate."
+            ]
+          },
+          {
+            "title": "Scrolling Capture UX Overhaul, 4-Edge Static-Margin Detection & Zero-Flicker Crop",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 434,
+              "label": "#434 · thanks @its-lis"
+            },
+            "items": [
+              "**Direct 1-Click Entry & Compact Pure-Icon Floating Bar**: Removed the pre-entry 4-item dropdown—clicking Scrolling Capture now enters **Vertical Manual-Ready** mode immediately with a sleek single-row icon bar (`W × H` live counter, 3-way **Vertical / Horizontal / Omni** switcher, independent **Auto-Scroll** toggle supporting Vertical downward and Dual-Channel Horizontal rightward auto-scroll, plus `Annotate / OCR / Pin / Save / Cancel / Finish` and `···` speed menu; all shortcuts tucked cleanly into hover tooltips).",
+              "**Horizontal / Omni Static-Margin Handling, Overlay Performance & Watermark Registration Improvements (`#434`)**: Improved static frozen-column, header, sidebar, and scrollbar handling in Horizontal and 2D Omni modes with bounded 8-step `Ctrl+Z` undo, upgraded multi-peak cross-power-spectrum registration for semi-transparent desktop watermarks, and shrunk the overlay to a minimal-bounding-box lock-free window to eliminate 4K repaint and Z-order contention stalls (complex layouts and edge-case panning remain under ongoing refinement).",
+              "**Unified Dock Aesthetics & Zero-Flicker 4-Edge 1:1 Cut Loupe**: Removed the redundant 2×2 button grid from the right filmstrip dock, hid `0px` crop badges, added Light/Dark theme-adaptive translucent glass Cut Loupe with zero text-occluding pills and locked cross-axis anti-flicker, upgraded the capture perimeter to viewfinder corner brackets, and enabled 4-edge trimming (`Shift` fine drag + arrow-key 1px nudge) across Vertical, Horizontal, and Omni modes."
+            ]
+          },
+          {
+            "title": "To Do Layout Breathing Room, Gesture CloseTab Policy, Standalone Backup & Sync Page & Live-Canvas Screenshot History Recall",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 432,
+              "label": "#432 · #435 · #437 · thanks @LiangDongXing-cn · @GH-HYL · @woniu2020-byte"
+            },
+            "items": [
+              "**To Do & GPUI Form/Sidebar Overhaul (`#432`)**: Fixed Taffy scroll-container `flex-shrink` crushing when 48+ lists are imported into To Do, upgraded the bottom task composer into a substantial Floating Glass Task Composer, and unified `T3kButton` / `t3k_input` vertical centering across To Do and Settings.",
+              "**Mouse Gesture CloseTab Fallback Policy (`#435`)**: Kept safe `Ctrl+W` passthrough as the default while adding a one-click **Smart Close (Close Non-Tabbed Windows)** policy option under `Settings -> Mouse Gestures` for users who prefer closing single-window apps with their CloseTab gesture.",
+              "**Dedicated `Backup & Sync` Top-Level Settings Page**: Promoted local `.t3kpack` migration, 3-channel cloud sync (Sync Folder / WebDAV / S3-R2-OSS), E2EE, snapshots, and drag-and-drop bundle preview out of General into a standalone **Backup & Sync** page under System Settings with a live status hero strip.",
+              "**Live Editable Screenshot History Recall (`#437`, `,` / `.` / `/`)**: Upgraded `F1` screenshot history recall from a static read-only preview into a full live editable canvas (`OverlayState::Selected`)—pressing `,` / `.` / `/` immediately loads historical screenshots with the complete F1 toolbar, annotation tools, bounds-clamped 8-handle inward cropping, OCR, in-place translation, QR scan, Pin, Save, and Copy (`Enter` / `Ctrl+C` / `Ctrl+T` / `Ctrl+O` / `Ctrl+S`), paired with an interactive top-center glass recall capsule (`< | History Recall N / N | > | Live Screen`), lossless full-resolution delivery for oversized scroll captures, and zero-recapture return to the frozen desktop via `/`, `Esc`, right-click, or the capsule button."
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "version": "1.7.14",
+      "tag": "v1.7.14",
+      "kind": "patch",
+      "publishedAt": "2026-12-21T19:02:41Z",
+      "zh": {
+        "summary": "欢迎升级至 **Tools3000 v1.7.14**（以已正式发布的 **v1.7.13** 为对比基线）。本次版本带来**动作流 2.0 与透明实时直框触发**、**应用内更新 `.sig` 超时保包与双路验签加固**、**触发角现代等比空间舞台**、**Picasa 看图器原生打印**、**PS 级贴图纯净无边框模式**与 **Directory Opus 13.22 Everything IPC 完整兼容**等重磅能力，并集中根治了贴图二次编辑右键黑框、录屏演播室、结果窗位置偏移、设置页跳行、游戏热键误屏蔽与触发角配置持久化等一系列高频实机痛点：",
+        "counts": {
+          "feature": 2,
+          "improvement": 4,
+          "fix": 0,
+          "total": 6
+        },
+        "sections": [
+          {
+            "title": "动作流 2.0 强类型编排器、轻量透明直框与快速框选即 OCR / 即翻译",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 404,
+              "label": "#404，感谢 @EyoungShieh1992"
+            },
+            "items": [
+              "**动作流 2.0 可视化编排**：彻底告别冗长药丸墙，新增顶部 6 套一键模板配方、单行紧凑步骤条、支持实时中英/拼音搜索与 6 大分类页签的渐进式选择器、自动 `Text`/`Image`/`Files`/`Any` 数据流类型推导与兼容输出过滤、30+ 文本/视觉/文件处理积木（含 JSON 格式化/压缩、行去重、按行排序、去除 Markdown、5 种标识符命名转换、内联 Lua 5.5 沙箱与 0 体积 UTF-8 静默外部脚本管道），并在动作流卡片新增「设手势触发」一键直达。",
+              "**方案 B 轻量透明实时直框触发**：支持为动作流绑定「修饰键 + 鼠标左键直接框选」，复用统一底层鼠标钩子（12 DIP 死区透传不干扰正常点击）、无全屏暗罩闪动，通过 `WDA_EXCLUDEFROMCAPTURE` 透明选框 + 选区角标实时提示，松手即直通多步 OCR / 翻译 / 复制流水线。",
+              "**截图对称新增快速框选即 OCR / 即翻译**：新增 `快速框选并立即识字 (OCR)` 与 `快速框选并立即翻译` 独立热键（默认留空，方便自由将 `F1` 换绑到最顺手的入口；松手按住 `Alt` 可临时停留在工具栏），并同步扩充框选松手默认动作选项。"
+            ]
+          },
+          {
+            "title": "应用内更新 `.sig` 超时保包与 R2 镜像双路验签加固",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 420,
+              "label": "#420，感谢 @Jesswjj"
+            },
+            "items": [
+              "**根治 `.sig` 瞬时超时误判删包**：将 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig` 拉取收口为单一事实源双路辅助器，首次探测 `.sig` 超时后，安装包下载完成必自动重试补拉 `.sig`，并在本地缓存包校验（主通道与兜底通道）全线补齐 `dl.tools3000.org` R2 镜像 `.sig` 回退与内置 Ed25519 公钥零信任验真。",
+              "**50 MB 完整包零重传保包**：严格区分远端明确 `HTTP 404` 无签名与网络超时/5xx 瞬态抖动；当已下载的 `.part` 文件 SHA-256 100% 匹配且仅 `.sig` 拉取超时时，保留完整文件（含 HTTP 416 断点完成自识别）且不触发永久熔断，重试时 0 字节重传秒补 100 字节 `.sig` 即刻验签就绪。"
+            ]
+          },
+          {
+            "title": "触发角现代等比空间舞台重绘与配置持久化根治",
+            "category": "feature",
+            "attribution": {
+              "issueNumber": 416,
+              "label": "#416，感谢 @yami1772"
+            },
+            "items": [
+              "**现代等比空间热区舞台 UI**：废除旧版 3x3 九宫格大方块卡片，重绘为按用户真实显示器物理比例（16:9 / 16:10 / 21:9 / 9:16 竖屏）自适应的现代纤窄边框显示器，四角采用 L 形发光折角热区、四边采用贴边微晶胶囊光条、多屏拼缝共享边可视化呈现，中央 65%+ 留白悬浮微晶焦点 HUD。",
+              "**触发角清空冷重启零复活（`#416`）**：为 `HotCornerConfigCodec` 引入显式 `schemaInitialized` 语义并全仓排雷配置持久化路径，彻底根治清空默认触发角后冷重启复活为默认动作的问题。"
+            ]
+          },
+          {
+            "title": "Directory Opus 13.22 Everything 1.4 IPC 完整兼容与第三方文件管理器统一适配",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 418,
+              "label": "#418、#408、#412，感谢 @zhzhm2000、@EyoungShieh1992、@Zhou-YuanHang"
+            },
+            "items": [
+              "**Directory Opus 13.22 Everything IPC 兼容桥 4 重根治（`#418`）**：",
+              "完整支持 Everything 1.4 外部语法 `<...>` 递归分组与多修饰符堆叠（`nopath:`、`nocase:`、`wildcards:`、`infolder:`、`nosubfolders:`、`startwith:path:` 等）；",
+              "保障 `matchPath=false` 时显式 `path:` 子句仍精准匹配全路径；",
+              "修复未手动开启主搜索窗时外部 `WM_COPYDATA` 被静默拒查的隐藏缺陷，按需唤醒 `DEMAND_START` 搜索服务并在冷启动索引就绪前优雅重试避免空回包；",
+              "补齐 `WM_USER` `409..415` 与 `419` 能力探测只读响应（严守 `DEMAND_START` 零提前唤醒）与结构化诊断日志。",
+              "**统一文件管理器探测注册表与 RustyFiles 深度支持（`#408`、`#412`）**：将 Directory Opus（`dopus.lister`）与 RustyFiles（Rust/GPUI，`session.json` / `settings.toml` / 窗口标题 / 有界 UIA / 目录句柄多级兜底）收敛至统一 `FileManagerAdapterRegistry`，全面打通文件对话框助手（`Ctrl + G`）与文件夹内搜索；搜索结果双击「所在目录」列直接打开资源管理器并高亮选中目标文件（`#291`）。"
+            ]
+          },
+          {
+            "title": "PS 级贴图纯净无边框模式、双击关闭直达、二次编辑防黑框与 1% 精细缩放",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 417,
+              "label": "#417、#413、#393，感谢 @its-lis、@hbzyb"
+            },
+            "items": [
+              "**贴图无边框纯像素拼贴模式（`#417`）**：全局边框风格新增 `none`（无边框），彻底清除 `ShadowOnly` 残留的 1px 描边；支持单张贴图独立切换边框/阴影状态并跨会话恢复，右键新增「显示边框 / 纯净无边框（无边无影）」且支持按 `B` 键毫秒级速切，精准满足贴图对图与轻量代替 PS 拼贴工作流。",
+              "**贴图双击动作可发现性与二次编辑右键防黑框（`#413`）**：右键菜单「多贴图批量管理」直出「双击贴图动作」三选子菜单（进入标注编辑 / 折叠缩略 / 直接关闭），首次双击进编辑弹出一次性非打扰轻提示；彻底根治贴图双击进入二次标注编辑态后按右键错误退回 `Selecting` 态导致闪现全屏或局部黑框的问题（右键逐级取消工具后干净退出二次编辑并还原贴图）。",
+              "**贴图 `Alt + 滚轮` 1% 零抢焦精细缩放（`#393`）**：支持 `10%–500%` 丝滑 1% 微调，零焦点抢夺且完整避让 WindowKit `Alt + 滚轮` 调透明度钩子。"
+            ]
+          },
+          {
+            "title": "Picasa 看图器原生打印、结果窗跨屏居中记忆、设置页零跳行与游戏热键校准",
+            "category": "feature",
+            "attribution": {
+              "issueNumber": 414,
+              "label": "#414、#415、#405、#402、#403、#291、#384、#115，感谢 @ShineLinQ、@TsaiQuinn、@DarkDance007、@studentluo、@flyerhe-max"
+            },
+            "items": [
+              "**Picasa 极速看图器原生打印工作流（`#414`）**：新增 `Ctrl + P`、右键菜单与对称矢量工具栏打印入口（全 16 语种），自动将旋转态及 WebP/AVIF/HEIC/TIFF/RAW 等现代格式物化为高质量 PNG 呼起 Windows 原生照片打印向导，并内置 Win32 GDI `PrintDlgW` 兜底。",
+              "**OCR / 翻译结果窗与独立翻译窗位置偏移根治（感谢 `@ShineLinQ`）**：结果窗默认切换为 `remember` 策略（首次弹出稳居当前显示器正中，手动拖拽后按跨屏相对位置记忆；同时可选始终居中或贴近锚点，双击标题栏一键复位尺寸与位置），同步为独立翻译工作台（`Alt + Shift + T`）补齐居中首发与跨屏几何记忆。",
+              "**全仓 20+ 设置页零跳行与搜索侧栏瞬时退出**：锁定设置项严格保持原始单调顺序并加入本会话原地保活机制，点击切换任何开关/选项绝不再从鼠标下跨桶跳行或蒸发；修复全局搜索状态下点击左侧导航无响应问题。",
+              "**游戏热键误屏蔽校准（`#415`）**：收紧 `\\wegame\\` 等过宽顶层目录误判、扩充游戏启动器与 CEF 内嵌窗口白名单，并补齐 `[FullscreenHotkey]` 结构化命中原因日志便于排查。",
+              "**录屏演播室、截图打磨、鼠标手势、键盘映射宏与配置热加载并发加固（`#405`、`#402`、`#403`、`#291`、`#384`、`#115`）**：根治录屏演播室 DXGI 白屏死锁与异常内存暴涨；统一 `/capture/watermarkEnabled` 与真正透明镂空空心序号、重构浏览器多层 UI 吸附；鼠标手势升级全局继承/覆盖/精准屏蔽、一步框选 OCR 并复制（`CaptureRegionOcrSilentCopy`）与 32 点 `$1` 自由形状手绘画板；键盘映射升级多行变量模板无损粘贴、多步按键宏与一键联动动作流；为配置后台热加载补齐在途回调排空屏障与单线程 D2D 隔离守卫；校准官网统计页 `tools3000.org/stats.html` 版本分布。"
+            ]
+          }
+        ]
+      },
+      "en": {
+        "summary": "Welcome to **Tools3000 v1.7.14** (compared against **v1.7.13**). This major feature & reliability release brings **Action Workflows 2.0** with lightweight transparent region-drag triggers, a **modern proportional Hot-Corner Spatial Stage**, **Picasa Viewer native printing**, **PS-grade borderless Pin mode**, **Directory Opus 13.22 Everything 1.4 IPC full compatibility**, and **resilient in-app updater `.sig` verification**, plus comprehensive fixes across Screen Recording Studio, Pin secondary annotation, OCR/Translation placement, Settings stability, Game Hotkey detection, and Config Persistence:",
+        "counts": {
+          "feature": 1,
+          "improvement": 5,
+          "fix": 0,
+          "total": 6
+        },
+        "sections": [
+          {
+            "title": "Action Workflows 2.0, Lightweight Transparent Region-Drag Triggers & Quick Region OCR/Translate",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 404,
+              "label": "#404 · thanks @EyoungShieh1992"
+            },
+            "items": [
+              "**Typed Visual Workflow Builder 2.0**: Replaced the sprawling pill wall with 6 one-click workflow recipes, a compact single-row step ribbon, a progressive searchable/categorized step picker (6 categories + instant Chinese/English/Pinyin search), automatic `Text`/`Image`/`Files`/`Any` data-flow type inference & output filtering, 30+ text/vision/file processing steps (`json_format`, `dedupe_lines`, `sort_lines`, `strip_markdown`, case converters, inline Lua 5.5, silent UTF-8 external scripts), and one-click \"Bind Mouse Gesture\" shortcuts on workflow cards.",
+              "**Lightweight Transparent Region-Drag Triggers (Zero Dark-Backdrop Flicker)**: Bind modifier + mouse drag to draw a crisp `WDA_EXCLUDEFROMCAPTURE` transparent selection frame directly over live apps (reusing the unified `MouseHook` with a 12 DIP deadzone) and pipe the selected region straight into multi-step OCR, Translate, or Copy workflows.",
+              "**Quick Region OCR & Quick Region Translate Hotkeys**: Added dedicated `Quick OCR Capture` and `Quick Translate Capture` hotkeys (unbound by default so you can freely remap `F1` or any key; hold `Alt` on release to pause at the toolbar) alongside expanded `afterSelectionAction` choices."
+            ]
+          },
+          {
+            "title": "In-App Updater `.sig` Timeout Resilience & R2 Dual-Path Verification",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 420,
+              "label": "#420 · thanks @Jesswjj"
+            },
+            "items": [
+              "**No More False `target_no_signature` Deletion Loops**: Separated `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` fetch state in a unified SSOT helper so a transient `.sig` timeout during initial probing is retried automatically after the installer finishes downloading, with full R2 mirror `.sig` fallback across both download and cached-package checks.",
+              "**Preserve Verified 50 MB Partial Installers**: Distinguished HTTP 404 (genuinely absent `.sig`) from transient network/5xx timeouts; when the downloaded `.part` file matches SHA-256 100% and only `.sig` timed out, Tools3000 preserves the completed `.part` file (including HTTP 416 resume completion) without triggering a terminal circuit-breaker, enabling instant zero-redownload signature verification on retry."
+            ]
+          },
+          {
+            "title": "Modern Proportional Hot-Corner Spatial Stage & Config Persistence Hardening",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 416,
+              "label": "#416 · thanks @yami1772"
+            },
+            "items": [
+              "**Proportional Spatial Monitor Stage**: Replaced the old 3x3 card grid with an adaptive true-aspect monitor bezel (16:9 / 16:10 / 21:9 / 9:16 portrait), glowing L-shaped corner zones, slim glass edge capsules, multi-monitor shared-edge visualization, and a centered glass focus HUD.",
+              "**Zero-Resurrection Persistence Fix (`#416`)**: Introduced explicit `schemaInitialized` tracking in `HotCornerConfigCodec` and audited full-repo config persistence so intentionally cleared Hot Corners and dynamic maps never resurrect as default actions across cold restarts."
+            ]
+          },
+          {
+            "title": "Directory Opus 13.22 Everything 1.4 IPC Full Compatibility & File Manager Registry",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 418,
+              "label": "#418 · #408 · #412 · thanks @zhzhm2000 · @EyoungShieh1992 · @Zhou-YuanHang"
+            },
+            "items": [
+              "**Directory Opus 13.22 Everything IPC Compatibility Fix (`#418`)**: Fixed empty search results when Directory Opus queries Tools3000's Everything 1.4 IPC bridge by adding recursive `<...>` grouping & multi-modifier stacking (`nopath:`, `nocase:`, `wildcards:`, `infolder:`, `nosubfolders:`, `startwith:path:`, etc.), preserving full-path matching for explicit `path:` clauses, allowing external `WM_COPYDATA` queries to wake the `DEMAND_START` search service and wait cleanly for cold-start index readiness, and answering `WM_USER` capability probes (`409..415` & `419`) without prematurely waking the service.",
+              "**Unified File Manager Adapter Registry & RustyFiles Support (`#408`, `#412`)**: Consolidated third-party file manager folder detection into `FileManagerAdapterRegistry` SSOT covering Directory Opus (`dopus.lister`) and RustyFiles (`session.json` / `settings.toml` / title / bounded UIA / handle fallback) for both Dialog Enhancer (`Ctrl + G`) and in-folder Search, plus double-clicking the Search \"Folder\" column to reveal & highlight files in Explorer (`#291`)."
+            ]
+          },
+          {
+            "title": "PS-Grade Borderless Pin Mode, Double-Click Close Discoverability, Secondary Edit Fix & 1% Fine Zoom",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 417,
+              "label": "#417 · #413 · #393 · thanks @its-lis · @hbzyb"
+            },
+            "items": [
+              "**Pure Borderless Pin Mode (`#417`)**: Added global `none` border style, eliminated the stray 1px stroke in `ShadowOnly`, added per-pin border/shadow toggles with session persistence, right-click \"Show Border / Pure Borderless\" entries, and instant `B` key toggling for pixel-accurate Photoshop-style compositing.",
+              "**Double-Click Pin Action Discoverability & Right-Click Black-Box Fix (`#413`)**: Surfaced the 3-way \"Double-Click Action\" submenu (`Edit Markup` / `Fold` / `Close Pin`) directly in the Pin context menu, added a one-time non-intrusive hint on first double-click into edit mode, and fixed right-clicking during Pin secondary annotation mode resetting into `Selecting` state and flashing a fullscreen or partial dark overlay box.",
+              "**Zero-Focus-Steal `Alt + Wheel` 1% Fine Zoom (`#393`)**: Smooth 1% scaling across `10%–500%` without stealing foreground focus or colliding with WindowKit `Alt + Wheel` opacity hooks."
+            ]
+          },
+          {
+            "title": "Picasa Viewer Native Printing, OCR/Translation Center & Cross-Monitor Memory, Anti-Jump Settings & Game Hotkey Precision",
+            "category": "feature",
+            "attribution": {
+              "issueNumber": 414,
+              "label": "#414 · #415 · #405 · #402 · #403 · #291 · #384 · #115 · thanks @ShineLinQ · @TsaiQuinn · @DarkDance007 · @studentluo · @flyerhe-max"
+            },
+            "items": [
+              "**Picasa Viewer Native Printing (`#414`)**: Added `Ctrl + P`, context-menu Print, and a symmetric vector toolbar icon across all 16 languages—materializing rotated states and modern formats (WebP/AVIF/HEIC/TIFF/RAW) cleanly into the native Windows Photo Printing Wizard with Win32 GDI `PrintDlgW` fallback.",
+              "**OCR/Translate & Standalone Translator Placement Fix (thanks `@ShineLinQ`)**: Eliminated horizontal drift by defaulting OCR/Translate result windows to `remember` (active-monitor center on first open + cross-monitor relative drag memory, with `center` and `near_anchor` options and titlebar double-click reset), and added matching cross-monitor geometry memory for the standalone `Alt + Shift + T` Translator window.",
+              "**Zero-Jump Settings Experience & Instant Sidebar Exit**: Locked Settings rows to monotonic schema order with per-session sticky retention so toggling any option never jumps out from under your cursor, and fixed clicking sidebar items while in global search mode.",
+              "**Game Hotkey False-Positive Fix (`#415`)**: Narrowed overly broad directory matching (e.g., `\\wegame\\`), expanded launcher/CEF allowlists, and added structured `[FullscreenHotkey]` diagnostic logging.",
+              "**Screen Recording Studio, Screenshot Polish, Mouse Gestures, Keyboard Macros & Background Config Hot-Reload Safety (`#405`, `#402`, `#403`, `#291`, `#384`, `#115`)**: Fixed Studio DXGI white-screen deadlock & memory spikes; unified `/capture/watermarkEnabled` with true hollow number badges & nested browser UI snapping; shipped Mouse Gesture global inheritance/override/blocking, One-Step Region OCR & Copy (`CaptureRegionOcrSilentCopy`), and the 32-point `$1` freeform shape library; upgraded Keyboard Remapper with multiline templates, multi-step macros, and direct workflow bindings; added in-flight callback drain barriers for `ConfigManager` hot-reloads; aligned `tools3000.org/stats.html` version distribution."
+            ]
+          }
+        ]
+      }
+    },
     {
       "version": "1.7.13",
       "tag": "v1.7.13",
       "kind": "patch",
-      "publishedAt": "2026-12-21T15:00:20+08:00",
+      "publishedAt": "2026-12-21T08:03:11Z",
       "zh": {
         "summary": "欢迎升级至 **Tools3000 v1.7.13**（以已正式发布的 **v1.7.12** 为对比基线）。本次版本带来了应用内更新官方 Ed25519 发布签名、无盘符目录挂载卷原生索引、剪贴板回收站与 `Ctrl+Z` 后悔药、`Win+S` 搜索接管、文本扩展替换防残留、触发角删键重启复活与微软 To Do 导入顺序修复、桌面贴图 `Alt+滚轮` 1% 精准缩放、QuickLook 全 14 类常驻滚动条，以及全仓 14 项设置前后端一致性根治：",
         "counts": {
@@ -5329,409 +6112,6 @@
               "**No More Hardcoded In-Capture Action Keys**: You can now customize, rebind to single keys or combinations, clear (unbind), or reset to defaults the in-capture shortcuts for **Pin to Screen** (default `Ctrl+T`), **Extract Text (OCR)** (default `Ctrl+O`), **Translate In-Place** (default `Ctrl+Shift+T`), and **Scrolling Capture** (newly added default `Ctrl+L`) directly inside `Settings -> Capture & Record -> Screenshot & Markup`.",
               "**Clear Separation in the Shortcuts Overview (`Settings -> Shortcuts`)**: Added a dedicated **In-Feature Contextual Shortcuts** section (distinct from **Global Shortcuts**) displaying all in-capture shortcuts — including Pin, OCR, Translate, Scrolling Capture, and Region Reuse — clearly labeled as feature-scoped (active only while the capture overlay is open, never occupying system-wide global hotkeys, and checking conflicts only within the capture context). Both pages stay synchronized in real time, and unified search filters global and contextual shortcuts together.",
               "**Dynamic UI Sync Everywhere**: Toolbar hover tooltips, accessibility hints, the bottom-left shortcut guide overlay, and the live scrolling-capture control bar keycaps & pin shortcut all update dynamically to match your custom bindings (and automatically hide when unbound)."
-            ]
-          }
-        ]
-      }
-    },
-    {
-      "version": "1.6.13",
-      "tag": "v1.6.13",
-      "kind": "patch",
-      "publishedAt": "2026-12-04T02:03:21+08:00",
-      "zh": {
-        "summary": "欢迎升级至 **Tools3000 v1.6.13**（以已正式发布的 **v1.6.12** 为对比基线）。本版本带来多项高频生产力大升级与深度稳定性修复，涵盖统一键盘映射引擎、独立窗口防遮挡录屏、文件对话框切窗自动同步与直接打字搜索、搜索即时计算器、触发角自定义快捷键，以及截图防闪烁、斜向手势、窗口速切、长截图与机械硬盘/WebView2 自愈等全链路打磨。",
-        "counts": {
-          "feature": 1,
-          "improvement": 6,
-          "fix": 0,
-          "total": 7
-        },
-        "sections": [
-          {
-            "title": "升级为统一「键盘映射」模块：单键/快捷键改键与无黑框运行外部程序",
-            "category": "improvement",
-            "attribution": {
-              "issueNumber": 58,
-              "label": "#58，感谢 @Dreamboat-Q"
-            },
-            "items": [
-              "**一套工作台覆盖四大改键场景**：将原「Caps 引导改键」全面升级为统一「键盘映射」模块（`设置 -> 功能模块 -> 键盘映射`，默认关闭零钩子；老版本 Caps 引导配置升级后首次启动自动无损迁入）：",
-              "**单键改单键**：如 `CapsLock -> Esc`、`Insert -> Delete`、`F1 -> F2`；",
-              "**单键发组合快捷键**：如 `CapsLock -> Ctrl+Shift+Esc`、`F1 -> Win+Tab`、`Insert -> Ctrl+C`；",
-              "**快捷键改快捷键**：如 `Ctrl+Q -> Ctrl+W`、`Ctrl+Shift+S -> Ctrl+Alt+S`、`Win+Alt+V -> Win+Shift+V`，差量同步修饰键不抖动不卡键；",
-              "**单键/快捷键带参运行外部程序**：支持浏览可执行文件或脚本、自定义命令行参数与工作目录、默认**静默无黑框运行**（如 `C:\\Windows\\nircmd.exe` 搭配 `changesysvolume -2500` 调节音量）、可选管理员权限及弹窗内一键「测试运行」即时校验。",
-              "**全局 + 按应用独立配置 + 可选 CapsLock 引导层**：支持按前台软件独立覆盖规则与游戏/远控一键排除；内置独立开关保留熟悉的 `CapsLock + I/J/K/L / Vim / E/S/D/F` 导航预设；永久保护 `Ctrl+Alt+Delete` 与 `Win+L` 不可拦截，日常未映射按键纳秒级直通零感知。"
-            ]
-          },
-          {
-            "title": "独立窗口防遮挡录屏、仅录单应用声音与静默后台模式",
-            "category": "improvement",
-            "attribution": {
-              "label": "感谢 Linux.do @Jin"
-            },
-            "items": [
-              "**纯净窗口录制（防遮挡不穿帮）**：录屏点选窗口后可一键切换为「窗口录」，即使目标窗口（如腾讯会议、浏览器或文档）被其他软件完全盖住，依然持续 60FPS 纯净录制目标画面且不拍进其他窗口；支持自动隐藏系统采集黄框，目标窗口关闭时自动优雅封尾保存；",
-              "**仅录目标窗口声音**：在录屏更多设置中新增「仅录目标窗口声音」选项（Windows 10 20348+ / Windows 11），精准隔离所录应用的音频，不混入其他聊天或系统提示音（旧版系统自动平滑回退全系统声音）；",
-              "**灵动岛「后台」静默置底与最小化保活**：录制悬浮条新增「后台」按钮，一键将录制窗口静默置底于其他工作窗口之后继续 60FPS 流畅绘制（停止录制自动还原）；即便手动最小化窗口，也保持末帧画面不黑屏、录音 100% 连续不断流。"
-            ]
-          },
-          {
-            "title": "文件对话框「切窗自动同步路径」与直接打字搜索",
-            "category": "improvement",
-            "attribution": {
-              "label": "感谢 Linux.do @calg"
-            },
-            "items": [
-              "**切窗自动同步路径（Auto-Switch）**：从系统的打开/保存文件对话框切换去资源管理器（或支持的第三方文件管理器）浏览目录，再切回对话框时，免按任何快捷键自动跳转到刚刚查看的文件夹；严格保留另存为文件名、避让软件安装向导，且脱离工具条独立生效；",
-              "**文件对话框直接打字唤起内嵌搜索**：当焦点在对话框文件列表区时，直接敲击字母或数字即可自动带入首字符秒开内嵌极速搜索；智能避让文件名输入框、地址栏、`F2` 重命名与空格快速预览；",
-              "**原生资源管理器直接打字搜索（可选）**：在 `设置 -> 文件对话框助手` 中新增独立可选开关（默认关闭），开启后在 Windows 原生资源管理器文件列表区直接打字即可唤起内嵌搜索，并在 Windows 11 多标签页内原地跳转或高亮定位目标文件。"
-            ]
-          },
-          {
-            "title": "搜索中心新增即时离线计算器、移除写死 `F1` 与修复系统命令原生图标",
-            "category": "improvement",
-            "attribution": {
-              "label": "感谢 Linux.do @calg"
-            },
-            "items": [
-              "**即时离线计算器**：在 `Alt + Space` 搜索框中直接输入算式（如 `23*5+5`、`(128+64)/4` 等）即可在结果顶部即时展示高精度计算结果卡片，回车或点击一键复制；旁路展示绝不干扰 `*` 模糊通配符、文件检索与文档内容搜索；",
-              "**消除搜索页 `F1` 冲突**：移除搜索界面写死的 `F1` 帮助快捷键，改为点击顶部帮助按钮或空态提示条打开语法指南，彻底避免与截图 `F1` 快捷键打架；",
-              "**恢复系统命令原生图标**：修复搜索 `env` 等 `.cpl` / `.msc` 系统管理工具时显示通用默认图标的问题，准确还原 Windows 系统自带原生图标。"
-            ]
-          },
-          {
-            "title": "截图固定比例松手防缩水与网页密集元素防闪烁优化",
-            "category": "improvement",
-            "attribution": {
-              "label": "感谢 Linux.do @jiujiula99、@calg"
-            },
-            "items": [
-              "**固定比例所见即所得**：修复开启固定比例（如 `1:1`）框选截图松手瞬间选区变小、光标下方多余高亮以及固定比例跨次截图残留锁死的问题；点击顶部尺寸条上的比例徽章即可一键解锁回自由模式；",
-              "**网页密集元素四层防闪烁**：优化鼠标在网页大量紧凑卡片/按钮之间的缝隙快速划过时的自动元素捕捉稳定性，避免缝隙处反复跳回整页大框引发的视觉闪烁，同时保持相邻控件之间 0ms 干脆利落的切换手感。"
-            ]
-          },
-          {
-            "title": "触发角新增系统级动作与斜向鼠标手势识别修复",
-            "category": "feature",
-            "attribution": {
-              "issueNumber": 56,
-              "label": "#56、#57，感谢 @Dreamboat-Q"
-            },
-            "items": [
-              "**触发角支持「显示开始菜单」与「发送自定义快捷键」（#57）**：可在屏幕四角直接绑定弹出 Windows 开始菜单，或发送任意自定义快捷键组合，原生支持录制并稳定触发 `Win`、`Win+Tab`、`Win+E`、`Ctrl+Shift+Esc`、`Alt+Tab` 等系统组合键；",
-              "**全面修复斜向手势误判与相似轨迹开关保存（#56）**：优化斜向轨迹几何判定，自然划出的斜线手势（如右上、左下等）不再轻易误判为连续两段直角方向；修复取消勾选「替换所有相似手势轨迹」保存后自动恢复勾选的问题。"
-            ]
-          },
-          {
-            "title": "WebView2 进程异常自愈、机械硬盘流畅度、窗口速切与长截图修复",
-            "category": "improvement",
-            "attribution": {
-              "issueNumber": 53,
-              "label": "#53 @fxzou、#55 @KittyBug、#59 @xwshan · 感谢 Linux.do @薛定谔的狗"
-            },
-            "items": [
-              "**WebView2 崩溃/被强杀后自动无感自愈（#59）**：搜索、设置、托盘、剪贴板与快速预览五大窗口全面接入浏览器进程异常退出监听与自动重建机制，即使后台 WebView2 进程意外退出或被手动结束，再次打开即可自动恢复，不再永久停留在启动加载界面；同步大幅削减闲置落盘、重复验签与禁用模块无用请求，显著改善机械硬盘设备打开托盘菜单与搜索界面的流畅度；",
-              "**窗口速切 (`Alt+Tab`) 与长截图手动滚动稳定性提升（#53、#55）**：根治 Windows 11 下按住 `Alt` 连按 `Tab` 触发系统原生切换或松手卡死的问题，精准识别仅在全屏游戏下自动静默；优化长截图手动滚轮接管体验，放慢滚动可自动续接，不再动辄误报「滚动过快」而中断拼接。"
-            ]
-          }
-        ]
-      },
-      "en": {
-        "summary": "Welcome to **Tools3000 v1.6.13** (compared against **v1.6.12**). This feature and stability milestone introduces a unified **Keyboard Remapper** (replacing CapsLayer with zero-loss auto-migration), **occlusion-proof WGC Window Recording** with per-app audio isolation, **Listary-style File Dialog Auto-Switch & Direct-Type Search**, an **instant offline Search Calculator**, **Hot Corner Start Menu & custom shortcut actions**, **anti-flicker capture detection**, and major **WebView2 crash self-healing & HDD responsiveness** upgrades:",
-        "counts": {
-          "feature": 1,
-          "improvement": 5,
-          "fix": 1,
-          "total": 7
-        },
-        "sections": [
-          {
-            "title": "**Unified Keyboard Remapper (Key/Shortcut Remap, Silent CLI/App Launcher & CapsLock Layer)** *(#58, thanks to `@Dreamboat-Q`)*",
-            "category": "improvement",
-            "items": [
-              "**Four Remapping Workflows in One Clean Workbench**: Evolved the former CapsLayer module into the unified **Keyboard Remapper** (`Settings -> Modules -> Keyboard Remapper`, default OFF with zero hooks; existing CapsLayer configurations migrate automatically on first launch). Supports **Single Key -> Key** (`CapsLock -> Esc`, `Insert -> Delete`), **Single Key -> Shortcut** (`F1 -> Win+Tab`, `Insert -> Ctrl+C`), **Shortcut -> Shortcut** (`Ctrl+Q -> Ctrl+W`, `Win+Alt+V -> Win+Shift+V`), and **Key/Shortcut -> Run Program or CLI Tool** with custom arguments, working directory, **silent no-console-flash execution**, admin option, and a **Test Run** button (e.g., `nircmd.exe changesysvolume -2500`).",
-              "**Per-App Profiles, Optional CapsLock Layer & Safety Guardrails**: Configure rules globally or override per application, keep or disable the ergonomic `CapsLock + I/J/K/L / Vim / E/S/D/F` navigation layer independently, and rely on built-in OS protection (`Ctrl+Alt+Delete` and `Win+L` are never intercepted) plus nanosecond pass-through for unmapped keys."
-            ]
-          },
-          {
-            "title": "**Occlusion-Proof Window Recording (WGC), Per-App Audio & Silent Background Mode** *(thanks to Linux.do `@Jin`)*",
-            "category": "improvement",
-            "items": [
-              "**Record Only the Target Window**: When selecting a window in screen recording, switch cleanly to **Window Record** — the selected window (such as a meeting or browser window) keeps recording smoothly at 60 FPS even when covered by other windows, automatically hides the yellow capture border on supported Windows builds, keeps the audio stream intact if minimized, and gracefully finishes saving if the window closes.",
-              "**Per-App Audio & Background Send-to-Back**: Toggle **Target Window Audio Only** in the recording menu (Windows 10 20348+ / Windows 11, gracefully falling back to system audio on older builds) so unrelated notification sounds stay out of your recording, and use the floating pill's **Background** button to push the window quietly behind your work instead of minimizing it."
-            ]
-          },
-          {
-            "title": "**File Dialog Auto-Switch & Direct-Type Inline Search** *(thanks to Linux.do `@calg`)*",
-            "category": "improvement",
-            "items": [
-              "**Automatic Path Sync (Auto-Switch)**: Switch from a Windows Open/Save dialog to Explorer (or a supported third-party file manager) and switch back — the dialog automatically jumps to that folder without pressing any hotkey, while strictly preserving Save-As filenames and staying clear of installer wizards.",
-              "**Direct-Type Inline Search**: Start typing letters or numbers directly inside a file dialog's file list to summon inline search with your first character pre-filled (strictly avoiding filename inputs, address bars, `F2` rename, and `Space` QuickLook). An optional opt-in toggle is also available for native Windows Explorer (default OFF), navigating in-place inside Windows 11 tabs."
-            ]
-          },
-          {
-            "title": "**Search Instant Offline Calculator, Mouse-Only Help & Native System Command Icons** *(thanks to Linux.do `@calg`)*",
-            "category": "improvement",
-            "items": [
-              "**Instant Offline Calculator**: Type math expressions like `23*5+5` or `(128+64)/4` directly in `Alt + Space` Search to see live results in a non-intrusive banner above regular results (never blocking `*` wildcard or file/content searches); press `Enter` or click to copy.",
-              "**Zero Hardcoded `F1` & Crisp Native Icons**: Removed the hardcoded `F1` help shortcut inside Search so it never collides with your screenshot hotkey (syntax help now opens cleanly via mouse click), and restored authentic native icons for `.cpl` / `.msc` system commands such as `env`."
-            ]
-          },
-          {
-            "title": "**Precision Capture Aspect-Ratio Fix & Four-Layer Anti-Flicker Detection** *(thanks to Linux.do `@jiujiula99`, `@calg`)*",
-            "category": "improvement",
-            "items": [
-              "**Zero Shrink on Release**: Fixed locked aspect-ratio selection shrinking or shifting on mouse release, prevented unwanted highlight overshoot beyond the cursor, cleared sticky aspect-ratio locks between sessions, and made the HUD aspect-ratio badge clickable to unlock back to Free mode.",
-              "**Smooth Web Element Snapping**: Eliminated rapid box flickering when gliding across narrow gaps between dense web elements by adding asymmetric expansion dwell, fast-sweep velocity throttling, and brief damped transitions."
-            ]
-          },
-          {
-            "title": "**Hot Corner Enhancements & Diagonal Mouse Gesture Fixes** *(#56, #57, thanks to `@Dreamboat-Q`)*",
-            "category": "feature",
-            "items": [
-              "**Hot Corner Start Menu & Custom Shortcuts (#57)**: Added **Show Start Menu** and **Send Custom Shortcut** actions to Hot Corners, with native recording support for system combos such as `Win`, `Win+Tab`, `Win+E`, `Ctrl+Shift+Esc`, and `Alt+Tab`.",
-              "**Reliable Diagonal Gestures & Persistence (#56)**: Improved diagonal gesture geometry recognition so natural diagonal strokes are no longer misclassified as two-step orthogonal moves, and fixed the **Replace all similar gesture tracks** toggle failing to save when turned off."
-            ]
-          },
-          {
-            "title": "**WebView2 Crash Self-Healing, HDD Responsiveness, Quick Switch & Scrolling Capture Fixes** *(#53 `@fxzou`, #55 `@KittyBug`, #59 `@xwshan`; thanks to Linux.do `@薛定谔的狗`)*",
-            "category": "fix",
-            "items": [
-              "**Automatic Recovery After WebView2 Process Exit (#59)**: All five WebView2 windows (Search, Settings, Tray, Clipboard, QuickLook) now automatically detect browser process termination and rebuild cleanly instead of staying stuck on the loading screen, while eliminating needless HDD disk flushes, redundant Authenticode checks, and disabled-plugin IPC warnings.",
-              "**Rock-Solid `Alt+Tab` Quick Switch (#53) & Manual Scroll Capture (#55)**: Fixed Windows 11 `Alt+Tab` multi-tap falling back to native switcher or stalling on release, added intelligent game-only auto-mute, and enabled instant physical wheel takeover during scrolling capture without premature \"scrolling too fast\" aborts."
-            ]
-          }
-        ]
-      }
-    },
-    {
-      "version": "1.6.12",
-      "tag": "v1.6.12",
-      "kind": "patch",
-      "publishedAt": "2026-12-03T16:08:15+08:00",
-      "zh": {
-        "summary": "欢迎升级至 **Tools3000 v1.6.12**（以已正式发布的 **v1.6.11** 为对比基线）。本版本保持贴图默认快捷键为 `F3` 不变，同时彻底消除界面中各处写死的 `(F3)` 提示，将贴图快捷键与按软件排除入口补齐到截图设置页，并统一优化了全站排除冲突应用的图标与直白文案。",
-        "counts": {
-          "feature": 0,
-          "improvement": 2,
-          "fix": 0,
-          "total": 2
-        },
-        "sections": [
-          {
-            "title": "贴图快捷键入口补齐与全链路消除硬编码 `(F3)`",
-            "category": "improvement",
-            "attribution": {
-              "issueNumber": 54,
-              "label": "#54，感谢 @54maxwu"
-            },
-            "items": [
-              "**贴图设置页直达改键与按软件排除**：在 `设置 -> 截图与录屏 -> 贴图与固定选区` 顶部新增「将剪贴板内容贴图 (`Pin Paste`，默认 `F3`)」快捷键设置行，支持一键自定义、清空解绑或指定在特定软件（如 VS Code）中禁用此快捷键；同步为「截图与标注」的 `F1` 截图行配齐同款排除应用按钮，并接入设置顶部搜索（搜索 `F3` 或 `排除` 即可直达）；",
-              "**托盘菜单与剪贴板按钮实时联动**：系统托盘右键菜单「剪贴板贴图」与剪贴板悬浮窗图片「贴图」按钮不再硬编码写死 `(F3)`，改为实时跟随当前真实快捷键显示（改键后自动显示新快捷键，清空解绑后纯净显示按钮名称）；",
-              "**修复自定义含 `Shift` 组合键时贴图去重失效**：修复将贴图快捷键自定义为含 `Shift` 的组合键（如 `Ctrl+Shift+V`、`Shift+F3`）时，每次触发均误判为强制复制新副本而绕过防重复贴图去重的问题。"
-            ]
-          },
-          {
-            "title": "全站快捷键「排除应用」图标与大白话文案升级（8 国语言）",
-            "category": "improvement",
-            "items": [
-              "**更直观的排除图标与精简提示**：将「快捷键一览」、「截图与录屏」与「OCR 与翻译」中快捷键旁的排除按钮统一更换为更直观的圆圈斜杠排除图标，并将原本冗长生涩的「配置此快捷键按应用自动让位规则」等表述统一精简为 **`排除应用（避免冲突）`**、**`在以下软件中禁用`**、**`排除 N 项`**，同步完成全部 8 国语言润色与对齐。"
-            ]
-          }
-        ]
-      },
-      "en": {
-        "summary": "Welcome to **Tools3000 v1.6.12** (compared against **v1.6.11**). This release keeps the familiar `F3` default for pasting pins while removing every hardcoded `(F3)` label across the app, bringing direct Pin shortcut & per-app exclusion controls into Capture settings, and streamlining hotkey exclusion icons and wording across all 8 languages.",
-        "counts": {
-          "feature": 0,
-          "improvement": 2,
-          "fix": 0,
-          "total": 2
-        },
-        "sections": [
-          {
-            "title": "**Direct Pin Shortcut Controls & Zero Hardcoded `(F3)` Labels** *(#54, thanks to `@54maxwu`)*",
-            "category": "improvement",
-            "items": [
-              "**Manage `F3` Pin Directly in Capture Settings**: Added the **Paste Clipboard as Pin** (`Pin Paste`, default `F3`) shortcut recorder, live status badge, and per-app exclusion button at the top of `Settings -> Capture & Recording -> Pin & Region` (alongside a matching per-app exclusion button for Screenshot `F1`), so you can customize, clear, or exclude specific apps such as VS Code right where you expect to find it. Also indexed under Settings search (`F3` / `exclude`).",
-              "**Dynamic Shortcut Labels Everywhere**: The system tray menu (`Paste as Pin`) and Clipboard floating panel Pin button now track your live `Pin Paste` shortcut in real time — displaying your custom key when rebound and omitting the shortcut suffix cleanly when unbound.",
-              "**Fixed Shift-Modifier Pin Deduplication**: Fixed an edge case where rebinding `Pin Paste` to a shortcut containing `Shift` (such as `Ctrl+Shift+V` or `Shift+F3`) unintentionally bypassed duplicate-pin protection on every press."
-            ]
-          },
-          {
-            "title": "Clearer Per-App Hotkey Exclusion Icon & Wording (8 Languages)",
-            "category": "improvement",
-            "items": [
-              "**Intuitive Exclusion Icon (`Ban`) & Plain-Language Labels**: Replaced the shield icon next to shortcuts in `Hotkeys`, `Capture`, and `OCR & Translate` with a crisp `Ban` icon and unified verbose jargon into clear, concise wording (`Exclude apps (avoid conflicts)`, `Disabled in: ...`, `Excluded N`) across all 8 UI languages."
-            ]
-          }
-        ]
-      }
-    },
-    {
-      "version": "1.6.11",
-      "tag": "v1.6.11",
-      "kind": "patch",
-      "publishedAt": "2026-12-03T12:20:30+08:00",
-      "zh": {
-        "summary": "欢迎升级至 **Tools3000 v1.6.11**（以已正式发布的 **v1.6.9** 为对比基线；完整替代因 GitHub 不可变发行版锁定而未挂载安装包的 `v1.6.10`）。本版本带来全栈跨硬件内存与性能深度瘦身、透明直观的实时「内存策略」看板、快速切窗（QuickSwitch）零闪屏瞬切与全快捷键防冲突升级、截图美化外壳直角偏色修复，以及自定义颜色入口画家调色盘焕新。",
-        "counts": {
-          "feature": 0,
-          "improvement": 3,
-          "fix": 0,
-          "total": 3
-        },
-        "sections": [
-          {
-            "title": "全栈跨环境内存性能深度瘦身与实时「内存策略」看板",
-            "category": "improvement",
-            "items": [
-              "**冷启动与闲置占用断崖式下降**：优化启动初始化与多窗口生命周期回收机制，冷启动私有内存降低近 80%，开机共享显存归零且不再常驻空闲浏览器内核进程；全功能使用后静置内存占用降低超一半、共享显存降低 83% 以上，全天挂机更加轻盈无感；",
-              "**全硬件环境自适应保护**：自动识别 8GB / 16GB / 32GB+ 内存、SSD 与机械硬盘/混合盘（机械盘下智能防换页与宽容保活，避免冷重载抖动）、Windows 10 / 11 / 远程桌面以及双显卡笔记本（轻量悬浮特效与看图器优先低功耗核显，不轻易唤醒独显）；剪贴板列表图片支持轻量缩略图极速渲染，预览与粘贴保持原图无损；",
-              "**主界面「内存策略」页升级为实时透明看板**：在 `设置 -> 系统总控 -> 内存策略` 顶部新增当前电脑硬件自适应档案（内存档位、存储介质、系统环境、显卡与 AI 推理路由），全面透明展示各模块当前真实生效的内存回收与保活参数，同步校准 8 国语言说明与设置搜索索引。"
-            ]
-          },
-          {
-            "title": "快速切窗（QuickSwitch）零闪屏瞬切与全局零冲突升级",
-            "category": "improvement",
-            "attribution": {
-              "issueNumber": 53,
-              "label": "#53，感谢 @fxzou"
-            },
-            "items": [
-              "**120ms 延迟显窗，极速 `< 5ms` 零闪屏来回切窗**：短按 `Alt+Tab` 或同应用切换 `Alt+\\`` 并在 120ms 内松开 `Alt` 时，跳过切窗面板显隐直接毫秒级切至上一个窗口，彻底告别高频来回切窗时的界面闪烁；按住 `Alt` 超过 120ms 再平滑展开实时预览面板供多窗挑选；切窗顺序严格遵循真实最近使用顺序，不再被置顶窗口打乱；",
-              "**丝滑原生连续切窗与左手单手空格确认**：全面加固按住 `Alt` 连续轻按 `Tab`、松开 `Alt` 即刻切换的原生连贯手感，避免极端场景下切换卡滞；打开切窗后在搜索词为空或按住 `Alt` 时可直接按 `Space` 单手确认切窗，输入关键词筛选时依然保留空格分隔多词与中文输入法候选选字；",
-              "**彻底根治跨快捷键误触与抢键**：连续快速按 `Alt+Tab` / `Alt+\\`` 来回切换窗口时不再误触「双击 Alt」等自定义热键；切窗过程中 `Alt+Space` 全局搜索、空格快速预览及剪贴板导航自动礼让，彻底零冲突。"
-            ]
-          },
-          {
-            "title": "截图美化外壳直角滤镜修复与画家调色盘焕新",
-            "category": "improvement",
-            "items": [
-              "**修复截图美化外壳直角/微圆角表面覆盖彩色滤镜问题**（#52，感谢 `@NuomiSeek`）：彻底修复开启截图美化外壳且将圆角半径设为 `0`（直角）或极小圆角时，截图画面被叠上一层半透明外壳底色的问题；导出、复制与贴图在任意圆角下均 100% 保持原图准确色彩；",
-              "**截图自定义颜色入口升级为极简画家调色盘**：将原多重圆环与居中 `+` 升级为辨识度更高的极简线性画家调色盘图标（配 4 颗原色颜料微点），属性色卡微面板中统一为整齐圆角方格并补齐无遮挡悬停提示，二级单色工具栏将调色盘移至最右侧并以竖线清晰分隔。"
-            ]
-          }
-        ]
-      },
-      "en": {
-        "summary": "Welcome to **Tools3000 v1.6.11** (compared against **v1.6.9**; supersedes `v1.6.10` which was locked without binaries under GitHub Immutable Releases). This release delivers a comprehensive cross-hardware memory & performance overhaul with a live transparent Memory Policy dashboard, a major QuickSwitch (`Alt+Tab`) responsiveness and conflict-free upgrade, a refined painter's palette custom color entry, and a pixel-accurate fix for zero-radius screenshot beauty shells.",
-        "counts": {
-          "feature": 0,
-          "improvement": 3,
-          "fix": 0,
-          "total": 3
-        },
-        "sections": [
-          {
-            "title": "Deep Cross-Hardware Memory & Performance Overhaul + Live Memory Policy Dashboard",
-            "category": "improvement",
-            "items": [
-              "**Dramatically Lighter Startup & Idle Footprint**: Cold-start private memory drops by nearly 80% with zero shared GPU memory at boot and zero idle WebView processes sitting in the background; idle memory after heavy multi-feature use drops by over half and shared VRAM by over 80%.",
-              "**Automatic Hardware-Aware Adaptation**: Automatically adapts retention timers, disk flushing, and GPU rendering across 8GB / 16GB / 32GB+ RAM tiers, SSD vs. HDD/hybrid drives (avoiding forced pagefile churn on mechanical disks), Windows 10 / 11 / RDP sessions, and dual-GPU laptops (preferring low-power integrated graphics for overlays and the image viewer). Clipboard history now loads lightweight thumbnails in the list while preserving lossless originals for preview and paste.",
-              "**Transparent Live Memory Policy Page**: Upgraded `Settings -> System -> Memory Policy` with a 4-card real-time hardware profile banner and live effective budgets across all 6 memory layers, synchronized across all 8 UI languages."
-            ]
-          },
-          {
-            "title": "**Native-Feel QuickSwitch (`Alt+Tab`), Zero-Flicker Instant Switching & Conflict-Free Hotkeys** *(#53, thanks to `@fxzou`)*",
-            "category": "improvement",
-            "items": [
-              "**Zero-Flicker `< 5ms` Ping-Pong Switching (120ms Delayed UI Reveal)**: Quick taps of `Alt+Tab` or same-app `Alt+\\`` now switch directly between your two most recent windows in milliseconds without flashing the switcher panel. Holding `Alt` longer than 120ms smoothly opens the live preview panel for multi-window browsing. Window order tracks true foreground recency and is no longer disrupted by Always-on-Top windows.",
-              "**Rock-Solid Hold-Alt Continuous Cycling & One-Handed `Space` Confirm**: Holding `Alt` and tapping `Tab` repeatedly reliably steps through windows and commits immediately on releasing `Alt`. Press `Space` when the search box is empty (or while holding `Alt`) to confirm one-handedly with your left hand, while preserving `Space` as a multi-word filter separator and keeping CJK IME composition intact.",
-              "**Zero Cross-Hotkey Conflicts**: Rapid back-and-forth `Alt+Tab` / `Alt+\\`` switching no longer falsely triggers `Double+Alt` hotkeys, and active QuickSwitch sessions cleanly yield `Alt+Space` Search, QuickLook Space preview, and unfocused Clipboard navigation."
-            ]
-          },
-          {
-            "title": "Screenshot Beauty Shell Color Fix & Minimalist Painter's Palette Entry",
-            "category": "improvement",
-            "items": [
-              "**Zero-Radius Beauty Shell Color Fidelity Fix** *(#52, thanks to `@NuomiSeek`)*: Fixed an issue where enabling Screenshot Beauty Shell with `0px` (sharp corners) or very small corner radius applied a semi-transparent shell-colored tint over the captured image. Exported, copied, and pinned screenshots now preserve 100% original pixel colors at every corner radius.",
-              "**Minimalist Painter's Palette Custom Color Icon**: Replaced the ringed `+` custom color button with a crisp, immediately recognizable painter's palette icon featuring four jewel-tone color dots, aligned as a matching rounded square inside style popovers with a non-overlapping hover tooltip and cleanly separated on the right side of compact toolbars."
-            ]
-          }
-        ]
-      }
-    },
-    {
-      "version": "1.6.10",
-      "tag": "v1.6.10",
-      "kind": "patch",
-      "publishedAt": "2026-12-03T12:08:23+08:00",
-      "zh": {
-        "summary": "欢迎升级至 **Tools3000 v1.6.10**（以已正式发布的 **v1.6.9** 为对比基线）。本版本带来全栈跨硬件内存与性能深度瘦身、透明直观的实时「内存策略」看板、快速切窗（QuickSwitch）零闪屏瞬切与全快捷键防冲突升级、截图美化外壳直角偏色修复，以及自定义颜色入口画家调色盘焕新。",
-        "counts": {
-          "feature": 0,
-          "improvement": 3,
-          "fix": 0,
-          "total": 3
-        },
-        "sections": [
-          {
-            "title": "全栈跨环境内存性能深度瘦身与实时「内存策略」看板",
-            "category": "improvement",
-            "items": [
-              "**冷启动与闲置占用断崖式下降**：优化启动初始化与多窗口生命周期回收机制，冷启动私有内存降低近 80%，开机共享显存归零且不再常驻空闲浏览器内核进程；全功能使用后静置内存占用降低超一半、共享显存降低 83% 以上，全天挂机更加轻盈无感；",
-              "**全硬件环境自适应保护**：自动识别 8GB / 16GB / 32GB+ 内存、SSD 与机械硬盘/混合盘（机械盘下智能防换页与宽容保活，避免冷重载抖动）、Windows 10 / 11 / 远程桌面以及双显卡笔记本（轻量悬浮特效与看图器优先低功耗核显，不轻易唤醒独显）；剪贴板列表图片支持轻量缩略图极速渲染，预览与粘贴保持原图无损；",
-              "**主界面「内存策略」页升级为实时透明看板**：在 `设置 -> 系统总控 -> 内存策略` 顶部新增当前电脑硬件自适应档案（内存档位、存储介质、系统环境、显卡与 AI 推理路由），全面透明展示各模块当前真实生效的内存回收与保活参数，同步校准 8 国语言说明与设置搜索索引。"
-            ]
-          },
-          {
-            "title": "快速切窗（QuickSwitch）零闪屏瞬切与全局零冲突升级",
-            "category": "improvement",
-            "attribution": {
-              "issueNumber": 53,
-              "label": "#53，感谢 @fxzou"
-            },
-            "items": [
-              "**120ms 延迟显窗，极速 `< 5ms` 零闪屏来回切窗**：短按 `Alt+Tab` 或同应用切换 `Alt+\\`` 并在 120ms 内松开 `Alt` 时，跳过切窗面板显隐直接毫秒级切至上一个窗口，彻底告别高频来回切窗时的界面闪烁；按住 `Alt` 超过 120ms 再平滑展开实时预览面板供多窗挑选；切窗顺序严格遵循真实最近使用顺序，不再被置顶窗口打乱；",
-              "**丝滑原生连续切窗与左手单手空格确认**：全面加固按住 `Alt` 连续轻按 `Tab`、松开 `Alt` 即刻切换的原生连贯手感，避免极端场景下切换卡滞；打开切窗后在搜索词为空或按住 `Alt` 时可直接按 `Space` 单手确认切窗，输入关键词筛选时依然保留空格分隔多词与中文输入法候选选字；",
-              "**彻底根治跨快捷键误触与抢键**：连续快速按 `Alt+Tab` / `Alt+\\`` 来回切换窗口时不再误触「双击 Alt」等自定义热键；切窗过程中 `Alt+Space` 全局搜索、空格快速预览及剪贴板导航自动礼让，彻底零冲突。"
-            ]
-          },
-          {
-            "title": "截图美化外壳直角滤镜修复与画家调色盘焕新",
-            "category": "improvement",
-            "items": [
-              "**修复截图美化外壳直角/微圆角表面覆盖彩色滤镜问题**（#52，感谢 `@NuomiSeek`）：彻底修复开启截图美化外壳且将圆角半径设为 `0`（直角）或极小圆角时，截图画面被叠上一层半透明外壳底色的问题；导出、复制与贴图在任意圆角下均 100% 保持原图准确色彩；",
-              "**截图自定义颜色入口升级为极简画家调色盘**：将原多重圆环与居中 `+` 升级为辨识度更高的极简线性画家调色盘图标（配 4 颗原色颜料微点），属性色卡微面板中统一为整齐圆角方格并补齐无遮挡悬停提示，二级单色工具栏将调色盘移至最右侧并以竖线清晰分隔。"
-            ]
-          }
-        ]
-      },
-      "en": {
-        "summary": "Welcome to **Tools3000 v1.6.10** (compared against **v1.6.9**). This release delivers a comprehensive cross-hardware memory & performance overhaul with a live transparent Memory Policy dashboard, a major QuickSwitch (`Alt+Tab`) responsiveness and conflict-free upgrade, a refined painter's palette custom color entry, and a pixel-accurate fix for zero-radius screenshot beauty shells.",
-        "counts": {
-          "feature": 0,
-          "improvement": 3,
-          "fix": 0,
-          "total": 3
-        },
-        "sections": [
-          {
-            "title": "Deep Cross-Hardware Memory & Performance Overhaul + Live Memory Policy Dashboard",
-            "category": "improvement",
-            "items": [
-              "**Dramatically Lighter Startup & Idle Footprint**: Cold-start private memory drops by nearly 80% with zero shared GPU memory at boot and zero idle WebView processes sitting in the background; idle memory after heavy multi-feature use drops by over half and shared VRAM by over 80%.",
-              "**Automatic Hardware-Aware Adaptation**: Automatically adapts retention timers, disk flushing, and GPU rendering across 8GB / 16GB / 32GB+ RAM tiers, SSD vs. HDD/hybrid drives (avoiding forced pagefile churn on mechanical disks), Windows 10 / 11 / RDP sessions, and dual-GPU laptops (preferring low-power integrated graphics for overlays and the image viewer). Clipboard history now loads lightweight thumbnails in the list while preserving lossless originals for preview and paste.",
-              "**Transparent Live Memory Policy Page**: Upgraded `Settings -> System -> Memory Policy` with a 4-card real-time hardware profile banner and live effective budgets across all 6 memory layers, synchronized across all 8 UI languages."
-            ]
-          },
-          {
-            "title": "**Native-Feel QuickSwitch (`Alt+Tab`), Zero-Flicker Instant Switching & Conflict-Free Hotkeys** *(#53, thanks to `@fxzou`)*",
-            "category": "improvement",
-            "items": [
-              "**Zero-Flicker `< 5ms` Ping-Pong Switching (120ms Delayed UI Reveal)**: Quick taps of `Alt+Tab` or same-app `Alt+\\`` now switch directly between your two most recent windows in milliseconds without flashing the switcher panel. Holding `Alt` longer than 120ms smoothly opens the live preview panel for multi-window browsing. Window order tracks true foreground recency and is no longer disrupted by Always-on-Top windows.",
-              "**Rock-Solid Hold-Alt Continuous Cycling & One-Handed `Space` Confirm**: Holding `Alt` and tapping `Tab` repeatedly reliably steps through windows and commits immediately on releasing `Alt`. Press `Space` when the search box is empty (or while holding `Alt`) to confirm one-handedly with your left hand, while preserving `Space` as a multi-word filter separator and keeping CJK IME composition intact.",
-              "**Zero Cross-Hotkey Conflicts**: Rapid back-and-forth `Alt+Tab` / `Alt+\\`` switching no longer falsely triggers `Double+Alt` hotkeys, and active QuickSwitch sessions cleanly yield `Alt+Space` Search, QuickLook Space preview, and unfocused Clipboard navigation."
-            ]
-          },
-          {
-            "title": "Screenshot Beauty Shell Color Fix & Minimalist Painter's Palette Entry",
-            "category": "improvement",
-            "items": [
-              "**Zero-Radius Beauty Shell Color Fidelity Fix** *(#52, thanks to `@NuomiSeek`)*: Fixed an issue where enabling Screenshot Beauty Shell with `0px` (sharp corners) or very small corner radius applied a semi-transparent shell-colored tint over the captured image. Exported, copied, and pinned screenshots now preserve 100% original pixel colors at every corner radius.",
-              "**Minimalist Painter's Palette Custom Color Icon**: Replaced the ringed `+` custom color button with a crisp, immediately recognizable painter's palette icon featuring four jewel-tone color dots, aligned as a matching rounded square inside style popovers with a non-overlapping hover tooltip and cleanly separated on the right side of compact toolbars."
             ]
           }
         ]

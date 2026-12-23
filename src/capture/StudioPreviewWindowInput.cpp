@@ -1198,7 +1198,7 @@ void StudioPreviewWindow::handleMouseDown(float lx, float ly, bool isDoubleClick
         }
     }
 
-    if (!m_exportModalOpen && ly <= 46.0f && m_hwnd) {
+    if (!m_exportModalOpen && ly <= 44.0f && m_hwnd) {
         if (isDoubleClick) {
             toggleMaximizeRestore();
             return;
@@ -1967,7 +1967,8 @@ void StudioPreviewWindow::handleCharInput(wchar_t ch) {
 }
 
 void StudioPreviewWindow::handleKeyDown(WPARAM vk) {
-    if (m_preparingSession || m_exporting.load(std::memory_order_acquire)) return;
+    if (m_exporting.load(std::memory_order_acquire)) return;
+    if (m_preparingSession || m_renderTargetUnavailable || !m_renderTarget) { if (vk == VK_ESCAPE) requestCloseWithConfirm(); return; }
 
     const bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -2149,8 +2150,8 @@ void StudioPreviewWindow::handleKeyDown(WPARAM vk) {
         m_playing = false;
         m_hoverSkimming = false;
         const double keptDurSec = computeEffectiveDurationSec();
-        const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-        const double step = (shiftDown ? 0.5 : (1.0 / 30.0)) * ((vk == VK_RIGHT) ? 1.0 : -1.0);
+        const bool stepShiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        const double step = (stepShiftDown ? 0.5 : (1.0 / 30.0)) * ((vk == VK_RIGHT) ? 1.0 : -1.0);
         m_playheadSec = std::clamp(m_playheadSec + step, 0.0, keptDurSec);
         if (m_timelineZoom > 1.01f) {
             const double visSpan = visibleTimelineSpanSec(keptDurSec);
@@ -2306,14 +2307,13 @@ LRESULT CALLBACK StudioPreviewWindow::wndProc(HWND hwnd, UINT msg, WPARAM wParam
             }
 
             if (!self->m_exportModalOpen) {
-                POINT cliPt{sx, sy};
-                ScreenToClient(hwnd, &cliPt);
-                const float lx = cliPt.x / s;
-                const float ly = cliPt.y / s;
-                const float logicalW = (wr.right - wr.left) / s;
-                // 顶部标题栏空白区返回原生 HTCAPTION：支持 Aero Snap 边缘贴靠、双击最大化与 Win+方向键分屏
-                if (ly >= 8.0f && ly <= 45.0f && lx >= 8.0f && lx < (logicalW - 324.0f)) {
-                    return HTCAPTION;
+                POINT cliPt{sx, sy}; ScreenToClient(hwnd, &cliPt);
+                const float lx = cliPt.x / s, ly = cliPt.y / s;
+                if (ly >= 6.0f && ly <= 43.0f && lx >= 8.0f) {
+                    const bool onBtn = std::any_of(self->m_hitZones.begin(), self->m_hitZones.end(), [&](const HitZone& hz) {
+                        return hz.rect.bottom <= 44.5f && pointInRectF(hz.rect, lx, ly);
+                    });
+                    if (!onBtn) return HTCAPTION;
                 }
             }
             return HTCLIENT;
@@ -2350,7 +2350,7 @@ LRESULT CALLBACK StudioPreviewWindow::wndProc(HWND hwnd, UINT msg, WPARAM wParam
                 RECT rc{};
                 if (GetClientRect(hwnd, &rc)) {
                     const bool dark = tools3000::core::NativeThemePalette::isEffectiveDarkMode();
-                    HBRUSH bg = CreateSolidBrush(dark ? RGB(14, 18, 27) : RGB(247, 249, 252));
+                    HBRUSH bg = CreateSolidBrush(dark ? RGB(20, 23, 32) : RGB(246, 247, 249));
                     FillRect(reinterpret_cast<HDC>(wParam), &rc, bg);
                     DeleteObject(bg);
                 }
@@ -2388,6 +2388,7 @@ LRESULT CALLBACK StudioPreviewWindow::wndProc(HWND hwnd, UINT msg, WPARAM wParam
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
+        case WM_DISPLAYCHANGE: self->handleDisplayChange(); return 0;
         case WM_SIZE: {
             if (wParam != SIZE_MINIMIZED) {
                 const int pw = LOWORD(lParam);
@@ -2397,9 +2398,7 @@ LRESULT CALLBACK StudioPreviewWindow::wndProc(HWND hwnd, UINT msg, WPARAM wParam
                     self->m_isMaximized = zoomed;
                     tools3000::core::ConfigManager::instance().set<bool>("/recording/studioWindowMaximized", zoomed);
                 }
-                if (self->m_renderTarget && pw > 0 && ph > 0) {
-                    self->m_renderTarget->Resize(D2D1::SizeU(static_cast<UINT32>(pw), static_cast<UINT32>(ph)));
-                }
+                self->handleRenderTargetResize(pw, ph);
                 if (!zoomed && pw >= 640 && ph >= 480) {
                     const float s = (std::max)(1.0f, self->m_dpiScale);
                     self->m_logicalWidth = std::clamp(static_cast<int>(std::round(pw / s)), 1020, 3840);

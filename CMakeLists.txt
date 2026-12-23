@@ -196,6 +196,7 @@ set(CAPTURE_OBJECT_SOURCES
     src/capture/MarkupEngine.cpp
     src/capture/MarkupEngineEffects.cpp
     src/capture/MarkupEngineShapes.cpp
+    src/capture/MarkupEngineArrows.cpp
     src/capture/MarkupInpaintPipeline.cpp
     src/capture/CursorOverlay.cpp
     src/capture/RecordEncodeWorker.cpp
@@ -220,6 +221,9 @@ set(CAPTURE_OBJECT_SOURCES
     src/capture/ScrollCapturePan.cpp
     src/capture/ScrollCaptureEditorOverlay.cpp
     src/capture/ScrollCaptureOverlay.cpp
+    src/capture/ScrollCaptureOverlayControlBar.cpp
+    src/capture/ScrollCaptureOverlayDock.cpp
+    src/capture/ScrollCaptureOverlayLoupe.cpp
     src/capture/ShortcutHintOverlay.cpp
     src/capture/HudAvoidanceEngine.cpp
     src/capture/WindowElementDetector.cpp
@@ -291,6 +295,8 @@ set(SERVICE_OBJECT_SOURCES
     src/service/MftParser.cpp
     src/service/MftParserDelta.cpp
     src/service/MftParserQuery.cpp
+    src/service/MftParserExternalFolder.cpp
+    src/service/FolderIndexPipeHandlers.cpp
     src/service/db/RunHistoryManager.cpp
     src/service/db/SearchHistoryManager.cpp
     src/service/db/DatabaseManager.cpp
@@ -388,6 +394,7 @@ add_custom_command(
         "${RUST_CLIPBOARD_SRC}"
         "${CMAKE_SOURCE_DIR}/src/clipboard/rust_clipboard/src/dedup.rs"
         "${CMAKE_SOURCE_DIR}/src/clipboard/rust_clipboard/src/model.rs"
+        "${CMAKE_SOURCE_DIR}/src/clipboard/rust_clipboard/src/pin_order.rs"
         "${CMAKE_SOURCE_DIR}/src/clipboard/rust_clipboard/src/storage.rs"
         "${CMAKE_SOURCE_DIR}/src/clipboard/rust_clipboard/src/store.rs"
         "${CMAKE_SOURCE_DIR}/src/clipboard/rust_clipboard/src/store/drive.rs"
@@ -424,6 +431,7 @@ set(UI_OBJECT_SOURCES
     src/clipboard/PasswordVault.cpp
     src/clipboard/PasswordClipboard.cpp
     src/clipboard/ClipboardNoteSync.cpp
+    src/clipboard/ClipboardPinOrderBridge.cpp
     src/clipboard/ClipboardTrashBridge.cpp
     src/clipboard/ClipboardDevActions.cpp
     src/clipboard/ClipboardNativeDrag.cpp
@@ -480,7 +488,7 @@ target_link_libraries(ocr_objects PUBLIC Tools3000Core
     d2d1 dwrite d3d11 dxgi dwmapi windowscodecs shlwapi shell32 user32 gdi32 ole32 oleaut32 advapi32 winhttp windowsapp Shcore
 )
 
-# 8. search_objects (4 个共享索引/属性源文件 — 供 Plugin_Search 与 Search 单测零重复编译共享)
+# 8. search_objects (共享索引/属性源文件 — 供 Plugin_Search 与 Search 单测零重复编译共享)
 set(SEARCH_OBJECT_SOURCES
     src/search/SearchPropertyExtractor.cpp
     src/search/BrowserBookmarkIndex.cpp
@@ -489,6 +497,8 @@ set(SEARCH_OBJECT_SOURCES
     src/search/InstalledAppIndex.cpp
     src/search/InstalledAppIndexFusion.cpp
     src/search/EverythingIpcBridge.cpp
+    src/common/search_protocol/FolderIndexStore.cpp
+    src/search/UserFolderIndexWorker.cpp
 )
 add_library(search_objects OBJECT ${SEARCH_OBJECT_SOURCES})
 target_include_directories(search_objects PUBLIC ${CMAKE_SOURCE_DIR}/src)
@@ -517,6 +527,7 @@ set(CAPTURE_OTHER_SOURCES
     src/capture/CaptureToolbarPanelInput.cpp
     src/capture/CaptureInputKeyboard.cpp
     src/capture/CaptureInputMouse.cpp
+    src/capture/CaptureInputBeautyAndPopovers.cpp
     src/capture/CaptureCollageInput.cpp
     src/capture/CaptureDelayLoadHook.cpp
     src/capture/CaptureOverlay.cpp
@@ -528,6 +539,10 @@ set(CAPTURE_OTHER_SOURCES
     src/capture/CollageEditorWindow.cpp
     src/capture/CaptureRendererMarkup.cpp
     src/capture/CaptureRendererToolbar.cpp
+    src/capture/CaptureRendererPopovers.cpp
+    src/capture/CaptureRendererBeautyPreview.cpp
+    src/capture/CaptureRendererSizeHud.cpp
+    src/capture/CaptureRendererAvoidance.cpp
     src/capture/PinGroupBarOverlay.cpp
     src/capture/PinWindow.cpp
     src/capture/PinFoldPreview.cpp
@@ -539,6 +554,7 @@ set(CAPTURE_OTHER_SOURCES
     src/capture/PinWindowTranslate.cpp
     src/capture/PinWindowNote.cpp
     src/capture/PinWindowInlineAnnotate.cpp
+    src/capture/PinWindowZoom.cpp
     src/capture/PluginEntry.cpp
     src/capture/PluginTranslateBridge.cpp
     src/capture/ScreenCapture.cpp
@@ -607,6 +623,7 @@ set_target_properties(Plugin_Keycast PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAK
 # ── 3.6. Plugin_Search (动态库) ────────────────────────────────────────────────
 set(SEARCH_PLUGIN_OTHER_SOURCES
     src/search/SearchPlugin.cpp
+    src/search/SearchFolderIndexBridge.cpp
     src/search/SearchInteractionHandlers.cpp
 )
 add_library(Plugin_Search SHARED ${SEARCH_PLUGIN_OTHER_SOURCES} $<TARGET_OBJECTS:search_objects>)
@@ -916,7 +933,7 @@ if(BUILD_TESTING)
             ZLIB::ZLIB user32 shell32 ole32 oleaut32 advapi32 shlwapi
             windowscodecs propsys version dbghelp ${TOOLS3000_RUST_STD_WIN_LIBS}
         OWNED_DIRS src/search src/service
-        TEST_SOURCES tests/unit/test_search.inc
+        TEST_SOURCES tests/unit/test_search.inc tests/unit/test_search_folder_index.inc
         FALLBACK_DIRS src/search src/service
     )
 
@@ -985,7 +1002,7 @@ if(BUILD_TESTING)
             ${AVCODEC_LIBRARY} ${AVFORMAT_LIBRARY} ${AVUTIL_LIBRARY}
             ${SWSCALE_LIBRARY} ${SWRESAMPLE_LIBRARY} ${WEBP_LIBRARY} ${WEBPMUX_LIBRARY} ${OpenCV_LIBS} ZXing::ZXing
         OWNED_DIRS src/capture
-        TEST_SOURCES tests/unit/test_capture.inc tests/unit/test_studio_recorder.inc tests/unit/test_capture_feedback_sound.inc
+        TEST_SOURCES tests/unit/test_capture.inc tests/unit/test_studio_recorder.inc tests/unit/test_capture_feedback_sound.inc tests/unit/test_hud_avoidance_h1.inc tests/unit/test_scroll_capture_v2.inc tests/unit/test_beauty_shell_443.inc
         FALLBACK_DIRS src/capture src/ocr
     )
 

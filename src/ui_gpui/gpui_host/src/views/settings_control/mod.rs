@@ -4,7 +4,10 @@
 // 职责切分：
 //   - async_queue.rs       : 私有异步回包队列、窗口拾取与内联录键结果消费
 //   - builtin_commands.rs  : 57 项内置命令目录映射与交互式命令选择器
-//   - search.rs            : 全局快速搜索设置工作台（索引诊断 / 驱动器 / 排除 / MCP / 语法）
+//   - search.rs            : 全局快速搜索设置工作台（索引诊断 / 驱动器 / 排除 / 扩展名）
+//   - search_folders.rs    : 网络路径 (UNC / NAS) 与自定义目录索引卡片与辅助
+//   - search_integration.rs: CLI / MCP 接入工作台、访问白名单与 Everything IPC 状态卡
+//   - search_syntax.rs     : 3 大表全量搜索语法与正则表达式速查手册
 //   - gesture_helpers.rs   : 鼠标手势编码解析、冲突检测、摇杆预设与沙盒匹配
 //   - gesture_editor.rs    : 鼠标手势新建/编辑悬浮模态窗与规则导入导出
 //   - gesture_rules.rs     : 鼠标手势规则 Master-Detail 目标树与规则表
@@ -24,7 +27,6 @@ pub(in self) use std::sync::{Mutex, OnceLock};
 pub(in self) use std::time::Duration;
 
 pub(in self) use gpui_kit::component::button::ButtonVariants;
-pub(in self) use gpui_kit::component::input::{Input, Textarea};
 pub(in self) use gpui_kit::component::scroll::ScrollableElement;
 pub(in self) use gpui_kit::component::switch::Switch;
 pub(in self) use gpui_kit::component::tooltip::Tooltip;
@@ -69,7 +71,8 @@ pub(in self) use crate::ui_primitives::{
     format_monitor_aspect_badge, get_cached_process_icon, kbd_cap, kbd_combo, kbd_combo_compact,
     micro_tag, notice_banner, pulsing_status_pill, removable_entity_chip,
     removable_entity_chip_custom_icon, segmented_item, segmented_track, status_pill, t3k_btn_icon,
-    truncated_text_with_tooltip, BTN_H_COMPACT, BTN_H_STANDARD, R_CARD, R_CHIP, R_CONTROL,
+    t3k_input, t3k_textarea, truncated_text_with_tooltip, BTN_H_COMPACT, BTN_H_STANDARD, R_CARD,
+    R_CHIP, R_CONTROL,
     R_OVERLAY,
 };
 
@@ -81,18 +84,26 @@ mod gesture;
 mod gesture_editor;
 mod gesture_helpers;
 mod gesture_rules;
+mod gesture_shapes;
 mod keycast;
 mod keyboard_remapper;
+mod keyboard_remapper_macro;
 mod remote_boost;
 mod search;
+mod search_folders;
+mod search_integration;
+mod search_syntax;
 mod spotlight;
 mod trigger_corners;
 mod trigger_corners_model;
+mod trigger_corners_stage;
 mod window_manager;
 mod wm_layout_preview;
 mod wm_layout_support;
 
 pub(super) use wm_layout_support::friendly_snap_layout_name;
+pub(super) use gesture_shapes::GestureShapesState;
+pub(in crate::views::settings_view) use keyboard_remapper_macro::RemapperMacroUiState;
 
 pub(in self) use builtin_commands::{
     builtin_command_label, resolve_builtin_param_display, MAX_BUILTIN_COMMAND_ID,
@@ -587,9 +598,9 @@ mod control_page_tests {
             active_cmds.len(),
             "active builtin command count must match non-deprecated filtered commands"
         );
-        assert_eq!(active_cmds.len(), 57);
+        assert_eq!(active_cmds.len(), 60);
 
-        // 锁定屏幕、区域截图、切换虚拟桌面及新增 #51~#57 扩展命令必须使用语义图标而非硬编码闪电 zap
+        // 锁定屏幕、区域截图、切换虚拟桌面及新增 #51~#61 扩展命令必须使用语义图标而非硬编码闪电 zap
         assert_eq!(SettingsAppView::builtin_command_icon(8), "lock");
         assert_eq!(SettingsAppView::builtin_command_icon(10), "camera");
         assert_eq!(SettingsAppView::builtin_command_icon(24), "volume-x");
@@ -601,6 +612,9 @@ mod control_page_tests {
         assert_eq!(SettingsAppView::builtin_command_icon(56), "square-check");
         assert_eq!(SettingsAppView::builtin_command_icon(57), "pencil");
         assert_eq!(SettingsAppView::builtin_command_icon(58), "globe");
+        assert_eq!(SettingsAppView::builtin_command_icon(59), "scan-text");
+        assert_eq!(SettingsAppView::builtin_command_icon(60), "camera");
+        assert_eq!(SettingsAppView::builtin_command_icon(61), "scan-text");
 
         let mut distinct_icons = std::collections::HashSet::new();
         for cmd in &active_cmds {

@@ -8,6 +8,7 @@
 #include "capture/CaptureInputInternal.h"
 #include "capture/CaptureOverlay.h"
 #include "capture/CaptureHistory.h"
+#include "capture/CaptureHistoryRecallHelper.h"
 #include "capture/ClipboardUtils.h"
 #include "capture/PinWindow.h"
 #include "capture/ScrollCapture.h"
@@ -19,6 +20,7 @@
 #include "capture/CaptureToolbarConfig.h"
 #include "capture/CaptureToolbarAccessibility.h"
 #include "capture/CaptureDetectionMotion.h"
+#include "capture/ElementHierarchyPolicy.h"
 #include "capture/CaptureSelectionGeometry.h"
 #include "capture/CaptureInteractionPolicy.h"
 #include "capture/CaptureColorFormatter.h"
@@ -311,6 +313,11 @@ void CaptureInput::updateHoverCursor(POINT point) {
     if (m_state->toolbarCustomizer.visible) {
         ensureCursorVisible();
         SetCursor(LoadCursorW(nullptr, toolbarPanelCursor(m_state->toolbarCustomizer, point)));
+        return;
+    }
+    if (m_state->historyMode && capture_history_recall::isPointInHistoryRecallBar(*m_state, point)) {
+        ensureCursorVisible();
+        SetCursor(LoadCursor(nullptr, capture_history_recall::hitTestHistoryRecallBarButton(*m_state, point) >= 0 ? IDC_HAND : IDC_ARROW));
         return;
     }
     HCURSOR cur = nullptr;
@@ -637,6 +644,12 @@ void CaptureInput::updateHoverCursor(POINT point) {
                 cur = LoadCursor(nullptr, IDC_HAND);
             }
         }
+        if (!cur && (int)st == (int)OverlayState::Selecting && m_state->mode == OverlayMode::Screenshot && !m_state->dragging) {
+            const auto guideHit = hitTestFirstRunGuide(m_state->firstRunGuide, static_cast<float>(point.x), static_cast<float>(point.y));
+            if (guideHit != FirstRunGuideHit::None) {
+                cur = LoadCursor(nullptr, guideHit == FirstRunGuideHit::PanelBody ? IDC_ARROW : IDC_HAND);
+            }
+        }
         if (!cur && (int)st == (int)OverlayState::Selecting) {
             cur = getBeautifulCrosshairCursor(effDpi);
         } else if (!cur && (int)st == (int)OverlayState::Idle) {
@@ -804,14 +817,12 @@ void CaptureInput::adjustSelectionFromSnapshot(const RECT& startRect, HitArea ha
     const float minSize = m_state->isLongImageMode()
         ? static_cast<float>(ScrollCaptureEditorOverlay::kMinCropDimensionPx)
         : 8.0f;
-    const RECT adjusted = resolveAdjustedSelectionRect(
-        startRect, handle, totalDx, totalDy, m_state->aspectRatio, maxW, maxH, minSize);
+    const RECT adjusted = m_state->historyMode
+        ? capture_history_recall::clampSelectionAdjustToHistoryBounds(*m_state, startRect, handle, totalDx, totalDy)
+        : resolveAdjustedSelectionRect(startRect, handle, totalDx, totalDy, m_state->aspectRatio, maxW, maxH, minSize);
 
     m_state->dragStart = { adjusted.left, adjusted.top };
     m_state->dragEnd   = { adjusted.right, adjusted.bottom };
-
-
-
     m_state->toolbarLayoutValid = false;
 
     if (m_state->markup.hasAnyMarkup()) {
@@ -936,139 +947,6 @@ ToolbarButton* CaptureInput::hitTestToolbar(POINT point) {
     return nullptr;
 }
 
-void CaptureInput::rebuildToolbarButtons(const D2D1_RECT_F& selectionRect) {
-    if (!m_renderer->getRenderTarget()) return;
-    rebuildCaptureToolbar(*m_state, m_state->toolbarAnchorRect(selectionRect),
-                          m_renderer->getRenderTarget()->GetSize());
-}
-
-void CaptureInput::beginToolbarButtonPress(HWND hwnd, const ToolbarButton& button, int buttonIndex,
-                                           bool isSubmenu, bool openShapeModeDropdown) {
-    if (!m_state) return;
-    const bool alreadyCaptured = (hwnd && GetCapture() == hwnd);
-    m_state->pressedToolbarButton.beginPress(button, buttonIndex, isSubmenu, openShapeModeDropdown, !alreadyCaptured);
-    if (!alreadyCaptured && hwnd && IsWindow(hwnd)) SetCapture(hwnd);
-    if (m_renderer) m_renderer->invalidate();
-}
-
-void CaptureInput::completeToolbarButtonPress(HWND hwnd, POINT releasePt) {
-    if (!m_state) return;
-    // 必须先快照并复位按压态，且仅释放本次临时申请的捕获，严禁破坏 CaptureOverlay 常驻窗口级鼠标捕获
-    const auto snap = m_state->pressedToolbarButton.takeAndReset();
-    if (snap.acquiredCapture && hwnd && GetCapture() == hwnd) ReleaseCapture();
-    if (!snap.active) return;
-
-    const ToolbarButton* strictHit = nullptr;
-    if (snap.isSubmenu) {
-        if (m_state->openSubmenu == SubmenuType::None) {
-            if (m_renderer) m_renderer->invalidate();
-            return;
-        }
-        for (const auto& sbtn : m_state->submenuButtons) {
-            if (isPointInsideRectF(releasePt, sbtn.rect)) { strictHit = &sbtn; break; }
-        }
-    } else {
-        strictHit = hitTestToolbar(releasePt);
-    }
-
-    const float hitScale = (m_state->toolbarLayoutScale > 0.1f) ? m_state->toolbarLayoutScale : m_state->dpiScale;
-    if (CaptureToolbarPressState::shouldTriggerOnRelease(snap, releasePt, hitScale, strictHit)) {
-        if (snap.openShapeModeDropdown) {
-            openDropdownMenu(DropdownType::ShapeMode, snap.button.rect);
-            if (m_renderer) m_renderer->invalidate();
-        } else {
-            if (m_state->activeElement && m_state->activeElement->tool == MarkupTool::Text &&
-                m_state->activeElement->isEditing &&
-                CaptureToolbarPressState::requiresTextEditExit(snap.button.command)) {
-                m_state->activeElement->isEditing = false;
-                m_state->isSelectingText = false;
-                if (m_state->activeElement->text.empty()) {
-                    m_state->markup.removeElement(m_state->activeElement->id);
-                    m_state->activeElement = nullptr;
-                }
-                if (m_renderer) m_renderer->markMarkupDirty();
-                syncShortcutHintContext();
-            }
-            if (isTerminalToolbarCommand(snap.button.command)) {
-                m_state->lastTerminalToolbarTriggerTick = GetTickCount();
-                m_state->lastTerminalToolbarCommand = snap.button.command;
-            }
-            executeToolbarCommand(snap.button, true);
-            if (snap.isSubmenu && m_renderer) m_renderer->invalidate();
-        }
-    } else if (m_renderer) {
-        m_renderer->invalidate();
-    }
-    if (m_state->state.load() != OverlayState::Idle) {
-        m_state->currentCursor = releasePt;
-        updateHoverCursor(releasePt);
-    }
-}
-
-void CaptureInput::cancelToolbarButtonPress() {
-    if (m_state && m_state->pressedToolbarButton.cancel() && m_renderer) {
-        m_renderer->invalidate();
-    }
-}
-
-bool CaptureInput::applyToolbarInPlaceToggle(bool restoreAll, std::string_view hideCustomId) {
-    nlohmann::json nextHidden = nlohmann::json::array();
-    if (restoreAll) {
-        if (loadCaptureToolbarHiddenFromConfig().empty()) return false;
-    } else {
-        if (!isCustomizableCaptureToolbarToolId(hideCustomId)) return false;
-        auto hidden = loadCaptureToolbarHiddenFromConfig();
-        if (std::find(hidden.begin(), hidden.end(), hideCustomId) != hidden.end()) return false;
-        hidden.emplace_back(hideCustomId);
-        nextHidden = nlohmann::json(normalizeCaptureToolbarHidden(hidden));
-    }
-    if (!tools3000::core::ConfigManager::instance().set(kCaptureToolbarHiddenConfigKey, nextHidden)) return false;
-    tools3000::core::MessageBridge::instance().pushEvent("capture:toolbarConfigChanged", {
-        {"toolbarOrder", loadCaptureToolbarOrderFromConfig()},
-        {"toolbarHidden", nextHidden}
-    });
-    closeAllCapturePopups(*m_state, false);
-    m_state->toolbarLayoutValid = false;
-    m_state->hasLockedToolbarAnchor = false;
-    rebuildToolbarButtons(currentSelectionRect());
-    if (m_renderer) m_renderer->invalidate();
-    const bool isZh = tools3000::core::isUiLanguageChinese();
-    tools3000::core::EventBus::instance().publish(tools3000::core::ShowToastEvent{
-        restoreAll
-            ? tools3000::core::trWCstrFor(isZh, L"已恢复全部截图工具栏按钮", L"All screenshot toolbar buttons restored")
-            : tools3000::core::trWCstrFor(isZh,
-                L"已隐藏该工具栏按钮（中键点击拖拽柄可恢复，右键工具栏打开定制）",
-                L"Toolbar button hidden (middle-click grip to restore, right-click toolbar to customize)")});
-    return true;
-}
-
-void CaptureInput::handleToolbarMiddleClick(POINT mpt) {
-    rebuildToolbarButtons(currentSelectionRect());
-    for (const auto& btn : m_state->toolbarButtons) {
-        if (!isPointInsideRectF(mpt, btn.rect)) continue;
-        const std::string_view customId = resolveCaptureToolbarCustomId(btn);
-        if (!customId.empty() && applyToolbarInPlaceToggle(false, customId)) return;
-        break;
-    }
-    (void)applyToolbarInPlaceToggle(true);
-}
-
-bool CaptureInput::invokeToolbarButton(std::size_t index) {
-    if (!m_state || !m_renderer ||
-        (m_state->state != OverlayState::Selected && m_state->state != OverlayState::Marking)) {
-        return false;
-    }
-    rebuildToolbarButtons(currentSelectionRect());
-    if (index >= m_state->toolbarButtons.size()) return false;
-
-    // Copy before execution: confirm/cancel callbacks may synchronously change
-    // the overlay state and invalidate the backing vector.
-    const ToolbarButton button = m_state->toolbarButtons[index];
-    executeToolbarCommand(button);
-    if (m_renderer) m_renderer->invalidate();
-    return true;
-}
-
 void CaptureInput::setCurrentTool(MarkupTool tool) {
     if (m_state->isDrawingMultiPointLine) {
         finalizeMultiPointLine(true);
@@ -1183,6 +1061,11 @@ void CaptureInput::stepDetectedWindowHierarchy(HWND hwnd, int delta) {
         m_state->detectedWindowHierarchyIndex = std::max(prevIdx - 1, 0);
     }
     if (m_state->detectedWindowHierarchyIndex != prevIdx) {
+        m_state->detectedWindowHierarchyUserLocked = true;
+        m_state->detectedWindowHierarchyLockAnchorScreenPt = {
+            m_state->currentCursor.x + GetSystemMetrics(SM_XVIRTUALSCREEN),
+            m_state->currentCursor.y + GetSystemMetrics(SM_YVIRTUALSCREEN)
+        };
         const RECT targetRc = m_state->detectedWindowHierarchy[m_state->detectedWindowHierarchyIndex];
         m_state->detectedWindow = targetRc;
         if (m_state->detectedWindowHierarchyIndex >= 0 &&
@@ -1314,11 +1197,20 @@ bool CaptureInput::isTextInputActive() const noexcept {
 
 void CaptureInput::syncImeState(HWND hwnd, bool force) noexcept {
     HWND target = hwnd ? hwnd : m_hwnd;
-    m_imeGuard.sync(target, isTextInputActive(), force);
+    const bool active = isTextInputActive();
+    m_imeGuard.sync(target, active, force);
+    if (m_textEditingChangedCb && (force || active != m_lastNotifiedTextEditing)) {
+        m_lastNotifiedTextEditing = active;
+        m_textEditingChangedCb(active);
+    }
 }
 
 void CaptureInput::resetImeState() noexcept {
     m_imeGuard.reset();
+    if (m_textEditingChangedCb && m_lastNotifiedTextEditing) {
+        m_lastNotifiedTextEditing = false;
+        m_textEditingChangedCb(false);
+    }
 }
 
 void CaptureInput::syncImeCompositionWindow(HWND hwnd) const {
@@ -1393,9 +1285,12 @@ void CaptureInput::beginMarkup(POINT point) {
             m_state->state = OverlayState::Marking;
             return;
         }
-        float defaultFontSize = static_cast<float>(tools3000::core::ConfigManager::instance().get<double>("/capture/markup/text/fontSize", 18.0));
-        if (defaultFontSize < 10.0f || defaultFontSize > 144.0f) defaultFontSize = 18.0f;
-        const float physFontSize = defaultFontSize * currentDpiScale;
+        float defaultFontSize = static_cast<float>(tools3000::core::ConfigManager::instance().get<double>(
+            "/capture/markup/text/fontSize", static_cast<double>(kDefaultTextLogicalFontSize)));
+        if (defaultFontSize < 10.0f || defaultFontSize > 144.0f) defaultFontSize = kDefaultTextLogicalFontSize;
+        const float physFontSize = resolvePhysicalFontSizeFromLogical(defaultFontSize, currentDpiScale);
+        m_state->currentStrokeWidth = static_cast<int>(std::lround(defaultFontSize));
+        m_state->familyText.strokeWidth = m_state->currentStrokeWidth;
         // 贴近截图右/底边界点击创建文字框时温和礼让，避免首行被压成单字宽列或掉出底边
         const auto [smartX, smartY] = CaptureTextEditor::computeSmartTextStartPoint(
             local.x, local.y,
@@ -1888,7 +1783,7 @@ void CaptureInput::finishMarkup(POINT point) {
                         cv::Point(static_cast<int>(std::lround(cpts[2].x)), static_cast<int>(std::lround(cpts[2].y))),
                         end
                     };
-                } else if (elem->arrowStyle == ArrowStyle::HollowTapered) {
+                } else if (isTaperedArrowStyle(elem->arrowStyle)) {
                     elem->smoothCurve = false;
                     elem->penPoints.clear();
                 }
@@ -2164,9 +2059,12 @@ void CaptureInput::finishMarkup(POINT point) {
 
         case MarkupTool::Text: {
             if (m_state->currentCurvedTextMode) {
-                float defaultFontSize = static_cast<float>(tools3000::core::ConfigManager::instance().get<double>("/capture/markup/text/fontSize", 18.0));
-                if (defaultFontSize < 10.0f || defaultFontSize > 144.0f) defaultFontSize = 18.0f;
-                const float physFontSize = (std::max)(16.0f, defaultFontSize) * currentDpiScale;
+                float defaultFontSize = static_cast<float>(tools3000::core::ConfigManager::instance().get<double>(
+                    "/capture/markup/text/fontSize", static_cast<double>(kDefaultTextLogicalFontSize)));
+                if (defaultFontSize < 10.0f || defaultFontSize > 144.0f) defaultFontSize = kDefaultTextLogicalFontSize;
+                const float physFontSize = resolvePhysicalFontSizeFromLogical((std::max)(16.0f, defaultFontSize), currentDpiScale);
+                m_state->currentStrokeWidth = static_cast<int>(std::lround(defaultFontSize));
+                m_state->familyText.strokeWidth = m_state->currentStrokeWidth;
                 const auto cp = curved_text::buildDefaultCurvedTextPoints(
                     {static_cast<float>(start.x), static_cast<float>(start.y)},
                     {static_cast<float>(end.x), static_cast<float>(end.y)},
@@ -2514,7 +2412,7 @@ void CaptureInput::beginDetectionSession(
     m_lastDetectScreenPt = {INT_MIN, INT_MIN};
     m_hasAsyncRefinedActive = false;
     m_awaitingCrossWindowFirstAsync = false;
-    m_lastHierarchyAnimQpc = 0;
+    m_lastHierarchyAnimQpc = 0; m_lastHoverProbeMs = 0.0;
     m_elementDetector.beginSession(m_hwnd, originX, originY, width, height, frozenScreen);
 }
 
@@ -2525,45 +2423,32 @@ void CaptureInput::endDetectionSession() {
     m_lastDetectScreenPt = {INT_MIN, INT_MIN};
     m_hasAsyncRefinedActive = false;
     m_awaitingCrossWindowFirstAsync = false;
-    m_lastHierarchyAnimQpc = 0;
+    m_lastHierarchyAnimQpc = 0; m_lastHoverProbeMs = 0.0;
     m_elementDetector.endSession();
 }
 
 void CaptureInput::cancelPendingCoarseDetection(HWND hwnd) noexcept {
-    if (m_hasPendingCoarseCandidates) {
-        m_pendingCoarseCandidates.clear();
-        m_hasPendingCoarseCandidates = false;
-    }
+    if (m_hasPendingCoarseCandidates) { m_pendingCoarseCandidates.clear(); m_hasPendingCoarseCandidates = false; }
     HWND targetHwnd = hwnd ? hwnd : m_hwnd;
-    if (targetHwnd && IsWindow(targetHwnd)) {
-        KillTimer(targetHwnd, COARSE_DETECT_DEFER_TIMER_ID);
-    }
+    if (targetHwnd && IsWindow(targetHwnd)) KillTimer(targetHwnd, COARSE_DETECT_DEFER_TIMER_ID);
 }
 
 void CaptureInput::cancelPendingExpansionDwell(HWND hwnd) noexcept {
-    if (m_hasPendingExpansionCandidates) {
-        m_pendingExpansionCandidates.clear();
-        m_hasPendingExpansionCandidates = false;
-    }
+    if (m_hasPendingExpansionCandidates) { m_pendingExpansionCandidates.clear(); m_hasPendingExpansionCandidates = false; }
     m_expansionDwellStartMs = 0.0;
     HWND targetHwnd = hwnd ? hwnd : m_hwnd;
-    if (targetHwnd && IsWindow(targetHwnd)) {
-        KillTimer(targetHwnd, DETECT_EXPANSION_DWELL_TIMER_ID);
-    }
+    if (targetHwnd && IsWindow(targetHwnd)) KillTimer(targetHwnd, DETECT_EXPANSION_DWELL_TIMER_ID);
 }
 
 void CaptureInput::cancelPendingFastSweepProbe(HWND hwnd) noexcept {
     m_hasPendingFastSweepProbe = false;
     HWND targetHwnd = hwnd ? hwnd : m_hwnd;
-    if (targetHwnd && IsWindow(targetHwnd)) {
-        KillTimer(targetHwnd, DETECT_FAST_SWEEP_SETTLE_TIMER_ID);
-    }
+    if (targetHwnd && IsWindow(targetHwnd)) KillTimer(targetHwnd, DETECT_FAST_SWEEP_SETTLE_TIMER_ID);
 }
 
 void CaptureInput::cancelAllDetectionStabilizers(HWND hwnd) noexcept {
-    cancelPendingCoarseDetection(hwnd);
-    cancelPendingExpansionDwell(hwnd);
-    cancelPendingFastSweepProbe(hwnd);
+    cancelPendingCoarseDetection(hwnd); cancelPendingExpansionDwell(hwnd);
+    cancelPendingFastSweepProbe(hwnd); cancelPendingHoverDebounce(hwnd);
 }
 
 void CaptureInput::scheduleDeferredExpansion(
@@ -2590,7 +2475,7 @@ void CaptureInput::handleExpansionDwellTimer(HWND hwnd) {
     if (!m_hasPendingExpansionCandidates || !m_state ||
         m_state->state.load() != OverlayState::Selecting ||
         m_state->dragging || !m_state->options.autoDetectWindow ||
-        m_state->detectedWindowHierarchyIndex > 0) {
+        m_state->detectedWindowHierarchyUserLocked) {
         cancelPendingExpansionDwell(hwnd);
         return;
     }
@@ -2629,7 +2514,7 @@ void CaptureInput::handleFastSweepSettleTimer(HWND hwnd) {
     if (!m_hasPendingFastSweepProbe || !m_state ||
         m_state->state.load() != OverlayState::Selecting ||
         m_state->dragging || !m_state->options.autoDetectWindow ||
-        m_state->detectedWindowHierarchyIndex > 0) {
+        m_state->detectedWindowHierarchyUserLocked) {
         m_hasPendingFastSweepProbe = false;
         return;
     }
@@ -2696,7 +2581,7 @@ void CaptureInput::handleCoarseDetectDeferTimer(HWND hwnd) {
     if (!m_hasPendingCoarseCandidates || !m_state ||
         m_state->state.load() != OverlayState::Selecting ||
         m_state->dragging || !m_state->options.autoDetectWindow ||
-        m_state->detectedWindowHierarchyIndex > 0) {
+        m_state->detectedWindowHierarchyUserLocked) {
         m_pendingCoarseCandidates.clear();
         m_hasPendingCoarseCandidates = false;
         return;
@@ -2714,34 +2599,31 @@ void CaptureInput::applyDetectedCandidates(
     const RECT prevRect = m_state->detectedWindow;
     const bool hadPrev = (prevRect.right > prevRect.left && prevRect.bottom > prevRect.top);
 
-    m_state->detectedWindowHierarchy.clear();
-    m_state->detectedWindowHierarchyDescriptions.clear();
-    m_state->detectedWindowHierarchyRadii.clear();
+    m_state->detectedWindowHierarchy.clear(); m_state->detectedWindowHierarchyDescriptions.clear(); m_state->detectedWindowHierarchyRadii.clear();
+    m_state->detectedWindowCandidates = candidates;
     m_state->detectedWindowHierarchy.reserve(candidates.size());
     m_state->detectedWindowHierarchyDescriptions.reserve(candidates.size());
     m_state->detectedWindowHierarchyRadii.reserve(candidates.size());
-
     for (const auto& cand : candidates) {
         m_state->detectedWindowHierarchy.push_back(cand.rect);
         m_state->detectedWindowHierarchyDescriptions.push_back(cand.description);
         m_state->detectedWindowHierarchyRadii.push_back(cand.cornerRadius);
     }
-
-    m_state->detectedWindowHierarchyIndex = 0;
+    const int defaultIdx = resolveDefaultHierarchyIndex(
+        candidates, parseElementDetectGranularity(m_state->options.elementDetectGranularity), m_state->dpiScale);
+    m_state->detectedWindowHierarchyIndex = defaultIdx;
+    m_state->detectedWindowHierarchyUserLocked = false;
+    m_state->detectedWindowHierarchyLockAnchorScreenPt = {INT_MIN, INT_MIN};
     if (m_state->detectedWindowHierarchy.empty()) {
-        m_state->detectedWindow = {};
-        m_state->detectedWindowCornerRadius = 0.0f;
-        m_state->animDetectedWindowRect = {};
-        m_state->targetDetectedWindowRect = {};
-        m_state->animVelocity = D2D1::RectF(0, 0, 0, 0);
-        m_state->isHierarchyAnimating = false;
-        m_lastHierarchyAnimQpc = 0;
+        m_state->detectedWindow = {}; m_state->detectedWindowCornerRadius = 0.0f;
+        m_state->animDetectedWindowRect = {}; m_state->targetDetectedWindowRect = {};
+        m_state->animVelocity = D2D1::RectF(0, 0, 0, 0); m_state->isHierarchyAnimating = false; m_lastHierarchyAnimQpc = 0;
         return;
     }
 
-    const RECT nextRect = m_state->detectedWindowHierarchy.front();
+    const RECT nextRect = m_state->detectedWindowHierarchy[defaultIdx];
     m_state->detectedWindow = nextRect;
-    m_state->detectedWindowCornerRadius = m_state->detectedWindowHierarchyRadii.front();
+    m_state->detectedWindowCornerRadius = m_state->detectedWindowHierarchyRadii[defaultIdx];
 
     const D2D1_RECT_F targetF = D2D1::RectF(
         static_cast<float>(nextRect.left),
@@ -2859,7 +2741,7 @@ void CaptureInput::handleAsyncElementRefined(HWND hwnd) {
         return;
     }
     // 若用户已通过滚轮或 Tab 手动锁定至高层级，则不打断用户当前层级选择
-    if (m_state->detectedWindowHierarchyIndex > 0) {
+    if (m_state->detectedWindowHierarchyUserLocked) {
         return;
     }
     AsyncRefinedHierarchyResult result{};
@@ -2948,10 +2830,8 @@ LRESULT CaptureInput::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 cancelPendingExpansionDwell(hwnd);
                 return 0;
             }
-            if (wParam == DETECT_FAST_SWEEP_SETTLE_TIMER_ID) {
-                cancelPendingFastSweepProbe(hwnd);
-                return 0;
-            }
+            if (wParam == DETECT_FAST_SWEEP_SETTLE_TIMER_ID) { cancelPendingFastSweepProbe(hwnd); return 0; }
+            if (wParam == DETECT_HOVER_DEBOUNCE_TIMER_ID) { cancelPendingHoverDebounce(hwnd); return 0; }
         }
         switch (msg) {
             case WM_SETCURSOR:

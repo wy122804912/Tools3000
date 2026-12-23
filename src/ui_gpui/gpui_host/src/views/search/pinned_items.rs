@@ -365,8 +365,8 @@ pub(super) struct PinnedItemContextMenuState {
 
 fn home_section_label(section_id: &str) -> SharedString {
     match section_id {
-        "pinnedItems" => i18n::tr_zh("常用固定（应用、文件与快捷方式）"),
-        "pinnedSearches" => i18n::tr_zh("固定搜索"),
+        "pinnedItems" => i18n::tr_zh("快速启动（软件、快捷方式与文件）"),
+        "pinnedSearches" => i18n::tr_zh("常用搜索"),
         "history" => i18n::tr_zh("搜索历史"),
         _ => SharedString::from(section_id.to_string()),
     }
@@ -476,7 +476,7 @@ impl SearchAppView {
             return;
         }
         if self.settings.pinned_items.len() >= PINNED_ITEMS_MAX {
-            self.action_notice = Some(i18n::tr_zh_str("常用固定数量已达上限（最多 200 项）"));
+            self.action_notice = Some(i18n::tr_zh_str("快速启动数量已达上限（最多 200 项）"));
             cx.notify();
             return;
         }
@@ -735,7 +735,7 @@ impl SearchAppView {
             } else {
                 if self.settings.pinned_items.len() >= PINNED_ITEMS_MAX {
                     self.action_notice =
-                        Some(i18n::tr_zh_str("常用固定数量已达上限（最多 200 项）"));
+                        Some(i18n::tr_zh_str("快速启动数量已达上限（最多 200 项）"));
                     cx.notify();
                     return;
                 }
@@ -745,7 +745,7 @@ impl SearchAppView {
         self.pinned_item_editor_modal = None;
         self.persist_pinned_items(cx);
         self.action_notice = Some(i18n::tr_zh_fmt_str(
-            "已保存常用固定项：{{name}}",
+            "已保存快速启动项：{{name}}",
             &[("name", title.as_str())],
         ));
         cx.notify();
@@ -783,6 +783,14 @@ impl SearchAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !try_acquire_pinned_launch_guard(
+            &mut self.last_pinned_launch_guard,
+            &item.id,
+            reveal_in_folder,
+            Instant::now(),
+        ) {
+            return;
+        }
         let result_type = if item.kind == "folder" {
             "file".to_string()
         } else {
@@ -1317,7 +1325,7 @@ impl SearchAppView {
                                     .text_size(fpx(TYPE_BODY))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.text_primary)
-                                    .child(i18n::tr_zh("常用固定")),
+                                    .child(i18n::tr_zh("快速启动")),
                             )
                             .when(!visible_items.is_empty(), |r| {
                                 r.child(
@@ -1466,7 +1474,7 @@ impl SearchAppView {
                             .text_color(pal.text_secondary)
                             .text_start_dir()
                             .child(i18n::tr_zh(
-                                "暂无常用固定项 — 在搜索结果右键「固定到启动页」，或点击右上角添加便携程序并设置直达关键词",
+                                "暂无启动项 — 可直接拖入软件、快捷方式、文件或文件夹，在搜索结果右键「固定到启动页」，或点击右上角手动添加并设置直达关键词",
                             )),
                     )
                     .into_any_element()
@@ -1951,8 +1959,8 @@ impl SearchAppView {
         let modern_field_box = |p: GpuiPalette| {
             h_dir()
                 .w_full()
-                .h(px(34.0))
-                .px(px(10.0))
+                .h(spx(34.0))
+                .px(spx(10.0))
                 .rounded(px(8.0))
                 .bg(p.surface_elevated)
                 .border_1()
@@ -2045,7 +2053,7 @@ impl SearchAppView {
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(pal.text_primary)
                                                     .child(if is_edit {
-                                                        i18n::tr_zh("编辑常用固定与启动关键词")
+                                                        i18n::tr_zh("编辑快速启动项与直达关键词")
                                                     } else {
                                                         i18n::tr_zh("添加本地启动项")
                                                     }),
@@ -2113,13 +2121,13 @@ impl SearchAppView {
                                                         div()
                                                             .flex_1()
                                                             .min_w_0()
-                                                            .child(Input::new(&self.pitem_target_input).appearance(false)),
+                                                            .child(t3k_input_bare(&self.pitem_target_input)),
                                                     ),
                                             )
                                             .child(
                                                 h_dir()
                                                     .id("pitem-editor-browse")
-                                                    .h(px(34.0))
+                                                    .h(spx(34.0))
                                                     .px(px(12.0))
                                                     .gap(px(5.0))
                                                     .flex_shrink_0()
@@ -2157,7 +2165,7 @@ impl SearchAppView {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .child(Input::new(&self.pitem_title_input).appearance(false)),
+                                                .child(t3k_input_bare(&self.pitem_title_input)),
                                         ),
                                     ),
                             )
@@ -2183,7 +2191,7 @@ impl SearchAppView {
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .child(Input::new(&self.pitem_keywords_input).appearance(false)),
+                                                        .child(t3k_input_bare(&self.pitem_keywords_input)),
                                                 ),
                                             ),
                                     )
@@ -2204,7 +2212,7 @@ impl SearchAppView {
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .child(Input::new(&self.pitem_args_input).appearance(false)),
+                                                        .child(t3k_input_bare(&self.pitem_args_input)),
                                                 ),
                                             ),
                                     ),

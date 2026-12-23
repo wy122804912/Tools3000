@@ -99,14 +99,156 @@ inline std::string sanitizeQrPreviewSingleLine(std::string_view raw, size_t maxB
 
 /// 截图标注会话中的鼠标左键双击意图枚举（单一事实源防误退策略）
 enum class DoubleClickIntent {
-    ConsumeNoOp = 0,              // 安全吞掉消息（工具栏间隙底板、选区外暗色遮罩、终结按钮防重入等），绝不退出
+    ConsumeNoOp = 0,              // 安全吞掉消息（工具栏间隙底板、选区外暗色遮罩、终结按钮防重入、多点折线创作态等），绝不退出
     ForwardPointerDown,           // 转发为普通左键按下（滑块预设、尺寸菜单、微晶下拉菜单连续点选）
     RepeatToolbarAction,          // 触发工具栏普通属性按钮连点（如快速连点放大倍率、线宽、颜色、撤销/重做）
     ToggleSelectionCornerRadius,  // 双击选区圆角把手切换直角/圆角
     EditOrSelectMarkupElement,    // 命中已有标注图元或其控制手柄（进入文本重编辑或选中图元）
-    BeginAnnotationAtPoint,       // 标注工具激活态下快速连点画布空白处（连续打序号/放置放大镜/取消选中后立即下笔）
-    ConfirmSelectionAndCopy,      // 纯框选待命态下双击选区内部空白处快速完成截图并复制
+    BeginAnnotationAtPoint,       // 单击落点型标注工具（序号/文本/放大镜）或关闭双击复制开关时，画布双击继续下笔
+    ConfirmSelectionAndCopy,      // 纯框选待命态，或开启智能分型且处于拖拽绘制型工具态时，双击选区空白快速完成截图并复制
 };
+
+/// 按标注工具交互动力学精准分型（SSOT）：
+/// - 拖拽绘制型工具（返回 true）：真实创作永远是「按下并拖拽」，零位移双击绝不可能在画形状，
+///   在开启 doubleClickCopyWhileMarking 时允许双击选区空白（含空心矩形/椭圆透明内部）直接确认复制截图；
+/// - 单击落点型工具（返回 false）：序号印章 / 文本 / 放大镜 / 原位改字，点击即生效且高频连点，
+///   严格阻断双击复制，绝不误退。
+inline constexpr bool isDragDrawnMarkupTool(MarkupTool tool) noexcept {
+    switch (tool) {
+        case MarkupTool::Rectangle:
+        case MarkupTool::Ellipse:
+        case MarkupTool::Arrow:
+        case MarkupTool::Line:
+        case MarkupTool::Pen:
+        case MarkupTool::Highlight:
+        case MarkupTool::Mosaic:
+        case MarkupTool::Blur:
+        case MarkupTool::Inpaint:
+        case MarkupTool::Spotlight:
+        case MarkupTool::Watermark:
+        case MarkupTool::Eraser:
+            return true;
+        case MarkupTool::Text:
+        case MarkupTool::Magnifier:
+        case MarkupTool::Number:
+        case MarkupTool::TextReplace:
+        default:
+            return false;
+    }
+}
+
+/// 计算单次落笔手势在文档坐标系下的最大轴向跨度（结合起终点与自由轨迹点包围盒，避免绕圈回起点被误判为零位移）
+inline int computeMarkupGestureMaxSpan(
+    POINT startDocPt,
+    POINT endDocPt,
+    const std::vector<cv::Point>& penPoints) noexcept {
+    int span = (std::max)(
+        std::abs(static_cast<int>(endDocPt.x - startDocPt.x)),
+        std::abs(static_cast<int>(endDocPt.y - startDocPt.y)));
+    if (!penPoints.empty()) {
+        int minX = penPoints.front().x;
+        int maxX = minX;
+        int minY = penPoints.front().y;
+        int maxY = minY;
+        for (const auto& pt : penPoints) {
+            minX = (std::min)(minX, pt.x);
+            maxX = (std::max)(maxX, pt.x);
+            minY = (std::min)(minY, pt.y);
+            maxY = (std::max)(maxY, pt.y);
+        }
+        span = (std::max)(span, (std::max)(maxX - minX, maxY - minY));
+    }
+    return span;
+}
+
+/// 判定 WM_LBUTTONDBLCLK 是否与紧邻第一击的零/微位移落笔副作用匹配（时间窗口与空间容差双重约束）
+inline bool isMatchingFirstClickMarkupArtifact(
+    const CaptureState::FirstClickMarkupArtifact& artifact,
+    POINT dblClickScreenPt,
+    DWORD nowTickMs,
+    DWORD doubleClickTimeMs,
+    int maxDistX,
+    int maxDistY) noexcept {
+    if (!artifact.active) {
+        return false;
+    }
+    const DWORD elapsed = nowTickMs - artifact.timestampMs;
+    const DWORD safeWindow = (doubleClickTimeMs > 0u) ? doubleClickTimeMs : 500u;
+    if (elapsed > safeWindow) {
+        return false;
+    }
+    const int dx = std::abs(static_cast<int>(dblClickScreenPt.x - artifact.screenPt.x));
+    const int dy = std::abs(static_cast<int>(dblClickScreenPt.y - artifact.screenPt.y));
+    return dx <= (std::max)(4, maxDistX) && dy <= (std::max)(4, maxDistY);
+}
+
+/// 在执行双击确认复制前，彻底取消所有未完成的瞬态绘制草稿，并原子回滚第一击误落下的幽灵微点图元，
+/// 确保 100% 不会把 1px 噪点、单点荧光/马赛克圆斑、空文本框或直线单点草稿烤进最终截图。
+/// @return 若确实清理了草稿或回滚了幽灵图元返回 true
+inline bool cleanupFirstClickArtifactsBeforeConfirm(
+    CaptureState& state,
+    uint32_t ghostElementIdToRollback) {
+    bool mutated = false;
+
+    if (state.isMarking || state.isDrawingMultiPointLine || !state.penPoints.empty() ||
+        state.isTextMarkupStreaming || !state.liveTextMarkupPreviewSpans.empty()) {
+        state.isMarking = false;
+        state.isDrawingMultiPointLine = false;
+        state.multiPointDocVertices.clear();
+        state.penPoints.clear();
+        state.isTextMarkupStreaming = false;
+        state.liveTextMarkupPreviewSpans.clear();
+        mutated = true;
+    }
+    state.isManipulating = false;
+    state.hasManipulateStartElement = false;
+    state.hasManipulateSnapshot = false;
+    state.isSelectingText = false;
+    state.isErasingStroke = false;
+    state.hasEraserSnapshot = false;
+    state.eraserMutated = false;
+    state.hasLastEraserPt = false;
+    state.dragHandle = HitArea::None;
+    state.firstClickMarkupArtifact.reset();
+
+    if (ghostElementIdToRollback != 0u) {
+        if (state.activeElement && state.activeElement->id == ghostElementIdToRollback) {
+            state.activeElement->isActive = false;
+            state.activeElement->isEditing = false;
+            state.activeElement = nullptr;
+        }
+        const auto& elems = state.markup.elements();
+        if (!elems.empty() && elems.back() && elems.back()->id == ghostElementIdToRollback) {
+            if (state.markup.canUndo()) {
+                state.markup.undo();
+                state.activeElement = nullptr;
+                mutated = true;
+            } else {
+                state.markup.removeElement(ghostElementIdToRollback);
+                state.activeElement = nullptr;
+                mutated = true;
+            }
+        } else if (state.markup.getElementById(ghostElementIdToRollback) != nullptr) {
+            state.markup.removeElement(ghostElementIdToRollback);
+            state.activeElement = nullptr;
+            mutated = true;
+        }
+    }
+
+    if (state.activeElement &&
+        state.activeElement->tool == MarkupTool::Text &&
+        state.activeElement->text.empty()) {
+        const uint32_t emptyTextId = state.activeElement->id;
+        state.activeElement = nullptr;
+        state.markup.removeElement(emptyTextId);
+        mutated = true;
+    }
+
+    if (state.state.load() == OverlayState::Marking) {
+        state.state = OverlayState::Selected;
+    }
+    return mutated;
+}
 
 inline bool isPointInsideRectF(POINT pt, const D2D1_RECT_F& rc) noexcept {
     if (rc.right <= rc.left || rc.bottom <= rc.top) return false;
@@ -235,21 +377,38 @@ inline DoubleClickIntent resolveDoubleClickIntent(
         return DoubleClickIntent::EditOrSelectMarkupElement;
     }
 
-    // 5. 标注创作态防误退守卫：只要激活了任意标注工具，画布快速连点一律作为正常下笔操作
-    if (state.isMarkupToolActive) {
+    // 4.5 多点折线创作态与文本编辑态绝对保护，严禁误退
+    if (state.isDrawingMultiPointLine) {
+        return DoubleClickIntent::ConsumeNoOp;
+    }
+    if (state.activeElement && state.activeElement->isEditing) {
         return DoubleClickIntent::BeginAnnotationAtPoint;
     }
 
-    // 6. 仅在未激活任何标注工具的纯框选待命态下，双击选区内部空白处执行快速确认截图
+    // 5. 标注创作态按工具交互动力学精准分型：
+    //    - 若用户关闭 doubleClickCopyWhileMarking，完整保留原有保守策略（任意标注工具激活态下双击不复制退出）；
+    //    - 若开启 doubleClickCopyWhileMarking：
+    //      * 单击落点型工具（序号 / 文本 / 放大镜 / 原位改字）：高频连点，严格阻断双击复制；
+    //      * 拖拽绘制型工具（矩形 / 椭圆 / 箭头 / 直线 / 画笔 / 荧光笔 / 马赛克 / 模糊 / 消除 / 聚光灯 / 水印 / 橡皮擦）：
+    //        零位移双击绝非绘制形状，直接放行进入快速确认复制！
+    if (state.isMarkupToolActive) {
+        if (!state.doubleClickCopyWhileMarking || !isDragDrawnMarkupTool(state.currentTool)) {
+            return DoubleClickIntent::BeginAnnotationAtPoint;
+        }
+    }
+
+    // 6. 纯框选待命态，或开启智能分型且激活拖拽绘制型标注工具时，双击选区空白处快速确认截图并复制
     return DoubleClickIntent::ConfirmSelectionAndCopy;
 }
 
 /// 首次框选或单击吸附选区完成（松手）后的即时动作裁决结果 (SSOT)
 enum class SelectionReleaseAction : uint8_t {
-    StayOnToolbar = 0, // 默认停留工具栏态
-    CopyAndExit = 1,   // 立即复制到剪贴板并退出（同步遵循自动保存开关）
-    PinImmediate = 2,  // 立即生成桌面贴图并退出
-    EnterCollage = 3,  // 按住 Ctrl 逃生阀：直接进入多区拼图态
+    StayOnToolbar = 0,       // 默认停留工具栏态
+    CopyAndExit = 1,         // 立即复制到剪贴板并退出（同步遵循自动保存开关）
+    PinImmediate = 2,        // 立即生成桌面贴图并退出
+    EnterCollage = 3,        // 按住 Ctrl 逃生阀：直接进入多区拼图态
+    OcrImmediate = 4,        // 立即执行 OCR 识字并退出
+    TranslateImmediate = 5,  // 立即执行选区原位翻译并退出
 };
 
 /// 唯一权威裁决函数：根据配置、运行模式、逃生修饰键与业务隔离边界计算首次选区松手动作
@@ -260,17 +419,25 @@ inline SelectionReleaseAction resolveSelectionReleaseAction(
     bool isLongImageMode,
     bool isEditingPinned,
     bool altHeld,
-    bool ctrlHeld) noexcept {
-    // 严格豁免：录屏选区、快捷键 OCR/翻译回调、长图编辑、贴图二次编辑绝不触发即时退出
+    bool ctrlHeld,
+    bool allowAutoConfirmCustomCallback = false) noexcept {
+    // 严格豁免：录屏选区、未显式开启 autoConfirmOnRelease 的自定义回调、长图编辑、贴图二次编辑绝不触发即时退出
     if (mode != OverlayMode::Screenshot ||
-        hasCustomImageCallback ||
+        (hasCustomImageCallback && !allowAutoConfirmCustomCallback) ||
         isLongImageMode ||
         isEditingPinned) {
         return SelectionReleaseAction::StayOnToolbar;
     }
-    const bool immediateCopy = (configuredAction == "copy");
-    const bool immediatePin = (configuredAction == "pin");
-    if (!immediateCopy && !immediatePin) {
+    SelectionReleaseAction target = SelectionReleaseAction::StayOnToolbar;
+    if (configuredAction == "copy") {
+        target = SelectionReleaseAction::CopyAndExit;
+    } else if (configuredAction == "pin") {
+        target = SelectionReleaseAction::PinImmediate;
+    } else if (configuredAction == "ocr") {
+        target = SelectionReleaseAction::OcrImmediate;
+    } else if (configuredAction == "translate") {
+        target = SelectionReleaseAction::TranslateImmediate;
+    } else {
         return SelectionReleaseAction::StayOnToolbar;
     }
     // 逃生阀 1：按住 Alt 临时停留在工具栏精修
@@ -281,7 +448,40 @@ inline SelectionReleaseAction resolveSelectionReleaseAction(
     if (ctrlHeld) {
         return SelectionReleaseAction::EnterCollage;
     }
-    return immediatePin ? SelectionReleaseAction::PinImmediate : SelectionReleaseAction::CopyAndExit;
+    return target;
+}
+
+/// 解析 SelectionReleaseAction::CopyAndExit 对应的底层完成动作 (SSOT)：
+/// - 常规截屏松手即复制（无自定义回调）：走 CaptureCompletionAction::Copy（强制复制原图并遵循自动保存开关）；
+/// - 显式开启松手直达的自定义图像回调（如框选多模态动作流）：走 CaptureCompletionAction::Default，
+///   严格遵守 options.copyToClipboard=false / saveToFile=false / recordHistory=false，
+///   立即收起覆盖层并触发 onImageCaptured，绝不将原始截图覆写到剪贴板或误弹「截图已复制」提示。
+inline constexpr CaptureCompletionAction resolveCopyAndExitCompletionAction(
+    bool hasCustomImageCallback,
+    bool allowAutoConfirmCustomCallback) noexcept {
+    return (hasCustomImageCallback && allowAutoConfirmCustomCallback)
+        ? CaptureCompletionAction::Default
+        : CaptureCompletionAction::Copy;
+}
+
+/// 选区已确立且无展开弹窗/激活图元/激活工具时，鼠标右键的唯一权威裁决 (SSOT)
+enum class SelectedRightClickAction : uint8_t {
+    ResetSelection = 0,  // 普通截图/录屏选区：清空选区回到 Selecting 态不解冻重选
+    KeepSelection = 1,   // 长图裁切精修模式：保持浏览裁切态，绝不清空长图或标注
+    CancelOverlay = 2,   // 贴图二次编辑模式（模态/非模态）：干净退出二次编辑并恢复原贴图，严禁切回 Selecting 触发黑幕
+};
+
+inline constexpr SelectedRightClickAction resolveSelectedRightClickAction(
+    bool isLongImageMode,
+    bool isEditingPinned,
+    bool isModelessPinEdit) noexcept {
+    if (isLongImageMode) {
+        return SelectedRightClickAction::KeepSelection;
+    }
+    if (isModelessPinEdit || isEditingPinned) {
+        return SelectedRightClickAction::CancelOverlay;
+    }
+    return SelectedRightClickAction::ResetSelection;
 }
 
 /// 智能计算零遮挡引出式放大镜的最佳空白区透镜圆心（8 向净空评分，斜向黄金角度优先且确保透镜不超出选区边界）
@@ -767,13 +967,14 @@ inline WheelAdjustmentOutcome applyWheelAdjustmentToActiveElement(
     }
 
     if (elem.tool == MarkupTool::Text) {
-        const float newPhysSize = std::clamp(
-            elem.fontSize + static_cast<float>(delta * 2), 10.0f, 144.0f * safeDpi);
-        elem.fontSize = newPhysSize;
+        const float elemDpi = resolveElementDpiScale(elem.dpiScale > 0.0f ? elem.dpiScale : safeDpi);
+        const float curLogical = resolveLogicalFontSizeFromPhysical(elem.fontSize, elemDpi);
+        const float newLogical = std::clamp(std::round(curLogical) + static_cast<float>(delta * 2), 10.0f, 144.0f);
+        elem.fontSize = resolvePhysicalFontSizeFromLogical(newLogical, elemDpi);
         elem.textRenderSize = cv::Size(0, 0);
         out.kind = WheelAdjustedKind::TextFontSize;
-        out.floatValue = std::clamp(newPhysSize / safeDpi, 10.0f, 144.0f);
-        out.intValue = static_cast<int>(std::lround(out.floatValue));
+        out.floatValue = newLogical;
+        out.intValue = static_cast<int>(std::lround(newLogical));
         return out;
     }
 

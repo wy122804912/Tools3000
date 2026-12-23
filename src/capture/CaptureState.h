@@ -8,6 +8,8 @@
 #include "capture/BeautyShell.h"
 #include "capture/CaptureToolbarCustomizer.h"
 #include "capture/ScreenRecorder.h"
+#include "capture/WindowElementDetector.h"
+#include "capture/CaptureFirstRunGuide.h"
 
 #include <windows.h>
 #include <d2d1.h>
@@ -56,11 +58,13 @@ enum class ToolbarCommand {
     ToggleMosaicDropdown,    // 展开/收起马赛克下拉菜单
     SelectMosaicType,        // 选择马赛克类型 (像素/高斯模糊)
     SelectTextMarkupMode,    // 选择智能文字批注子模式 (荧光笔 / 波浪线 / 直线 / 矩形区域高亮)
-    CycleBeautyStyle,        // 切换美化外壳形态 (二选一互斥: 画布衬底 vs macOS 窗口)
+    CycleBeautyStyle,        // 切换美化外壳形态 (画布衬底 / macOS 窗口 / 极简边影 / 撕裂边缘)
     CycleBeautyMacTheme,     // 切换 macOS 窗口顶栏外观 (自动 / 浅色 / 深色)
     CycleBeautyBg,           // 循环切换美化外壳背景预设 (仅画布衬底模式)
-    CycleBeautyPadding,      // 循环切换美化外壳留白档位 (仅画布衬底模式: 智能 / 12 / 20 / 32 / 48 / 64)
+    CycleBeautyPadding,      // 循环切换美化外壳留白档位与连续滑块 (仅画布衬底模式: 智能 / 4 / 6 / 12 / 24 / 48 / 64 + 0~96px)
     CycleBeautyRadius,       // 循环切换美化外壳圆角 (0, 8, 10, 12, 16, 24, 32)
+    CycleBeautyTornEdges,    // 切换撕裂边缘方向 (底边 / 上下 / 左右 / 四边 / 四边独立组合)
+    CycleBeautyMinimalStyle, // 切换极简边影样式 (边框+柔影 / 仅边框 / 仅柔影)
     ToggleNumberShape,       // 切换序号形状 (圆形/圆角微晶胶囊)
     ToggleNumberFormatDropdown, // 展开/收起序号编号制式下拉菜单 (1,2,3 / ABC / abc / I,II,III / 一,二,三)
     ResetNumberCounter,      // 重置序号计数器为 1 (Snipaste / PixPin 标杆)
@@ -165,11 +169,13 @@ enum class DropdownType {
     RecordScopePicker,   // 录屏范围切换菜单 (选区域 / 选窗口 / 选全屏 + 窗口/显示器二级列表)
     RecordWindowPicker,  // 录屏独立窗口选择器 (按 Z-Order 列出全部可捕获窗口，含后台/被遮挡窗口)
     RecordMonitorPicker, // 多显示器全屏录制选择器 (按显示器一键全屏或全虚拟屏)
-    BeautyShellStyle,    // 外壳形态二选一: 画布衬底 vs macOS 窗口
-    BeautyShellMacTheme, // macOS 窗口顶栏外观: 自动 / 浅色 / 深色
-    BeautyShellBg,       // 暮夜靛蓝 / 暖杏柔光 / 晴空薄雾 / 曜石黑 / 极简浅灰 (带渐变色块实时预览)
-    BeautyShellPadding,  // 智能 / 12px / 20px / 32px / 48px / 64px
-    BeautyShellRadius,   // R0 / R8 / R10 / R12 / R16 / R24 / R32
+    BeautyShellStyle,        // 外壳形态四选一: 画布衬底 / macOS 窗口 / 极简边影 / 撕裂边缘
+    BeautyShellMacTheme,     // macOS 窗口顶栏外观: 自动 / 浅色 / 深色
+    BeautyShellBg,           // 8 套画布渐变预设 (带渐变色块实时预览)
+    BeautyShellPadding,      // 智能 / 4px / 6px / 12px / 24px / 48px / 64px + 0~96px 连续微调滑块
+    BeautyShellRadius,       // R0 / R8 / R10 / R12 / R16 / R24 / R32
+    BeautyShellTornEdges,    // 撕裂边缘方向选择 (底边 / 上下 / 左右 / 四边 + 四边独立开关)
+    BeautyShellMinimalStyle, // 极简白底防粘连样式 (边框+柔影 / 仅边框 / 仅柔影)
     ShapeMode,           // 几何图形 (Shift+1) / 聚光灯 (Shift+0)
     NumberFormat,        // 1,2,3 / A,B,C / a,b,c / I,II,III / 一,二,三
     MagnifierCalloutStyle, // 放大镜引出线样式 (学术双切线 / 工程折线 / ISO虚线 / 单轴指中心)
@@ -237,6 +243,18 @@ struct DropdownMenuState {
     BeautyBackgroundType originalBgType = BeautyBackgroundType::StudioSlate;
     BeautyShellStyle originalShellStyle = BeautyShellStyle::Canvas;
     BeautyMacTheme originalMacTheme = BeautyMacTheme::Auto;
+    int originalPadding = kBeautyPaddingAuto;
+    uint8_t originalTornEdgesMask = kBeautyTornBottom;
+    bool originalMinimalShadow = true;
+    bool originalMinimalBorder = true;
+    // 内嵌连续微调滑块区域（供 BeautyShellPadding 0~96px 像素级精调）
+    bool hasEmbeddedSlider = false;
+    D2D1_RECT_F sliderSectionRect{};
+    D2D1_RECT_F sliderTrackRect{};
+    int sliderMin = kBeautyPaddingSliderMin;
+    int sliderMax = kBeautyPaddingSliderMax;
+    int sliderValue = 0;
+    bool isDraggingSlider = false;
 };
 
 /// 方案二：文本与几何图形独立属性专属微面板类型（开关 + 选色 + 专属精调就地一站式闭环）
@@ -751,7 +769,11 @@ public:
     std::vector<RECT> detectedWindowHierarchy;
     std::vector<std::wstring> detectedWindowHierarchyDescriptions;
     std::vector<float> detectedWindowHierarchyRadii;
+    std::vector<DetectedElementCandidate> detectedWindowCandidates;
     int detectedWindowHierarchyIndex = 0;
+    bool detectedWindowHierarchyUserLocked = false;
+    POINT detectedWindowHierarchyLockAnchorScreenPt{INT_MIN, INT_MIN};
+    CaptureFirstRunGuideState firstRunGuide{};
     POINT lastMousePos{};
 
     // 智能选区物理阻尼弹簧微动效 (Spring Damping Lerp) 与微晶提示
@@ -849,7 +871,7 @@ public:
     ToolFamilyProfile familyShapeLine{MarkupColor::Red(), 4};
     ToolFamilyProfile familyHighlight{MarkupColor{250, 204, 21, 255}, 3};
     ToolFamilyProfile familyPrivacyBrush{MarkupColor::Red(), 16};
-    ToolFamilyProfile familyText{MarkupColor::White(), 18};
+    ToolFamilyProfile familyText{MarkupColor::White(), static_cast<int>(kDefaultTextLogicalFontSize)};
     ToolFamilyProfile familyMagnifier{MarkupColor::White(), 3};
     // 文字四通道高定样式与曲线文字状态（完全独立，不与矩形/椭圆边框串味）
     std::string currentTextFontFamily;                             // UTF-8 字体名，空串为默认思源/微软雅黑回退栈
@@ -885,6 +907,27 @@ public:
     POINT markupStart{};
     POINT markupEnd{};
     std::vector<cv::Point> penPoints;
+
+    /// 双击第一击防幽灵微点守卫状态（识别并原子清零被 WM_LBUTTONDBLCLK 接管的零/微位移落笔副作用）
+    struct FirstClickMarkupArtifact {
+        bool active = false;
+        bool createdMultiPointDraft = false; // 第一击触发了直线工具单点多点草稿（1 个顶点）
+        bool erasedContent = false;          // 第一击橡皮擦确实擦除了图元（连点擦除不误退）
+        uint32_t committedElementId = 0;     // 第一击在零/微位移下意外提交的幽灵微图元 ID
+        POINT screenPt{0, 0};                // 第一击释放点屏幕坐标
+        DWORD timestampMs = 0;               // 第一击释放时间戳 (GetTickCount)
+        MarkupTool tool = MarkupTool::Rectangle;
+
+        void reset() noexcept {
+            active = false;
+            createdMultiPointDraft = false;
+            erasedContent = false;
+            committedElementId = 0;
+            screenPt = {0, 0};
+            timestampMs = 0;
+        }
+    };
+    FirstClickMarkupArtifact firstClickMarkupArtifact{};
     size_t toolbarOverflowCount = 0;
     uint64_t toolbarConfigVersion = 0;
     std::vector<ToolbarButton> toolbarButtons;
@@ -1016,6 +1059,7 @@ public:
     SizeUnit sizeUnit = SizeUnit::Pixel;
     bool showPositionInHud = true;
     bool showUnitInHud = true;
+    bool doubleClickCopyWhileMarking = true; // 标注拖拽型工具激活态下双击空白区直接复制截图（默认开启）
     bool isSizeHudHovered = false;
     bool isSizeMenuOpen = false;
     D2D1_RECT_F sizeHudRect{};
@@ -1139,6 +1183,44 @@ public:
 
     bool historyMode = false;
     int historyIndex = 0;
+
+    struct HistoryRecallState {
+        cv::Mat savedFrozenScreen;
+        OverlayState savedOverlayState = OverlayState::Selecting;
+        POINT savedDragStart{0, 0};
+        POINT savedDragEnd{0, 0};
+        std::string savedSourceApp;
+        std::string savedSourceWindowTitle;
+        RECT imageBounds{0, 0, 0, 0};
+        cv::Mat originalImage;
+        bool isDownscaled = false;
+        int totalCount = 0;
+
+        D2D1_RECT_F panelRect{};
+        D2D1_RECT_F prevBtnRect{};
+        D2D1_RECT_F nextBtnRect{};
+        D2D1_RECT_F exitBtnRect{};
+        int hoveredBtn = -1; // -1=无, 0=上一张, 1=下一张, 2=返回实时截屏
+
+        void reset() noexcept {
+            savedFrozenScreen.release();
+            savedOverlayState = OverlayState::Selecting;
+            savedDragStart = {0, 0};
+            savedDragEnd = {0, 0};
+            savedSourceApp.clear();
+            savedSourceWindowTitle.clear();
+            imageBounds = {0, 0, 0, 0};
+            originalImage.release();
+            isDownscaled = false;
+            totalCount = 0;
+            panelRect = {};
+            prevBtnRect = {};
+            nextBtnRect = {};
+            exitBtnRect = {};
+            hoveredBtn = -1;
+        }
+    };
+    HistoryRecallState historyRecall{};
 
     // ── 长截图全功能画布视口与 Smartisan 无损裁切控制器 (SSOT Long-Image Studio) ──
     enum class LongCanvasDragMode {

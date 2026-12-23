@@ -295,11 +295,12 @@ pub fn default_active_plugins() -> HashSet<String> {
 }
 
 pub const PAGES: &[PageDef] = &[
-    // ── 系统设置 (4 页，含动作流) ────────────────────────────────────────────
-    PageDef { id: "general", label_key: "nav.settings", subtitle_key: "navSubtitle.general", fallback_zh: "常规设置", fallback_en: "General", sub_fallback_zh: "启动权限、外观语言、默认文件管理器、云端备份与日志诊断", sub_fallback_en: "Startup, appearance, file manager, cloud backup & logs", category: PageCategory::System, icon_id: "settings", tone_hex: "#64748b", requires_plugin: None },
+    // ── 系统设置 (5 页，含动作流与备份同步) ──────────────────────────────────
+    PageDef { id: "general", label_key: "nav.settings", subtitle_key: "navSubtitle.general", fallback_zh: "常规设置", fallback_en: "General", sub_fallback_zh: "启动权限、外观语言、默认文件管理器与日志诊断", sub_fallback_en: "Startup, appearance, file manager & diagnostic logs", category: PageCategory::System, icon_id: "settings", tone_hex: "#64748b", requires_plugin: None },
     PageDef { id: "plugins", label_key: "nav.plugins", subtitle_key: "navSubtitle.plugins", fallback_zh: "功能模块", fallback_en: "Modules", sub_fallback_zh: "自由启用或停用各项工具模块，停用模块零后台占用并自动隐藏侧栏入口", sub_fallback_en: "Enable or disable modules freely; disabled modules hide from sidebar", category: PageCategory::System, icon_id: "boxes", tone_hex: "#6366f1", requires_plugin: None },
     PageDef { id: "hotkeys", label_key: "nav.hotkeys", subtitle_key: "navSubtitle.hotkeys", fallback_zh: "快捷键一览", fallback_en: "Shortcuts", sub_fallback_zh: "统一管理全站 38+ 条全局快捷键、单键排除应用与功能内热键", sub_fallback_en: "Manage all global shortcuts, per-hotkey exclusions & contextual keys", category: PageCategory::System, icon_id: "command", tone_hex: "#0ea5e9", requires_plugin: None },
     PageDef { id: "workflows", label_key: "", subtitle_key: "", fallback_zh: "动作流与超级面板", fallback_en: "Workflows & Super Panel", sub_fallback_zh: "自由编排 4 段式多模态动作流、静默原位翻译替换与上下文超级面板", sub_fallback_en: "Compose custom multi-step action pipelines & context-aware Super Panel", category: PageCategory::System, icon_id: "zap", tone_hex: "#8b5cf6", requires_plugin: None },
+    PageDef { id: "backup", label_key: "nav.backup", subtitle_key: "navSubtitle.backup", fallback_zh: "备份与同步", fallback_en: "Backup & Sync", sub_fallback_zh: "本地备份包 (.t3kpack)、三通道云同步、Google Drive 同步、端到端加密与跨设备迁移", sub_fallback_en: "Local .t3kpack bundles, 3-channel cloud sync, Google Drive sync, E2EE & migration", category: PageCategory::System, icon_id: "cloud", tone_hex: "#0ea5e9", requires_plugin: None },
     // ── 核心效率工具 (18 页，停用自动隐藏) ───────────────────────────────────
     PageDef { id: "capture", label_key: "nav.capture", subtitle_key: "navSubtitle.capture", fallback_zh: "截图与录屏", fallback_en: "Capture & Record", sub_fallback_zh: "截图输出、美化外壳、贴图分组、固定选区、录屏音频与演播室水印", sub_fallback_en: "Screenshot, beauty shell, pins, regions, recording & studio watermark", category: PageCategory::CoreTools, icon_id: "camera", tone_hex: "#f43f5e", requires_plugin: Some("capture") },
     PageDef { id: "history", label_key: "nav.history", subtitle_key: "navSubtitle.history", fallback_zh: "截图历史", fallback_en: "Capture History", sub_fallback_zh: "浏览近期截图缩略图，一键重新贴图、复制、另存或清理", sub_fallback_en: "Browse recent screenshots to pin, copy, save or remove", category: PageCategory::CoreTools, icon_id: "history", tone_hex: "#06b6d4", requires_plugin: Some("capture") },
@@ -557,6 +558,12 @@ const CAP_AFTER_SELECT_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "toolbar", label_key: "", fallback_zh: "停留在工具栏（默认）", fallback_en: "Stay on Toolbar (Default)" },
     ChoiceOption { value: "copy", label_key: "", fallback_zh: "立即复制到剪贴板并退出", fallback_en: "Copy to Clipboard & Exit" },
     ChoiceOption { value: "pin", label_key: "", fallback_zh: "立即贴图到屏幕", fallback_en: "Pin to Screen Immediately" },
+    ChoiceOption { value: "ocr", label_key: "", fallback_zh: "立即提取文字 (OCR)", fallback_en: "Extract Text (OCR) Immediately" },
+    ChoiceOption { value: "translate", label_key: "", fallback_zh: "立即翻译选区", fallback_en: "Translate Selection Immediately" },
+];
+const CAP_ELEMENT_DETECT_GRANULARITY_CHOICES: &[ChoiceOption] = &[
+    ChoiceOption { value: "standard", label_key: "", fallback_zh: "标准区块（推荐，不抓小碎控件）", fallback_en: "Standard Blocks (Recommended)" },
+    ChoiceOption { value: "fine", label_key: "", fallback_zh: "精细控件（前端/设计）", fallback_en: "Fine Controls (Frontend / Design)" },
 ];
 const BEAUTY_STYLE_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "canvas", label_key: "", fallback_zh: "渐变美学画布", fallback_en: "Gradient Canvas" },
@@ -586,6 +593,7 @@ const PIN_BORDER_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "soft_glow", label_key: "", fallback_zh: "柔和流光", fallback_en: "Soft Glow" },
     ChoiceOption { value: "vivid_glow", label_key: "", fallback_zh: "高对比鲜亮", fallback_en: "Vivid Glow" },
     ChoiceOption { value: "shadow_only", label_key: "", fallback_zh: "仅立体阴影", fallback_en: "Shadow Only" },
+    ChoiceOption { value: "none", label_key: "", fallback_zh: "无边框（纯图）", fallback_en: "None (Borderless)" },
 ];
 const PIN_GROUP_BAR_MODE_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "off", label_key: "", fallback_zh: "隐藏（默认）", fallback_en: "Hidden (Default)" },
@@ -684,6 +692,19 @@ const OCR_ENGINE_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "ppocr_v4", label_key: "", fallback_zh: "离线 PP-OCR", fallback_en: "Offline PP-OCR" },
     ChoiceOption { value: "windows", label_key: "", fallback_zh: "Windows OCR", fallback_en: "Windows OCR" },
 ];
+const OCR_COMPUTE_BACKEND_CHOICES: &[ChoiceOption] = &[
+    ChoiceOption { value: "auto", label_key: "", fallback_zh: "自动择优（慢 GPU 自动回退 CPU）", fallback_en: "Auto (Demote Slow GPU to CPU)" },
+    ChoiceOption { value: "gpu", label_key: "", fallback_zh: "优先 GPU (DirectML)", fallback_en: "Prefer GPU (DirectML)" },
+    ChoiceOption { value: "cpu", label_key: "", fallback_zh: "纯 CPU 极速稳态", fallback_en: "CPU-Only Fast & Stable" },
+];
+const OCR_WORKER_IDLE_CHOICES: &[ChoiceOption] = &[
+    ChoiceOption { value: "-1", label_key: "", fallback_zh: "自动适配（90 秒~5 分钟）", fallback_en: "Auto Adaptive (90s-5m)" },
+    ChoiceOption { value: "5", label_key: "", fallback_zh: "5 分钟", fallback_en: "5 min" },
+    ChoiceOption { value: "15", label_key: "", fallback_zh: "15 分钟", fallback_en: "15 min" },
+    ChoiceOption { value: "30", label_key: "", fallback_zh: "30 分钟", fallback_en: "30 min" },
+    ChoiceOption { value: "60", label_key: "", fallback_zh: "60 分钟", fallback_en: "60 min" },
+    ChoiceOption { value: "0", label_key: "", fallback_zh: "本次会话常驻（仅软修剪）", fallback_en: "Keep Warm for Session (Soft-Trim)" },
+];
 const OCR_WIN_LANG_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "auto", label_key: "", fallback_zh: "自动跟随系统语言", fallback_en: "Auto" },
     ChoiceOption { value: "zh-Hans-CN", label_key: "", fallback_zh: "简体中文 (zh-Hans-CN)", fallback_en: "Chinese Simplified" },
@@ -713,6 +734,11 @@ const OCR_PRES_CHOICES: &[ChoiceOption] = &[
 const OCR_INPLACE_STYLE_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "overlay", label_key: "", fallback_zh: "原图叠加层", fallback_en: "Overlay on Original" },
     ChoiceOption { value: "clean", label_key: "", fallback_zh: "纯净重排画布", fallback_en: "Clean Canvas" },
+];
+const OCR_RESULT_PLACEMENT_CHOICES: &[ChoiceOption] = &[
+    ChoiceOption { value: "remember", label_key: "", fallback_zh: "记住上次位置（首次居中）", fallback_en: "Remember Last Position (Center First)" },
+    ChoiceOption { value: "center", label_key: "", fallback_zh: "始终屏幕正中", fallback_en: "Always Center on Screen" },
+    ChoiceOption { value: "near_anchor", label_key: "", fallback_zh: "跟随选区就近展开", fallback_en: "Near Selection" },
 ];
 const TR_PRES_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "ephemeral", label_key: "", fallback_zh: "轻盈悬浮译文窗", fallback_en: "Floating Popup" },
@@ -808,6 +834,21 @@ const GESTURE_BYPASS_MOD_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "alt", label_key: "", fallback_zh: "Alt", fallback_en: "Alt" },
     ChoiceOption { value: "shift", label_key: "", fallback_zh: "Shift", fallback_en: "Shift" },
     ChoiceOption { value: "ctrl", label_key: "", fallback_zh: "Ctrl", fallback_en: "Ctrl" },
+];
+/// 后端 gesture.updateSettings 枚举：关闭标签页手势 (Ctrl+W / CloseTab) 策略 (Issue #435)
+const GESTURE_CLOSE_TAB_POLICY_CHOICES: &[ChoiceOption] = &[
+    ChoiceOption {
+        value: "passthrough",
+        label_key: "gesture.closeTabPolicyPassthrough",
+        fallback_zh: "仅关闭标签页 (Ctrl+W)",
+        fallback_en: "Close Tab Only (Ctrl+W)",
+    },
+    ChoiceOption {
+        value: "smart_close",
+        label_key: "gesture.closeTabPolicySmartClose",
+        fallback_zh: "智能关闭 (非多标签直关窗口)",
+        fallback_en: "Smart Close (Close Non-Tabbed)",
+    },
 ];
 /// 后端 gesture.updateSettings 整型字段：0 | 300 | 500 | 800 | 1200 | 2000
 const GESTURE_INIT_TIMEOUT_CHOICES: &[ChoiceOption] = &[
@@ -1068,11 +1109,15 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
         .with_dep("gen-check-updates", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先开启「自动检查新版本更新」", "Enable 'Auto Check for Updates' first"),
     def_toggle!("gen-changelog-upd", "general", "", "版本更新与隐私透明", "Updates & Privacy", SettingLevel::Standard, "general", "showChangelogOnUpdate", "general.updateSettings", "true", "更新后弹出版本更新日志", "Show Release Notes After Update", "升级后首次启动展示本版新特性摘要", "Show What's New dialog after upgrade", "changelog whatsnew"),
 
-    def_choice!("gen-log-level", "general", "", "诊断日志与本地迁移", "Diagnostics & Local Backup", SettingLevel::Advanced, "general", "logLevel", "general.updateSettings", "\"info\"", LOG_LEVEL_CHOICES, "日志记录级别", "Log Level", "排查疑难问题时可临时切换至 DEBUG 或 TRACE", "Adjust diagnostic log verbosity", "log level debug trace rizhi"),
-    def_choice!("gen-log-days", "general", "", "诊断日志与本地迁移", "Diagnostics & Local Backup", SettingLevel::Advanced, "general", "logRetentionDays", "general.updateSettings", "7", LOG_DAYS_CHOICES, "日志自动保留天数", "Log Retention Days", "过期历史日志将在启动时自动清理释放空间", "Automatically prune old diagnostic logs", "log retention days"),
-    def_action!("gen-act-config-io", "general", "", "诊断日志与本地迁移", "Diagnostics & Local Backup", SettingLevel::Standard, "导出配置", "导入配置", false, "本地配置导出与导入", "Export / Import Local Config", "将全部个人设置、热键与规则导出为 JSON 文件或从备份恢复", "Export or import full JSON configuration", "export import config backup daochu daoru"),
-    def_action!("gen-act-logs", "general", "", "诊断日志与本地迁移", "Diagnostics & Local Backup", SettingLevel::Standard, "导出诊断日志", "打开日志目录", false, "诊断日志导出与目录定位", "Diagnostic Logs", "一键打包脱敏运行日志与环境信息用于排障反馈", "Export diagnostic logs or open log folder", "export logs folder zhenduan"),
+    def_choice!("gen-log-level", "general", "", "诊断日志与维护", "Diagnostics & Maintenance", SettingLevel::Advanced, "general", "logLevel", "general.updateSettings", "\"info\"", LOG_LEVEL_CHOICES, "日志记录级别", "Log Level", "排查疑难问题时可临时切换至 DEBUG 或 TRACE", "Adjust diagnostic log verbosity", "log level debug trace rizhi"),
+    def_choice!("gen-log-days", "general", "", "诊断日志与维护", "Diagnostics & Maintenance", SettingLevel::Advanced, "general", "logRetentionDays", "general.updateSettings", "7", LOG_DAYS_CHOICES, "日志自动保留天数", "Log Retention Days", "过期历史日志将在启动时自动清理释放空间", "Automatically prune old diagnostic logs", "log retention days"),
+    def_action!("gen-act-logs", "general", "", "诊断日志与维护", "Diagnostics & Maintenance", SettingLevel::Standard, "导出诊断日志", "打开日志目录", false, "诊断日志导出与目录定位", "Diagnostic Logs", "一键打包脱敏运行日志与环境信息用于排障反馈", "Export diagnostic logs or open log folder", "export logs folder zhenduan"),
     def_action!("gen-act-reset", "general", "", "重置与恢复", "Danger Zone", SettingLevel::Advanced, "重置所有设置", "", true, "恢复全部出厂默认设置", "Reset All Settings", "危险操作：将清空所有自定义配置并还原出厂默认值（需二次确认）", "Reset all settings back to factory defaults", "reset default danger chongzhi"),
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // 1b. 备份与同步 (backup) — 进阶旧版纯 JSON 导入导出兼容入口
+    // ═══════════════════════════════════════════════════════════════════════════
+    def_action!("gen-act-config-io", "backup", "", "进阶与兼容迁移", "Advanced & Legacy Migration", SettingLevel::Advanced, "导出配置", "导入配置", false, "旧版纯 JSON 配置导出与导入", "Legacy Raw JSON Config Export / Import", "仅导出或导入单份 config.json 设置文本（不含待办、Lua 脚本与剪贴板；日常跨机迁移推荐使用上方 .t3kpack 备份包）", "Export or import raw config.json only (excludes To Do, Lua scripts & clipboard; use .t3kpack above for full migration)", "export import config backup sync webdav s3 r2 oss onedrive dropbox t3kpack t3kbak snapshot encrypt daochu daoru beifen tongbu qianyi"),
 
     // ═══════════════════════════════════════════════════════════════════════════
     // 2. 截图与录屏 (capture) — 4 页签全量真实 RPC (capture.* + recording.* + ocr.*)
@@ -1084,6 +1129,8 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_hotkey!("cap-hk-quick-window", "capture", "screenshot", "快捷键与触发", "Trigger & Hotkeys", SettingLevel::Standard, "Quick Window Capture", "静默窗口截图", "Quick Window Capture", "跳过框选界面，直接静默截取当前活动窗口画面", "Silently capture the active window directly without selection overlay", "quick window capture screenshot chuangkou jietu"),
     def_hotkey!("cap-hk-quick-pin", "capture", "screenshot", "快捷键与触发", "Trigger & Hotkeys", SettingLevel::Standard, "Quick Pin Capture", "快速框选并立即贴图", "Quick Region Pin Capture", "框选松手后跳过工具栏直接贴到桌面最前（松手按住 Alt 可临时停留工具栏，默认未绑定）", "Pin selection immediately on mouse release without toolbar (hold Alt to stay on toolbar; unbound by default)", "quick pin capture screenshot tietu jietu"),
     def_hotkey!("cap-hk-quick-copy", "capture", "screenshot", "快捷键与触发", "Trigger & Hotkeys", SettingLevel::Standard, "Quick Copy Capture", "快速框选并立即复制", "Quick Region Copy Capture", "框选松手后跳过工具栏直接复制到剪贴板并退出（同步遵循自动保存开关；按住 Alt 停留工具栏，默认未绑定）", "Copy selection and exit immediately on mouse release (honors Auto-Save; hold Alt to stay on toolbar; unbound by default)", "quick copy capture screenshot fuzhi jietu"),
+    def_hotkey!("cap-hk-quick-ocr", "capture", "screenshot", "快捷键与触发", "Trigger & Hotkeys", SettingLevel::Standard, "Quick OCR Capture", "快速框选并立即识字 (OCR)", "Quick Region OCR Capture", "框选松手后跳过工具栏直接提取选区文字（按住 Alt 松手可临时停留工具栏；默认未绑定，可自由换绑 F1）", "Run OCR immediately on selection release without toolbar (hold Alt to stay on toolbar; unbound by default, free to rebind F1)", "quick ocr capture extract text shizi wenzi jietu f1"),
+    def_hotkey!("cap-hk-quick-translate", "capture", "screenshot", "快捷键与触发", "Trigger & Hotkeys", SettingLevel::Standard, "Quick Translate Capture", "快速框选并立即翻译", "Quick Region Translate Capture", "框选松手后跳过工具栏直接翻译选区内容（按住 Alt 松手可临时停留工具栏；默认未绑定，可自由换绑 F1）", "Translate selection immediately on mouse release without toolbar (hold Alt to stay on toolbar; unbound by default, free to rebind F1)", "quick translate capture screenshot fanyi jietu f1"),
     def_hotkey!("cap-hk-delayed", "capture", "screenshot", "快捷键与触发", "Trigger & Hotkeys", SettingLevel::Standard, "Delayed Capture", "延时截图（倒计时截右键菜单）", "Delayed Capture (Countdown)", "按下后进入倒计时再冻结屏幕，便于截取右键菜单、下拉面板与悬停提示（默认未绑定）", "Start a countdown before freezing the screen to capture context menus, dropdowns, and tooltips (unbound by default)", "delayed capture countdown timer menu yanshi daojishi youjian caidan jietu"),
     def_int!("cap-delay-secs", "capture", "screenshot", "快捷键与触发", "Trigger & Hotkeys", SettingLevel::Standard, "capture", "captureDelaySeconds", "capture.updateSettings", "3", 1, 10, 1, "s", "默认延时截图时长", "Default Delayed Capture Countdown", "触发延时截图时的默认倒计时秒数（1~10 秒），倒计时结束瞬间冻结画面", "Default countdown duration (1-10 seconds) before freezing the screen for delayed capture", "captureDelaySeconds delay countdown seconds timer yanshi daojishi miaoshu"),
     def_action!("cap-act-try", "capture", "screenshot", "快捷键与触发", "Trigger & Hotkeys", SettingLevel::Essential, "立即体验截图", "", false, "快速测试截图与标注", "Try Screenshot Now", "即刻拉起原生 Direct2D 截图选区与标注工具栏", "Launch native screenshot overlay immediately", "try screenshot"),
@@ -1102,8 +1149,9 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_text!("cap-filename-tmpl", "capture", "screenshot", "保存与输出策略", "Output & Save Policy", SettingLevel::Standard, "capture", "filenameTemplate", "capture.updateSettings", "\"Tools3000_{datetime}\"", "自动保存文件名模板", "Auto-Save Filename Template", "自定义截图自动落盘与快捷保存的文件名规则，支持 {datetime}、{date}、{time}、{app}、{window}、{seq} 占位符", "Customize auto-saved screenshot filenames using {datetime}, {date}, {time}, {app}, {window}, and {seq} tokens", "filenameTemplate filename template naming pattern wenjianming moban zidongbaocun"),
     def_text!("cap-saveas-tmpl", "capture", "screenshot", "保存与输出策略", "Output & Save Policy", SettingLevel::Standard, "capture", "saveAsFilenameTemplate", "capture.updateSettings", "\"Tools3000_{datetime}\"", "另存为默认文件名模板", "Save-As Default Filename Template", "截图、长截图与无备注贴图点击另存为时的默认命名规则（默认含时间戳防覆盖，支持 {datetime}、{date}、{time}、{app}、{window}、{seq}，留空沿用自动保存模板）", "Default filename template for Save As dialogs across screenshots, scrolling captures, and untitled pins (includes timestamp by default; leave blank to inherit auto-save template)", "saveAsFilenameTemplate save as filename template timestamp lingcunwei wenjianming"),
     def_choice!("cap-after-select", "capture", "screenshot", "选区与交互行为", "Selection & Behavior", SettingLevel::Essential, "capture", "afterSelectionAction", "capture.updateSettings", "\"toolbar\"", CAP_AFTER_SELECT_CHOICES, "选区完成后动作（松手即触发）", "Action on Selection Release", "默认停留在工具栏便于标注；设为「立即复制并退出」或「立即贴图」后松手秒交付（按住 Alt 松手可临时留工具栏，按住 Ctrl 直入拼图）", "Default stays on toolbar for annotation; switch to instant copy or instant pin on mouse release (hold Alt to keep toolbar, Ctrl for collage)", "afterSelectionAction release pin copy toolbar songshou tietu fuzhi"),
+    def_toggle!("cap-dblclick-copy-marking", "capture", "screenshot", "选区与交互行为", "Selection & Behavior", SettingLevel::Standard, "capture", "doubleClickCopyWhileMarking", "capture.updateSettings", "true", "标注时双击空白区直接复制截图", "Double-Click Blank Area to Copy While Annotating", "使用矩形、椭圆、箭头、画笔、马赛克等拖拽型标注工具后，双击选区空白处（或空心框内部透明区）即可直接复制并完成截图；序号、文字、放大镜等单击类工具仍保持防误退保护", "After annotating with drag-based tools (rectangle, ellipse, arrow, pen, mosaic, etc.), double-click a blank area in the selection (or inside a hollow shape) to copy and finish immediately; click-to-place tools (step number, text, magnifier) remain protected against accidental exit", "doubleClickCopyWhileMarking double click copy annotate marking shuangji fuzhi biaozhu"),
     def_toggle!("cap-copy-color-exit", "capture", "screenshot", "选区与交互行为", "Selection & Behavior", SettingLevel::Standard, "capture", "copyColorAutoExit", "capture.updateSettings", "true", "取色复制后自动退出截图", "Auto-Exit After Copying Color", "未框选状态按 C 复制当前像素色值后自动收起截图层（已框选标注时按 C 仍留在画布吸取画笔色）", "Automatically exit capture overlay after pressing C to copy a pixel color before selecting a region (keeps canvas open when annotating)", "copyColorAutoExit color picker c copy exit quse se zhi tuichu"),
-    def_toggle!("cap-scroll-auto", "capture", "screenshot", "选区与交互行为", "Selection & Behavior", SettingLevel::Standard, "capture", "scrollAutoStart", "capture.updateSettings", "true", "长截图进入后自动向下滚动", "Auto-Scroll on Scrolling Capture Start", "开启后点长截图立即自动滚轮采集；关闭则默认进入手动模式，配合滚轮或方向键平移抓帧（适合地图、Figma 与 CAD）", "Automatically send wheel scrolls when starting vertical scrolling capture; turn off to start in manual wheel/arrow-key mode for maps, Figma, and CAD", "scrollAutoStart long capture manual arrow key changjietu"),
+    def_toggle!("cap-scroll-auto", "capture", "screenshot", "选区与交互行为", "Selection & Behavior", SettingLevel::Standard, "capture", "scrollAutoStart", "capture.updateSettings", "false", "长截图进入后自动向下滚动", "Auto-Scroll on Scrolling Capture Start", "默认关闭：点长截图即刻进入手动就绪态，可随时手滚或在悬浮栏一键开启纵向/横向自动滚动；开启后进入纵向长截图时立即自动向下滚轮采集", "Off by default: clicking Scrolling Capture enters manual-ready mode so you can scroll manually or toggle vertical/horizontal auto-scroll from the floating bar; turn on to auto-scroll downward immediately on start", "scrollAutoStart long capture manual arrow key changjietu"),
     def_toggle!("cap-persist-history", "capture", "screenshot", "保存与输出策略", "Output & Save Policy", SettingLevel::Standard, "capture", "persistHistory", "capture.updateSettings", "true", "重启后保留截图历史", "Persist Capture History Across Restarts", "本地内部缓存近期截图历史（上限 120MB），退出或重启仍可找回并一键贴图；关闭后立即清理磁盘缓存且退出不留痕（若自动复制与自动保存均关闭，常规确认截图不记入历史）", "Cache recent capture history locally (up to 120 MB) across restarts for one-click re-pinning; turning off clears cached files immediately with zero disk trace (plain confirms are not recorded when both Auto-Copy and Auto-Save are off)", "persistHistory history capture restart chongqi jietulishi"),
     def_choice!("cap-format", "capture", "screenshot", "保存与输出策略", "Output & Save Policy", SettingLevel::Essential, "capture", "format", "capture.updateSettings", "\"png\"", CAP_FORMAT_CHOICES, "默认图片格式", "Image Format", "无损 PNG 或高压缩 JPG / WebP", "Image encoding format", "format png jpg webp bmp"),
     def_int!("cap-quality", "capture", "screenshot", "保存与输出策略", "Output & Save Policy", SettingLevel::Standard, "capture", "quality", "capture.updateSettings", "90", 70, 100, 5, "%", "JPG / WebP 压缩质量", "Compression Quality", "数值越高画质越清晰，体积略增（仅 JPG / WebP 生效）", "Lossy compression quality", "quality jpg webp")
@@ -1119,6 +1167,8 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
         .with_dep("cap-sound", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先开启快门音效总开关", "Enable shutter sound first"),
 
     def_toggle!("cap-detect-win", "capture", "screenshot", "选区捕捉与视觉辅助", "Selection & Visual Guides", SettingLevel::Standard, "capture", "autoDetectWindow", "capture.updateSettings", "true", "智能窗口与 UI 控件自动吸附", "Auto-Detect Windows & Controls", "鼠标滑过自动高精度识别窗口边框与子元素", "Highlight windows and UI elements on hover", "autoDetectWindow window snap"),
+    def_choice!("cap-detect-granularity", "capture", "screenshot", "选区捕捉与视觉辅助", "Selection & Visual Guides", SettingLevel::Standard, "capture", "elementDetectGranularity", "capture.updateSettings", "\"standard\"", CAP_ELEMENT_DETECT_GRANULARITY_CHOICES, "元素探测粒度", "Element Detection Granularity", "标准区块模式自动过滤微碎按钮与标签页碎片，更贴近日常截窗口/大区块直觉；精细控件模式适合前端与设计逐控件精准选框", "Standard mode filters tiny nested buttons for clean block capture; Fine mode exposes granular controls for frontend and UI design", "elementDetectGranularity detect granularity block control fine standard 探测粒度 区块 精细")
+        .with_dep("cap-detect-win", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先开启智能窗口与 UI 控件自动吸附", "Enable Auto-Detect Windows & Controls first"),
     def_toggle!("cap-crosshair", "capture", "screenshot", "选区捕捉与视觉辅助", "Selection & Visual Guides", SettingLevel::Standard, "capture", "showCrosshair", "capture.updateSettings", "false", "显示像素放大镜与十字准星", "Show Magnifier & Crosshair", "辅助逐像素对齐与 HEX/RGB 取色", "Show pixel loupe and crosshair", "crosshair magnifier color picker"),
     def_toggle!("cap-cursor", "capture", "screenshot", "选区捕捉与视觉辅助", "Selection & Visual Guides", SettingLevel::Standard, "capture", "includeCursor", "capture.updateSettings", "false", "截图中包含鼠标指针", "Include Mouse Cursor", "在最终截图画面中保留当前鼠标光标", "Include cursor in captured image", "cursor pointer"),
     def_toggle!("cap-hints", "capture", "screenshot", "选区捕捉与视觉辅助", "Selection & Visual Guides", SettingLevel::Standard, "capture", "showShortcutHints", "capture.updateSettings", "true", "截图界面底部快捷键提示条", "Show Shortcut Hints", "在选区界面温和展示常用快捷键提示", "Display inline shortcut hints", "shortcut hints"),
@@ -1143,14 +1193,14 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_hotkey!("cap-hk-pin-undo", "capture", "pin_region", "贴图全局快捷键", "Pin Global Shortcuts", SettingLevel::Standard, "Pin Undo Close", "恢复最近关闭的贴图", "Restore Last Closed Pin", "误关桌面贴图后一键按原坐标找回（默认 Shift+F3）", "Restore the most recently closed pin back to its original position (default Shift+F3)", "pin undo close restore huifu wuguan tietu shift f3"),
     def_toggle!("cap-pin-livetext", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Essential, "ocr", "liveTextOnPin", "ocr.updateSettings", "true", "贴图原位实况文本选字 (Live Text)", "Live Text Selection on Pins", "开启后贴图自动静默识字可直接划选；关闭后彻底零自动 OCR 与零模型加载，仅手动点识字按钮时按需启动", "Auto-detect text on pins for direct selection; when off, zero background OCR or model loading until manually triggered", "liveText pin ocr xuanzi"),
     def_choice!("cap-pin-mode", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Standard, "capture", "pinInteractionMode", "capture.updateSettings", "\"text_first\"", PIN_INTERACT_CHOICES, "贴图左键交互优先模式", "Pin Interaction Mode", "选字优先（边缘拖拽移动）或整图拖动优先", "Choose text selection first or window drag first", "pin interaction mode"),
-    def_toggle!("cap-pin-border", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Standard, "capture", "pinShowBorder", "capture.updateSettings", "true", "显示贴图分组流光边框", "Show Pin Group Border", "按所属分组配色在贴图边缘渲染识别边框", "Render subtle color border by pin group", "pin border"),
-    def_choice!("cap-pin-bstyle", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Advanced, "capture", "pinBorderStyle", "capture.updateSettings", "\"soft_glow\"", PIN_BORDER_CHOICES, "贴图边框视觉风格", "Pin Border Style", "柔和流光、鲜亮边框或纯立体投影", "Border rendering style", "pin border style")
+    def_toggle!("cap-pin-border", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Standard, "capture", "pinShowBorder", "capture.updateSettings", "true", "显示贴图分组流光边框", "Show Pin Group Border", "按所属分组配色在贴图边缘渲染识别边框；关闭或在单张贴图右键 / 按 B 键可一键切换纯净无边框", "Render a subtle group-colored border around pins; disable or press B / right-click a pin for pure borderless mode", "pin border none borderless wubiankuang chuntu 无边框 纯图"),
+    def_choice!("cap-pin-bstyle", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Standard, "capture", "pinBorderStyle", "capture.updateSettings", "\"soft_glow\"", PIN_BORDER_CHOICES, "贴图边框视觉风格", "Pin Border Style", "可选柔和流光、高对比鲜亮、仅立体阴影或无边框（纯图）；单张贴图亦可右键或按 B 键一键切换无边框", "Choose Soft Glow, Vivid Glow, Shadow Only, or None (Borderless); right-click a pin or press B to toggle borderless anytime", "pin border style none borderless wubiankuang chuntu ps 无边框 纯图")
         .with_dep("cap-pin-border", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先开启贴图分组流光边框", "Enable Pin Group Glow Border first"),
     def_toggle!("cap-pin-shadow", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Standard, "capture", "pinShowShadow", "capture.updateSettings", "true", "贴图显示悬浮阴影", "Show Pin Drop Shadow", "为桌面贴图绘制柔和悬浮阴影；关闭后可纯平面无影并排对比（亦可在单张贴图右键切换）", "Draw a soft drop shadow for desktop pins; disable for flat shadowless side-by-side comparison (also toggleable via pin right-click menu)", "pinShowShadow shadow pin tietu yinying"),
     def_choice!("cap-pin-group-bar-mode", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Standard, "capture", "pinGroupBarMode", "capture.updateSettings", "\"off\"", PIN_GROUP_BAR_MODE_CHOICES, "顶部贴图分组导览栏", "Top Pin Group Bar", "默认隐藏避免遮挡浏览器标签页；可设为「按需浮现」（切组或鼠标移至屏幕顶部中央时展开）或「始终置顶」", "Hidden by default to avoid blocking browser tabs; optionally set to Auto-Peek (appears on group changes or top-edge hover) or Always Visible", "pinGroupBarMode group bar overlay fenzu daolanlan dingbu xuanfuchuang"),
     def_toggle!("cap-restore-pins", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Standard, "capture", "restorePinsOnStartup", "capture.updateSettings", "true", "重启后自动恢复桌面贴图", "Restore Desktop Pins on Startup", "自动本地保存桌面上的所有贴图（含图像、透明图、文本与动图及分组状态），重启应用后原位无感恢复", "Automatically save desktop pins (images, transparent PNGs, text, GIFs, and groups) locally and restore them seamlessly on restart", "restorePinsOnStartup restore pin persist session restart chongqi huifu tietu"),
-    def_choice!("cap-pin-dbl", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Standard, "capture", "pinDoubleClickAction", "capture.updateSettings", "\"edit\"", PIN_DBLCLICK_CHOICES, "双击贴图动作", "Double-Click Pin Action", "双击贴图时进入标注编辑、折叠缩略或直接关闭", "Action on double-clicking a pin", "pin double click"),
-    def_choice!("cap-pin-mid", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Advanced, "capture", "pinMiddleClickAction", "capture.updateSettings", "\"reset_scale\"", PIN_MIDCLICK_CHOICES, "中键点击贴图动作", "Middle-Click Pin Action", "鼠标中键点击贴图时的快捷动作", "Action on middle-clicking a pin", "pin middle click"),
+    def_choice!("cap-pin-dbl", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Standard, "capture", "pinDoubleClickAction", "capture.updateSettings", "\"edit\"", PIN_DBLCLICK_CHOICES, "双击贴图动作", "Double-Click Pin Action", "双击贴图时进入标注编辑、折叠缩略或直接关闭", "Action on double-clicking a pin", "pin double click close screenshot shuangji guanbi jietu tietu close-pin 双击关闭 双击截图 关闭截图"),
+    def_choice!("cap-pin-mid", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Advanced, "capture", "pinMiddleClickAction", "capture.updateSettings", "\"reset_scale\"", PIN_MIDCLICK_CHOICES, "中键点击贴图动作", "Middle-Click Pin Action", "鼠标中键点击贴图时的快捷动作", "Action on middle-clicking a pin", "pin middle click close zhongjian guanbi jietu tietu 中键关闭 关闭截图"),
     def_toggle!("cap-pin-tb-ann", "capture", "pin_region", "悬停工具栏与右键菜单", "Toolbar & Shell Integration", SettingLevel::Advanced, "capture", "pinToolbarShowAnnotate", "capture.updateSettings", "true", "悬停工具栏显示「标注」按钮", "Show Annotate Button", "贴图工具栏直出二次标注入口", "Show annotate button on pin toolbar", "pin toolbar annotate"),
     def_toggle!("cap-pin-tb-ocr", "capture", "pin_region", "悬停工具栏与右键菜单", "Toolbar & Shell Integration", SettingLevel::Advanced, "capture", "pinToolbarShowOcr", "capture.updateSettings", "true", "悬停工具栏显示「OCR 识字」按钮", "Show OCR Button", "贴图工具栏直出全文识别入口", "Show OCR button on pin toolbar", "pin toolbar ocr"),
     def_toggle!("cap-pin-tb-tr", "capture", "pin_region", "悬停工具栏与右键菜单", "Toolbar & Shell Integration", SettingLevel::Advanced, "capture", "pinToolbarShowTranslate", "capture.updateSettings", "true", "悬停工具栏显示「原位翻译」按钮", "Show Translate Button", "贴图工具栏直出译图覆盖入口", "Show translate button on pin toolbar", "pin toolbar translate"),
@@ -1244,6 +1294,8 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     // ═══════════════════════════════════════════════════════════════════════════
     def_hotkey!("ocr-hk-main", "ocr", "recognize", "文字识别 (OCR) 核心设置", "OCR Core Settings", SettingLevel::Essential, "OCR", "截屏文字识别快捷键", "OCR Capture Shortcut", "框选屏幕任意区域毫秒识别中英文、代码与表格", "Capture screen area for instant OCR", "ocr shortcut shibie"),
     def_choice!("ocr-engine", "ocr", "recognize", "文字识别 (OCR) 核心设置", "OCR Core Settings", SettingLevel::Essential, "ocr", "engine", "ocr.updateSettings", "\"auto\"", OCR_ENGINE_CHOICES, "OCR 识别引擎", "OCR Engine", "自动优先使用离线高精度 PP-OCRv6，未下载时自动降级系统 OCR", "Prefer offline PP-OCRv6 with Windows OCR fallback", "ocr engine ppocr windows"),
+    def_choice!("ocr-compute-backend", "ocr", "recognize", "文字识别 (OCR) 核心设置", "OCR Core Settings", SettingLevel::Standard, "ocr", "computeBackend", "ocr.updateSettings", "\"auto\"", OCR_COMPUTE_BACKEND_CHOICES, "离线 PP-OCR 计算加速后端", "PP-OCR Compute Backend", "自动模式会实测 DirectML GPU 延迟并在老显卡/慢驱动下自动切换多核 CPU 400ms 级秒开，也可手动指定 GPU 或纯 CPU", "Auto mode benchmarks DirectML GPU latency and falls back to fast multi-core CPU on slow GPUs/drivers, or force GPU/CPU manually", "ocr computeBackend gpu cpu directml slow coldstart jiasu houduan"),
+    def_choice!("ocr-worker-idle", "ocr", "recognize", "文字识别 (OCR) 核心设置", "OCR Core Settings", SettingLevel::Standard, "ocr", "workerIdleMinutes", "ocr.updateSettings", "-1", OCR_WORKER_IDLE_CHOICES, "离线 OCR 独立进程闲置退出时长", "OCR Worker Idle Timeout", "控制离线 PP-OCR 推理子进程无请求后自动退出归还内存的等待时长；选择「本次会话常驻」仅执行软修剪工作集、后续识字 0ms 热复用", "Controls how long the isolated PP-OCR worker stays warm after idle before exiting to reclaim RAM; session-resident mode keeps hot models with soft working-set trim", "ocr workerIdleMinutes idle timeout resident coldstart xianzhi changzhu"),
     def_choice!("ocr-win-lang", "ocr", "recognize", "文字识别 (OCR) 核心设置", "OCR Core Settings", SettingLevel::Standard, "ocr", "language", "ocr.updateSettings", "\"auto\"", OCR_WIN_LANG_CHOICES, "Windows 内置 OCR 识别语种", "Windows OCR Language", "使用 Windows 系统 OCR 引擎时优先匹配的语言包", "Preferred language pack for Windows built-in OCR", "ocr language windows")
         .with_dep("ocr-engine", DepCondition::NotEquals("ppocr_v4"), DepUnmetBehavior::Hide, "仅在使用 Windows 系统 OCR 时生效", "Only active when using Windows built-in OCR"),
     def_choice!("ocr-pres", "ocr", "recognize", "识文后行为与贴图选字", "Post-OCR Output", SettingLevel::Standard, "ocr", "capturePresentation", "ocr.updateSettings", "\"workbench\"", OCR_PRES_CHOICES, "识别结果展示形态", "OCR Result Presentation", "选择工作台窗口、轻悬浮窗、贴图选字或静默直写剪贴板（截图工具栏中按住 Shift 点击 OCR 按钮亦可单次静默识字复制）", "How OCR results are displayed (hold Shift and click OCR on the capture toolbar for one-shot silent copy)", "ocr presentation workbench silent shift"),
@@ -1252,7 +1304,8 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_toggle!("ocr-copy", "ocr", "recognize", "识文后行为与贴图选字", "Post-OCR Output", SettingLevel::Essential, "ocr", "copyResult", "ocr.updateSettings", "true", "识别完成后自动复制全文", "Auto-Copy OCR Result", "识别结果立刻写入系统剪贴板随时粘贴", "Automatically copy recognized text", "ocr copy result"),
     def_choice!("ocr-line-break-mode", "ocr", "recognize", "识文后行为与贴图选字", "Post-OCR Output", SettingLevel::Standard, "ocr", "lineBreakMode", "ocr.updateSettings", "\"preserve\"", OCR_LINE_BREAK_MODE_CHOICES, "OCR 默认换行处理", "Default OCR Line Breaks", "控制静默提取、自动复制及结果页复制时的换行处理：保留原行、智能合并同一段落断行，或全部合并为单行", "Controls line breaks on OCR copy: keep original lines, smartly merge wrapped paragraphs, or join into a single line", "ocr lineBreakMode paragraph merge single line huanhang duanluo"),
     def_toggle!("ocr-livetext", "ocr", "recognize", "识文后行为与贴图选字", "Post-OCR Output", SettingLevel::Standard, "ocr", "liveTextOnPin", "ocr.updateSettings", "true", "贴图支持原位划词选字", "Live Text on Pins", "贴图后无需二次操作即可直接划选图片内文字", "Select text directly on pinned images", "liveText pin"),
-    def_toggle!("ocr-remember-window-size", "ocr", "recognize", "识文后行为与贴图选字", "Post-OCR Output", SettingLevel::Standard, "ocr", "rememberResultWindowSize", "ocr.updateSettings", "true", "记忆识别与翻译结果窗口尺寸", "Remember OCR & Translate Window Size", "手动拖拽调整结果窗口大小后自动按跨屏比例记忆；双击窗口标题栏空白处可一键恢复自适应尺寸", "Remember resized OCR/translate window dimensions across DPIs; double-click the title bar blank area to reset", "rememberResultWindowSize window size ocr translate jiyi chuangkou chicun"),
+    def_toggle!("ocr-remember-window-size", "ocr", "recognize", "识文后行为与贴图选字", "Post-OCR Output", SettingLevel::Standard, "ocr", "rememberResultWindowSize", "ocr.updateSettings", "true", "记忆识别与翻译结果窗口尺寸", "Remember OCR & Translate Window Size", "手动拖拽调整结果窗口大小后自动按跨屏比例记忆；双击窗口标题栏空白处可一键恢复自适应尺寸并居中", "Remember resized OCR/translate window dimensions across DPIs; double-click the title bar blank area to restore adaptive size and center", "rememberResultWindowSize window size ocr translate jiyi chuangkou chicun"),
+    def_choice!("ocr-result-placement-mode", "ocr", "recognize", "识文后行为与贴图选字", "Post-OCR Output", SettingLevel::Standard, "ocr", "resultWindowPlacementMode", "ocr.updateSettings", "\"remember\"", OCR_RESULT_PLACEMENT_CHOICES, "识别与翻译结果窗弹出位置", "OCR & Translate Window Position", "默认记住上次拖放位置（首次在当前屏幕正中打开，换屏按比例安全防越界）；亦可设为始终居中或跟随选区就近展开", "Remembers the last dragged position by default (centered on first open and safely clamped across monitors), or always centers / opens near the selection", "resultWindowPlacementMode position center remember ocr translate weizhi juzhong jiyi fanyi chuangkou 位置 居中 记忆"),
 
     def_hotkey!("tr-hk-open-win", "ocr", "translate", "划词与截屏翻译", "Selection & Capture Translate", SettingLevel::Essential, "Open Translator", "打开独立翻译窗口快捷键", "Open Translator Window Shortcut", "一键呼出独立多引擎对照翻译工作台，支持词典查词、剪贴板自动监听与生词本（默认 Alt+Shift+T）", "Open standalone multi-engine translator window with dictionary, clipboard watch & vocab book (default Alt+Shift+T)", "open translator window standalone fanyi chuangkou alt+shift+t"),
     def_hotkey!("tr-hk-quick", "ocr", "translate", "划词与截屏翻译", "Selection & Capture Translate", SettingLevel::Essential, "Translate Selection", "划词 / 剪贴板翻译快捷键", "Translate Selection Shortcut", "选中任意文字一键呼出译文或翻译剪贴板文本", "Translate selected text or clipboard", "translate selection shortcut fanyi"),
@@ -1312,6 +1365,7 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_choice!("clip-hover-preview", "clipboard", "behavior", "粘贴与展示行为", "Paste & Display Behavior", SettingLevel::Standard, "clipboard", "hoverPreviewMode", "clipboard.updateSettings", "\"single_only\"", CLIP_HOVER_PREVIEW_CHOICES, "悬停放大预览浮窗", "Hover Quick Preview Popup", "鼠标悬停在大图、长图、长文本或多文件卡片上时在窗外展开高清无焦点预览", "Show frameless quick preview popup outside the clipboard window when hovering images, long text, or file lists", "hoverPreviewMode hover preview image"),
     def_toggle!("clip-minimal", "clipboard", "behavior", "粘贴与展示行为", "Paste & Display Behavior", SettingLevel::Advanced, "clipboard", "minimalMode", "clipboard.updateSettings", "false", "极简单列紧凑模式", "Minimal Single-Column Mode", "收起冗余装饰与预览区，适合小屏极速单手选贴", "Compact single-column list mode", "minimalMode"),
     def_choice!("clip-density", "clipboard", "behavior", "粘贴与展示行为", "Paste & Display Behavior", SettingLevel::Standard, "clipboard", "listDensity", "clipboard.updateSettings", "\"comfortable\"", CLIP_DENSITY_CHOICES, "列表排版密度", "List Density", "宽松卡片（最多 3 行预览）、标准双行（2 行预览）或紧凑单行（同屏展示最多条数）", "Comfortable cards (up to 3 preview lines), standard rows (2 lines), or compact single-line (most items per screen)", "listDensity"),
+    def_toggle!("clip-density-per-cat", "clipboard", "behavior", "粘贴与展示行为", "Paste & Display Behavior", SettingLevel::Standard, "clipboard", "rememberDensityPerCategory", "clipboard.updateSettings", "false", "按分类独立记忆列表密度", "Remember List Density Per Category", "开启后，全部、置顶、文本、图片、文件、颜色 6 个分类各自记忆上次选择的列表密度（例如全部紧凑、图片舒适）；关闭则所有分类共用上方统一密度", "When enabled, each category (All, Pinned, Text, Images, Files, Colors) remembers its own list density independently; when off, all categories share one global density", "rememberDensityPerCategory listDensity category fenlan midu jiyi"),
 
     def_choice!("clip-pos-mode", "clipboard", "behavior", "窗口定位与尺寸", "Window Placement & Size", SettingLevel::Standard, "clipboard", "windowPositionMode", "clipboard.updateSettings", "\"follow_mouse\"", CLIP_POS_CHOICES, "窗口弹出位置策略", "Window Placement Mode", "跟随光标弹出、记住上次拖拽位置或固定绝对坐标", "Where clipboard window appears", "windowPositionMode"),
     def_int!("clip-win-w", "clipboard", "behavior", "窗口定位与尺寸", "Window Placement & Size", SettingLevel::Advanced, "clipboard", "windowWidthDip", "clipboard.updateSettings", "760", 380, 2400, 20, "dp", "面板默认宽度", "Window Width", "按逻辑像素设定历史剪贴板弹窗宽度（380~2400）", "Clipboard window width in DIP", "windowWidthDip"),
@@ -1355,6 +1409,36 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
 
     def_toggle!("gst-bypass-fs", "gesture", "algorithm", "全局避让与兼容护栏", "Global Bypass & Compatibility", SettingLevel::Essential, "gesture", "autoBypassFullscreen", "gesture.updateSettings", "true", "全屏应用自动避让手势", "Auto-Bypass Fullscreen", "游戏与全屏视频中自动放行原始鼠标操作", "Disable gestures in fullscreen apps", "gesture fullscreen"),
     def_toggle!("gst-pro-cad", "gesture", "algorithm", "全局避让与兼容护栏", "Global Bypass & Compatibility", SettingLevel::Essential, "gesture", "autoBypassProRightClickApps", "gesture.updateSettings", "true", "CAD / 3D 专业软件自动让位右键", "Auto-Bypass CAD/3D Right-Click", "在 AutoCAD / SolidWorks / Blender / KiCad 等中自动放行原生右键视角旋转", "Yield right-click orbit in pro CAD/3D apps", "cad 3d blender solidworks"),
+    SettingDef {
+        id: "gst-close-tab-policy",
+        page_id: "gesture",
+        tab_id: "algorithm",
+        section_zh: "全局避让与兼容护栏",
+        section_en: "Global Bypass & Compatibility",
+        level: SettingLevel::Essential,
+        kind: ControlKind::Choice,
+        domain: "gesture",
+        field_path: "closeTabFallbackPolicy",
+        rpc_method: "gesture.updateSettings",
+        default_json: "\"passthrough\"",
+        label_key: "gesture.closeTabFallbackPolicy",
+        desc_key: "gesture.closeTabFallbackPolicyDesc",
+        fallback_zh: "关闭标签页手势策略",
+        fallback_en: "Close-Tab Gesture Policy",
+        desc_fallback_zh: "默认仅透传 Ctrl+W 保障多标签应用安全不误关整窗；选择「智能关闭」后，非多标签普通窗口将直接关闭窗口，单个应用例外也可在「应用规则」中单独覆盖",
+        desc_fallback_en: "Defaults to safe Ctrl+W passthrough so multi-tab apps never close the entire window; Smart Close closes non-tabbed windows directly, and per-app exceptions can still be overridden in App Rules",
+        keywords: "closeTabFallbackPolicy close tab smart close smart_close passthrough ctrl+w 关闭标签页 智能关闭 关闭窗口 单窗口 多标签 应用规则",
+        min_val: 0,
+        max_val: 0,
+        step_val: 1,
+        unit: "",
+        choices: GESTURE_CLOSE_TAB_POLICY_CHOICES,
+        hotkey_or_action: "",
+        secondary_action: "",
+        danger_action: false,
+        depends_on: None,
+        locked_by_flag: None,
+    },
     def_choice!("gst-bypass-mod", "gesture", "algorithm", "全局避让与兼容护栏", "Global Bypass & Compatibility", SettingLevel::Standard, "gesture", "bypassModifier", "gesture.updateSettings", "\"none\"", GESTURE_BYPASS_MOD_CHOICES, "按住修饰键临时放行单次手势", "Hold Modifier to Bypass Gesture", "按住指定修饰键拖动鼠标时临时放行单次原生操作，松开后自动恢复", "Temporarily bypass mouse gestures for a single drag while holding this modifier", "bypassModifier alt shift ctrl bypass modifier"),
     def_toggle!("gst-rocker", "gesture", "algorithm", "全局避让与兼容护栏", "Global Bypass & Compatibility", SettingLevel::Standard, "gesture", "enableRockerGestures", "gesture.updateSettings", "true", "启用双键摇杆手势（按住右键点左键 / 按住左键点右键）", "Enable Rocker Gestures (R+LClick / L+RClick)", "无需移动光标，按住一侧鼠标键同时轻点另一侧按键即可毫秒触发绑定的摇杆手势", "Trigger bound rocker gestures by holding one mouse button and clicking the other", "enableRockerGestures rocker RButton+LClick LButton+RClick RButton+MClick LButton+MClick"),
     def_hotkey!("gst-hk-pause", "gesture", "algorithm", "全局避让与兼容护栏", "Global Bypass & Compatibility", SettingLevel::Standard, "Pause Gestures", "暂停 / 恢复手势快捷键", "Pause Gestures Shortcut", "临时暂停鼠标手势，再按恢复", "Temporarily pause mouse gestures", "pause gesture hotkey"),
@@ -2018,11 +2102,32 @@ pub struct QueryFilter<'a> {
     pub modified_only: bool,
     pub view_mode: SettingsViewMode,
     pub page_advanced_expanded: bool,
+    /// 本页会话级原地保活集合（Anti-Evaporation Sticky Pinning）：
+    /// 用户当前停留页面内交互过（修改/重置）的设置项 ID，即使恢复默认值或处于「仅看已修改」态，
+    /// 亦在当前页面会话中原地保留展示，杜绝从鼠标指针底下瞬间蒸发导致下方行上跳。
+    pub sticky_ids: Option<&'a HashSet<&'static str>>,
+}
+
+impl Default for QueryFilter<'_> {
+    fn default() -> Self {
+        Self {
+            page_id: "",
+            sub_tab: "",
+            search_query: "",
+            modified_only: false,
+            view_mode: SettingsViewMode::Standard,
+            page_advanced_expanded: false,
+            sticky_ids: None,
+        }
+    }
 }
 
 pub struct QueryOutcome {
     pub primary_items: Vec<&'static SettingDef>,
     pub advanced_items: Vec<&'static SettingDef>,
+    /// 严格遵循 `SETTINGS_SCHEMA` 原始单调顺序的全部当前可见项（含主项与已展开高级项），
+    /// 供 UI 按 Section 卡片归组渲染，彻底消除「同卡片跨桶拼接导致修改/重置高级项时上下跳行」。
+    pub ordered_visible_items: Vec<&'static SettingDef>,
     pub hidden_advanced_count: usize,
 }
 
@@ -2147,7 +2252,8 @@ pub fn query_settings(
     let tokens: Vec<&str> = q.split_whitespace().collect();
     let max_direct = filter.view_mode.max_direct_level();
 
-    let mut candidates: Vec<(&'static SettingDef, bool)> = Vec::new();
+    // (def, is_primary, is_static_deferred) — 单遍严格保持 SETTINGS_SCHEMA 原始单调顺序
+    let mut candidates: Vec<(&'static SettingDef, bool, bool)> = Vec::new();
 
     for def in SETTINGS_SCHEMA {
         if !is_global_search {
@@ -2159,7 +2265,8 @@ pub fn query_settings(
             }
         }
         let modified = is_modified(domains, def);
-        if filter.modified_only && !modified {
+        let is_sticky = filter.sticky_ids.is_some_and(|set| set.contains(def.id));
+        if filter.modified_only && !modified && !is_sticky {
             continue;
         }
         // 法则 1（依赖隐藏优先）：非搜索态下条件未满足的 Hide 型子项直接隐藏且不计入「展开更多」计数
@@ -2177,8 +2284,15 @@ pub fn query_settings(
             let section = i18n
                 .t_or_bilingual("", def.section_zh, def.section_en)
                 .to_ascii_lowercase();
+            let mut choices_hay = String::new();
+            for opt in def.choices {
+                choices_hay.push(' ');
+                choices_hay.push_str(&opt.fallback_zh.to_ascii_lowercase());
+                choices_hay.push(' ');
+                choices_hay.push_str(&opt.fallback_en.to_ascii_lowercase());
+            }
             let hay = format!(
-                "{} {} {} {} {} {} {} {} {} {}",
+                "{} {} {} {} {} {} {} {} {} {}{}",
                 label,
                 desc,
                 section,
@@ -2188,7 +2302,8 @@ pub fn query_settings(
                 def.section_en.to_ascii_lowercase(),
                 def.keywords.to_ascii_lowercase(),
                 def.page_id,
-                def.id
+                def.id,
+                choices_hay
             );
             if !tokens.iter().all(|t| hay.contains(t)) {
                 continue;
@@ -2214,35 +2329,49 @@ pub fn query_settings(
                 !dep.domain.is_empty()
             });
 
-        // 法则 3（非默认高级项自动浮现）：用户主动修改过的高级设置自动直出并带「已修改」徽标，杜绝黑箱生效
+        // 静态级别折叠候选判定（独立于用户临时的 modified / sticky 状态，防止 3 <-> 2 临界翻跳抽风）
+        let is_static_deferred = !is_global_search
+            && !filter.modified_only
+            && def.level > max_direct
+            && !promoted_by_parent;
+
+        // 法则 3（非默认高级项自动浮现 + 会话级原地保活）：
+        // - 用户主动修改过的高级设置自动直出并带「已修改」徽标，杜绝黑箱生效；
+        // - 当前停留页内交互过的高级设置原地保活，改回默认时绝不从鼠标下瞬间蒸发导致行上跳。
         let is_primary = is_global_search
             || filter.modified_only
             || def.level <= max_direct
             || modified
+            || is_sticky
             || promoted_by_parent;
-        candidates.push((def, is_primary));
+        candidates.push((def, is_primary, is_static_deferred));
     }
 
-    // 法则 4（最小折叠收益护栏）：非搜索/非仅看已改态下，若当前页/Tab 即将被折叠的项仅 1~2 项
-    // 或直显主项数为 0，直接提升为按原序直显且隐藏数归 0，彻底杜绝「为藏 1~2 个开关造一张大折叠卡」
-    let deferred_count = candidates.iter().filter(|(_, p)| !*p).count();
-    let primary_count = candidates.len().saturating_sub(deferred_count);
+    // 法则 4（稳定最小折叠收益护栏）：基于静态级别折叠候选数（排除临时 modified / sticky 抖动），
+    // 非搜索/非仅看已改态下，若当前页/Tab 静态待藏项仅 1~2 项或静态直显主项数为 0，直接提升直显；
+    // 若静态待藏项 >= 3，则即使修改其中 1 项也不会引发其余项在 3 <-> 2 阈值间整批抽风翻跳。
+    let static_deferred_count = candidates.iter().filter(|(_, _, sd)| *sd).count();
+    let actual_deferred_count = candidates.iter().filter(|(_, p, _)| !*p).count();
+    let static_primary_count = candidates.len().saturating_sub(static_deferred_count);
     let bypass_folding = !is_global_search
         && !filter.modified_only
-        && deferred_count > 0
-        && (deferred_count <= 2 || primary_count == 0);
+        && actual_deferred_count > 0
+        && (static_deferred_count <= 2 || static_primary_count == 0);
 
     let mut primary_items = Vec::new();
     let mut advanced_items = Vec::new();
+    let mut ordered_visible_items = Vec::new();
     let mut hidden_advanced_count = 0usize;
 
-    for (def, is_primary) in candidates {
+    for (def, is_primary, _is_static_deferred) in candidates {
         if is_primary || bypass_folding {
             primary_items.push(def);
+            ordered_visible_items.push(def);
         } else {
             hidden_advanced_count += 1;
             if filter.page_advanced_expanded {
                 advanced_items.push(def);
+                ordered_visible_items.push(def);
             }
         }
     }
@@ -2250,6 +2379,7 @@ pub fn query_settings(
     QueryOutcome {
         primary_items,
         advanced_items,
+        ordered_visible_items,
         hidden_advanced_count,
     }
 }
@@ -2257,3 +2387,65 @@ pub fn query_settings(
 #[cfg(test)]
 #[path = "schema_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod close_tab_policy_tests {
+    use super::*;
+
+    #[test]
+    fn gesture_close_tab_fallback_policy_schema_contract_search_and_i18n() {
+        let def = find_setting_by_id("gst-close-tab-policy")
+            .expect("gst-close-tab-policy must exist in SETTINGS_SCHEMA");
+        assert_eq!(def.page_id, "gesture");
+        assert_eq!(def.tab_id, "algorithm");
+        assert_eq!(def.level, SettingLevel::Essential);
+        assert_eq!(def.kind, ControlKind::Choice);
+        assert_eq!(def.domain, "gesture");
+        assert_eq!(def.field_path, "closeTabFallbackPolicy");
+        assert_eq!(def.rpc_method, "gesture.updateSettings");
+        assert_eq!(default_value(def), json!("passthrough"));
+        assert_eq!(def.label_key, "gesture.closeTabFallbackPolicy");
+        assert_eq!(def.desc_key, "gesture.closeTabFallbackPolicyDesc");
+
+        let vals: Vec<&str> = def.choices.iter().map(|c| c.value).collect();
+        assert_eq!(vals, vec!["passthrough", "smart_close"]);
+
+        let (method, payload) = build_domain_update_rpc(def, json!("smart_close")).unwrap();
+        assert_eq!(
+            (method.as_str(), payload),
+            ("gesture.updateSettings", json!({ "closeTabFallbackPolicy": "smart_close" }))
+        );
+
+        let domains = HashMap::new();
+        let zh_i18n = SettingsI18n::from_tag("zh-CN");
+        for query in ["关闭标签页", "智能关闭", "closeTabFallbackPolicy", "smart_close", "Ctrl+W"] {
+            let res = query_settings(
+                &domains,
+                &zh_i18n,
+                &QueryFilter {
+                    search_query: query,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                res.ordered_visible_items.iter().any(|d| d.id == "gst-close-tab-policy"),
+                "query '{query}' must hit gst-close-tab-policy"
+            );
+        }
+
+        for lang in ["zh", "zh-TW", "en", "ja", "ko", "de", "fr", "ar", "ru"] {
+            let i18n = SettingsI18n::from_tag(lang);
+            let lbl = i18n.t_or_bilingual(def.label_key, def.fallback_zh, def.fallback_en);
+            let desc = i18n.t_or_bilingual(def.desc_key, def.desc_fallback_zh, def.desc_fallback_en);
+            assert!(!lbl.is_empty(), "empty label for {lang}");
+            assert!(!desc.is_empty(), "empty desc for {lang}");
+            for opt in def.choices {
+                let olbl = i18n.t_or_bilingual(opt.label_key, opt.fallback_zh, opt.fallback_en);
+                assert!(!olbl.is_empty(), "empty choice {} for {lang}", opt.value);
+            }
+            if lang != "zh" && lang != "zh-TW" {
+                assert_ne!(lbl, def.fallback_zh, "non-Chinese locale {lang} fell back to zh");
+            }
+        }
+    }
+}

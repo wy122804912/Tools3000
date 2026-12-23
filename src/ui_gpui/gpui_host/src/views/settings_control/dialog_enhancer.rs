@@ -5,6 +5,69 @@
 use super::*;
 
 impl SettingsAppView {
+    /// 统一处理拖入「对话框助手」常用收藏区的文件/目录路径（原生 OLE on_drop 与管理员 UIPI 穿透桥共享 SSOT）
+    pub(in crate::views::settings_view) fn handle_dialog_enhancer_dropped_paths(
+        &mut self,
+        dropped: &[std::path::PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        if dropped.is_empty() {
+            return;
+        }
+        let mut existing_paths: Vec<String> = self
+            .dialog_favorites
+            .iter()
+            .filter_map(|f| {
+                f.as_str()
+                    .or_else(|| f.get("path").and_then(Value::as_str))
+                    .map(normalize_windows_path)
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut added: Vec<String> = Vec::new();
+        for p in dropped {
+            let target_dir = if p.is_dir() {
+                p.as_path()
+            } else if let Some(parent) = p.parent() {
+                parent
+            } else {
+                p.as_path()
+            };
+            let norm = normalize_windows_path(&target_dir.to_string_lossy());
+            if norm.is_empty() {
+                continue;
+            }
+            if !existing_paths.iter().any(|x| x.eq_ignore_ascii_case(&norm)) {
+                existing_paths.push(norm.clone());
+                added.push(norm);
+            }
+        }
+        if added.is_empty() {
+            self.toast_text = Some((
+                i18n::tr_zh_str("所拖放的目录均已在常用收藏夹中"),
+                false,
+            ));
+            cx.notify();
+            return;
+        }
+        self.dialog_favorites = existing_paths
+            .iter()
+            .map(|s| Value::String(s.clone()))
+            .collect();
+        let msg = if added.len() == 1 {
+            i18n::tr_zh_fmt_str("已通过拖放收藏目录：{{v1}}", &[("v1", &format!("{}", added[0]))])
+        } else {
+            i18n::tr_zh_fmt_str("已通过拖放批量收藏 {{count}} 个常用目录", &[("count", &format!("{}", added.len()))])
+        };
+        self.invoke_host_action_and_refresh(
+            "dialog.setFavorites",
+            json!({ "favorites": existing_paths }),
+            msg,
+            "dialog_enhancer",
+            cx,
+        );
+    }
+
     // ═════════════════════════════════════════════════════════════════════════
     // 6. 文件对话框增强 (dialog_enhancer) — 双页签分治（behavior 专注 Schema / lists 收藏与名单工作台）
     // ═════════════════════════════════════════════════════════════════════════
@@ -77,62 +140,7 @@ impl SettingsAppView {
                     .p(px(16.0))
                     .gap(px(12.0))
                     .on_drop(cx.listener(|this, paths: &gpui_kit::ExternalPaths, _, cx| {
-                        let dropped = paths.paths();
-                        if dropped.is_empty() {
-                            return;
-                        }
-                        let mut existing_paths: Vec<String> = this
-                            .dialog_favorites
-                            .iter()
-                            .filter_map(|f| {
-                                f.as_str()
-                                    .or_else(|| f.get("path").and_then(Value::as_str))
-                                    .map(normalize_windows_path)
-                            })
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                        let mut added: Vec<String> = Vec::new();
-                        for p in dropped {
-                            let target_dir = if p.is_dir() {
-                                p.as_path()
-                            } else if let Some(parent) = p.parent() {
-                                parent
-                            } else {
-                                p.as_path()
-                            };
-                            let norm = normalize_windows_path(&target_dir.to_string_lossy());
-                            if norm.is_empty() {
-                                continue;
-                            }
-                            if !existing_paths.iter().any(|x| x.eq_ignore_ascii_case(&norm)) {
-                                existing_paths.push(norm.clone());
-                                added.push(norm);
-                            }
-                        }
-                        if added.is_empty() {
-                            this.toast_text = Some((
-                                i18n::tr_zh_str("所拖放的目录均已在常用收藏夹中"),
-                                false,
-                            ));
-                            cx.notify();
-                            return;
-                        }
-                        this.dialog_favorites = existing_paths
-                            .iter()
-                            .map(|s| Value::String(s.clone()))
-                            .collect();
-                        let msg = if added.len() == 1 {
-                            i18n::tr_zh_fmt_str("已通过拖放收藏目录：{{v1}}", &[("v1", &format!("{}", added[0]))])
-                        } else {
-                            i18n::tr_zh_fmt_str("已通过拖放批量收藏 {{count}} 个常用目录", &[("count", &format!("{}", added.len()))])
-                        };
-                        this.invoke_host_action_and_refresh(
-                            "dialog.setFavorites",
-                            json!({ "favorites": existing_paths }),
-                            msg,
-                            "dialog_enhancer",
-                            cx,
-                        );
+                        this.handle_dialog_enhancer_dropped_paths(paths.paths(), cx);
                     }))
                     .child(
                         h_dir()
@@ -205,7 +213,7 @@ impl SettingsAppView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(self.lazy_input(super::LazyInputSlot::DlgFavPath)).cleanable(true)),
+                                    .child(t3k_input(self.lazy_input(super::LazyInputSlot::DlgFavPath), BTN_H_STANDARD).cleanable(true)),
                             )
                             .child(
                                 std_button("dlg-add-fav", i18n::tr_zh_str("添加收藏目录"), BTN_H_STANDARD)
@@ -702,7 +710,7 @@ impl SettingsAppView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(self.lazy_input(super::LazyInputSlot::DlgBlacklist)).cleanable(true)),
+                                    .child(t3k_input(self.lazy_input(super::LazyInputSlot::DlgBlacklist), BTN_H_STANDARD).cleanable(true)),
                             )
                             .child(
                                 std_button("dlg-add-bl", i18n::tr_zh_str("添加排除进程"), BTN_H_STANDARD)

@@ -36,10 +36,20 @@ enum class FullscreenPolicyMode {
     Off = 3          ///< 关闭自动避让：全屏时不自动停用任何功能
 };
 
+/// 全屏/游戏场景分类结构化诊断快照（全链路可观测排障与回归单测单一事实源，仅保留脱敏进程文件名）
+struct FullscreenSceneDiagnostics {
+    FullscreenScene scene = FullscreenScene::None;
+    bool isFullscreen = false;
+    const char* reason = "none"; ///< 规则命中标识（纯 ASCII 静态字面量，如 explicit_game_proc / game_library_path / launcher_or_utility）
+    std::string processName;     ///< 仅可执行文件名（已脱敏，不含目录全路径）
+    std::string className;       ///< 窗口类名 (UTF-8)
+};
+
 class TOOLS3000CORE_API WinUtils {
 public:
     using FullscreenScene = tools3000::core::FullscreenScene;
     using FullscreenPolicyMode = tools3000::core::FullscreenPolicyMode;
+    using FullscreenSceneDiagnostics = tools3000::core::FullscreenSceneDiagnostics;
 
     /// 获取当前可执行文件完整路径（动态扩容支持超 MAX_PATH 长路径）
     static std::filesystem::path getExePath();
@@ -336,14 +346,30 @@ public:
                                           std::wstring_view className,
                                           std::wstring_view exePath = L"") noexcept;
 
+    /// 将全屏场景枚举序列化为可读 ASCII 字符串（用于可观测日志与排障）
+    static const char* fullscreenSceneToString(FullscreenScene scene) noexcept;
+
     /// 智能识别全屏窗口所属场景分类（纯函数，支持单元测试无窗口直接验证）
     static FullscreenScene classifyFullscreenScene(bool isFullscreen,
                                                    std::wstring_view processName,
                                                    std::wstring_view className,
                                                    std::wstring_view exePath = L"") noexcept;
 
+    /// 智能识别全屏窗口所属场景并返回结构化命中原因（纯函数，脱敏仅保留文件名，支持离线单测）
+    static FullscreenSceneDiagnostics diagnoseFullscreenScene(bool isFullscreen,
+                                                              std::wstring_view processName,
+                                                              std::wstring_view className,
+                                                              std::wstring_view exePath = L"");
+
     /// 智能识别指定窗口句柄所属场景分类（综合全屏几何检测、进程名、窗口类名、安装路径及已知电竞游戏前台活动态）
     static FullscreenScene classifyWindowScene(HWND hwnd);
+
+    /// 智能识别指定窗口句柄所属场景并返回结构化命中原因（供 [FullscreenHotkey] 可观测日志与排障使用）
+    static FullscreenSceneDiagnostics diagnoseWindowScene(HWND hwnd);
+
+    /// 获取最近一次由 classifyWindowScene / diagnoseWindowScene 缓存的轻量诊断快照（零重复 Win32 探测开销）
+    static FullscreenSceneDiagnostics getLastWindowSceneDiagnostics(HWND expectedHwnd = nullptr,
+                                                                    uint64_t maxAgeMs = 500);
 
     /// 判定在指定场景与策略模式下是否应当挂起/临时卸载全局热键（如让出 Dota 2 的 F1 选英雄键）
     static bool shouldSuspendHotkeysForScene(FullscreenScene scene, FullscreenPolicyMode mode) noexcept;
@@ -521,10 +547,19 @@ public:
         std::wstring typeStr; // "fixed", "remote", "removable", "cdrom", "ramdisk", "unknown"
         uint64_t totalBytes = 0;
         uint64_t freeBytes = 0;
+        bool isNetworkDrive = false;
+        std::wstring remoteUnc; // 映射网络驱动器对应的远程 UNC 共享路径（如 \\server\share）
+        bool online = true;     // 网络驱动器当前连接是否在线可达（断连时不阻塞查询）
     };
 
     /// 枚举当前系统所有驱动器（包括本地磁盘、映射网络驱动器、U盘/移动硬盘等）
     static std::vector<SystemDriveInfo> getSystemDrives();
+
+    /// 纯只读二进制解析 MS-SHLLINK (.lnk) 快捷方式本地目录目标（零 COM、零第三方 Shell 扩展加载、零网络阻塞）。
+    /// 仅当目标为无命令行参数的本地有效目录（非网络盘/UNC）时写入 outTargetDir 并返回 true；
+    /// 非 .lnk、带参数、指向文件/网络共享或损坏文件一律静默返回 false。
+    static bool tryResolveLocalLnkDirectoryTarget(const std::wstring& lnkPath,
+                                                  std::wstring& outTargetDir);
 
     /// 在配置的文件管理器中直接打开目标目录内部（统一经 FileManagerLauncher 策略路由，绝不弹出「没有注册类」）
     static bool openDirectory(const std::wstring& dirPath);
@@ -533,7 +568,7 @@ public:
     static bool revealItemInFolder(const std::wstring& itemPath);
 
     /// 在配置的文件管理器中打开目录或定位高亮选中文件（兼容旧契约：目录直接打开，文件定位选中）
-    /// 采用独立 STA 线程异步解耦与多级降级容灾链 (Tier 0: FileManagerLauncher -> Tier 1: SHOpenFolderAndSelectItems -> Tier 2: explorer /select -> Tier 3: 打开父目录)
+    /// 采用纯进程外隔离启动（Tier 0: FileManagerLauncher/令牌降权直启 -> Tier 1: 无 COM 进程外 explorer.exe /select -> Tier 2: 打开父目录）
     static bool openFolderAndSelectItem(const std::wstring& filePath);
 
     /// 非阻塞启动/打开指定文件、目录、快捷方式或 shell:AppsFolder 应用程序（本地目录自动路由至 openDirectory；高权限下自动通过桌面 Explorer 降权拉起）

@@ -7,6 +7,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <wincrypt.h>
 #include <psapi.h>
 #include <sddl.h>
 #include <ole2.h>
@@ -49,6 +50,7 @@
 #include "core/utils/DiskAwareWarmupScheduler.h"
 #include "core/utils/DragCursorUtils.h"
 #include "core/utils/SystemResourceProfile.h"
+#include "core/utils/WinUtilsShellWorkers.h"
 #include "core/config/ConfigManager.h"
 #include "core/config/TrayClickPolicy.h"
 #include "core/events/EventBus.h"
@@ -84,6 +86,7 @@
 #include "core/utils/QuickLookCompatPipeServer.h"
 #include "core/utils/WindowContextResolver.h"
 #include "core/utils/ScreenWindowPicker.h"
+#include "core/utils/GameRuntimePolicy.h"
 #include "core/utils/WinUtils.h"
 #include "core/utils/FileManagerLauncher.h"
 #include "core/utils/SessionIsolation.h"
@@ -150,4 +153,384 @@ TEST(ScreenWindowPickerTest, IgnoresDesktopAndTaskbarShellButAllowsExplorerCabin
     EXPECT_TRUE(ScreenWindowPicker::isIgnoredShellWindow(L"WorkerW", L"Program Manager"));
     EXPECT_FALSE(ScreenWindowPicker::isIgnoredShellWindow(L"CabinetWClass", L"文档"));
     EXPECT_FALSE(ScreenWindowPicker::isIgnoredShellWindow(L"Chrome_WidgetWin_1", L"GitHub"));
+}
+
+TEST(GameRuntimePolicyTest, Issue415WeGameAndPlatformLaunchersNeverMisclassifiedAsGames) {
+    namespace gp = tools3000::core::game_policy;
+    using tools3000::core::FullscreenScene;
+    using tools3000::core::WinUtils;
+
+    // 1. 严禁宽泛顶层平台目录把 WeGame / Epic Launcher / Riot Client / Tencent WeGame 误判为游戏库
+    EXPECT_FALSE(gp::isGameLibraryExecutablePath(L"C:\\Program Files (x86)\\WeGame\\rail.exe"));
+    EXPECT_FALSE(gp::isGameLibraryExecutablePath(L"C:\\Program Files (x86)\\WeGame\\wegame.exe"));
+    EXPECT_FALSE(gp::isGameLibraryExecutablePath(L"C:\\Program Files (x86)\\WeGame\\wegame_browser.exe"));
+    EXPECT_FALSE(gp::isGameLibraryExecutablePath(L"C:\\Program Files (x86)\\WeGame\\tgp_gamead.exe"));
+    EXPECT_FALSE(gp::isGameLibraryExecutablePath(L"C:\\Program Files (x86)\\WeGame\\qbclient.exe"));
+    EXPECT_FALSE(gp::isGameLibraryExecutablePath(L"C:\\Program Files (x86)\\WeGame\\future_unknown_plugin.exe"));
+    EXPECT_FALSE(gp::isGameLibraryExecutablePath(
+        L"C:\\Program Files (x86)\\Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesLauncher.exe"));
+    EXPECT_FALSE(gp::isGameLibraryExecutablePath(L"C:\\Program Files (x86)\\Epic Games\\RootHelper.exe"));
+    EXPECT_FALSE(gp::isGameLibraryExecutablePath(L"C:\\Riot Games\\Riot Client\\RiotClientUx.exe"));
+    EXPECT_FALSE(gp::isGameLibraryExecutablePath(L"C:\\Riot Games\\Riot Client\\RiotClientCrashHandler.exe"));
+    EXPECT_FALSE(gp::isGameLibraryExecutablePath(L"C:\\Tencent Games\\WeGame\\wegame_helper.exe"));
+    EXPECT_FALSE(gp::isGameLibraryExecutablePath(L"C:\\Tencent Games\\WeGame\\Bin\\rail.exe"));
+    EXPECT_FALSE(gp::isGameLibraryExecutablePath(L"C:\\Tencent Games\\TGP\\Bin\\tgp_daemon.exe"));
+    EXPECT_FALSE(gp::isGameLibraryExecutablePath(L"D:\\WeGameApps\\英雄联盟\\LeagueClient\\LeagueClientUx.exe"));
+
+    // 2. 真实游戏本体路径必须 100% 精准命中游戏库识别
+    EXPECT_TRUE(gp::isGameLibraryExecutablePath(L"D:\\WeGameApps\\英雄联盟\\Game\\League of Legends.exe"));
+    EXPECT_TRUE(gp::isGameLibraryExecutablePath(L"\\Device\\HarddiskVolume3\\WeGame\\rail_apps\\SomeGame\\CustomGame.exe"));
+    EXPECT_TRUE(gp::isGameLibraryExecutablePath(L"D:\\Tencent Games\\CustomTitle\\Bin\\CustomGame.exe"));
+    EXPECT_TRUE(gp::isGameLibraryExecutablePath(L"D:\\SteamLibrary\\steamapps\\common\\EldenRing\\Game\\eldenring.exe"));
+    EXPECT_TRUE(gp::isGameLibraryExecutablePath(
+        L"D:\\Epic Games\\Fortnite\\FortniteGame\\Binaries\\Win64\\FortniteClient-Win64-Shipping.exe"));
+    EXPECT_TRUE(gp::isGameLibraryExecutablePath(L"C:\\Riot Games\\League of Legends\\Game\\League of Legends.exe"));
+    EXPECT_TRUE(gp::isGameLibraryExecutablePath(L"D:\\GOG Galaxy\\Games\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe"));
+    EXPECT_TRUE(gp::isGameLibraryExecutablePath(L"C:\\XboxGames\\Starfield\\Content\\Starfield.exe"));
+    EXPECT_TRUE(gp::isGameLibraryExecutablePath(L"D:\\EA Games\\Battlefield\\bf2042.exe"));
+    EXPECT_TRUE(gp::isGameLibraryExecutablePath(L"D:\\Origin Games\\Apex\\r5apex.exe"));
+    EXPECT_TRUE(gp::isGameLibraryExecutablePath(L"D:\\Ubisoft Game Launcher\\games\\AC\\ac.exe"));
+    EXPECT_TRUE(gp::isGameLibraryExecutablePath(L"D:\\Battle.net\\Games\\Overwatch\\Overwatch.exe"));
+
+    // 3. 平台启动器 / 商城 / 内嵌浏览器 / 辅助进程白名单与后缀模式
+    const std::wstring_view nonGameProcs[] = {
+        L"rail.exe", L"wegame.exe", L"wegame_helper.exe", L"wegame_browser.exe",
+        L"wegameui.exe", L"qbclient.exe", L"tgp_gamead.exe", L"crossproxy.exe",
+        L"tencentdl.exe", L"tenio_dl.exe", L"wegame_client.exe",
+        L"riotclientcrashhandler.exe", L"battle.net helper.exe", L"bnethelper.exe",
+        L"xboxpcapp.exe", L"gamingservices.exe", L"steamclient.exe",
+        L"goggalaxy.exe", L"eaconnect_microsoft.exe", L"uplay.exe",
+        L"EOSOverlayRenderer-Win64-Shipping.exe"
+    };
+    for (const auto proc : nonGameProcs) {
+        EXPECT_TRUE(gp::isNonGameLauncherOrUtilityProcessName(proc))
+            << "Expected launcher/utility: " << WinUtils::wstringToUtf8(std::wstring(proc));
+    }
+
+    // 非独占全屏下典型启动器/CEF 辅助后缀模式安全放行；仅精确模式 (includeHelperSuffixes=false) 不拦截未知后缀
+    EXPECT_TRUE(gp::isNonGameLauncherOrUtilityProcessName(L"custom_webhelper.exe", true));
+    EXPECT_TRUE(gp::isNonGameLauncherOrUtilityProcessName(L"mycefsubp.exe", true));
+    EXPECT_TRUE(gp::isNonGameLauncherOrUtilityProcessName(L"store_browser.exe", true));
+    EXPECT_TRUE(gp::isNonGameLauncherOrUtilityProcessName(L"game_updater.exe", true));
+    EXPECT_TRUE(gp::isNonGameLauncherOrUtilityProcessName(L"custom_launcher.exe", true));
+    EXPECT_TRUE(gp::isNonGameLauncherOrUtilityProcessName(L"app_crashhandler.exe", true));
+    EXPECT_FALSE(gp::isNonGameLauncherOrUtilityProcessName(L"custom_webhelper.exe", false));
+
+    // 真实游戏本体绝不可落入非游戏启动器名单
+    EXPECT_FALSE(gp::isNonGameLauncherOrUtilityProcessName(L"League of Legends.exe"));
+    EXPECT_FALSE(gp::isNonGameLauncherOrUtilityProcessName(L"dota2.exe"));
+    EXPECT_FALSE(gp::isNonGameLauncherOrUtilityProcessName(L"eldenring.exe"));
+    EXPECT_FALSE(gp::isNonGameLauncherOrUtilityProcessName(L"FortniteClient-Win64-Shipping.exe"));
+    EXPECT_FALSE(gp::isNonGameLauncherOrUtilityProcessName(L"Heroes3.exe"));
+
+    // 4. 端到端 isKnownGameProcessOrClass + classifyFullscreenScene 验证（Issue #415 回归矩阵）
+    EXPECT_FALSE(WinUtils::isKnownGameProcessOrClass(
+        L"rail.exe", L"TXGuiFoundation", L"C:\\Program Files (x86)\\WeGame\\rail.exe"));
+    EXPECT_FALSE(WinUtils::isKnownGameProcessOrClass(
+        L"wegame.exe", L"Chrome_WidgetWin_1", L"C:\\Program Files (x86)\\WeGame\\wegame.exe"));
+    EXPECT_FALSE(WinUtils::isKnownGameProcessOrClass(
+        L"wegame_browser.exe", L"CefBrowserWindow", L"C:\\Program Files (x86)\\WeGame\\wegame_browser.exe"));
+    EXPECT_FALSE(WinUtils::isKnownGameProcessOrClass(
+        L"tgp_gamead.exe", L"", L"C:\\Program Files (x86)\\WeGame\\tgp_gamead.exe"));
+    EXPECT_FALSE(WinUtils::isKnownGameProcessOrClass(
+        L"qbclient.exe", L"", L"C:\\Program Files (x86)\\WeGame\\qbclient.exe"));
+    EXPECT_FALSE(WinUtils::isKnownGameProcessOrClass(
+        L"EpicGamesLauncher.exe", L"UnrealWindow",
+        L"C:\\Program Files (x86)\\Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesLauncher.exe"));
+    EXPECT_FALSE(WinUtils::isKnownGameProcessOrClass(
+        L"RiotClientUx.exe", L"Chrome_WidgetWin_1", L"C:\\Riot Games\\Riot Client\\RiotClientUx.exe"));
+    EXPECT_FALSE(WinUtils::isKnownGameProcessOrClass(
+        L"wegame_helper.exe", L"", L"C:\\Tencent Games\\WeGame\\wegame_helper.exe"));
+
+    EXPECT_EQ(WinUtils::classifyFullscreenScene(
+        true, L"rail.exe", L"TXGuiFoundation", L"C:\\Program Files (x86)\\WeGame\\rail.exe"),
+        FullscreenScene::Productivity);
+    EXPECT_EQ(WinUtils::classifyFullscreenScene(
+        true, L"EpicGamesLauncher.exe", L"UnrealWindow",
+        L"C:\\Program Files (x86)\\Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesLauncher.exe"),
+        FullscreenScene::Productivity);
+    EXPECT_EQ(WinUtils::classifyFullscreenScene(
+        true, L"RiotClientUx.exe", L"Chrome_WidgetWin_1",
+        L"C:\\Riot Games\\Riot Client\\RiotClientUx.exe"),
+        FullscreenScene::Productivity);
+    EXPECT_EQ(WinUtils::classifyFullscreenScene(
+        true, L"wegame_helper.exe", L"", L"C:\\Tencent Games\\WeGame\\wegame_helper.exe"),
+        FullscreenScene::Productivity);
+
+    // 真实游戏本体全屏/静态识别必须精确命中 Game
+    EXPECT_TRUE(WinUtils::isKnownGameProcessOrClass(
+        L"League of Legends.exe", L"RiotWindowClass",
+        L"D:\\WeGameApps\\英雄联盟\\Game\\League of Legends.exe"));
+    EXPECT_TRUE(WinUtils::isKnownGameProcessOrClass(
+        L"eldenring.exe", L"ELDEN RING",
+        L"D:\\SteamLibrary\\steamapps\\common\\EldenRing\\Game\\eldenring.exe"));
+    EXPECT_TRUE(WinUtils::isKnownGameProcessOrClass(
+        L"FortniteClient-Win64-Shipping.exe", L"UnrealWindow",
+        L"D:\\Epic Games\\Fortnite\\FortniteGame\\Binaries\\Win64\\FortniteClient-Win64-Shipping.exe"));
+    EXPECT_EQ(WinUtils::classifyFullscreenScene(
+        true, L"League of Legends.exe", L"RiotWindowClass",
+        L"D:\\WeGameApps\\英雄联盟\\Game\\League of Legends.exe"),
+        FullscreenScene::Game);
+    EXPECT_EQ(WinUtils::classifyFullscreenScene(
+        true, L"eldenring.exe", L"ELDEN RING",
+        L"D:\\SteamLibrary\\steamapps\\common\\EldenRing\\Game\\eldenring.exe"),
+        FullscreenScene::Game);
+    EXPECT_EQ(WinUtils::classifyFullscreenScene(
+        true, L"FortniteClient-Win64-Shipping.exe", L"UnrealWindow",
+        L"D:\\Epic Games\\Fortnite\\FortniteGame\\Binaries\\Win64\\FortniteClient-Win64-Shipping.exe"),
+        FullscreenScene::Game);
+}
+
+TEST(WinUtilsTest, Issue415FullscreenSceneDiagnosticsAndObservableReasons) {
+    using tools3000::core::FullscreenScene;
+    using tools3000::core::FullscreenSuspendScope;
+    using tools3000::core::HotkeyManager;
+    using tools3000::core::WinUtils;
+
+    // 1. 显式游戏进程诊断 + 路径脱敏（processName 仅保留文件名，严禁泄漏完整目录路径）
+    const auto explicitGame = WinUtils::diagnoseFullscreenScene(
+        true, L"", L"RiotWindowClass",
+        L"D:\\WeGameApps\\英雄联盟\\Game\\League of Legends.exe");
+    EXPECT_EQ(explicitGame.scene, FullscreenScene::Game);
+    EXPECT_TRUE(explicitGame.isFullscreen);
+    EXPECT_STREQ(explicitGame.reason, "explicit_game_proc");
+    EXPECT_EQ(explicitGame.processName, "League of Legends.exe");
+    EXPECT_EQ(explicitGame.className, "RiotWindowClass");
+    EXPECT_EQ(explicitGame.processName.find('\\'), std::string::npos);
+
+    // 2. 严格游戏库目录诊断（未知进程名位于 Steam 游戏库下）
+    const auto libraryGame = WinUtils::diagnoseFullscreenScene(
+        true, L"NewIndieTitle.exe", L"CustomWnd",
+        L"D:\\SteamLibrary\\steamapps\\common\\NewIndieTitle\\NewIndieTitle.exe");
+    EXPECT_EQ(libraryGame.scene, FullscreenScene::Game);
+    EXPECT_STREQ(libraryGame.reason, "game_library_path");
+    EXPECT_EQ(libraryGame.processName, "NewIndieTitle.exe");
+
+    // 3. 游戏引擎窗口类名诊断
+    const auto engineClassGame = WinUtils::diagnoseFullscreenScene(
+        true, L"CustomGame.exe", L"UnityWndClass", L"E:\\Portable\\CustomGame.exe");
+    EXPECT_EQ(engineClassGame.scene, FullscreenScene::Game);
+    EXPECT_STREQ(engineClassGame.reason, "game_window_class");
+
+    // 4. WeGame / 平台启动器放行原因可观测性（显式进程 vs 未知目录组件）
+    const auto wegameRail = WinUtils::diagnoseFullscreenScene(
+        true, L"rail.exe", L"TXGuiFoundation", L"C:\\Program Files (x86)\\WeGame\\rail.exe");
+    EXPECT_EQ(wegameRail.scene, FullscreenScene::Productivity);
+    EXPECT_STREQ(wegameRail.reason, "launcher_or_utility");
+    EXPECT_EQ(wegameRail.processName, "rail.exe");
+
+    const auto unknownWeGamePlugin = WinUtils::diagnoseFullscreenScene(
+        true, L"wegame_future_ad.exe", L"TXGuiFoundation",
+        L"C:\\Program Files (x86)\\WeGame\\wegame_future_ad.exe");
+    EXPECT_EQ(unknownWeGamePlugin.scene, FullscreenScene::Productivity);
+    EXPECT_STREQ(unknownWeGamePlugin.reason, "launcher_directory");
+
+    // 5. 浏览器 / PPT / 非全屏原因准确区分
+    const auto browserDiag = WinUtils::diagnoseFullscreenScene(
+        true, L"chrome.exe", L"Chrome_WidgetWin_1", L"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe");
+    EXPECT_EQ(browserDiag.scene, FullscreenScene::MediaOrBrowser);
+    EXPECT_STREQ(browserDiag.reason, "web_browser");
+
+    const auto pptDiag = WinUtils::diagnoseFullscreenScene(true, L"POWERPNT.EXE", L"screenClass", L"");
+    EXPECT_EQ(pptDiag.scene, FullscreenScene::Presentation);
+    EXPECT_STREQ(pptDiag.reason, "presentation");
+
+    const auto nonFsDiag = WinUtils::diagnoseFullscreenScene(false, L"dota2.exe", L"SDL_app", L"");
+    EXPECT_EQ(nonFsDiag.scene, FullscreenScene::None);
+    EXPECT_FALSE(nonFsDiag.isFullscreen);
+    EXPECT_STREQ(nonFsDiag.reason, "not_fullscreen");
+
+    // 6. 枚举可读序列化标签校验
+    EXPECT_STREQ(WinUtils::fullscreenSceneToString(FullscreenScene::None), "None");
+    EXPECT_STREQ(WinUtils::fullscreenSceneToString(FullscreenScene::Productivity), "Productivity");
+    EXPECT_STREQ(WinUtils::fullscreenSceneToString(FullscreenScene::MediaOrBrowser), "MediaOrBrowser");
+    EXPECT_STREQ(WinUtils::fullscreenSceneToString(FullscreenScene::Game), "Game");
+    EXPECT_STREQ(WinUtils::fullscreenSceneToString(FullscreenScene::Presentation), "Presentation");
+
+    EXPECT_STREQ(HotkeyManager::fullscreenSuspendScopeToString(FullscreenSuspendScope::None), "None");
+    EXPECT_STREQ(HotkeyManager::fullscreenSuspendScopeToString(FullscreenSuspendScope::BareSingleKeysOnly), "BareSingleKeysOnly");
+    EXPECT_STREQ(HotkeyManager::fullscreenSuspendScopeToString(FullscreenSuspendScope::SmartFullscreen), "SmartFullscreen");
+    EXPECT_STREQ(HotkeyManager::fullscreenSuspendScopeToString(FullscreenSuspendScope::StrictAll), "StrictAll");
+}
+
+TEST(WinUtilsTest, Issue415WindowSceneDiagnosticsCacheAndRealWindowInspection) {
+    using tools3000::core::FullscreenScene;
+    using tools3000::core::WinUtils;
+
+    WNDCLASSEXW wcex{sizeof(WNDCLASSEXW)};
+    wcex.lpfnWndProc = DefWindowProcW;
+    wcex.hInstance = GetModuleHandleW(nullptr);
+    wcex.lpszClassName = L"UnityWndClass";
+    const bool registeredClass = (RegisterClassExW(&wcex) != 0);
+
+    HWND hwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"UnityWndClass", L"WindowedUnityDiagTest", WS_POPUP,
+        40, 40, 720, 520, nullptr, nullptr, wcex.hInstance, nullptr);
+    ASSERT_NE(hwnd, nullptr);
+
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    const auto diag = WinUtils::diagnoseWindowScene(hwnd);
+    EXPECT_EQ(diag.scene, FullscreenScene::Game);
+    EXPECT_FALSE(diag.isFullscreen);
+    EXPECT_STREQ(diag.reason, "game_window_class");
+    EXPECT_EQ(diag.className, "UnityWndClass");
+    EXPECT_FALSE(diag.processName.empty());
+    EXPECT_EQ(diag.processName.find('\\'), std::string::npos);
+
+    const auto cached = WinUtils::getLastWindowSceneDiagnostics(hwnd, 5000);
+    EXPECT_EQ(cached.scene, FullscreenScene::Game);
+    EXPECT_STREQ(cached.reason, "game_window_class");
+    EXPECT_EQ(cached.className, "UnityWndClass");
+
+    // 不匹配的句柄不得串用其他窗口的诊断快照
+    const auto mismatched = WinUtils::getLastWindowSceneDiagnostics(reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1234)), 5000);
+    EXPECT_EQ(mismatched.scene, FullscreenScene::None);
+    EXPECT_STREQ(mismatched.reason, "none");
+
+    DestroyWindow(hwnd);
+    if (registeredClass) {
+        UnregisterClassW(wcex.lpszClassName, wcex.hInstance);
+    }
+}
+
+namespace {
+
+bool createRealWindowsShortcutForTest(const std::filesystem::path& lnkPath,
+                                      const std::wstring& targetPath,
+                                      const std::wstring& arguments = L"") {
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool needUninit = (comHr == S_OK || comHr == S_FALSE);
+    bool ok = false;
+    {
+        IShellLinkW* psl = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&psl))) && psl) {
+            if (SUCCEEDED(psl->SetPath(targetPath.c_str()))) {
+                if (!arguments.empty()) {
+                    psl->SetArguments(arguments.c_str());
+                }
+                IPersistFile* ppf = nullptr;
+                if (SUCCEEDED(psl->QueryInterface(IID_PPV_ARGS(&ppf))) && ppf) {
+                    ok = SUCCEEDED(ppf->Save(lnkPath.wstring().c_str(), TRUE));
+                    ppf->Release();
+                }
+            }
+            psl->Release();
+        }
+    }
+    if (needUninit) {
+        CoUninitialize();
+    }
+    return ok;
+}
+
+}  // namespace
+
+TEST(WinUtilsShellLnkTest, ResolvesLocalDirectoryShortcutWithoutArgsAndRejectsInvalidCases) {
+    using tools3000::core::WinUtils;
+
+    std::error_code ec;
+    const auto tempRoot = std::filesystem::temp_directory_path(ec) /
+                          (L"Tools3000_LnkParserTest_" + std::to_wstring(GetCurrentProcessId()));
+    std::filesystem::remove_all(tempRoot, ec);
+    ec.clear();
+
+    const auto targetDir = tempRoot / L"Chosen";
+    const auto unicodeDir = tempRoot / L"项目目录_中文测试";
+    const auto targetFile = tempRoot / L"readme.txt";
+    ASSERT_TRUE(std::filesystem::create_directories(targetDir, ec));
+    ASSERT_TRUE(std::filesystem::create_directories(unicodeDir, ec));
+    {
+        std::ofstream ofs(targetFile, std::ios::binary);
+        ofs << "hello tools3000";
+    }
+
+    const auto dirLnk = tempRoot / L"Chosen.lnk";
+    const auto unicodeDirLnk = tempRoot / L"中文快捷方式.lnk";
+    const auto dirWithArgsLnk = tempRoot / L"ChosenWithArgs.lnk";
+    const auto fileLnk = tempRoot / L"Readme.lnk";
+    const auto missingTargetDir = tempRoot / L"DeletedFolder";
+    ASSERT_TRUE(std::filesystem::create_directories(missingTargetDir, ec));
+    const auto brokenTargetLnk = tempRoot / L"BrokenTarget.lnk";
+    const auto corruptLnk = tempRoot / L"Corrupt.lnk";
+    const auto truncatedLnk = tempRoot / L"Truncated.lnk";
+    const auto notALnk = tempRoot / L"Plain.txt";
+
+    ASSERT_TRUE(createRealWindowsShortcutForTest(dirLnk, targetDir.wstring()));
+    ASSERT_TRUE(createRealWindowsShortcutForTest(unicodeDirLnk, unicodeDir.wstring()));
+    ASSERT_TRUE(createRealWindowsShortcutForTest(dirWithArgsLnk, targetDir.wstring(), L"--flag 123"));
+    ASSERT_TRUE(createRealWindowsShortcutForTest(fileLnk, targetFile.wstring()));
+    ASSERT_TRUE(createRealWindowsShortcutForTest(brokenTargetLnk, missingTargetDir.wstring()));
+    std::filesystem::remove_all(missingTargetDir, ec);
+    ec.clear();
+
+    {
+        std::ofstream ofs(corruptLnk, std::ios::binary);
+        const std::string garbage(128, 'X');
+        ofs.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
+    }
+    {
+        std::ofstream ofs(truncatedLnk, std::ios::binary);
+        const uint32_t magic = 0x0000004Cu;
+        ofs.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+    }
+    {
+        std::ofstream ofs(notALnk, std::ios::binary);
+        ofs << "not a shortcut";
+    }
+
+    // 展开 Windows 8.3 短路径（如 GitHub Actions Runner 上 %TEMP% 为 C:\Users\RUNNER~1\...，
+    // 而 IShellLinkW::Save 持久化为规范长路径 C:\Users\runneradmin\...），双轨校验规范路径与文件实体等价
+    auto canonicalPathW = [](const std::filesystem::path& p) -> std::wstring {
+        std::error_code canEc;
+        const auto canon = std::filesystem::canonical(p, canEc);
+        return (!canEc && !canon.empty()) ? canon.wstring() : p.wstring();
+    };
+
+    // 1. 合法无参本地目录快捷方式（ASCII 路径）：精准解析并毫秒返回
+    std::wstring resolved;
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_TRUE(WinUtils::tryResolveLocalLnkDirectoryTarget(dirLnk.wstring(), resolved));
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    EXPECT_LT(elapsedMs, 50);
+    ec.clear();
+    EXPECT_TRUE(std::filesystem::equivalent(std::filesystem::path(resolved), targetDir, ec))
+        << "Expected: " << WinUtils::wstringToUtf8(targetDir.wstring())
+        << ", Actual: " << WinUtils::wstringToUtf8(resolved);
+    EXPECT_EQ(_wcsicmp(canonicalPathW(resolved).c_str(), canonicalPathW(targetDir).c_str()), 0)
+        << "Expected: " << WinUtils::wstringToUtf8(canonicalPathW(targetDir))
+        << ", Actual: " << WinUtils::wstringToUtf8(canonicalPathW(resolved));
+
+    // 2. 合法无参本地目录快捷方式（Unicode 中文路径）：精准解析
+    resolved.clear();
+    EXPECT_TRUE(WinUtils::tryResolveLocalLnkDirectoryTarget(unicodeDirLnk.wstring(), resolved));
+    ec.clear();
+    EXPECT_TRUE(std::filesystem::equivalent(std::filesystem::path(resolved), unicodeDir, ec))
+        << "Expected: " << WinUtils::wstringToUtf8(unicodeDir.wstring())
+        << ", Actual: " << WinUtils::wstringToUtf8(resolved);
+    EXPECT_EQ(_wcsicmp(canonicalPathW(resolved).c_str(), canonicalPathW(unicodeDir).c_str()), 0)
+        << "Expected: " << WinUtils::wstringToUtf8(canonicalPathW(unicodeDir))
+        << ", Actual: " << WinUtils::wstringToUtf8(canonicalPathW(resolved));
+
+    // 3. 带命令行参数的目录快捷方式必须拒绝（保留给原程序逻辑）
+    resolved = L"should_be_cleared";
+    EXPECT_FALSE(WinUtils::tryResolveLocalLnkDirectoryTarget(dirWithArgsLnk.wstring(), resolved));
+    EXPECT_TRUE(resolved.empty());
+
+    // 4. 指向普通文件的快捷方式必须拒绝
+    EXPECT_FALSE(WinUtils::tryResolveLocalLnkDirectoryTarget(fileLnk.wstring(), resolved));
+    EXPECT_TRUE(resolved.empty());
+
+    // 5. 指向已删除目录的断链快捷方式必须拒绝
+    EXPECT_FALSE(WinUtils::tryResolveLocalLnkDirectoryTarget(brokenTargetLnk.wstring(), resolved));
+    EXPECT_TRUE(resolved.empty());
+
+    // 6. 损坏文件、截断文件、非 .lnk 文件、不存在文件一律零崩溃安全返回 false
+    EXPECT_FALSE(WinUtils::tryResolveLocalLnkDirectoryTarget(corruptLnk.wstring(), resolved));
+    EXPECT_FALSE(WinUtils::tryResolveLocalLnkDirectoryTarget(truncatedLnk.wstring(), resolved));
+    EXPECT_FALSE(WinUtils::tryResolveLocalLnkDirectoryTarget(notALnk.wstring(), resolved));
+    EXPECT_FALSE(WinUtils::tryResolveLocalLnkDirectoryTarget((tempRoot / L"Missing.lnk").wstring(), resolved));
+    EXPECT_FALSE(WinUtils::tryResolveLocalLnkDirectoryTarget(L"", resolved));
+
+    std::filesystem::remove_all(tempRoot, ec);
 }

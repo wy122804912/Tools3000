@@ -43,6 +43,20 @@ using namespace Microsoft::WRL;
 
 namespace tools3000::capture {
 
+namespace renderer_detail {
+void drawNumberBadgePreviewD2D(
+    ID2D1RenderTarget* rt, ID2D1Factory* d2dFactory, ID2D1Brush* fallbackBrush,
+    IDWriteTextFormat* largeFmt, IDWriteTextFormat* mediumFmt,
+    IDWriteTextFormat* smallFmt, IDWriteTextFormat* infoFmt,
+    const CaptureState& state, float x1, float y1, float x2, float y2,
+    bool drawLeaderArrow, float alphaMultiplier);
+void drawNumberGhostCursorPreviewD2D(
+    ID2D1RenderTarget* rt, ID2D1Factory* d2dFactory, ID2D1Brush* fallbackBrush,
+    IDWriteTextFormat* largeFmt, IDWriteTextFormat* mediumFmt,
+    IDWriteTextFormat* smallFmt, IDWriteTextFormat* infoFmt,
+    const D2D1_RECT_F& selectionRect, const CaptureState& state);
+} // namespace renderer_detail
+
 using namespace renderer_detail;
 
 void CaptureRenderer::drawVectorButtonIcon(const ToolbarButton& button, const D2D1_RECT_F& rect, ID2D1Brush* brush, float scale) {
@@ -461,6 +475,7 @@ void CaptureRenderer::drawVectorButtonIcon(const ToolbarButton& button, const D2
                         : (button.arrowStyleParam == ArrowStyle::SweepFade) ? CaptureIconId::ToolArrowSweepFade
                         : (button.arrowStyleParam == ArrowStyle::CubicRibbon) ? CaptureIconId::ToolArrowCubicRibbon
                         : (button.arrowStyleParam == ArrowStyle::HollowTapered) ? CaptureIconId::ToolArrowHollowTapered
+                        : (button.arrowStyleParam == ArrowStyle::SolidTapered) ? CaptureIconId::ToolArrowSolidTapered
                         : CaptureIconId::ToolArrowStandard;
             // 30px 正方形满尺寸光学视口，杜绝 26px 窄矩形触发 0.63 二次微缩
             const float btnH = rect.bottom - rect.top;
@@ -1265,7 +1280,15 @@ void CaptureRenderer::drawMarkupPreview(const D2D1_RECT_F& selectionRect, Captur
 }
 
 void CaptureRenderer::drawActiveMarkupPreview(const D2D1_RECT_F& selectionRect, CaptureState& state) {
-    if (!state.isMarking || !m_renderTarget) return;
+    if (!m_renderTarget) return;
+    if (!state.isMarking) {
+        drawNumberGhostCursorPreviewD2D(
+            m_renderTarget.Get(), m_d2dFactory.Get(), m_borderBrush.Get(),
+            m_numberBadgeLargeFormat.Get(), m_numberBadgeMediumFormat.Get(),
+            m_numberBadgeSmallFormat.Get(), m_infoTextFormat.Get(),
+            selectionRect, state);
+        return;
+    }
 
     float x1 = static_cast<float>(state.markupStart.x);
     float y1 = static_cast<float>(state.markupStart.y);
@@ -1303,7 +1326,8 @@ void CaptureRenderer::drawActiveMarkupPreview(const D2D1_RECT_F& selectionRect, 
     }
 
     auto rect = D2D1::RectF(std::min(x1, x2), std::min(y1, y2), std::max(x1, x2), std::max(y1, y2));
-    const float strokeW = std::max(1.0f, static_cast<float>(state.currentStrokeWidth));
+    const float effDpi = resolveElementDpiScale(state.dpiScale);
+    const float strokeW = resolvePhysicalStrokeWidth(static_cast<float>(state.currentStrokeWidth), state.dpiScale, 1.0f);
     ComPtr<ID2D1SolidColorBrush> activeColorBrush;
     const float liveAlpha = (state.currentColor.a > 0) ? (state.currentColor.a / 255.0f) : 1.0f;
     m_renderTarget->CreateSolidColorBrush(
@@ -1673,15 +1697,15 @@ void CaptureRenderer::drawActiveMarkupPreview(const D2D1_RECT_F& selectionRect, 
             }
 
             if (state.currentTextMarkupMode == TextMarkupMode::WavyUnderline) {
-                const float sw = (std::max)(2.6f, static_cast<float>(state.currentStrokeWidth) * 1.08f);
+                const float sw = (std::max)(2.6f * effDpi, strokeW * 1.08f);
                 drawD2dHandDrawnRibbon(HandDrawnStrokeGenerator::buildWavyStroke(
                     x1, y1, x2, y2, sw,
-                    std::clamp(sw * 1.15f + 1.4f, 2.8f, 9.5f),
-                    std::clamp(sw * 3.8f + 7.5f, 13.5f, 32.0f), false));
+                    std::clamp(sw * 1.15f + 1.4f * effDpi, 2.8f * effDpi, 9.5f * effDpi),
+                    std::clamp(sw * 3.8f + 7.5f * effDpi, 13.5f * effDpi, 32.0f * effDpi), false));
                 break;
             }
             if (state.currentTextMarkupMode == TextMarkupMode::StraightUnderline) {
-                const float sw = (std::max)(3.0f, static_cast<float>(state.currentStrokeWidth) * 1.12f);
+                const float sw = (std::max)(3.0f * effDpi, strokeW * 1.12f);
                 drawD2dHandDrawnRibbon(HandDrawnStrokeGenerator::buildStraightStroke(x1, y1, x2, y2, sw, false));
                 break;
             }
@@ -1697,7 +1721,7 @@ void CaptureRenderer::drawActiveMarkupPreview(const D2D1_RECT_F& selectionRect, 
             if (state.currentTextMarkupMode == TextMarkupMode::Highlight &&
                 !state.penPoints.empty() &&
                 highlightBrush) {
-                const float bandW = (std::max)(14.0f, static_cast<float>(state.currentStrokeWidth) * 3.5f);
+                const float bandW = (std::max)(14.0f * effDpi, strokeW * 3.5f);
                 if (state.penPoints.size() == 1) {
                     const D2D1_POINT_2F c = D2D1::Point2F(
                         selectionRect.left + static_cast<float>(state.penPoints[0].x),
@@ -1910,24 +1934,30 @@ void CaptureRenderer::drawActiveMarkupPreview(const D2D1_RECT_F& selectionRect, 
                     break;
                 }
 
-                // 三种自定义轮廓箭头 120Hz Direct2D 实时预览（与 GDI+ 落盘 100% 共享 MarkupArrowGeometry.h SSOT 轮廓，松手零跳变）：
+                // 四种自定义轮廓箭头 120Hz Direct2D 实时预览（与 GDI+ 落盘 100% 共享 MarkupArrowGeometry.h SSOT 轮廓，松手零跳变）：
                 //   - ArrowStyle::SweepFade     : 弧形渐隐扫掠箭头（3点二次贝塞尔，宽尾平滑收窄至飞翼箭头，沿轴线性 Alpha 渐隐）
                 //   - ArrowStyle::CubicRibbon   : S 形双柄丝带燕尾箭头（4点三次贝塞尔，深 V 燕尾 + 防自交丝带 + 柔和投影 + 可选白边 + 双绿柄预览）
                 //   - ArrowStyle::HollowTapered : PixPin 同款空心渐变锥形尖尾箭头（6 顶点闭合圆角描边，内部 100% 镂空透明）
+                //   - ArrowStyle::SolidTapered  : 实心渐变锥形尖尾箭头（6 顶点闭合轮廓 100% 实心填充 + 可选柔和投影与外描边）
                 if (state.currentTool == MarkupTool::Arrow &&
                     (state.currentArrowStyle == ArrowStyle::SweepFade ||
                      state.currentArrowStyle == ArrowStyle::CubicRibbon ||
-                     state.currentArrowStyle == ArrowStyle::HollowTapered) &&
+                     isTaperedArrowStyle(state.currentArrowStyle)) &&
                     m_d2dFactory && dist >= 1.5f) {
-                    if (state.currentArrowStyle == ArrowStyle::HollowTapered) {
-                        const float effThick = std::clamp(strokeW, 1.0f, 32.0f);
-                        const auto mesh = arrow_geom::buildHollowTaperedArrowGeometry({x1, y1}, {x2, y2}, effThick);
+                    if (isTaperedArrowStyle(state.currentArrowStyle)) {
+                        const bool solidFill = (state.currentArrowStyle == ArrowStyle::SolidTapered);
+                        const float effThick = std::clamp(strokeW, 1.0f, 128.0f);
+                        const auto mesh = solidFill
+                            ? arrow_geom::buildSolidTaperedArrowGeometry({x1, y1}, {x2, y2}, effThick)
+                            : arrow_geom::buildHollowTaperedArrowGeometry({x1, y1}, {x2, y2}, effThick);
                         if (mesh.valid) {
                             ComPtr<ID2D1PathGeometry> geo;
                             if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(geo.GetAddressOf())) && geo) {
                                 ComPtr<ID2D1GeometrySink> sink;
                                 if (SUCCEEDED(geo->Open(sink.GetAddressOf())) && sink) {
-                                    sink->BeginFigure(D2D1::Point2F(mesh.vertices[0].x, mesh.vertices[0].y), D2D1_FIGURE_BEGIN_HOLLOW);
+                                    sink->BeginFigure(
+                                        D2D1::Point2F(mesh.vertices[0].x, mesh.vertices[0].y),
+                                        solidFill ? D2D1_FIGURE_BEGIN_FILLED : D2D1_FIGURE_BEGIN_HOLLOW);
                                     for (size_t i = 1; i < mesh.vertices.size(); ++i) {
                                         sink->AddLine(D2D1::Point2F(mesh.vertices[i].x, mesh.vertices[i].y));
                                     }
@@ -1948,7 +1978,7 @@ void CaptureRenderer::drawActiveMarkupPreview(const D2D1_RECT_F& selectionRect, 
                                 const float bf = state.currentColor.b / 255.0f;
                                 const float lum = 0.299f * rf + 0.587f * gf + 0.114f * bf;
                                 const float borderW = (state.currentArrowOutlineWidth > 0)
-                                    ? std::clamp(static_cast<float>(state.currentArrowOutlineWidth), 0.0f, 12.0f)
+                                    ? std::clamp(static_cast<float>(state.currentArrowOutlineWidth), 0.0f, 12.0f) * effDpi
                                     : 0.0f;
                                 const float bAlpha = (state.currentArrowOutlineColor.a > 0)
                                     ? (state.currentArrowOutlineColor.a / 255.0f)
@@ -1961,27 +1991,60 @@ void CaptureRenderer::drawActiveMarkupPreview(const D2D1_RECT_F& selectionRect, 
                                            ? D2D1::ColorF(30.0f / 255.0f, 41.0f / 255.0f, 59.0f / 255.0f, liveAlpha)
                                            : D2D1::ColorF(1.0f, 1.0f, 1.0f, liveAlpha));
 
-                                if (state.currentArrowShadow) {
-                                    ComPtr<ID2D1SolidColorBrush> shBr;
-                                    m_renderTarget->CreateSolidColorBrush(
-                                        D2D1::ColorF(12.0f / 255.0f, 18.0f / 255.0f, 30.0f / 255.0f, 0.28f * liveAlpha),
-                                        shBr.GetAddressOf());
-                                    if (shBr) {
+                                if (solidFill) {
+                                    if (state.currentArrowShadow) {
+                                        ComPtr<ID2D1SolidColorBrush> shSoftBr, shCoreBr;
+                                        m_renderTarget->CreateSolidColorBrush(
+                                            D2D1::ColorF(12.0f / 255.0f, 18.0f / 255.0f, 30.0f / 255.0f, 0.14f * liveAlpha),
+                                            shSoftBr.GetAddressOf());
+                                        m_renderTarget->CreateSolidColorBrush(
+                                            D2D1::ColorF(12.0f / 255.0f, 18.0f / 255.0f, 30.0f / 255.0f, 0.26f * liveAlpha),
+                                            shCoreBr.GetAddressOf());
                                         D2D1_MATRIX_3X2_F oldTx{};
                                         m_renderTarget->GetTransform(&oldTx);
-                                        m_renderTarget->SetTransform(D2D1::Matrix3x2F::Translation(2.0f, 3.0f) * oldTx);
-                                        const float shW = effThick + (borderW > 0.05f ? borderW * 2.0f : 0.0f);
-                                        m_renderTarget->DrawGeometry(geo.Get(), shBr.Get(), shW, roundStyle.Get());
+                                        if (shSoftBr) {
+                                            m_renderTarget->SetTransform(D2D1::Matrix3x2F::Translation(2.8f * effDpi, 4.0f * effDpi) * oldTx);
+                                            m_renderTarget->FillGeometry(geo.Get(), shSoftBr.Get());
+                                        }
+                                        if (shCoreBr) {
+                                            m_renderTarget->SetTransform(D2D1::Matrix3x2F::Translation(1.6f * effDpi, 2.5f * effDpi) * oldTx);
+                                            if (borderW > 0.05f) {
+                                                m_renderTarget->DrawGeometry(geo.Get(), shCoreBr.Get(), borderW * 2.0f, roundStyle.Get());
+                                            }
+                                            m_renderTarget->FillGeometry(geo.Get(), shCoreBr.Get());
+                                        }
                                         m_renderTarget->SetTransform(oldTx);
                                     }
-                                }
-                                if (borderW > 0.05f) {
-                                    ComPtr<ID2D1SolidColorBrush> bBr;
-                                    if (SUCCEEDED(m_renderTarget->CreateSolidColorBrush(borderRgb, bBr.GetAddressOf())) && bBr) {
-                                        m_renderTarget->DrawGeometry(geo.Get(), bBr.Get(), effThick + borderW * 2.0f, roundStyle.Get());
+                                    if (borderW > 0.05f) {
+                                        ComPtr<ID2D1SolidColorBrush> bBr;
+                                        if (SUCCEEDED(m_renderTarget->CreateSolidColorBrush(borderRgb, bBr.GetAddressOf())) && bBr) {
+                                            m_renderTarget->DrawGeometry(geo.Get(), bBr.Get(), borderW * 2.0f, roundStyle.Get());
+                                        }
                                     }
+                                    m_renderTarget->FillGeometry(geo.Get(), toolBrush);
+                                } else {
+                                    if (state.currentArrowShadow) {
+                                        ComPtr<ID2D1SolidColorBrush> shBr;
+                                        m_renderTarget->CreateSolidColorBrush(
+                                            D2D1::ColorF(12.0f / 255.0f, 18.0f / 255.0f, 30.0f / 255.0f, 0.28f * liveAlpha),
+                                            shBr.GetAddressOf());
+                                        if (shBr) {
+                                            D2D1_MATRIX_3X2_F oldTx{};
+                                            m_renderTarget->GetTransform(&oldTx);
+                                            m_renderTarget->SetTransform(D2D1::Matrix3x2F::Translation(2.0f * effDpi, 3.0f * effDpi) * oldTx);
+                                            const float shW = effThick + (borderW > 0.05f ? borderW * 2.0f : 0.0f);
+                                            m_renderTarget->DrawGeometry(geo.Get(), shBr.Get(), shW, roundStyle.Get());
+                                            m_renderTarget->SetTransform(oldTx);
+                                        }
+                                    }
+                                    if (borderW > 0.05f) {
+                                        ComPtr<ID2D1SolidColorBrush> bBr;
+                                        if (SUCCEEDED(m_renderTarget->CreateSolidColorBrush(borderRgb, bBr.GetAddressOf())) && bBr) {
+                                            m_renderTarget->DrawGeometry(geo.Get(), bBr.Get(), effThick + borderW * 2.0f, roundStyle.Get());
+                                        }
+                                    }
+                                    m_renderTarget->DrawGeometry(geo.Get(), toolBrush, effThick, roundStyle.Get());
                                 }
-                                m_renderTarget->DrawGeometry(geo.Get(), toolBrush, effThick, roundStyle.Get());
                             }
                         }
                         break;
@@ -1989,13 +2052,13 @@ void CaptureRenderer::drawActiveMarkupPreview(const D2D1_RECT_F& selectionRect, 
                     if (dist < 4.0f) {
                         break;
                     }
-                    const float effThick = (std::max)(2.0f, strokeW);
+                    const float effThick = (std::max)(2.0f * effDpi, strokeW);
                     const float rf = state.currentColor.r / 255.0f;
                     const float gf = state.currentColor.g / 255.0f;
                     const float bf = state.currentColor.b / 255.0f;
                     const float lum = 0.299f * rf + 0.587f * gf + 0.114f * bf;
                     const float borderW = (state.currentArrowOutlineWidth > 0)
-                        ? std::clamp(static_cast<float>(state.currentArrowOutlineWidth), 0.0f, 12.0f)
+                        ? std::clamp(static_cast<float>(state.currentArrowOutlineWidth), 0.0f, 12.0f) * effDpi
                         : 0.0f;
                     const float bAlpha = (state.currentArrowOutlineColor.a > 0)
                         ? (state.currentArrowOutlineColor.a / 255.0f)
@@ -2061,7 +2124,7 @@ void CaptureRenderer::drawActiveMarkupPreview(const D2D1_RECT_F& selectionRect, 
                                     if (auto shGrad = makeFadeGrad(12.0f / 255.0f, 18.0f / 255.0f, 30.0f / 255.0f, 0.16f * liveAlpha, 0.28f * liveAlpha)) {
                                         D2D1_MATRIX_3X2_F oldTx{};
                                         m_renderTarget->GetTransform(&oldTx);
-                                        m_renderTarget->SetTransform(D2D1::Matrix3x2F::Translation(2.0f, 2.8f) * oldTx);
+                                        m_renderTarget->SetTransform(D2D1::Matrix3x2F::Translation(2.0f * effDpi, 2.8f * effDpi) * oldTx);
                                         m_renderTarget->FillGeometry(geo.Get(), shGrad.Get());
                                         m_renderTarget->SetTransform(oldTx);
                                     }
@@ -2094,11 +2157,11 @@ void CaptureRenderer::drawActiveMarkupPreview(const D2D1_RECT_F& selectionRect, 
                                     D2D1_MATRIX_3X2_F oldTx{};
                                     m_renderTarget->GetTransform(&oldTx);
                                     if (shSoft) {
-                                        m_renderTarget->SetTransform(D2D1::Matrix3x2F::Translation(3.2f, 4.4f) * oldTx);
+                                        m_renderTarget->SetTransform(D2D1::Matrix3x2F::Translation(3.2f * effDpi, 4.4f * effDpi) * oldTx);
                                         m_renderTarget->FillGeometry(geo.Get(), shSoft.Get());
                                     }
                                     if (shCore) {
-                                        m_renderTarget->SetTransform(D2D1::Matrix3x2F::Translation(1.8f, 2.6f) * oldTx);
+                                        m_renderTarget->SetTransform(D2D1::Matrix3x2F::Translation(1.8f * effDpi, 2.6f * effDpi) * oldTx);
                                         m_renderTarget->FillGeometry(geo.Get(), shCore.Get());
                                     }
                                     m_renderTarget->SetTransform(oldTx);
@@ -2138,9 +2201,9 @@ void CaptureRenderer::drawActiveMarkupPreview(const D2D1_RECT_F& selectionRect, 
                 const double maxHeadLen = dualCaps
                     ? (std::max)(4.0, (totalLen - static_cast<double>(strokeW) * 1.2) * 0.42)
                     : (totalLen * 0.45);
-                double headLen = (std::max)(12.0, static_cast<double>(strokeW) * 3.5);
+                double headLen = (std::max)(14.0 * static_cast<double>(effDpi), static_cast<double>(strokeW) * 3.8);
                 if (maxHeadLen > 4.0 && headLen > maxHeadLen) headLen = maxHeadLen;
-                const double lookbackDist = (std::min)(maxHeadLen, (std::max)(10.0, static_cast<double>(strokeW) * 3.0));
+                const double lookbackDist = (std::min)(maxHeadLen, (std::max)(10.0 * static_cast<double>(effDpi), static_cast<double>(strokeW) * 3.0));
                 ID2D1Brush* aBrush = toolBrush;
 
                 auto drawCapPreview = [&](float tipX, float tipY, double a, LineCapStyle capStyle, float& outTrim) {
@@ -2170,7 +2233,7 @@ void CaptureRenderer::drawActiveMarkupPreview(const D2D1_RECT_F& selectionRect, 
                         case LineCapStyle::SolidTriangle:
                         case LineCapStyle::HollowTriangle: {
                             double triLen = (capStyle == LineCapStyle::HollowTriangle)
-                                ? (std::max)(15.0, static_cast<double>(strokeW) * 3.8)
+                                ? (std::max)(16.0 * static_cast<double>(effDpi), static_cast<double>(strokeW) * 4.0)
                                 : headLen;
                             if (maxHeadLen > 4.0 && triLen > maxHeadLen) triLen = maxHeadLen;
                             double halfW = triLen * ((capStyle == LineCapStyle::HollowTriangle) ? 0.54 : 0.45);
@@ -2223,7 +2286,7 @@ void CaptureRenderer::drawActiveMarkupPreview(const D2D1_RECT_F& selectionRect, 
                             break;
                         }
                         case LineCapStyle::SolidCircle: {
-                            double rad = (std::max)(4.5, static_cast<double>(strokeW) * 1.45);
+                            double rad = (std::max)(4.5 * static_cast<double>(effDpi), static_cast<double>(strokeW) * 1.45);
                             if (maxHeadLen > 4.0 && rad * 1.6 > maxHeadLen) rad = (std::max)(2.5, maxHeadLen / 1.6);
                             D2D1_POINT_2F center = D2D1::Point2F(static_cast<float>(tipX - rad * 0.6 * cA),
                                                                  static_cast<float>(tipY - rad * 0.6 * sA));
@@ -2232,7 +2295,7 @@ void CaptureRenderer::drawActiveMarkupPreview(const D2D1_RECT_F& selectionRect, 
                             break;
                         }
                         case LineCapStyle::HollowCircle: {
-                            double rad = (std::max)(5.5, static_cast<double>(strokeW) * 1.65);
+                            double rad = (std::max)(5.5 * static_cast<double>(effDpi), static_cast<double>(strokeW) * 1.65);
                             if (maxHeadLen > 4.0 && rad * 2.0 > maxHeadLen) rad = (std::max)(2.5, maxHeadLen * 0.5);
                             D2D1_POINT_2F center = D2D1::Point2F(static_cast<float>(tipX - rad * cA),
                                                                  static_cast<float>(tipY - rad * sA));
@@ -2272,7 +2335,7 @@ void CaptureRenderer::drawActiveMarkupPreview(const D2D1_RECT_F& selectionRect, 
                             break;
                         }
                         case LineCapStyle::BarStop: {
-                            double barHalf = (std::max)(6.0, static_cast<double>(strokeW) * 2.1);
+                            double barHalf = (std::max)(6.0 * static_cast<double>(effDpi), static_cast<double>(strokeW) * 2.1);
                             D2D1_POINT_2F b1 = D2D1::Point2F(static_cast<float>(tipX + barHalf * nX), static_cast<float>(tipY + barHalf * nY));
                             D2D1_POINT_2F b2 = D2D1::Point2F(static_cast<float>(tipX - barHalf * nX), static_cast<float>(tipY - barHalf * nY));
                             m_renderTarget->DrawLine(b1, b2, aBrush, strokeW);
@@ -2460,142 +2523,11 @@ void CaptureRenderer::drawActiveMarkupPreview(const D2D1_RECT_F& selectionRect, 
             break;
 
         case MarkupTool::Number: {
-            const float baseDpi = (state.dpiScale > 0.0f) ? state.dpiScale : 1.0f;
-            const float sizeFactor = resolveNumberSizeScale(static_cast<float>(state.currentStrokeWidth), state.currentNumberSizeScale);
-            float scale = baseDpi * sizeFactor;
-            float radius = kNumberBadgeBaseRadiusPx * scale;
-            float dist = std::hypot(x2 - x1, y2 - y1);
-
-            const float luminance = (0.299f * state.currentColor.r +
-                                     0.587f * state.currentColor.g +
-                                     0.114f * state.currentColor.b) / 255.0f;
-            const bool isBrightColor = luminance > 0.72f;
-            const bool fillBadge = state.currentFillMode;
-
-            // 绘制起点序号标号徽章画刷与文字画刷（与 MarkupEngine 落盘效果 1:1 对齐，实时响应不透明度）
-            ComPtr<ID2D1SolidColorBrush> accentBrush, bgBrush, ringBrush, badgeTextBrush;
-            m_renderTarget->CreateSolidColorBrush(
-                D2D1::ColorF(state.currentColor.r / 255.0f, state.currentColor.g / 255.0f, state.currentColor.b / 255.0f, liveAlpha),
-                accentBrush.GetAddressOf());
-            if (fillBadge) {
-                m_renderTarget->CreateSolidColorBrush(
-                    isBrightColor ? D2D1::ColorF(15 / 255.0f, 23 / 255.0f, 42 / 255.0f, 0.30f * liveAlpha)
-                                  : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.86f * liveAlpha),
-                    ringBrush.GetAddressOf());
-                m_renderTarget->CreateSolidColorBrush(
-                    isBrightColor ? D2D1::ColorF(15 / 255.0f, 23 / 255.0f, 42 / 255.0f, liveAlpha)
-                                  : D2D1::ColorF(1.0f, 1.0f, 1.0f, liveAlpha),
-                    badgeTextBrush.GetAddressOf());
-            } else {
-                m_renderTarget->CreateSolidColorBrush(
-                    isBrightColor ? D2D1::ColorF(15 / 255.0f, 23 / 255.0f, 42 / 255.0f, 0.86f * liveAlpha)
-                                  : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.90f * liveAlpha),
-                    bgBrush.GetAddressOf());
-                badgeTextBrush = accentBrush;
-            }
-            ID2D1Brush* arrowBrush = accentBrush ? static_cast<ID2D1Brush*>(accentBrush.Get()) : static_cast<ID2D1Brush*>(m_borderBrush.Get());
-
-            const bool hideLabel = state.currentNumberHideLabel;
-            const int curNum = state.markup.currentNumber(state.currentNumberFormat);
-            const std::wstring numStr = hideLabel
-                ? std::wstring()
-                : formatNumberBadgeLabel(curNum, state.currentNumberFormat);
-            float halfW = radius;
-            if (!hideLabel && state.currentNumberShape == NumberBadgeShape::RoundedSquare && numStr.size() > 1) {
-                halfW = radius + static_cast<float>(numStr.size() - 1) * 4.8f * scale;
-            }
-
-            // 如果拖拽距离大于阈值 (10px)，实时绘制指向目标点的引出箭头
-            if (dist >= 10.0f * baseDpi) {
-                double angle = std::atan2(y2 - y1, x2 - x1);
-                float numStrokeW = std::max(2.0f, 2.2f * scale);
-                double headLen = std::max(11.0 * static_cast<double>(scale), 4.2 * numStrokeW);
-                if (headLen > dist * 0.45) headLen = dist * 0.45;
-                double cA = std::cos(angle), sA = std::sin(angle);
-                double nX = -sA, nY = cA;
-                double arrowHalfW = headLen * 0.45;
-                D2D1_POINT_2F tip = D2D1::Point2F(x2, y2);
-                D2D1_POINT_2F basePt = D2D1::Point2F(static_cast<float>(x2 - headLen * cA), static_cast<float>(y2 - headLen * sA));
-                D2D1_POINT_2F w1 = D2D1::Point2F(static_cast<float>(basePt.x + arrowHalfW * nX), static_cast<float>(basePt.y + arrowHalfW * nY));
-                D2D1_POINT_2F w2 = D2D1::Point2F(static_cast<float>(basePt.x - arrowHalfW * nX), static_cast<float>(basePt.y - arrowHalfW * nY));
-
-                const double startReach = (state.currentNumberShape == NumberBadgeShape::RoundedSquare)
-                    ? std::hypot(halfW * cA, radius * sA)
-                    : static_cast<double>(radius);
-                D2D1_POINT_2F lineStart = D2D1::Point2F(static_cast<float>(x1 + startReach * cA), static_cast<float>(y1 + startReach * sA));
-
-                m_renderTarget->DrawLine(
-                    lineStart,
-                    basePt,
-                    arrowBrush,
-                    numStrokeW
-                );
-
-                ComPtr<ID2D1PathGeometry> headGeo;
-                if (m_d2dFactory && SUCCEEDED(m_d2dFactory->CreatePathGeometry(headGeo.GetAddressOf())) && headGeo) {
-                    ComPtr<ID2D1GeometrySink> sink;
-                    if (SUCCEEDED(headGeo->Open(sink.GetAddressOf())) && sink) {
-                        sink->BeginFigure(tip, D2D1_FIGURE_BEGIN_FILLED);
-                        sink->AddLine(w1);
-                        sink->AddLine(w2);
-                        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-                        sink->Close();
-                        m_renderTarget->FillGeometry(headGeo.Get(), arrowBrush);
-                    }
-                }
-            }
-
-            if (accentBrush) {
-                const bool drawChrome = shouldDrawNumberBadgeChrome(hideLabel);
-                const float hollowStrokeW = resolveNumberHollowStrokeWidth(scale, hideLabel);
-                if (state.currentNumberShape == NumberBadgeShape::RoundedSquare) {
-                    const float boxRad = std::max(5.5f * scale, radius * 0.42f);
-                    auto sqBox = D2D1::RectF(x1 - halfW, y1 - radius, x1 + halfW, y1 + radius);
-                    if (fillBadge) {
-                        m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(sqBox, boxRad, boxRad), accentBrush.Get());
-                        if (drawChrome && ringBrush) {
-                            m_renderTarget->DrawRoundedRectangle(D2D1::RoundedRect(sqBox, boxRad, boxRad), ringBrush.Get(), 1.2f * scale);
-                        }
-                    } else {
-                        if (drawChrome && bgBrush) {
-                            m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(sqBox, boxRad, boxRad), bgBrush.Get());
-                        }
-                        m_renderTarget->DrawRoundedRectangle(D2D1::RoundedRect(sqBox, boxRad, boxRad), accentBrush.Get(), hollowStrokeW);
-                    }
-                } else {
-                    auto circle = D2D1::Ellipse(D2D1::Point2F(x1, y1), radius, radius);
-                    if (fillBadge) {
-                        m_renderTarget->FillEllipse(circle, accentBrush.Get());
-                        if (drawChrome && ringBrush) {
-                            auto innerCircle = D2D1::Ellipse(D2D1::Point2F(x1, y1), radius - 1.0f * scale, radius - 1.0f * scale);
-                            m_renderTarget->DrawEllipse(innerCircle, ringBrush.Get(), 1.5f * scale);
-                        }
-                    } else {
-                        if (drawChrome && bgBrush) {
-                            m_renderTarget->FillEllipse(circle, bgBrush.Get());
-                        }
-                        const float inset = drawChrome ? 1.0f * scale : hollowStrokeW * 0.5f;
-                        const float drawR = (std::max)(0.5f, radius - inset);
-                        auto ringCircle = D2D1::Ellipse(D2D1::Point2F(x1, y1), drawR, drawR);
-                        m_renderTarget->DrawEllipse(ringCircle, accentBrush.Get(), hollowStrokeW);
-                    }
-                }
-            }
-
-            if (!hideLabel && badgeTextBrush) {
-                IDWriteTextFormat* badgeFmt = (numStr.size() >= 3)
-                    ? m_numberBadgeSmallFormat.Get()
-                    : (numStr.size() == 2 ? m_numberBadgeMediumFormat.Get() : m_numberBadgeLargeFormat.Get());
-                if (!badgeFmt) badgeFmt = m_infoTextFormat.Get();
-                if (badgeFmt) {
-                    TextFormatScope badgeScope(badgeFmt, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP);
-                    m_renderTarget->DrawTextW(
-                        numStr.c_str(), static_cast<UINT32>(numStr.size()),
-                        badgeFmt,
-                        D2D1::RectF(x1 - halfW, y1 - radius - 0.5f * scale, x1 + halfW, y1 + radius - 0.5f * scale),
-                        badgeTextBrush.Get());
-                }
-            }
+            drawNumberBadgePreviewD2D(
+                m_renderTarget.Get(), m_d2dFactory.Get(), m_borderBrush.Get(),
+                m_numberBadgeLargeFormat.Get(), m_numberBadgeMediumFormat.Get(),
+                m_numberBadgeSmallFormat.Get(), m_infoTextFormat.Get(),
+                state, x1, y1, x2, y2, true, 1.0f);
             break;
         }
 

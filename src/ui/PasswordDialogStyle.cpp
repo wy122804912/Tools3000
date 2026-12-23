@@ -119,6 +119,14 @@ PasswordDialogStyle::~PasswordDialogStyle() {
     if (gdip_) GdiplusShutdown(gdip_);
 }
 
+namespace {
+LRESULT sendDialogMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+    if (!hwnd) return 0;
+    DWORD_PTR out = 0;
+    return SendMessageTimeoutW(hwnd, msg, wp, lp, SMTO_ABORTIFHUNG, 500, &out) ? static_cast<LRESULT>(out) : 0;
+}
+}  // namespace
+
 void PasswordDialogStyle::attach(HWND window, bool dark, COLORREF accent, const wchar_t* family) {
     window_ = window;
     dark_ = dark;
@@ -135,7 +143,7 @@ void PasswordDialogStyle::attach(HWND window, bool dark, COLORREF accent, const 
     danger_ = dark ? RGB(251,113,133) : RGB(190,34,60);
     input_ = CreateSolidBrush(inputBg_);
     paper_ = CreateSolidBrush(bg_);
-    SendMessageW(child(IDC_PW_SECRET), EM_SETPASSWORDCHAR, 0x25CF, 0);
+    sendDialogMsg(child(IDC_PW_SECRET), EM_SETPASSWORDCHAR, 0x25CF, 0);
     SetDialogDpiChangeBehavior(window_, DDC_DISABLE_ALL, DDC_DISABLE_ALL);
     SetWindowSubclass(window_, windowProc, 1, reinterpret_cast<DWORD_PTR>(this));
     for (int id : {IDC_PW_DISMISS, IDC_PW_LOCK, IDC_PW_NEW, IDC_PW_DELETE, IDOK, IDCANCEL}) {
@@ -145,7 +153,7 @@ void PasswordDialogStyle::attach(HWND window, bool dark, COLORREF accent, const 
     DwmExtendFrameIntoClientArea(window_, &margins);
     dpi_ = (std::max)(96, static_cast<int>(tools3000::core::dpi::effectiveDpiForWindow(window_)));
     fonts();
-    SendMessageW(window_, DM_SETDEFID, IDOK, 0);
+    sendDialogMsg(window_, DM_SETDEFID, IDOK, 0);
 }
 
 void PasswordDialogStyle::fonts() {
@@ -162,9 +170,9 @@ void PasswordDialogStyle::fonts() {
     for (int id : {IDC_PW_SEARCH, IDC_PW_NAME, IDC_PW_SECRET, IDC_PW_LIST, IDC_PW_EMPTY,
                    IDC_PW_NAME_LABEL, IDC_PW_SECRET_LABEL}) {
         const bool label = id == IDC_PW_NAME_LABEL || id == IDC_PW_SECRET_LABEL;
-        SendMessageW(child(id), WM_SETFONT, reinterpret_cast<WPARAM>(label ? bold_ : body_), FALSE);
+        sendDialogMsg(child(id), WM_SETFONT, reinterpret_cast<WPARAM>(label ? bold_ : body_), FALSE);
     }
-    SendMessageW(child(IDC_PW_LIST), LB_SETITEMHEIGHT, 0, dip(40));
+    sendDialogMsg(child(IDC_PW_LIST), LB_SETITEMHEIGHT, 0, dip(40));
 }
 
 int PasswordDialogStyle::measure(const std::wstring& text, int width, HFONT font) const {
@@ -322,10 +330,10 @@ void PasswordDialogStyle::drawItem(const DRAWITEMSTRUCT& item) const {
     FillRect(dc, &rect, paper_);
     if (id == IDC_PW_LIST) {
         if (item.itemID == static_cast<UINT>(-1)) return;
-        const auto length = SendMessageW(item.hwndItem, LB_GETTEXTLEN, item.itemID, 0);
+        const auto length = sendDialogMsg(item.hwndItem, LB_GETTEXTLEN, item.itemID, 0);
         if (length < 0 || length > 512) return;
         std::wstring label(length + 1, 0);
-        SendMessageW(item.hwndItem, LB_GETTEXT, item.itemID, reinterpret_cast<LPARAM>(label.data()));
+        sendDialogMsg(item.hwndItem, LB_GETTEXT, item.itemID, reinterpret_cast<LPARAM>(label.data()));
         label.resize(length);
         const bool selected = (item.itemState & ODS_SELECTED) != 0;
         InflateRect(&rect, 0, -dip(1));

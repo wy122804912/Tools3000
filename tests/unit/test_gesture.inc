@@ -731,6 +731,178 @@ TEST(GestureInputPolicyTest, CtrlWPassthroughForNonBrowserTabbedAppsIssue341) {
     }
 }
 
+TEST(GestureInputPolicyTest, CloseTabFallbackPolicyParseSerializeAndSmartCloseIssue435) {
+    // 1. 解析、序列化与白名单校验（默认安全回落 Passthrough）
+    EXPECT_EQ(parseCloseTabFallbackPolicy("passthrough"), CloseTabFallbackPolicy::Passthrough);
+    EXPECT_EQ(parseCloseTabFallbackPolicy("smart_close"), CloseTabFallbackPolicy::SmartClose);
+    EXPECT_EQ(parseCloseTabFallbackPolicy("SMART_CLOSE"), CloseTabFallbackPolicy::SmartClose);
+    EXPECT_EQ(parseCloseTabFallbackPolicy("smartclose"), CloseTabFallbackPolicy::SmartClose);
+    EXPECT_EQ(parseCloseTabFallbackPolicy(""), CloseTabFallbackPolicy::Passthrough);
+    EXPECT_EQ(parseCloseTabFallbackPolicy("invalid_policy"), CloseTabFallbackPolicy::Passthrough);
+
+    EXPECT_STREQ(closeTabFallbackPolicyToString(CloseTabFallbackPolicy::Passthrough), "passthrough");
+    EXPECT_STREQ(closeTabFallbackPolicyToString(CloseTabFallbackPolicy::SmartClose), "smart_close");
+    EXPECT_TRUE(isValidCloseTabFallbackPolicyString("passthrough"));
+    EXPECT_TRUE(isValidCloseTabFallbackPolicyString("smart_close"));
+    EXPECT_FALSE(isValidCloseTabFallbackPolicyString("smartclose"));
+    EXPECT_FALSE(isValidCloseTabFallbackPolicyString(""));
+    EXPECT_FALSE(isValidCloseTabFallbackPolicyString("auto"));
+
+    // 2. SmartClose 模式：现代多标签浏览器 / 文件管理器 / IDE / 终端 / 文档阅读器 / Win11 记事本 -> 忠实透传 Ctrl+W
+    struct MultiTabCase {
+        std::wstring_view cls;
+        std::string_view exe;
+    };
+    constexpr MultiTabCase kMultiTabCases[] = {
+        // 浏览器（含 Chrome_WidgetWin_1 + 浏览器进程名、MozillaWindowClass 与大写/完整路径）
+        {L"Chrome_WidgetWin_1", "chrome.exe"},
+        {L"Chrome_WidgetWin_1", "CHROME.EXE"},
+        {L"Chrome_WidgetWin_1", "msedge.exe"},
+        {L"MozillaWindowClass", "firefox.exe"},
+        {L"MozillaWindowClass", ""},
+        {L"Chrome_WidgetWin_1", "brave.exe"},
+        {L"Chrome_WidgetWin_1", "vivaldi.exe"},
+        {L"Chrome_WidgetWin_1", "opera.exe"},
+        {L"Chrome_WidgetWin_1", "arc.exe"},
+        {L"MozillaWindowClass", "waterfox.exe"},
+        {L"MozillaWindowClass", "librewolf.exe"},
+        {L"MozillaWindowClass", "zen.exe"},
+        {L"Chrome_WidgetWin_1", "360chrome.exe"},
+        {L"Chrome_WidgetWin_1", "360chromex.exe"},
+        {L"Chrome_WidgetWin_1", "360se.exe"},
+        {L"Chrome_WidgetWin_1", "qqbrowser.exe"},
+        {L"Chrome_WidgetWin_1", "sogouexplorer.exe"},
+        {L"Chrome_WidgetWin_1", "centbrowser.exe"},
+        {L"Chrome_WidgetWin_1", "thorium.exe"},
+        {L"MozillaWindowClass", "floorp.exe"},
+        {L"Chrome_WidgetWin_1", "yandex.exe"},
+        // 多标签文件管理器（Explorer 仅限 CabinetWClass）
+        {L"CabinetWClass", "explorer.exe"},
+        {L"CabinetWClass", ""},
+        {L"dopus.lister", "dopus.exe"},
+        {L"TTOTAL_CMD", "totalcmd64.exe"},
+        {L"HwndWrapper", "onecommander.exe"},
+        {L"WinUIDesktopWin32WindowClass", "files.exe"},
+        {L"T3K_RustyFiles", "rustyfiles.exe"},
+        {L"ThunderRT6FormDC", "xyplorer.exe"},
+        {L"QDirWindow", "q-dir.exe"},
+        {L"Window", "doublecmd.exe"},
+        // 现代 IDE / 编辑器 / 终端 / 文档 / 设计软件 / Win11 记事本
+        {L"Chrome_WidgetWin_1", "code.exe"},
+        {L"Chrome_WidgetWin_1", "C:\\Program Files\\Microsoft VS Code\\Code.exe"},
+        {L"Chrome_WidgetWin_1", "code - insiders.exe"},
+        {L"Chrome_WidgetWin_1", "cursor.exe"},
+        {L"Chrome_WidgetWin_1", "windsurf.exe"},
+        {L"Chrome_WidgetWin_1", "antigravity.exe"},
+        {L"Zed::Window", "zed.exe"},
+        {L"PX_WINDOW_CLASS", "sublime_text.exe"},
+        {L"Notepad++", "notepad++.exe"},
+        {L"CASCADIA_HOSTING_WINDOW_CLASS", "windowsterminal.exe"},
+        {L"org.wezfurlong.wezterm", "wezterm-gui.exe"},
+        {L"Window Class", "alacritty.exe"},
+        {L"Chrome_WidgetWin_1", "tabby.exe"},
+        {L"TMobaXtermForm", "mobaxterm.exe"},
+        {L"Xshell6_MainWnd", "xshell.exe"},
+        {L"SunAwtFrame", "finalshell.exe"},
+        {L"SUMATRA_PDF_FRAME", "sumatrapdf.exe"},
+        {L"AcrobatSDIWindow", "acrobat.exe"},
+        {L"AcrobatSDIWindow", "acrord32.exe"},
+        {L"classFoxitReader", "foxitpdfreader.exe"},
+        {L"classFoxitPhantom", "foxitpdfeditor.exe"},
+        {L"OpusApp", "wps.exe"},
+        {L"XLMAIN", "et.exe"},
+        {L"PPTFrameClass", "wpp.exe"},
+        {L"OpusApp", "winword.exe"},
+        {L"XLMAIN", "excel.exe"},
+        {L"PPTFrameClass", "powerpnt.exe"},
+        {L"Chrome_WidgetWin_1", "obsidian.exe"},
+        {L"SunAwtFrame", "idea64.exe"},
+        {L"SunAwtFrame", "pycharm64.exe"},
+        {L"SunAwtFrame", "clion64.exe"},
+        {L"SunAwtFrame", "webstorm64.exe"},
+        {L"SunAwtFrame", "goland64.exe"},
+        {L"SunAwtFrame", "rider64.exe"},
+        {L"SunAwtFrame", "datagrip64.exe"},
+        {L"SunAwtFrame", "phpstorm64.exe"},
+        {L"SunAwtFrame", "studio64.exe"},
+        {L"HwndWrapper", "devenv.exe"},
+        {L"Notepad", "notepad.exe"},
+        {L"Chrome_WidgetWin_1", "typora.exe"},
+        {L"Chrome_WidgetWin_1", "figma.exe"},
+        {L"Photoshop", "photoshop.exe"},
+    };
+    for (const auto& c : kMultiTabCases) {
+        EXPECT_TRUE(isKnownMultiTabWindow(c.cls, c.exe));
+        EXPECT_FALSE(keyStrokeShouldCloseWindow(
+            MOD_CONTROL, 'W', c.cls, CloseTabFallbackPolicy::Passthrough, c.exe));
+        EXPECT_FALSE(keyStrokeShouldCloseWindow(
+            MOD_CONTROL, 'W', c.cls, CloseTabFallbackPolicy::SmartClose, c.exe));
+        EXPECT_FALSE(shouldCloseWindowForCloseTabAction(
+            c.cls, CloseTabFallbackPolicy::SmartClose, c.exe));
+        EXPECT_TRUE(keyStrokeShouldCloseWindow(
+            MOD_ALT, VK_F4, c.cls, CloseTabFallbackPolicy::SmartClose, c.exe));
+    }
+
+    // 3. 非多标签单窗应用（含单窗 Electron/CEF 宿主、系统小工具、对话框与通用 Qt 窗）：
+    //    - Passthrough (#341 默认)：忠实透传 Ctrl+W（false）
+    //    - SmartClose：自动升格关闭窗口（true）
+    constexpr MultiTabCase kNonTabbedSingleWindowCases[] = {
+        {L"Chrome_WidgetWin_1", "qqmusic.exe"},
+        {L"Chrome_WidgetWin_1", "cloudmusic.exe"},
+        {L"Chrome_WidgetWin_1", "discord.exe"},
+        {L"ApplicationFrameWindow", "calculatorapp.exe"},
+        {L"MSPaintApp", "mspaint.exe"},
+        {L"#32770", "explorer.exe"},
+        {L"Qt51514QWindowIcon", "single_qt_tool.exe"},
+        {L"TaskManagerWindow", "taskmgr.exe"},
+        {L"SingleWindowCustomClass", "custom_tool.exe"},
+    };
+    for (const auto& c : kNonTabbedSingleWindowCases) {
+        EXPECT_FALSE(isKnownMultiTabWindow(c.cls, c.exe));
+        EXPECT_FALSE(keyStrokeShouldCloseWindow(
+            MOD_CONTROL, 'W', c.cls, CloseTabFallbackPolicy::Passthrough, c.exe));
+        EXPECT_TRUE(keyStrokeShouldCloseWindow(
+            MOD_CONTROL, 'W', c.cls, CloseTabFallbackPolicy::SmartClose, c.exe));
+        EXPECT_TRUE(shouldCloseWindowForCloseTabAction(
+            c.cls, CloseTabFallbackPolicy::SmartClose, c.exe));
+        EXPECT_FALSE(keyStrokeShouldCloseWindow(
+            MOD_CONTROL | MOD_SHIFT, 'W', c.cls, CloseTabFallbackPolicy::SmartClose, c.exe));
+        EXPECT_FALSE(keyStrokeShouldCloseWindow(
+            MOD_CONTROL, 'T', c.cls, CloseTabFallbackPolicy::SmartClose, c.exe));
+    }
+
+    // 4. Desktop / Taskbar / Shell 窗口在 Passthrough 与 SmartClose 下均 100% 严禁关窗
+    constexpr std::wstring_view kShellClasses[] = {
+        L"Progman",
+        L"WorkerW",
+        L"Shell_TrayWnd",
+        L"Shell_SecondaryTrayWnd",
+        L"SHELLDLL_DefView",
+        L"NotifyIconOverflowWindow",
+        L"#32768",
+    };
+    for (const auto cls : kShellClasses) {
+        EXPECT_FALSE(keyStrokeShouldCloseWindow(
+            MOD_CONTROL, 'W', cls, CloseTabFallbackPolicy::SmartClose, "explorer.exe"));
+        EXPECT_FALSE(keyStrokeShouldCloseWindow(
+            MOD_ALT, VK_F4, cls, CloseTabFallbackPolicy::SmartClose, "explorer.exe"));
+        EXPECT_FALSE(shouldCloseWindowForCloseTabAction(
+            cls, CloseTabFallbackPolicy::SmartClose, "explorer.exe"));
+    }
+
+    // 5. Tools3000 自身无标签原生窗与显式单窗黑名单在两种策略下均升格关窗；双空上下文保守不关窗
+    EXPECT_TRUE(keyStrokeShouldCloseWindow(
+        MOD_CONTROL, 'W', L"Tools3000_SettingsWindow", CloseTabFallbackPolicy::Passthrough, "tools3000.exe"));
+    EXPECT_TRUE(keyStrokeShouldCloseWindow(
+        MOD_CONTROL, 'W', L"Tools3000_SettingsWindow", CloseTabFallbackPolicy::SmartClose, "tools3000.exe"));
+    EXPECT_TRUE(keyStrokeShouldCloseWindow(
+        MOD_CONTROL, 'W', L"OrpheusBrowserHost", CloseTabFallbackPolicy::SmartClose, "cloudmusic.exe"));
+    EXPECT_TRUE(keyStrokeShouldCloseWindow(
+        MOD_CONTROL, 'W', L"WeChatMainWndForPC", CloseTabFallbackPolicy::SmartClose, "wechat.exe"));
+    EXPECT_FALSE(keyStrokeShouldCloseWindow(
+        MOD_CONTROL, 'W', L"", CloseTabFallbackPolicy::SmartClose, ""));
+}
+
 TEST(GestureInputPolicyTest, ResultToastRequiresRecognitionOrExcessive) {
     EXPECT_TRUE(shouldShowGestureResultToast(true, true, false));
     EXPECT_FALSE(shouldShowGestureResultToast(false, true, false));
@@ -3340,9 +3512,15 @@ TEST(GestureTrailOverlayTest, ExpandingDirtyRectAndZOrderTopmostRecovery) {
     overlay.beginTrail();
     overlay.addPoint(200.0f, 200.0f);
     overlay.addPoint(260.0f, 240.0f);
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
     if (hwnd && IsWindow(hwnd) && IsWindowVisible(hwnd)) {
-        const LONG_PTR exStyleDuringTrail = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        LONG_PTR exStyleDuringTrail = 0;
+        for (int i = 0; i < 60; ++i) {
+            exStyleDuringTrail = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if ((exStyleDuringTrail & WS_EX_TOPMOST) != 0) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
         EXPECT_NE(exStyleDuringTrail & WS_EX_TOPMOST, 0);
     }
     overlay.hide();
@@ -3777,7 +3955,7 @@ TEST(GestureAuditRegressionTest, B1_KeyStrokeOemPunctuationRoundTripAndModifierO
 }
 
 TEST(GestureAuditRegressionTest, B2_BuiltinCommandFullRangeValidation0To43) {
-    EXPECT_EQ(static_cast<int>(kMaxBuiltinCommand), 58);
+    EXPECT_EQ(static_cast<int>(kMaxBuiltinCommand), 61);
     EXPECT_EQ(BuiltinCommand::PrevDesktop, BuiltinCommand::PrevVirtualDesktop);
     EXPECT_EQ(BuiltinCommand::NextDesktop, BuiltinCommand::NextVirtualDesktop);
     EXPECT_EQ(static_cast<int>(BuiltinCommand::WindowKitNextZone), 32);
@@ -3807,13 +3985,16 @@ TEST(GestureAuditRegressionTest, B2_BuiltinCommandFullRangeValidation0To43) {
     EXPECT_EQ(static_cast<int>(BuiltinCommand::OpenTodo), 56);
     EXPECT_EQ(static_cast<int>(BuiltinCommand::ToggleScreenAnnotator), 57);
     EXPECT_EQ(static_cast<int>(BuiltinCommand::ConvertChineseScript), 58);
+    EXPECT_EQ(static_cast<int>(BuiltinCommand::CaptureRegionOcrSilentCopy), 59);
+    EXPECT_EQ(static_cast<int>(BuiltinCommand::TakeScreenshotFromGestureBounds), 60);
+    EXPECT_EQ(static_cast<int>(BuiltinCommand::CaptureRegionOcrSilentCopyFromGestureBounds), 61);
 
-    for (int idx = 0; idx <= 58; ++idx) {
+    for (int idx = 0; idx <= 61; ++idx) {
         EXPECT_TRUE(isValidBuiltinCommandIndex(idx)) << "Expected valid index: " << idx;
         EXPECT_TRUE(isValidBuiltinCommandValue(idx)) << "Expected valid value: " << idx;
     }
     EXPECT_FALSE(isValidBuiltinCommandIndex(-1));
-    EXPECT_FALSE(isValidBuiltinCommandIndex(59));
+    EXPECT_FALSE(isValidBuiltinCommandIndex(62));
     EXPECT_FALSE(isValidBuiltinCommandValue(100));
 }
 
@@ -4213,7 +4394,10 @@ TEST(GestureAuditRegressionTest, TrailFadeActionHintAndNewBuiltinCommands) {
     EXPECT_TRUE(isValidBuiltinCommandIndex(56));
     EXPECT_TRUE(isValidBuiltinCommandIndex(57));
     EXPECT_TRUE(isValidBuiltinCommandIndex(58));
-    EXPECT_FALSE(isValidBuiltinCommandIndex(59));
+    EXPECT_TRUE(isValidBuiltinCommandIndex(59));
+    EXPECT_TRUE(isValidBuiltinCommandIndex(60));
+    EXPECT_TRUE(isValidBuiltinCommandIndex(61));
+    EXPECT_FALSE(isValidBuiltinCommandIndex(62));
 
     // 1.1 验证窗口管理布局与工作区扩展内置命令（38..43）及 builtinParam 序列化/透传
     EXPECT_EQ(static_cast<int>(BuiltinCommand::WindowKitOpenLayoutEditor), 38);
@@ -11177,4 +11361,834 @@ TEST(HotCornerConfigPersistenceTest, Issue399DeleteDefaultAndClearAllSurvivesDis
     EXPECT_FALSE(loadedShared.hasAnyAction());
     EXPECT_TRUE(loadedShared.get(HotZone::TopRight, HotZoneTrigger::Hover).empty());
     EXPECT_TRUE(loadedShared.get(HotZone::BottomRight, HotZoneTrigger::Hover).empty());
+}
+
+// -----------------------------------------------------------------------------
+// GitHub Issue #291 (Aitiy 借鉴三项增强)：分层继承覆盖 / 一步框选OCR并复制 / 32点自由形状库
+// -----------------------------------------------------------------------------
+
+TEST(GestureIssue291Test, AppProfileLayeredOverrideDisableBlockAndGlobalInheritance) {
+    using namespace tools3000::gesture;
+
+    GestureProfile globalProf("default");
+    {
+        GestureMapping mL{};
+        mL.gestureCode = "L";
+        mL.enabled = true;
+        mL.action.type = ActionType::SendKeys;
+        mL.action.name = "Global Back";
+        mL.action.keyStroke = KeyStroke::fromString("Alt+Left");
+        globalProf.addMapping(mL);
+
+        GestureMapping mR{};
+        mR.gestureCode = "R";
+        mR.enabled = true;
+        mR.action.type = ActionType::SendKeys;
+        mR.action.name = "Global Forward";
+        mR.action.keyStroke = KeyStroke::fromString("Alt+Right");
+        globalProf.addMapping(mR);
+
+        GestureMapping mDr{};
+        mDr.gestureCode = "D-R";
+        mDr.enabled = true;
+        mDr.action.type = ActionType::SendKeys;
+        mDr.action.name = "Global Close Tab";
+        mDr.action.keyStroke = KeyStroke::fromString("Ctrl+W");
+        globalProf.addMapping(mDr);
+
+        GestureMapping mCircle{};
+        mCircle.gestureCode = "SHAPE:circle";
+        mCircle.enabled = true;
+        mCircle.action.type = ActionType::BuiltinCommand;
+        mCircle.action.name = "Global Circle Refresh";
+        mCircle.action.builtinCmd = BuiltinCommand::TakeScreenshot;
+        globalProf.addMapping(mCircle);
+    }
+
+    GestureProfile appProf("app_issue291_demo");
+    {
+        // 1) 本应用覆写 D-R（启用）
+        GestureMapping ovDr{};
+        ovDr.gestureCode = "D-R";
+        ovDr.enabled = true;
+        ovDr.action.type = ActionType::SendKeys;
+        ovDr.action.name = "App Custom Paste";
+        ovDr.action.keyStroke = KeyStroke::fromString("Ctrl+V");
+        appProf.addMapping(ovDr);
+
+        // 2) 本应用显式禁用 R（enabled == false，必须阻断且绝不回退全局）
+        GestureMapping blockR{};
+        blockR.gestureCode = "R";
+        blockR.enabled = false;
+        blockR.action.type = ActionType::SendKeys;
+        blockR.action.name = "Blocked Forward";
+        blockR.action.keyStroke = KeyStroke::fromString("Alt+Right");
+        appProf.addMapping(blockR);
+
+        // 3) 本应用显式禁用 SHAPE:circle（阻断全局圆形形状继承）
+        GestureMapping blockCircle{};
+        blockCircle.gestureCode = "SHAPE:circle";
+        blockCircle.enabled = false;
+        blockCircle.action.type = ActionType::BuiltinCommand;
+        blockCircle.action.name = "Blocked Circle";
+        blockCircle.action.builtinCmd = BuiltinCommand::TakeScreenshot;
+        appProf.addMapping(blockCircle);
+    }
+
+    const std::optional<GestureProfile> appOpt = appProf;
+    const std::optional<GestureProfile> globalOpt = globalProf;
+
+    // 校验单一事实源 resolveEffectiveMapping / resolveEffectiveAction
+    const auto resOverride = resolveEffectiveMapping(appOpt, globalOpt, "D-R");
+    EXPECT_EQ(resOverride.origin, EffectiveMappingOrigin::AppOverride);
+    EXPECT_TRUE(resOverride.isActive());
+    EXPECT_EQ(resOverride.sourceProfileName, "app_issue291_demo");
+    const auto actOverride = resolveEffectiveAction(appOpt, globalOpt, "D-R");
+    ASSERT_TRUE(actOverride.has_value());
+    EXPECT_EQ(actOverride->name, "App Custom Paste");
+
+    const auto resBlocked = resolveEffectiveMapping(appOpt, globalOpt, "R");
+    EXPECT_EQ(resBlocked.origin, EffectiveMappingOrigin::AppDisabled);
+    EXPECT_FALSE(resBlocked.isActive());
+    EXPECT_TRUE(resBlocked.isExplicitlyBlockedByApp());
+    EXPECT_FALSE(resolveEffectiveAction(appOpt, globalOpt, "R").has_value());
+
+    const auto resInherited = resolveEffectiveMapping(appOpt, globalOpt, "L");
+    EXPECT_EQ(resInherited.origin, EffectiveMappingOrigin::GlobalInherited);
+    EXPECT_TRUE(resInherited.isActive());
+    EXPECT_EQ(resInherited.sourceProfileName, "default");
+    const auto actInherited = resolveEffectiveAction(appOpt, globalOpt, "L");
+    ASSERT_TRUE(actInherited.has_value());
+    EXPECT_EQ(actInherited->name, "Global Back");
+
+    const auto resMissing = resolveEffectiveMapping(appOpt, globalOpt, "U-L-U");
+    EXPECT_EQ(resMissing.origin, EffectiveMappingOrigin::None);
+    EXPECT_FALSE(resolveEffectiveAction(appOpt, globalOpt, "U-L-U").has_value());
+
+    // 校验应用显式禁用的 SHAPE:circle 彻底阻断全局模板继承
+    const auto compiledForApp = collectAndCompileNamedShapeTemplates(appOpt, globalOpt, "");
+    EXPECT_TRUE(compiledForApp.empty());
+    const auto compiledForGlobal = collectAndCompileNamedShapeTemplates(globalOpt, globalOpt, "");
+    EXPECT_EQ(compiledForGlobal.size(), 1u);
+
+    // 校验 GestureEngine::testRecognizeCode 同步遵循分层覆盖与禁用阻断契约
+    auto& engine = GestureEngine::instance();
+    const auto savedDefault = engine.getProfile("default");
+    struct RestoreProfilesGuard {
+        GestureEngine& eng;
+        std::optional<GestureProfile> prevDefault;
+        ~RestoreProfilesGuard() {
+            eng.removeProfile("app_issue291_demo");
+            if (prevDefault) eng.setProfile("default", *prevDefault);
+        }
+    } guard{engine, savedDefault};
+
+    engine.setProfile("default", globalProf);
+    engine.setProfile("app_issue291_demo", appProf);
+
+    const auto testOv = engine.testRecognizeCode("D-R", "app_issue291_demo");
+    EXPECT_TRUE(testOv.matched);
+    EXPECT_FALSE(testOv.isDisabled);
+    EXPECT_EQ(testOv.profileName, "app_issue291_demo");
+    EXPECT_EQ(testOv.actionName, "App Custom Paste");
+
+    const auto testBlocked = engine.testRecognizeCode("R", "app_issue291_demo");
+    EXPECT_FALSE(testBlocked.matched);
+    EXPECT_TRUE(testBlocked.isDisabled);
+    EXPECT_EQ(testBlocked.profileName, "app_issue291_demo");
+
+    const auto testInh = engine.testRecognizeCode("L", "app_issue291_demo");
+    EXPECT_TRUE(testInh.matched);
+    EXPECT_FALSE(testInh.isDisabled);
+    EXPECT_EQ(testInh.profileName, "default");
+    EXPECT_EQ(testInh.actionName, "Global Back");
+}
+
+TEST(GestureIssue291Test, CaptureRegionOcrSilentCopyRoundTripAndBuiltinDispatch) {
+    using namespace tools3000::gesture;
+
+    EXPECT_EQ(static_cast<int>(BuiltinCommand::CaptureRegionOcrSilentCopy), 59);
+    EXPECT_GE(static_cast<int>(kMaxBuiltinCommand), 59);
+    EXPECT_TRUE(isValidBuiltinCommandIndex(59));
+    EXPECT_FALSE(isValidBuiltinCommandIndex(static_cast<int>(kMaxBuiltinCommand) + 1));
+
+    // 字符串双向往返（枚举名 / 蛇形别名 / 数字串 / 大小写容错）
+    EXPECT_EQ(builtinCommandToString(BuiltinCommand::CaptureRegionOcrSilentCopy), "CaptureRegionOcrSilentCopy");
+    EXPECT_EQ(builtinCommandToString(BuiltinCommand::CaptureRegionOcr), "CaptureRegionOcr");
+
+    BuiltinCommand parsed = BuiltinCommand::CloseWindow;
+    EXPECT_TRUE(tryParseBuiltinCommandString("CaptureRegionOcrSilentCopy", parsed));
+    EXPECT_EQ(parsed, BuiltinCommand::CaptureRegionOcrSilentCopy);
+
+    EXPECT_TRUE(tryParseBuiltinCommandString("capture_region_ocr_silent_copy", parsed));
+    EXPECT_EQ(parsed, BuiltinCommand::CaptureRegionOcrSilentCopy);
+
+    EXPECT_TRUE(tryParseBuiltinCommandString("59", parsed));
+    EXPECT_EQ(parsed, BuiltinCommand::CaptureRegionOcrSilentCopy);
+
+    EXPECT_TRUE(tryParseBuiltinCommandString("CaptureRegionOcr", parsed));
+    EXPECT_EQ(parsed, BuiltinCommand::CaptureRegionOcr);
+
+    EXPECT_FALSE(tryParseBuiltinCommandString("NotACommand", parsed));
+    EXPECT_FALSE(tryParseBuiltinCommandString("999", parsed));
+
+    EXPECT_FALSE(builtinCommandDisplayName(BuiltinCommand::CaptureRegionOcrSilentCopy).empty());
+    EXPECT_FALSE(builtinCommandDisplayName(BuiltinCommand::CaptureRegionOcr).empty());
+
+    // GestureAction JSON 往返（同时兼容数字 59 与字符串名）
+    GestureAction act{};
+    act.type = ActionType::BuiltinCommand;
+    act.builtinCmd = BuiltinCommand::CaptureRegionOcrSilentCopy;
+    act.name = "One-Step Region OCR & Copy";
+    EXPECT_TRUE(act.isValid());
+
+    const auto j = act.toJson();
+    EXPECT_EQ(j["builtinCmd"].get<int>(), 59);
+    const auto restoredFromInt = GestureAction::fromJson(j);
+    EXPECT_EQ(restoredFromInt.type, ActionType::BuiltinCommand);
+    EXPECT_EQ(restoredFromInt.builtinCmd, BuiltinCommand::CaptureRegionOcrSilentCopy);
+
+    nlohmann::json jStr = {
+        {"type", "builtin"},
+        {"name", "OCR Silent Copy"},
+        {"builtinCmd", "CaptureRegionOcrSilentCopy"}
+    };
+    const auto restoredFromStr = GestureAction::fromJson(jStr);
+    EXPECT_EQ(restoredFromStr.type, ActionType::BuiltinCommand);
+    EXPECT_EQ(restoredFromStr.builtinCmd, BuiltinCommand::CaptureRegionOcrSilentCopy);
+
+    // BuiltinCommandBus 注册并执行分发验证
+    auto& bus = tools3000::core::BuiltinCommandBus::instance();
+    int invokedCount = 0;
+    bus.registerHandler(BuiltinCommand::CaptureRegionOcrSilentCopy, [&]() { ++invokedCount; });
+    struct UnregGuard {
+        tools3000::core::BuiltinCommandBus& b;
+        ~UnregGuard() { b.unregisterHandler(BuiltinCommand::CaptureRegionOcrSilentCopy); }
+    } unreg{bus};
+
+    EXPECT_TRUE(restoredFromInt.execute(nullptr));
+    EXPECT_EQ(invokedCount, 1);
+}
+
+TEST(GestureIssue291Test, NamedShape32PointLibraryRecognitionRejectionAndPersistence) {
+    using namespace tools3000::gesture;
+
+    // 1. 内置 6 类几何形状完整性校验
+    const auto& builtins = getBuiltinGestureShapes();
+    ASSERT_EQ(builtins.size(), 6u);
+    for (const auto& spec : builtins) {
+        EXPECT_TRUE(isShapeGestureCode(spec.code));
+        EXPECT_EQ(extractShapeIdFromCode(spec.code), spec.id);
+        for (const auto& pt : spec.previewPoints) {
+            EXPECT_GE(pt.x, 0.05);
+            EXPECT_LE(pt.x, 0.95);
+            EXPECT_GE(pt.y, 0.05);
+            EXPECT_LE(pt.y, 0.95);
+        }
+    }
+    EXPECT_TRUE(isShapeGestureCode("Middle+SHAPE:circle"));
+    EXPECT_EQ(extractShapeIdFromCode("Middle+SHAPE:CIRCLE"), "circle");
+    EXPECT_FALSE(isShapeGestureCode("D-R"));
+
+    // 2. GestureProfile::detectConflicts 绝不对 SHAPE:* 误报前缀冲突
+    GestureProfile shapeProf("default");
+    {
+        GestureMapping mDir{};
+        mDir.gestureCode = "D";
+        mDir.action.type = ActionType::BuiltinCommand;
+        mDir.action.builtinCmd = BuiltinCommand::MinimizeWindow;
+        shapeProf.addMapping(mDir);
+
+        for (const auto& spec : builtins) {
+            GestureMapping m{};
+            m.gestureCode = spec.code;
+            m.enabled = true;
+            m.action.type = ActionType::BuiltinCommand;
+            m.action.name = spec.nameEn;
+            m.action.builtinCmd = BuiltinCommand::TakeScreenshot;
+            shapeProf.addMapping(m);
+        }
+    }
+    EXPECT_TRUE(shapeProf.detectConflicts("SHAPE:circle").empty());
+    EXPECT_TRUE(shapeProf.detectConflicts("D").empty());
+
+    const auto compiledAll = collectAndCompileNamedShapeTemplates(
+        std::optional<GestureProfile>(shapeProf), std::nullopt, "");
+    ASSERT_EQ(compiledAll.size(), 6u);
+
+    auto densifyPolyline = [](const std::vector<TrackPoint>& verts, int stepsPerSeg = 12) {
+        std::vector<TrackPoint> pts;
+        for (size_t i = 0; i + 1 < verts.size(); ++i) {
+            for (int k = 0; k < stepsPerSeg; ++k) {
+                const double t = static_cast<double>(k) / static_cast<double>(stepsPerSeg);
+                pts.push_back({
+                    static_cast<int>(std::lround(verts[i].x + (verts[i + 1].x - verts[i].x) * t)),
+                    static_cast<int>(std::lround(verts[i].y + (verts[i + 1].y - verts[i].y) * t))
+                });
+            }
+        }
+        pts.push_back(verts.back());
+        return pts;
+    };
+
+    // 3. 圆形（顺时针顶部起笔 & 逆时针左侧起笔）均高分命中 SHAPE:circle
+    std::vector<TrackPoint> circleCw;
+    std::vector<TrackPoint> circleCcwLeft;
+    for (int i = 0; i <= 48; ++i) {
+        const double frac = static_cast<double>(i) / 48.0;
+        const double aCw = -std::numbers::pi * 0.5 + 2.0 * std::numbers::pi * frac;
+        circleCw.push_back({
+            static_cast<int>(std::lround(400 + 110 * std::cos(aCw))),
+            static_cast<int>(std::lround(300 + 110 * std::sin(aCw)))
+        });
+        const double aCcw = std::numbers::pi - 2.0 * std::numbers::pi * frac;
+        circleCcwLeft.push_back({
+            static_cast<int>(std::lround(400 + 95 * std::cos(aCcw))),
+            static_cast<int>(std::lround(300 + 95 * std::sin(aCcw)))
+        });
+    }
+    const auto hitCircleCw = matchBestNamedShapeTemplate(circleCw, compiledAll, 72);
+    ASSERT_TRUE(hitCircleCw.has_value());
+    EXPECT_EQ(hitCircleCw->code, "SHAPE:circle");
+    EXPECT_GE(hitCircleCw->similarityPercent, 75);
+
+    const auto hitCircleCcw = matchBestNamedShapeTemplate(circleCcwLeft, compiledAll, 72);
+    ASSERT_TRUE(hitCircleCcw.has_value());
+    EXPECT_EQ(hitCircleCcw->code, "SHAPE:circle");
+
+    // 4. 方形 / 三角形 / 对勾 / Z字形 / 阿尔法环精准命中
+    const auto squarePts = densifyPolyline({{200, 200}, {420, 200}, {420, 420}, {200, 420}, {200, 200}});
+    const auto hitSquare = matchBestNamedShapeTemplate(squarePts, compiledAll, 72);
+    ASSERT_TRUE(hitSquare.has_value());
+    EXPECT_EQ(hitSquare->code, "SHAPE:square");
+
+    const auto triPts = densifyPolyline({{300, 120}, {440, 360}, {160, 360}, {300, 120}});
+    const auto hitTri = matchBestNamedShapeTemplate(triPts, compiledAll, 72);
+    ASSERT_TRUE(hitTri.has_value());
+    EXPECT_EQ(hitTri->code, "SHAPE:triangle");
+
+    const auto checkPts = densifyPolyline({{120, 260}, {200, 350}, {360, 140}});
+    const auto hitCheck = matchBestNamedShapeTemplate(checkPts, compiledAll, 72);
+    ASSERT_TRUE(hitCheck.has_value());
+    EXPECT_EQ(hitCheck->code, "SHAPE:check");
+
+    const auto zPts = densifyPolyline({{120, 140}, {340, 140}, {130, 340}, {340, 340}});
+    const auto hitZ = matchBestNamedShapeTemplate(zPts, compiledAll, 72);
+    ASSERT_TRUE(hitZ.has_value());
+    EXPECT_EQ(hitZ->code, "SHAPE:z_shape");
+
+    const auto alphaPts = densifyPolyline({
+        {372, 140}, {330, 188}, {288, 248}, {240, 308},
+        {198, 332}, {162, 314}, {144, 266}, {150, 206},
+        {174, 152}, {216, 134}, {258, 158}, {294, 212},
+        {330, 272}, {372, 326}
+    }, 4);
+    const auto hitAlpha = matchBestNamedShapeTemplate(alphaPts, compiledAll, 72);
+    ASSERT_TRUE(hitAlpha.has_value());
+    EXPECT_EQ(hitAlpha->code, "SHAPE:alpha");
+
+    // 5. 误触拒绝：笔直单线与微短抖动不得匹配任何自由形状
+    const auto straightLine = densifyPolyline({{100, 200}, {420, 200}}, 20);
+    EXPECT_FALSE(matchBestNamedShapeTemplate(straightLine, compiledAll, 72).has_value());
+    const auto tinyJitter = densifyPolyline({{100, 100}, {108, 105}, {104, 110}}, 2);
+    EXPECT_FALSE(matchBestNamedShapeTemplate(tinyJitter, compiledAll, 72).has_value());
+
+    // 6. 自定义手绘形状归一化、匹配与 JSON 持久化往返
+    const std::vector<ShapeSamplePoint> boltRaw = {
+        {260, 80}, {160, 220}, {240, 220}, {140, 380}
+    };
+    std::array<ShapeSamplePoint, kGestureShapeSampleCount> boltNorm{};
+    ASSERT_TRUE(normalizeRawPointsTo32(boltRaw, boltNorm));
+
+    CustomGestureShape customBolt{};
+    customBolt.id = "custom_bolt";
+    customBolt.name = "Lightning Bolt";
+    customBolt.points.assign(boltNorm.begin(), boltNorm.end());
+    customBolt.createdAt = 1761000000000LL;
+
+    const auto boltJson = customGestureShapeToJson(customBolt);
+    const auto boltRestored = customGestureShapeFromJson(boltJson);
+    ASSERT_TRUE(boltRestored.has_value());
+    EXPECT_EQ(boltRestored->id, "custom_bolt");
+    EXPECT_EQ(boltRestored->name, "Lightning Bolt");
+    EXPECT_EQ(boltRestored->points.size(), kGestureShapeSampleCount);
+
+    GestureProfile customProf("default");
+    GestureMapping mBolt{};
+    mBolt.gestureCode = "SHAPE:custom_bolt";
+    mBolt.enabled = true;
+    mBolt.action.type = ActionType::BuiltinCommand;
+    mBolt.action.name = "Bolt Action";
+    mBolt.action.builtinCmd = BuiltinCommand::CaptureRegionOcrSilentCopy;
+    customProf.addMapping(mBolt);
+
+    const std::vector<CustomGestureShape> customList = {*boltRestored};
+    const auto compiledCustom = collectAndCompileNamedShapeTemplates(
+        std::optional<GestureProfile>(customProf), std::nullopt, "", customList);
+    ASSERT_EQ(compiledCustom.size(), 1u);
+
+    const auto drawnBolt = densifyPolyline({{265, 85}, {162, 224}, {244, 222}, {142, 385}});
+    const auto hitBolt = matchBestNamedShapeTemplate(drawnBolt, compiledCustom, 72);
+    ASSERT_TRUE(hitBolt.has_value());
+    EXPECT_EQ(hitBolt->code, "SHAPE:custom_bolt");
+    EXPECT_GE(hitBolt->similarityPercent, 85);
+    EXPECT_FALSE(matchBestNamedShapeTemplate(straightLine, compiledCustom, 72).has_value());
+
+    // 7. GestureEngine 自定义形状磁盘持久化往返
+    auto& config = tools3000::core::ConfigManager::instance();
+    const auto tempRoot = std::filesystem::temp_directory_path() /
+        (L"Tools3000CustomShapePersist_" + std::to_wstring(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(tempRoot, ec);
+    std::filesystem::create_directories(tempRoot, ec);
+    struct ScopedShapeCfgCleanup {
+        tools3000::core::ConfigManager& cfg;
+        std::filesystem::path dir;
+        ~ScopedShapeCfgCleanup() {
+            cfg.shutdown();
+            std::error_code rmEc;
+            std::filesystem::remove_all(dir, rmEc);
+        }
+    } cfgCleanup{config, tempRoot};
+
+    config.shutdown();
+    ASSERT_TRUE(config.initialize(tempRoot));
+    auto& engine = GestureEngine::instance();
+    const auto savedShape = engine.saveCustomShape("Lightning Bolt", boltRaw, "custom_bolt", true);
+    ASSERT_TRUE(savedShape.has_value());
+    EXPECT_EQ(savedShape->id, "custom_bolt");
+    ASSERT_TRUE(config.flush());
+
+    config.shutdown();
+    ASSERT_TRUE(config.initialize(tempRoot));
+    engine.loadFromConfig();
+    const auto reloadedShapes = engine.getCustomShapes();
+    ASSERT_TRUE(std::any_of(reloadedShapes.begin(), reloadedShapes.end(),
+                            [](const CustomGestureShape& s) { return s.id == "custom_bolt"; }));
+    EXPECT_TRUE(engine.deleteCustomShape("custom_bolt", true));
+}
+
+TEST(GestureCloseTabPolicyPersistenceTest, CloseTabFallbackPolicyConfigRoundTripAndCommandBusSync) {
+    using namespace tools3000::gesture;
+    auto& config = tools3000::core::ConfigManager::instance();
+    const auto tempRoot = std::filesystem::temp_directory_path() /
+        (L"Tools3000CloseTabPolicyPersist_" + std::to_wstring(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(tempRoot, ec);
+    std::filesystem::create_directories(tempRoot, ec);
+
+    auto& engine = GestureEngine::instance();
+    auto& bus = tools3000::core::BuiltinCommandBus::instance();
+    struct ScopedPolicyCleanup {
+        tools3000::core::ConfigManager& cfg;
+        GestureEngine& eng;
+        std::filesystem::path dir;
+        ~ScopedPolicyCleanup() {
+            eng.setCloseTabFallbackPolicy("passthrough");
+            tools3000::gesture::MouseHook::instance().setBypassStateMask(false, 0u, false, RECT{0, 0, 0, 0}, false);
+            cfg.shutdown();
+            std::error_code rmEc;
+            std::filesystem::remove_all(dir, rmEc);
+        }
+    } cleanup{config, engine, tempRoot};
+
+    config.shutdown();
+    ASSERT_TRUE(config.initialize(tempRoot));
+
+    // 默认值为 passthrough (#341 安全默认)
+    engine.loadFromConfig();
+    EXPECT_EQ(engine.closeTabFallbackPolicy(), "passthrough");
+    EXPECT_EQ(engine.closeTabFallbackPolicyEnum(), CloseTabFallbackPolicy::Passthrough);
+    EXPECT_EQ(bus.closeTabFallbackPolicy(), CloseTabFallbackPolicy::Passthrough);
+
+    // 切换至 smart_close -> 同步至 BuiltinCommandBus 并磁盘持久化往返
+    engine.setCloseTabFallbackPolicy("smart_close");
+    EXPECT_EQ(engine.closeTabFallbackPolicy(), "smart_close");
+    EXPECT_EQ(engine.closeTabFallbackPolicyEnum(), CloseTabFallbackPolicy::SmartClose);
+    EXPECT_EQ(bus.closeTabFallbackPolicy(), CloseTabFallbackPolicy::SmartClose);
+    ASSERT_TRUE(engine.saveToConfig());
+    ASSERT_TRUE(config.flush());
+    EXPECT_EQ(config.get<std::string>("/gesture/closeTabFallbackPolicy", ""), "smart_close");
+
+    // 模拟冷重启：重置内存为 passthrough 后从磁盘重载 -> 恢复 smart_close 并同步至总线
+    engine.setCloseTabFallbackPolicy("passthrough");
+    EXPECT_EQ(bus.closeTabFallbackPolicy(), CloseTabFallbackPolicy::Passthrough);
+    config.shutdown();
+    ASSERT_TRUE(config.initialize(tempRoot));
+    engine.loadFromConfig();
+    EXPECT_EQ(engine.closeTabFallbackPolicy(), "smart_close");
+    EXPECT_EQ(bus.closeTabFallbackPolicy(), CloseTabFallbackPolicy::SmartClose);
+
+    // BuiltinCommandBus::reloadCloseTabFallbackPolicyFromConfig 独立同步校验
+    bus.setCloseTabFallbackPolicy(CloseTabFallbackPolicy::Passthrough);
+    EXPECT_EQ(bus.closeTabFallbackPolicy(), CloseTabFallbackPolicy::Passthrough);
+    bus.reloadCloseTabFallbackPolicyFromConfig();
+    EXPECT_EQ(bus.closeTabFallbackPolicy(), CloseTabFallbackPolicy::SmartClose);
+
+    // 非法值安全回退默认 passthrough
+    engine.setCloseTabFallbackPolicy("unknown_value");
+    EXPECT_EQ(engine.closeTabFallbackPolicy(), "passthrough");
+    EXPECT_EQ(bus.closeTabFallbackPolicy(), CloseTabFallbackPolicy::Passthrough);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GitHub Issue #445: 空间手势上下文 + 画框即截图 / 画框无感 OCR 回归防线
+// ─────────────────────────────────────────────────────────────────────────────
+
+TEST(GestureIssue445SpatialBoundsTest, ClosedRectangleAllEightStartCornersAndDirectionsScreenBounds) {
+    struct RectStrokeCase {
+        const char* expectedCode;
+        std::array<TrackPoint, 5> corners;
+    };
+
+    // 涵盖主屏正坐标与副屏负坐标的 8 种起笔角顺/逆时针封闭矩形轨迹（严禁硬编码单一方向串）
+    const RECT primaryBox{120, 180, 440, 390};
+    const RECT negBox{-1420, -240, -980, 140};
+
+    auto buildCases = [](const RECT& b) -> std::array<RectStrokeCase, 8> {
+        const TrackPoint tl{b.left, b.top};
+        const TrackPoint tr{b.right, b.top};
+        const TrackPoint br{b.right, b.bottom};
+        const TrackPoint bl{b.left, b.bottom};
+        return {{
+            // 顺时针 4 种起笔角
+            {"R-D-L-U", {tl, tr, br, bl, tl}},
+            {"D-L-U-R", {tr, br, bl, tl, tr}},
+            {"L-U-R-D", {br, bl, tl, tr, br}},
+            {"U-R-D-L", {bl, tl, tr, br, bl}},
+            // 逆时针 4 种起笔角
+            {"D-R-U-L", {tl, bl, br, tr, tl}},
+            {"R-U-L-D", {bl, br, tr, tl, bl}},
+            {"U-L-D-R", {br, tr, tl, bl, br}},
+            {"L-D-R-U", {tr, tl, bl, br, tr}},
+        }};
+    };
+
+    auto feedSegment = [](GestureRecognizer& rec, TrackPoint a, TrackPoint b, int steps) {
+        for (int s = 1; s <= steps; ++s) {
+            const int x = a.x + (b.x - a.x) * s / steps;
+            const int y = a.y + (b.y - a.y) * s / steps;
+            rec.addPoint(x, y);
+        }
+    };
+
+    auto verifyBoxCases = [&](const RECT& box, double dpiScale) {
+        RecognizerConfig cfg{};
+        cfg.minSegmentDistance = 20;
+        cfg.samplingInterval = 2;
+        cfg.dpiScale = dpiScale;
+        GestureRecognizer rec(cfg);
+
+        for (const auto& c : buildCases(box)) {
+            rec.reset();
+            rec.addPoint(c.corners[0].x, c.corners[0].y);
+            for (size_t i = 0; i + 1 < c.corners.size(); ++i) {
+                feedSegment(rec, c.corners[i], c.corners[i + 1], 16);
+            }
+            const auto res = rec.finalize();
+            ASSERT_TRUE(res.has_value()) << "Failed to finalize rect gesture " << c.expectedCode;
+            EXPECT_EQ(res->code, c.expectedCode);
+            EXPECT_TRUE(res->hasValidScreenBounds());
+            EXPECT_EQ(res->screenBounds.left, box.left);
+            EXPECT_EQ(res->screenBounds.top, box.top);
+            EXPECT_EQ(res->screenBounds.right, box.right);
+            EXPECT_EQ(res->screenBounds.bottom, box.bottom);
+            EXPECT_EQ(res->bboxWidth, box.right - box.left);
+            EXPECT_EQ(res->bboxHeight, box.bottom - box.top);
+            EXPECT_DOUBLE_EQ(res->dpiScale, dpiScale);
+
+            const GestureSpatialContext ctx = res->spatialContext();
+            EXPECT_TRUE(ctx.hasValidScreenBounds());
+            EXPECT_EQ(ctx.screenBounds.left, box.left);
+            EXPECT_EQ(ctx.screenBounds.top, box.top);
+            EXPECT_EQ(ctx.screenBounds.right, box.right);
+            EXPECT_EQ(ctx.screenBounds.bottom, box.bottom);
+            EXPECT_DOUBLE_EQ(ctx.dpiScale, dpiScale);
+        }
+    };
+
+    verifyBoxCases(primaryBox, 1.0);
+    verifyBoxCases(negBox, 1.5);
+}
+
+TEST(GestureIssue445SpatialBoundsTest, NormalizeGestureSpatialCaptureRectBoundaryDpiAndMultiMonitor) {
+    const RECT primaryScreen{0, 0, 1920, 1080};
+    const RECT dualMonitorVirtual{-1920, -200, 3840, 1440};
+
+    // 1. 过小轨迹回退（默认 minEdgeDp = 44）
+    EXPECT_FALSE(normalizeGestureSpatialCaptureRect(RECT{100, 100, 143, 220}, primaryScreen, 1.0).has_value());
+    EXPECT_FALSE(normalizeGestureSpatialCaptureRect(RECT{100, 100, 220, 143}, primaryScreen, 1.0).has_value());
+    EXPECT_FALSE(normalizeGestureSpatialCaptureRect(RECT{100, 100, 125, 125}, primaryScreen, 1.0).has_value());
+
+    // 刚好达到 44x44dp 门槛：四周外扩默认 6dp
+    const auto exactMin = normalizeGestureSpatialCaptureRect(RECT{100, 100, 144, 144}, primaryScreen, 1.0);
+    ASSERT_TRUE(exactMin.has_value());
+    EXPECT_EQ(exactMin->left, 94);
+    EXPECT_EQ(exactMin->top, 94);
+    EXPECT_EQ(exactMin->right, 150);
+    EXPECT_EQ(exactMin->bottom, 150);
+
+    // 2. 高分屏 DPI 门槛与安全外扩（1.5x 与 2.0x，分别测试截图 6dp 与 OCR 8dp）
+    EXPECT_FALSE(normalizeGestureSpatialCaptureRect(RECT{200, 200, 265, 340}, primaryScreen, 1.5).has_value());
+    const auto dpi150Shot = normalizeGestureSpatialCaptureRect(RECT{200, 200, 266, 340}, primaryScreen, 1.5, 44, 6);
+    ASSERT_TRUE(dpi150Shot.has_value());
+    EXPECT_EQ(dpi150Shot->left, 191);   // 200 - round(6 * 1.5) = 191
+    EXPECT_EQ(dpi150Shot->top, 191);
+    EXPECT_EQ(dpi150Shot->right, 275);  // 266 + 9 = 275
+    EXPECT_EQ(dpi150Shot->bottom, 349);
+
+    const auto dpi150Ocr = normalizeGestureSpatialCaptureRect(RECT{200, 200, 266, 340}, primaryScreen, 1.5, 44, 8);
+    ASSERT_TRUE(dpi150Ocr.has_value());
+    EXPECT_EQ(dpi150Ocr->left, 188);    // 200 - round(8 * 1.5) = 188
+    EXPECT_EQ(dpi150Ocr->top, 188);
+    EXPECT_EQ(dpi150Ocr->right, 278);
+    EXPECT_EQ(dpi150Ocr->bottom, 352);
+
+    const auto dpi200Ocr = normalizeGestureSpatialCaptureRect(RECT{300, 300, 500, 460}, primaryScreen, 2.0, 44, 8);
+    ASSERT_TRUE(dpi200Ocr.has_value());
+    EXPECT_EQ(dpi200Ocr->left, 284);    // 300 - 16
+    EXPECT_EQ(dpi200Ocr->top, 284);
+    EXPECT_EQ(dpi200Ocr->right, 516);
+    EXPECT_EQ(dpi200Ocr->bottom, 476);
+
+    // 3. 多屏负坐标边界钳位（左副屏左上角与右副屏右下角）
+    const auto negClamped = normalizeGestureSpatialCaptureRect(
+        RECT{-1918, -198, -1620, 80}, dualMonitorVirtual, 1.0, 44, 8);
+    ASSERT_TRUE(negClamped.has_value());
+    EXPECT_EQ(negClamped->left, -1920);
+    EXPECT_EQ(negClamped->top, -200);
+    EXPECT_EQ(negClamped->right, -1612);
+    EXPECT_EQ(negClamped->bottom, 88);
+
+    const auto rightBottomClamped = normalizeGestureSpatialCaptureRect(
+        RECT{3600, 1300, 3838, 1438}, dualMonitorVirtual, 1.0, 44, 6);
+    ASSERT_TRUE(rightBottomClamped.has_value());
+    EXPECT_EQ(rightBottomClamped->left, 3594);
+    EXPECT_EQ(rightBottomClamped->top, 1294);
+    EXPECT_EQ(rightBottomClamped->right, 3840);
+    EXPECT_EQ(rightBottomClamped->bottom, 1440);
+
+    // 4. 倒置、空虚拟屏、完全越界矩形返回 std::nullopt
+    EXPECT_FALSE(normalizeGestureSpatialCaptureRect(RECT{300, 300, 200, 400}, primaryScreen, 1.0).has_value());
+    EXPECT_FALSE(normalizeGestureSpatialCaptureRect(RECT{200, 200, 400, 400}, RECT{0, 0, 0, 0}, 1.0).has_value());
+    EXPECT_FALSE(normalizeGestureSpatialCaptureRect(RECT{2500, 2500, 2800, 2800}, primaryScreen, 1.0).has_value());
+}
+
+TEST(GestureIssue445SpatialBoundsTest, BuiltinCommandsCodecZeroGhostingGuardAndEngineSpatialDispatch) {
+    // 1. 枚举值与上下界校验
+    EXPECT_EQ(static_cast<int>(BuiltinCommand::TakeScreenshotFromGestureBounds), 60);
+    EXPECT_EQ(static_cast<int>(BuiltinCommand::CaptureRegionOcrSilentCopyFromGestureBounds), 61);
+    EXPECT_EQ(kMaxBuiltinCommand, BuiltinCommand::CaptureRegionOcrSilentCopyFromGestureBounds);
+    EXPECT_TRUE(isValidBuiltinCommandIndex(60));
+    EXPECT_TRUE(isValidBuiltinCommandIndex(61));
+    EXPECT_FALSE(isValidBuiltinCommandIndex(62));
+
+    // 2. 零轨迹残影同步清屏守卫（isScreenCaptureBuiltinCommand 必须全部返回 true）
+    EXPECT_TRUE(isScreenCaptureBuiltinCommand(BuiltinCommand::TakeScreenshotFromGestureBounds));
+    EXPECT_TRUE(isScreenCaptureBuiltinCommand(BuiltinCommand::CaptureRegionOcrSilentCopyFromGestureBounds));
+    EXPECT_TRUE(isScreenCaptureBuiltinCommand(BuiltinCommand::TakeScreenshot));
+    EXPECT_TRUE(isScreenCaptureBuiltinCommand(BuiltinCommand::CaptureRegionOcrSilentCopy));
+    EXPECT_FALSE(isScreenCaptureBuiltinCommand(BuiltinCommand::CloseWindow));
+
+    // 3. Canonical / snake_case / 数字串双向往返
+    EXPECT_EQ(builtinCommandToString(BuiltinCommand::TakeScreenshotFromGestureBounds),
+              "TakeScreenshotFromGestureBounds");
+    EXPECT_EQ(builtinCommandToString(BuiltinCommand::CaptureRegionOcrSilentCopyFromGestureBounds),
+              "CaptureRegionOcrSilentCopyFromGestureBounds");
+
+    BuiltinCommand parsed = BuiltinCommand::CloseWindow;
+    EXPECT_TRUE(tryParseBuiltinCommandString("TakeScreenshotFromGestureBounds", parsed));
+    EXPECT_EQ(parsed, BuiltinCommand::TakeScreenshotFromGestureBounds);
+    EXPECT_TRUE(tryParseBuiltinCommandString("take_screenshot_from_gesture_bounds", parsed));
+    EXPECT_EQ(parsed, BuiltinCommand::TakeScreenshotFromGestureBounds);
+    EXPECT_TRUE(tryParseBuiltinCommandString("60", parsed));
+    EXPECT_EQ(parsed, BuiltinCommand::TakeScreenshotFromGestureBounds);
+
+    EXPECT_TRUE(tryParseBuiltinCommandString("CaptureRegionOcrSilentCopyFromGestureBounds", parsed));
+    EXPECT_EQ(parsed, BuiltinCommand::CaptureRegionOcrSilentCopyFromGestureBounds);
+    EXPECT_TRUE(tryParseBuiltinCommandString("capture_region_ocr_silent_copy_from_gesture_bounds", parsed));
+    EXPECT_EQ(parsed, BuiltinCommand::CaptureRegionOcrSilentCopyFromGestureBounds);
+    EXPECT_TRUE(tryParseBuiltinCommandString("61", parsed));
+    EXPECT_EQ(parsed, BuiltinCommand::CaptureRegionOcrSilentCopyFromGestureBounds);
+
+    EXPECT_FALSE(builtinCommandDisplayName(BuiltinCommand::TakeScreenshotFromGestureBounds).empty());
+    EXPECT_FALSE(builtinCommandDisplayName(BuiltinCommand::CaptureRegionOcrSilentCopyFromGestureBounds).empty());
+
+    // 4. GestureAction JSON 数字与字符串双格式往返
+    GestureAction shotAct{};
+    shotAct.type = ActionType::BuiltinCommand;
+    shotAct.builtinCmd = BuiltinCommand::TakeScreenshotFromGestureBounds;
+    shotAct.name = "Draw-to-Select Screenshot";
+    EXPECT_TRUE(shotAct.isValid());
+    const auto shotJson = shotAct.toJson();
+    EXPECT_EQ(shotJson["builtinCmd"].get<int>(), 60);
+    EXPECT_EQ(GestureAction::fromJson(shotJson).builtinCmd, BuiltinCommand::TakeScreenshotFromGestureBounds);
+    EXPECT_EQ(GestureAction::fromJson(nlohmann::json{
+                  {"type", "builtin"},
+                  {"builtinCmd", "take_screenshot_from_gesture_bounds"}
+              }).builtinCmd,
+              BuiltinCommand::TakeScreenshotFromGestureBounds);
+
+    GestureAction ocrAct{};
+    ocrAct.type = ActionType::BuiltinCommand;
+    ocrAct.builtinCmd = BuiltinCommand::CaptureRegionOcrSilentCopyFromGestureBounds;
+    ocrAct.name = "Draw-to-OCR Silent Copy";
+    EXPECT_TRUE(ocrAct.isValid());
+    const auto ocrJson = ocrAct.toJson();
+    EXPECT_EQ(ocrJson["builtinCmd"].get<int>(), 61);
+    EXPECT_EQ(GestureAction::fromJson(ocrJson).builtinCmd, BuiltinCommand::CaptureRegionOcrSilentCopyFromGestureBounds);
+    EXPECT_EQ(GestureAction::fromJson(nlohmann::json{
+                  {"type", "builtin"},
+                  {"builtinCmd", "capture_region_ocr_silent_copy_from_gesture_bounds"}
+              }).builtinCmd,
+              BuiltinCommand::CaptureRegionOcrSilentCopyFromGestureBounds);
+
+    // 5. 端到端 GestureEngine -> GestureAction::execute -> BuiltinCommandBus spatialBounds 透传校验
+    ScopedAuditDummyWindow hostDummy(L"GestureSpatialHostWindow445", 0, 120, 120, 480, 360);
+    HWND hostWnd = hostDummy.hwnd;
+    ASSERT_NE(hostWnd, nullptr);
+    ShowWindow(hostWnd, SW_SHOWNOACTIVATE);
+
+    auto& engine = GestureEngine::instance();
+    auto& bus = tools3000::core::BuiltinCommandBus::instance();
+    const auto oldDefaultProfile = engine.getProfile("default");
+    const auto oldRules = engine.scopeRules().getRules();
+    const bool oldPaused = engine.isPaused();
+    const bool oldBypass = engine.autoBypassFullscreen();
+    const bool oldTrail = engine.trailVisible();
+    const int oldTimeout = engine.initialTimeoutMs();
+    const int oldMinSeg = engine.minSegmentDistance();
+
+    struct ScopedSpatialTestCleanup {
+        GestureEngine& eng;
+        tools3000::core::BuiltinCommandBus& cmdBus;
+        std::optional<GestureProfile> savedProf;
+        std::vector<ScopeRule> savedRules;
+        bool savedPaused = false;
+        bool savedBypass = true;
+        bool savedTrail = true;
+        int savedTimeout = 0;
+        int savedMinSeg = 24;
+        ~ScopedSpatialTestCleanup() {
+            cmdBus.unregisterHandler(BuiltinCommand::TakeScreenshotFromGestureBounds);
+            cmdBus.unregisterHandler(BuiltinCommand::CaptureRegionOcrSilentCopyFromGestureBounds);
+            eng.cancelActiveGesture();
+            eng.setDpiScaleForTesting(0.0);
+            eng.setSuppressReinjectForTesting(false);
+            eng.setPaused(savedPaused);
+            eng.setAutoBypassFullscreen(savedBypass);
+            eng.setTrailVisible(savedTrail);
+            eng.setInitialTimeoutMs(savedTimeout);
+            eng.setMinSegmentDistance(savedMinSeg);
+            eng.scopeRules().clearRules();
+            for (const auto& r : savedRules) {
+                eng.scopeRules().addRule(r);
+            }
+            if (savedProf) eng.setProfile("default", *savedProf);
+        }
+    } cleanup{engine, bus, oldDefaultProfile, oldRules, oldPaused, oldBypass, oldTrail, oldTimeout, oldMinSeg};
+
+    std::mutex captureMu;
+    std::optional<RECT> receivedShotBounds;
+    double receivedShotDpi = 0.0;
+    int shotCount = 0;
+    std::optional<RECT> receivedOcrBounds;
+    double receivedOcrDpi = 0.0;
+    int ocrCount = 0;
+
+    bus.registerContextHandler(
+        BuiltinCommand::TakeScreenshotFromGestureBounds,
+        [&](const tools3000::core::CommandExecutionContext& ctx) {
+            std::lock_guard lock(captureMu);
+            ++shotCount;
+            receivedShotBounds = ctx.spatialBounds;
+            receivedShotDpi = ctx.spatialDpiScale;
+        });
+    bus.registerContextHandler(
+        BuiltinCommand::CaptureRegionOcrSilentCopyFromGestureBounds,
+        [&](const tools3000::core::CommandExecutionContext& ctx) {
+            std::lock_guard lock(captureMu);
+            ++ocrCount;
+            receivedOcrBounds = ctx.spatialBounds;
+            receivedOcrDpi = ctx.spatialDpiScale;
+        });
+
+    // 无空间上下文直调（模拟热键/脚本触发）-> spatialBounds 为 std::nullopt，下游可平滑降级
+    EXPECT_TRUE(shotAct.execute(nullptr));
+    EXPECT_EQ(shotCount, 1);
+    EXPECT_FALSE(receivedShotBounds.has_value());
+
+    engine.cancelActiveGesture();
+    engine.setSuppressReinjectForTesting(true);
+    engine.setDpiScaleForTesting(1.5);
+    engine.setPaused(false);
+    engine.setRecordingMode(false);
+    engine.setAutoBypassFullscreen(false);
+    engine.setTriggerButton("right");
+    engine.setMinSegmentDistance(20);
+    engine.setInitialTimeoutMs(0);
+    engine.setTrailVisible(false);
+    engine.scopeRules().clearRules();
+
+    GestureProfile spatialProfile("default");
+    GestureMapping cwShot;
+    cwShot.id = "issue445-cw-shot";
+    cwShot.enabled = true;
+    cwShot.gestureCode = "R-D-L-U";
+    cwShot.action = shotAct;
+    spatialProfile.addMapping(cwShot);
+
+    GestureMapping ccwOcr;
+    ccwOcr.id = "issue445-ccw-ocr";
+    ccwOcr.enabled = true;
+    ccwOcr.gestureCode = "D-R-U-L";
+    ccwOcr.action = ocrAct;
+    spatialProfile.addMapping(ccwOcr);
+    engine.setProfile("default", spatialProfile);
+
+    auto drawRectStroke = [&](const std::array<TrackPoint, 5>& corners) {
+        const auto t0 = std::chrono::steady_clock::now();
+        int ms = 0;
+        EXPECT_TRUE(engine.handleMouseEventForTesting(MouseEvent{
+            MouseEventType::RightDown, {corners[0].x, corners[0].y}, t0, hostWnd, 0, ScreenEdgeZone::None, false}));
+        for (size_t seg = 0; seg + 1 < corners.size(); ++seg) {
+            for (int step = 1; step <= 10; ++step) {
+                ms += 4;
+                const int x = corners[seg].x + (corners[seg + 1].x - corners[seg].x) * step / 10;
+                const int y = corners[seg].y + (corners[seg + 1].y - corners[seg].y) * step / 10;
+                (void)engine.handleMouseEventForTesting(MouseEvent{
+                    MouseEventType::Move, {x, y}, t0 + std::chrono::milliseconds(ms), hostWnd, 0, ScreenEdgeZone::None, false});
+            }
+        }
+        EXPECT_TRUE(engine.handleMouseEventForTesting(MouseEvent{
+            MouseEventType::RightUp, {corners.back().x, corners.back().y},
+            t0 + std::chrono::milliseconds(ms + 10), hostWnd, 0, ScreenEdgeZone::None, false}));
+        pumpPendingThreadMessagesForGestureTest();
+    };
+
+    // 顺时针画框 R-D-L-U -> 命中画框即截图，精确透传包围盒 (160, 140, 480, 380) 与 DPI 1.5
+    drawRectStroke({TrackPoint{160, 140}, TrackPoint{480, 140}, TrackPoint{480, 380}, TrackPoint{160, 380}, TrackPoint{160, 140}});
+    {
+        std::lock_guard lock(captureMu);
+        EXPECT_EQ(shotCount, 2);
+        ASSERT_TRUE(receivedShotBounds.has_value());
+        EXPECT_EQ(receivedShotBounds->left, 160);
+        EXPECT_EQ(receivedShotBounds->top, 140);
+        EXPECT_EQ(receivedShotBounds->right, 480);
+        EXPECT_EQ(receivedShotBounds->bottom, 380);
+        EXPECT_DOUBLE_EQ(receivedShotDpi, 1.5);
+    }
+
+    // 逆时针画框 D-R-U-L -> 命中画框无感 OCR 并复制，精确透传包围盒 (210, 190, 530, 410) 与 DPI 1.5
+    drawRectStroke({TrackPoint{210, 190}, TrackPoint{210, 410}, TrackPoint{530, 410}, TrackPoint{530, 190}, TrackPoint{210, 190}});
+    {
+        std::lock_guard lock(captureMu);
+        EXPECT_EQ(ocrCount, 1);
+        ASSERT_TRUE(receivedOcrBounds.has_value());
+        EXPECT_EQ(receivedOcrBounds->left, 210);
+        EXPECT_EQ(receivedOcrBounds->top, 190);
+        EXPECT_EQ(receivedOcrBounds->right, 530);
+        EXPECT_EQ(receivedOcrBounds->bottom, 410);
+        EXPECT_DOUBLE_EQ(receivedOcrDpi, 1.5);
+    }
 }

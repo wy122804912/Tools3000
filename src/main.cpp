@@ -72,6 +72,7 @@
 #include "core/ipc/MessageBridge.h"
 #include "core/stats/StatsManager.h"
 #include "core/crash/CrashHandler.h"
+#include "core/crash/CrashSessionTracker.h"
 #include "core/audio/AppVolumeController.h"
 #include "core/commands/BuiltinCommandBus.h"
 #include "core/commands/ActionPipelineEngine.h"
@@ -245,6 +246,7 @@ void syncForegroundFullscreenState(bool forceRefresh = false) {
     s_lastFingerprint = cur;
     if (hwndChanged) {
         tools3000::text_expander::TextExpanderManager::instance().notifyForegroundChanged();
+        if (fg) tools3000::core::prewarmActiveFolderForWindow(fg);
     }
 
     auto& hotkeyMgr = tools3000::core::HotkeyManager::instance();
@@ -498,6 +500,7 @@ bool writePerformanceBaselineSnapshot(const std::filesystem::path& outputPath) {
 
 void releaseSingleInstanceMutex() {
     if (!g_singleInstanceMutex) return;
+    tools3000::core::CrashSessionTracker::markCleanShutdownIfArmed();
     ReleaseMutex(g_singleInstanceMutex);
     CloseHandle(g_singleInstanceMutex);
     g_singleInstanceMutex = nullptr;
@@ -1148,6 +1151,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/,
     tools3000::core::UiI18n::setConfiguredLanguage(startupLanguage);
     tools3000::core::Logger::setLanguage(startupLanguage);
 
+    // ── 4a. 上一会话异常退出哨兵与临终日志快照（必须在 Logger::initialize 冲刷旧日志前执行）──
+    const auto sessionStartupReport = tools3000::core::CrashSessionTracker::onProcessStartup(
+        tools3000::core::WinUtils::getAppDataDirectory() / L"crashes",
+        tools3000::core::WinUtils::getLogDirectory() / L"tools3000.log",
+        GetCurrentProcessId(),
+        tools3000::version::string());
+
     // ── 4b. 日志系统初始化 ──────────────────────────────────────────────
     tools3000::core::LoggerConfig logConfig;
     logConfig.logDir = tools3000::core::WinUtils::getLogDirectory();
@@ -1161,6 +1171,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/,
              GetCurrentProcessId(),
              tools3000::core::SessionIsolation::currentSessionId(),
              tools3000::core::WinUtils::isCurrentProcessElevated());
+    if (sessionStartupReport.detectedUncleanShutdown) {
+        LOG_WARN("CrashSessionTracker: previous session ended uncleanly (prevPid={}, prevVersion={}, snapshotWritten={}, bytes={}, lines={})",
+                 sessionStartupReport.previousPid,
+                 sessionStartupReport.previousVersion,
+                 sessionStartupReport.snapshotWritten,
+                 sessionStartupReport.snapshotBytes,
+                 sessionStartupReport.snapshotLines);
+    }
     LOG_INFO("========================================");
 
     // ── 5a. 性能监控启动 ─────────────────────────────────────────────
@@ -2036,6 +2054,11 @@ void initializeSubsystems(HWND hwnd) {
         cmdBus.registerHandler(BuiltinCommand::CaptureRegionOcr, []() {
             tools3000::core::EventBus::instance().publish(tools3000::core::ActionTriggerOcrEvent{});
         });
+        cmdBus.registerHandler(BuiltinCommand::CaptureRegionOcrSilentCopy, []() {
+            auto& bridge = tools3000::core::MessageBridge::instance();
+            if (bridge.hasHandler("capture.triggerOcr")) (void)bridge.invokeHandler("capture.triggerOcr", nlohmann::json{{"presentation", "silent_copy"}});
+            else tools3000::core::EventBus::instance().publish(tools3000::core::ActionTriggerOcrEvent{});
+        });
         cmdBus.registerHandler(BuiltinCommand::CaptureRegionTranslate, []() {
             tools3000::core::EventBus::instance().publish(tools3000::core::ActionTriggerCaptureTranslateEvent{});
         });
@@ -2151,6 +2174,7 @@ void initializeSubsystems(HWND hwnd) {
                  (prevFg == liveGpuiSearchHwnd || IsChild(liveGpuiSearchHwnd, prevFg)));
 
             static std::atomic<uint64_t> s_lastGpuiToggleDispatchMs{0};
+            static std::atomic<uint64_t> s_searchScopeEpoch{0};
             const uint64_t nowMs = GetTickCount64();
             const uint64_t prevDispatchMs = s_lastGpuiToggleDispatchMs.load(std::memory_order_acquire);
             const bool rapidToggleWhileOpening =
@@ -2161,26 +2185,26 @@ void initializeSubsystems(HWND hwnd) {
                 // GPUI 搜索窗已在前台获焦或正处于冷启/首帧加载窗口期：
                 // 零阻塞直发干净 toggle（不探测活动目录、不阻塞 search.windowShown），实现秒开秒关！
                 s_lastGpuiToggleDispatchMs.store(0, std::memory_order_release);
+                s_searchScopeEpoch.fetch_add(1, std::memory_order_acq_rel);
                 if (gpui.ensureConnected(4000)) {
                     gpui.sendCommand("search", "toggle", {{"initialQuery", ""}});
                 }
                 return;
             }
-            std::string detectedFolder;
-            if ((forceCurrentFolderScope || autoScopeEnabled) && !isGpuiSearchSelf) {
-                detectedFolder = tools3000::core::detectActiveFolderForWindow(prevFg, 80);
-            }
+            const bool wantScope = (forceCurrentFolderScope || autoScopeEnabled) && !isGpuiSearchSelf;
+            std::string detectedFolder = wantScope ? tools3000::core::detectActiveFolderForSearch(prevFg, forceCurrentFolderScope) : std::string{};
             if (gpui.ensureConnected(4000)) {
+                const uint64_t scopeEpoch = s_searchScopeEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
                 gpui.grantForegroundToHost();
                 s_lastGpuiToggleDispatchMs.store(nowMs, std::memory_order_release);
-                gpui.sendCommand(
-                    "search",
-                    forceCurrentFolderScope ? "show" : "toggle",
-                    {
-                        {"initialQuery", ""},
-                        {"folderScope", detectedFolder},
-                        {"syncFolderScope", true}
+                gpui.sendCommand("search", forceCurrentFolderScope ? "show" : "toggle", {{"initialQuery", ""}, {"folderScope", detectedFolder}, {"syncFolderScope", true}});
+                if (wantScope && detectedFolder.empty()) {
+                    tools3000::core::resolveActiveFolderAsyncFallback(prevFg, [scopeEpoch](std::string lateFolder) {
+                        if (lateFolder.empty() || s_searchScopeEpoch.load(std::memory_order_acquire) != scopeEpoch) return;
+                        if (HWND sh = findGpuiSearchWindow(); sh && IsWindowVisible(sh))
+                            (void)tools3000::ui::NativeUiHostClient::gpuiInstance().sendEvent("search", "tools3000:setFolderScope", {{"folderScope", lateFolder}});
                     });
+                }
                 // 严格对齐 DEMAND_START 契约：仅在用户显式呼出搜索窗口时标记 windowShown 并异步唤醒索引服务，
                 // 且置后异步执行，绝不阻塞窗口呼出与快速二次关闭热键！
                 tools3000::core::MessageBridge::instance().handleMessageAsync(
@@ -2793,30 +2817,7 @@ void initializeSubsystems(HWND hwnd) {
         return {{"success", ok}, {"error", err}, {"hotkey", ok ? normalized : wf.hotkey}};
     });
     tools3000::core::MessageBridge::instance().registerAsyncHostHandler("workflow.dryRun", [](const nlohmann::json& params) -> nlohmann::json {
-        const std::string id = trimAsciiWhitespace(jsonStringOr(params, "id"));
-        const std::string sampleText = jsonStringOr(params, "sampleText");
-        tools3000::core::WorkflowDefinition wf;
-        if (!tools3000::core::ActionPipelineEngine::instance().findWorkflowById(id, wf)) {
-            return {
-                {"success", false},
-                {"id", id},
-                {"input", sampleText},
-                {"output", ""},
-                {"outputAction", ""},
-                {"providerUsed", ""},
-                {"error", "workflow_not_found"},
-            };
-        }
-        const auto res = tools3000::core::ActionPipelineEngine::instance().runTextSteps(wf, sampleText);
-        return {
-            {"success", res.success},
-            {"id", wf.id},
-            {"input", sampleText},
-            {"output", res.output},
-            {"outputAction", wf.outputAction},
-            {"providerUsed", res.providerUsed},
-            {"error", res.error},
-        };
+        return tools3000::core::ActionPipelineEngine::instance().dryRunFromJson(params);
     });
     tools3000::core::MessageBridge::instance().registerHostHandler("workflow.execute", [](const nlohmann::json& params) -> nlohmann::json {
         const std::string id = jsonStringOr(params, "id");
@@ -4437,6 +4438,9 @@ void initializeSubsystems(HWND hwnd) {
                 {"autoFocusSearchOnShow", s.autoFocusSearchOnShow},
                 {"clearQueryOnShow", s.clearQueryOnShow},
                 {"listDensity", s.listDensity},
+                {"rememberDensityPerCategory", s.rememberDensityPerCategory}, {"densityScopeHintDismissed", s.densityScopeHintDismissed || s.rememberDensityPerCategory},
+                {"listDensityByCategory", tools3000::clipboard::ClipboardManager::listDensityByCategoryToJson(s.listDensityByCategory)},
+                {"hasLastAnchor", s.hasLastAnchor}, {"lastX", s.lastX}, {"lastY", s.lastY}, {"lastMonitorDevice", s.lastMonitorDevice},
                 {"showPreviewPane", s.showPreviewPane},
                 {"minimalMode", s.minimalMode},
                 {"hoverPreviewMode", s.hoverPreviewMode},
@@ -4488,19 +4492,10 @@ void initializeSubsystems(HWND hwnd) {
             if (params.contains("keepOpenAfterDrag") && params["keepOpenAfterDrag"].is_boolean()) {
                 s.keepOpenAfterDrag = params["keepOpenAfterDrag"].get<bool>();
             }
-            if (params.contains("singleClickPaste") && params["singleClickPaste"].is_boolean()) {
-                s.singleClickPaste = params["singleClickPaste"].get<bool>();
-            }
-            if (params.contains("autoFocusSearchOnShow") && params["autoFocusSearchOnShow"].is_boolean()) {
-                s.autoFocusSearchOnShow = params["autoFocusSearchOnShow"].get<bool>();
-            }
-            if (params.contains("clearQueryOnShow") && params["clearQueryOnShow"].is_boolean()) {
-                s.clearQueryOnShow = params["clearQueryOnShow"].get<bool>();
-            }
-            if (params.contains("listDensity") && params["listDensity"].is_string()) {
-                s.listDensity = tools3000::clipboard::ClipboardManager::normalizeListDensity(
-                    params["listDensity"].get<std::string>());
-            }
+            if (params.contains("singleClickPaste") && params["singleClickPaste"].is_boolean()) s.singleClickPaste = params["singleClickPaste"].get<bool>();
+            if (params.contains("autoFocusSearchOnShow") && params["autoFocusSearchOnShow"].is_boolean()) s.autoFocusSearchOnShow = params["autoFocusSearchOnShow"].get<bool>();
+            if (params.contains("clearQueryOnShow") && params["clearQueryOnShow"].is_boolean()) s.clearQueryOnShow = params["clearQueryOnShow"].get<bool>();
+            (void)tools3000::clipboard::ClipboardManager::applyDensitySettingsPatch(s, params); // handles "listDensity", "rememberDensityPerCategory", "listDensityByCategory", "resetListDensityByCategory"
             bool placementChanged = false;
             if (params.contains("showPreviewPane") && params["showPreviewPane"].is_boolean()) {
                 s.showPreviewPane = params["showPreviewPane"].get<bool>();
@@ -5653,6 +5648,7 @@ bool openTodoWindowForView(const std::string& view, const std::string& taskId, s
                 payload["taskId"] = taskId;
             }
             (void)gpui.sendCommand("todo", "show", payload);
+            tools3000::core::StatsManager::instance().recordFeatureUsage("use_td");
             return true;
         }
     }
@@ -5715,6 +5711,7 @@ void showSearchWindowForActiveEngine(const std::string& initialQuery, bool allow
             "search",
             allowToggleMinimize ? "toggle" : "show",
             {{"initialQuery", initialQuery}});
+        tools3000::core::StatsManager::instance().recordFeatureUsage("use_sch");
     }
 }
 

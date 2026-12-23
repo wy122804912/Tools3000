@@ -17,7 +17,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::component::button::ButtonVariants as _;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
@@ -50,7 +50,8 @@ use crate::ui_primitives::{
     aluminum_monitor_mockup, compute_monitor_mockup_size, elevated_card, flat_divider,
     format_monitor_aspect_badge, hotkey_recorder_slot, kbd_cap, kbd_combo, kbd_combo_compact,
     micro_tag, pill_shadows, section_heading, segmented_item, segmented_track, t3k_btn_icon,
-    truncated_text_with_tooltip, BTN_H_COMPACT, BTN_H_STANDARD, R_CARD, R_CHIP, R_CONTROL,
+    t3k_input, truncated_text_with_tooltip, BTN_H_COMPACT, BTN_H_STANDARD, R_CARD,
+    R_CONTROL,
 };
 
 /// 窗口管理 14 项全局快捷键元数据（严格 1:1 对齐 WebView2 `HOTKEY_FIELDS` 顺序与归属功能键，2 列排布恰好 7 行均衡）
@@ -644,7 +645,7 @@ impl SettingsAppView {
                                 div()
                                     .flex_1()
                                     .min_w(px(180.0))
-                                    .child(Input::new(wm_ws_search_inp).cleanable(true)),
+                                    .child(t3k_input(wm_ws_search_inp, BTN_H_COMPACT).cleanable(true)),
                             )
                             .child(
                                 h_dir()
@@ -761,7 +762,7 @@ impl SettingsAppView {
                         div()
                             .flex_1()
                             .min_w(px(180.0))
-                            .child(Input::new(self.lazy_input(super::LazyInputSlot::WorkspaceName)).cleanable(true)),
+                            .child(t3k_input(self.lazy_input(super::LazyInputSlot::WorkspaceName), BTN_H_STANDARD).cleanable(true)),
                     )
                     .child(
                         std_button("ws-capture-btn", i18n::tr_zh("立即快照捕获"), BTN_H_STANDARD)
@@ -1599,8 +1600,8 @@ impl SettingsAppView {
                                 } else {
                                     solid_win_bg
                                 })
-                                .when(is_hovered, |d| d.border_2().border_color(pal.accent))
-                                .when(!is_hovered, |d| d.border_1().border_color(pal.border_strong))
+                                .border_1()
+                                .border_color(if is_hovered { pal.accent } else { pal.border_strong })
                                 .when(is_dimmed, |d| d.opacity(0.26))
                                 .shadow(pill_shadows(pal.dark))
                                 .on_hover(cx.listener(move |this, entered, _, cx| {
@@ -1622,7 +1623,7 @@ impl SettingsAppView {
                                 .child(
                                     div()
                                         .w_full()
-                                        .h(px(if is_hovered { 4.5 } else { 3.5 }))
+                                        .h(px(4.0))
                                         .flex_shrink_0()
                                         .bg(if is_hovered {
                                             pal.accent
@@ -1642,7 +1643,7 @@ impl SettingsAppView {
                                         .child(render_ws_app_icon(
                                             app,
                                             is_folder,
-                                            if is_hovered { 20.0 } else { 17.0 },
+                                            18.0,
                                             if is_hovered {
                                                 pal.accent_text
                                             } else {
@@ -1753,14 +1754,13 @@ impl SettingsAppView {
                                         } else {
                                             pal.surface_elevated
                                         })
-                                        .when(is_active, |d| {
-                                            d.border_2()
-                                                .border_color(pal.accent)
-                                                .shadow(pill_shadows(pal.dark))
+                                        .border_1()
+                                        .border_color(if is_active {
+                                            pal.accent
+                                        } else {
+                                            pal.border_hairline
                                         })
-                                        .when(!is_active, |d| {
-                                            d.border_1().border_color(pal.border_hairline)
-                                        })
+                                        .when(is_active, |d| d.shadow(pill_shadows(pal.dark)))
                                         .tooltip(move |w, cx| {
                                             Tooltip::new(i18n::tr_zh_fmt(
                                                 "已最小化至任务栏 · {{name}}",
@@ -1846,27 +1846,28 @@ impl SettingsAppView {
             h_dir()
                 .w_full()
                 .min_w_0()
-                .min_h(px(28.0))
-                .py(px(3.0))
+                .h(px(30.0))
                 .px(px(10.0))
                 .rounded(px(7.0))
                 .bg(pal.accent_soft)
                 .border_1()
                 .border_color(pal.accent)
                 .gap(px(7.0))
-                .flex_wrap()
                 .items_center()
                 .justify_center()
-                .child(micro_tag(
-                    if is_min {
-                        i18n::tr_zh_str("底部任务栏 · 已最小化")
-                    } else {
-                        i18n::tr_zh_fmt_str("屏幕 {{index}} · 打开状态", &[("index", &s_num.to_string())])
-                    },
-                    true,
-                    pal,
-                ))
-                .child(render_ws_app_icon(app, is_folder, 14.0, pal.accent_text))
+                .overflow_hidden()
+                .child(
+                    div().flex_shrink_0().child(micro_tag(
+                        if is_min {
+                            i18n::tr_zh_str("底部任务栏 · 已最小化")
+                        } else {
+                            i18n::tr_zh_fmt_str("屏幕 {{index}} · 打开状态", &[("index", &s_num.to_string())])
+                        },
+                        true,
+                        pal,
+                    )),
+                )
+                .child(div().flex_shrink_0().child(render_ws_app_icon(app, is_folder, 14.0, pal.accent_text)))
                 .child(
                     div()
                         .min_w_0()
@@ -1879,6 +1880,7 @@ impl SettingsAppView {
                 .child(
                     div()
                         .min_w_0()
+                        .truncate()
                         .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(pal.text_secondary)
@@ -1889,8 +1891,7 @@ impl SettingsAppView {
             h_dir()
                 .w_full()
                 .min_w_0()
-                .min_h(px(28.0))
-                .py(px(4.0))
+                .h(px(30.0))
                 .px(px(10.0))
                 .rounded(px(7.0))
                 .bg(pal.surface_elevated)
@@ -1898,10 +1899,12 @@ impl SettingsAppView {
                 .border_color(pal.border_hairline)
                 .items_center()
                 .justify_center()
+                .overflow_hidden()
                 .child(
                     div()
                         .w_full()
                         .min_w_0()
+                        .truncate()
                         .text_center()
                         .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                         .font_weight(FontWeight::MEDIUM)
@@ -1959,7 +1962,7 @@ impl SettingsAppView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(wm_ws_edit_name_inp).cleanable(true)),
+                                    .child(t3k_input(wm_ws_edit_name_inp, BTN_H_STANDARD).cleanable(true)),
                             ),
                     )
                     .child(
@@ -2844,9 +2847,11 @@ impl SettingsAppView {
                             std_button(
                                 SharedString::from(format!("ws-ed-c-{ai}-{coord_key}-dec")),
                                 "-",
-                                22.0,
+                                24.0,
                             )
                             .flex_shrink_0()
+                            .w(crate::typography::spx(24.0))
+                            .px(px(0.0))
                             .outline()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let nv = (cur_v - step).clamp(min_v, max_v);
@@ -2894,9 +2899,11 @@ impl SettingsAppView {
                             std_button(
                                 SharedString::from(format!("ws-ed-c-{ai}-{coord_key}-inc")),
                                 "+",
-                                22.0,
+                                24.0,
                             )
                             .flex_shrink_0()
+                            .w(crate::typography::spx(24.0))
+                            .px(px(0.0))
                             .outline()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let nv = (cur_v + step).clamp(min_v, max_v);
@@ -3343,7 +3350,7 @@ impl SettingsAppView {
                                         div()
                                             .flex_1()
                                             .min_w(px(160.0))
-                                            .child(Input::new(&inp).cleanable(true)),
+                                            .child(t3k_input(&inp, BTN_H_COMPACT).cleanable(true)),
                                     )
                                     .child(
                                         std_button(
@@ -3644,9 +3651,9 @@ impl SettingsAppView {
                             .when(!qs_enabled, |r| {
                                 r.child(
                                     div()
-                                        .px(px(6.5))
-                                        .py(px(1.0))
-                                        .rounded(px(R_CHIP))
+                                        .px(px(8.0))
+                                        .py(px(1.5))
+                                        .rounded(px(999.0))
                                         .bg(pal.control_track)
                                         .border_1()
                                         .border_color(pal.border_hairline)
@@ -4142,13 +4149,14 @@ impl SettingsAppView {
                             h_dir()
                                 .w_full()
                                 .min_w_0()
+                                .items_center()
                                 .flex_wrap()
                                 .gap(px(8.0))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w(px(180.0))
-                                        .child(Input::new(wm_altdrag_excl_inp).cleanable(true)),
+                                        .child(t3k_input(wm_altdrag_excl_inp, BTN_H_STANDARD).cleanable(true)),
                                 )
                                 .child(
                                     std_button("wm-altdrag-excl-add", i18n::tr_zh("添加排除"), BTN_H_STANDARD)

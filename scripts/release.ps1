@@ -614,14 +614,30 @@ foreach ($ArtifactDirectory in @("Output", "deploy_dist", "release_assets")) {
     Remove-ProjectArtifactDirectorySafely -ProjectRoot $ScriptDir -RelativePath $ArtifactDirectory
 }
 
-$DeployArgs = @("-ExecutionPolicy", "Bypass", "-File", ".\deploy.ps1", "-RequireSigning")
+$DeployArgs = @("-ExecutionPolicy", "Bypass", "-File", ".\deploy.ps1", "-RequireSigning", "-SkipPreStaticGates")
+if ($StageOnly) {
+    # 本地预发试跑跳过耗时的 282MB Symbols PDB ZIP 重压缩（保留 build/ 原生 .pdb 随时可调试），加速 ~45s
+    $DeployArgs += "-SkipSymbolsArchive"
+}
 if ($CleanBuild) {
     $DeployArgs += "-CleanBuild"
 } elseif ($NoTestCache -and -not $StageAPrunedCache) {
     $DeployArgs += "-NoTestCache"
 }
-& pwsh @DeployArgs
-if ($LASTEXITCODE -ne 0) { throw "构建部署门禁失败，终止发版！" }
+$PrevCargoLto = $env:CARGO_PROFILE_RELEASE_LTO
+$PrevCargoInc = $env:CARGO_PROFILE_RELEASE_INCREMENTAL
+try {
+    if (-not $StageOnly) {
+        # 正式对外直发强制开启 ThinLTO，确保包体与优化对齐云端正式版；本地 -StageOnly 试跑沿用 Cargo.toml 极速增量配置
+        $env:CARGO_PROFILE_RELEASE_LTO = "thin"
+        $env:CARGO_PROFILE_RELEASE_INCREMENTAL = "false"
+    }
+    & pwsh @DeployArgs
+    if ($LASTEXITCODE -ne 0) { throw "构建部署门禁失败，终止发版！" }
+} finally {
+    if ($null -eq $PrevCargoLto) { Remove-Item Env:CARGO_PROFILE_RELEASE_LTO -ErrorAction SilentlyContinue } else { $env:CARGO_PROFILE_RELEASE_LTO = $PrevCargoLto }
+    if ($null -eq $PrevCargoInc) { Remove-Item Env:CARGO_PROFILE_RELEASE_INCREMENTAL -ErrorAction SilentlyContinue } else { $env:CARGO_PROFILE_RELEASE_INCREMENTAL = $PrevCargoInc }
+}
 
 $ExpectedSetupExe = "Output\Tools3000-v$TargetVersion-Setup.exe"
 $ExpectedPortableZip = "Output\Tools3000-v$TargetVersion-win-x64-portable.zip"
@@ -869,6 +885,40 @@ if (-not $LocalOnly -and -not $SkipGitHubPublish) {
         }
     } else {
         Write-Host "[INFO] 未检测到 Node.js 或 R2 同步脚本，跳过 Cloudflare R2 镜像同步" -ForegroundColor Yellow
+    }
+
+    # 11.6 官方更新网关与公开统计缓存零延迟预热刷新（仅正式版；best-effort 失败仅记 [WARN]，绝不阻断发版）
+    if (-not $IsPreRelease) {
+        $StatsToken = [string]$env:TOOLS3000_STATS_TOKEN
+        if (-not [string]::IsNullOrWhiteSpace($StatsToken)) {
+            $StatsToken = $StatsToken.Trim()
+            Write-Host "[GATEWAY] 检测到 TOOLS3000_STATS_TOKEN，正在强制刷新 api.tools3000.org Release 与公开统计缓存..." -ForegroundColor Cyan
+            try {
+                $RefreshResp = Invoke-RestMethod `
+                    -Uri "https://api.tools3000.org/v1/admin/refresh-release" `
+                    -Method Post `
+                    -Headers @{ Authorization = "Bearer $StatsToken" } `
+                    -TimeoutSec 15 `
+                    -ErrorAction Stop
+                $RefreshedVer = if ($RefreshResp -and $RefreshResp.latestVersion) { "v$($RefreshResp.latestVersion)" } else { $TargetTag }
+                Write-Host "[OK] 官方更新网关与公开统计缓存已即时刷新至 $RefreshedVer" -ForegroundColor Green
+            } catch {
+                Write-Host "[WARN] 强制刷新官方更新网关缓存失败（$($_.Exception.Message)），不影响已发布的 $TargetTag；网关将在缓存 TTL 后自动同步。" -ForegroundColor Yellow
+            }
+        } else {
+            Write-Host "[GATEWAY] 未配置 TOOLS3000_STATS_TOKEN，正在轻触 api.tools3000.org/v1/latest 预热网关缓存..." -ForegroundColor Cyan
+            try {
+                $WarmResp = Invoke-RestMethod `
+                    -Uri "https://api.tools3000.org/v1/latest" `
+                    -Method Get `
+                    -TimeoutSec 15 `
+                    -ErrorAction Stop
+                $WarmTag = if ($WarmResp -and $WarmResp.tag_name) { [string]$WarmResp.tag_name } else { "unknown" }
+                Write-Host "[OK] 已轻触预热官方更新网关 /v1/latest（当前返回: $WarmTag；配置 TOOLS3000_STATS_TOKEN 可实现零延迟强刷）" -ForegroundColor Green
+            } catch {
+                Write-Host "[WARN] 轻触预热官方更新网关失败（$($_.Exception.Message)），不影响已发布的 $TargetTag。" -ForegroundColor Yellow
+            }
+        }
     }
 } elseif ($LocalOnly) {
     Write-Host "[INFO] [LocalOnly] 跳过 GitHub Release 官方发布" -ForegroundColor Yellow

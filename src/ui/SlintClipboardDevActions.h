@@ -6,6 +6,7 @@
 #include "clipboard/ClipboardManager.h"
 #include "core/logger/Logger.h"
 #include "ui/DevToolboxHost.h"
+#include "ui/PasswordDialog.h"
 
 #include <nlohmann/json.hpp>
 
@@ -14,6 +15,54 @@
 #include <thread>
 
 namespace tools3000::ui::slint_clip_dev {
+
+template <typename HideFn, typename ClearQueryFn>
+inline bool handlePasswordVaultAction(
+    const std::string& action,
+    const nlohmann::json& msg,
+    tools3000::clipboard::ClipboardManager& mgr,
+    uint64_t showEpoch,
+    bool visible,
+    bool trashMode,
+    HideFn&& hideFn,
+    ClearQueryFn&& clearQueryFn) {
+    if (action != "openPasswords" && action != "protectText") return false;
+    const auto epoch = msg.value("showEpoch", uint64_t{0});
+    if (!epoch || epoch != showEpoch || !visible) return true;
+    if (action == "protectText" && trashMode) return true;
+    hideFn();
+    if (!mgr.isEnabled() || !msg.contains("labels") || !msg["labels"].is_object()) return true;
+    const bool move = action == "protectText";
+    const auto source = move ? msg.value("id", uint64_t{0}) : 0;
+    if (move && !source) return true;
+    if (move) clearQueryFn();
+    showPasswordDialog(msg["labels"], source, msg.value("updatedAt", uint64_t{0}));
+    return true;
+}
+
+template <typename ResolveTargetFn, typename HandoffFn>
+inline void dispatchPasteRedactedItem(
+    const nlohmann::json& msg,
+    tools3000::clipboard::ClipboardManager& mgr,
+    bool windowPinned,
+    ResolveTargetFn&& resolveTargetFn,
+    HandoffFn&& handoffFn) {
+    const uint64_t id = msg.value("id", static_cast<uint64_t>(0));
+    const auto s = mgr.getSettings();
+    const bool autoPaste = msg.value("autoPaste", s.autoPaste);
+    const bool rustWasFocused = msg.value("wasFocused", false);
+    const HWND target = autoPaste ? resolveTargetFn(rustWasFocused) : nullptr;
+    const bool hideAfter = msg.value("hideAfter", autoPaste && s.hideOnPaste && !windowPinned);
+    const bool recovered = autoPaste && handoffFn(hideAfter, autoPaste, rustWasFocused, target);
+    std::thread([id, autoPaste, target, recovered]() {
+        uint32_t replacements = 0;
+        if (!tools3000::clipboard::ClipboardManager::instance().activateRedactedItem(
+                id, autoPaste, target, recovered, &replacements)) {
+            LOG_WARN("SlintClipboardWindow: activateRedactedItem failed (id={}, autoPaste={}, target=0x{:X})",
+                     id, autoPaste, reinterpret_cast<uintptr_t>(target));
+        }
+    }).detach();
+}
 
 inline bool handlePasteRedactedItemAction(
     const nlohmann::json& msg,

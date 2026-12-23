@@ -125,9 +125,9 @@ pub(super) fn sync_state_meta(state: &str) -> (&'static str, &'static str) {
 /// 生成单条同步覆盖细项徽章（纯矢量图标 + 清晰中文，通过 i18n::tr_zh_str 自动翻 16 语种）
 fn sync_coverage_chip(icon: &'static str, label_zh: &'static str, pal: GpuiPalette) -> Div {
     h_dir()
-        .px(px(7.0))
-        .py(px(3.0))
-        .rounded(px(R_CHIP))
+        .px(px(9.0))
+        .py(px(2.5))
+        .rounded(px(999.0))
         .bg(pal.surface_bg)
         .border_1()
         .border_color(pal.border_hairline)
@@ -138,6 +138,7 @@ fn sync_coverage_chip(icon: &'static str, label_zh: &'static str, pal: GpuiPalet
             div()
                 .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                 .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
                 .text_color(pal.text_secondary)
                 .child(i18n::tr_zh_str(label_zh)),
         )
@@ -567,9 +568,9 @@ impl SettingsAppView {
                             .child(sync_coverage_chip("mouse-pointer-click", "鼠标手势与多应用规则", pal))
                             .child(sync_coverage_chip("maximize-2", "默认窗口尺寸与贴图缩放", pal))
                             .child(sync_coverage_chip("search", "划词与快捷搜索引擎", pal))
-                            .child(sync_coverage_chip("workflow", "动作流与超级面板", pal))
+                            .child(sync_coverage_chip("zap", "动作流与超级面板", pal))
                             .child(sync_coverage_chip("text-cursor-input", "文本扩展短语库", pal))
-                            .child(sync_coverage_chip("languages", "翻译历史与生词本", pal))
+                            .child(sync_coverage_chip("book-open", "翻译历史与生词本", pal))
                             .child(sync_coverage_chip("layout-grid", "WindowKit 分屏与规则", pal)),
                     ),
             )

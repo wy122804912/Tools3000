@@ -66,6 +66,8 @@ export component ClipboardPopupWindow inherits Window {
     in-out property <bool> multi-select-mode: false;
     in-out property <bool> single-click-paste: false;
     in-out property <string> list-density: "comfortable"; // "comfortable" | "standard" | "compact"
+    in-out property <bool> remember-density-per-category: false;
+    in-out property <bool> density-scope-hint-visible: false;
     in-out property <bool> show-preview-pane: true;
     in-out property <bool> minimal-mode: false;
     in-out property <bool> is-loading: false;
@@ -161,6 +163,13 @@ export component ClipboardPopupWindow inherits Window {
     in-out property <bool> ctx-menu-pinned: false;
     in-out property <bool> ctx-menu-can-protect: false;
     in-out property <bool> ctx-menu-can-pin-screen: false;
+    in-out property <bool> ctx-menu-show-pin-order: false;
+    in-out property <bool> ctx-menu-can-pin-top: false;
+    in-out property <bool> ctx-menu-can-pin-up: false;
+    in-out property <bool> ctx-menu-can-pin-down: false;
+    in-out property <bool> can-reorder-pinned: false;
+    in-out property <int> pin-drag-source-row: -1;
+    in-out property <int> pin-drop-indicator-slot: -1;
     in-out property <string> toast-text: "";
 
     // ── 回调集合 ──
@@ -191,6 +200,8 @@ export component ClipboardPopupWindow inherits Window {
     callback toggle-queue-record();
     callback toggle-multi-select();
     callback cycle-list-density();
+    callback density-scope-hint-enable();
+    callback density-scope-hint-keep();
 
     callback select-group(string);
     callback group-bar-wheel-scroll(float);
@@ -226,7 +237,11 @@ export component ClipboardPopupWindow inherits Window {
     callback card-inline-action(int, string);
     callback card-hover-changed(int, bool, float);
     callback list-scrolled(int);
-    callback ctx-action(string); // "paste"|"pastePlain"|"copy"|"protectText"|"pinScreen"|"queue"|"editNote"|"pin"|"group"|"delete"
+    callback pin-drag-start(int, float, float, float);
+    callback pin-drag-move(int, float, float, float);
+    callback pin-drag-end(int, float, float, float);
+    callback pin-drag-cancel();
+    callback ctx-action(string); // "paste"|"pastePlain"|"copy"|"redactPaste"|"redactCopy"|"diffSelected"|"protectText"|"pinScreen"|"queue"|"editNote"|"pin"|"pinMoveTop"|"pinMoveUp"|"pinMoveDown"|"group"|"delete"
     callback submit-item-note(string, string);
     callback detail-edit-note();
 
@@ -308,6 +323,11 @@ export component ClipboardPopupWindow inherits Window {
                 return accept;
             }
             if (ev.modifiers.alt && !ev.modifiers.control) {
+                if (!ev.modifiers.shift && !root.is-typing-in-editor) {
+                    if (ev.text == Key.UpArrow) { root.key-command("PinMoveUp", true, false, false); return accept; }
+                    if (ev.text == Key.DownArrow) { root.key-command("PinMoveDown", true, false, false); return accept; }
+                    if (ev.text == Key.Home) { root.key-command("PinMoveTop", true, false, false); return accept; }
+                }
                 if (ev.text >= "1" && ev.text <= "9") {
                     root.key-command("AltDigit:" + ev.text, true, false, ev.modifiers.shift);
                     return accept;
@@ -1034,13 +1054,26 @@ export component ClipboardPopupWindow inherits Window {
                                 density-ta := TouchArea {
                                     mouse-cursor: pointer;
                                     changed has-hover => {
+                                        let density-label = root.list-density == "compact"
+                                            ? I18nStrings.density-compact
+                                            : root.list-density == "standard"
+                                                ? I18nStrings.density-standard
+                                                : I18nStrings.density-comfortable;
+                                        let cat-label = root.filter-kind == "pinned"
+                                            ? I18nStrings.filter-pinned
+                                            : root.filter-kind == "text"
+                                                ? I18nStrings.filter-text
+                                                : root.filter-kind == "image"
+                                                    ? I18nStrings.filter-image
+                                                    : root.filter-kind == "files"
+                                                        ? I18nStrings.filter-files
+                                                        : root.filter-kind == "color"
+                                                            ? I18nStrings.filter-color
+                                                            : I18nStrings.filter-all;
                                         root.tooltip-text = self.has-hover
-                                            ? (I18nStrings.tooltip-list-density + ": " + (
-                                                root.list-density == "compact"
-                                                    ? I18nStrings.density-compact
-                                                    : root.list-density == "standard"
-                                                        ? I18nStrings.density-standard
-                                                        : I18nStrings.density-comfortable))
+                                            ? ((!root.trash-mode && root.remember-density-per-category)
+                                                ? (I18nStrings.tooltip-list-density + " (" + cat-label + "): " + density-label)
+                                                : (I18nStrings.tooltip-list-density + ": " + density-label))
                                             : "";
                                         root.tooltip-x = self.absolute-position.x + self.width / 2;
                                         root.tooltip-y = self.absolute-position.y + self.height + 6px;
@@ -1158,6 +1191,155 @@ export component ClipboardPopupWindow inherits Window {
                         width: 100%;
                         height: 1px;
                         background: ThemeTokens.border-subtle;
+                    }
+                }
+
+                // ═════════════════════════════════════════════════════════════════════
+                // 2.2 首次切换列表密度时的非阻塞内联微引导条（不抢焦点、不阻断粘贴，一键启用分栏记忆或永久静音）
+                // ═════════════════════════════════════════════════════════════════════
+                if !root.minimal-mode && !root.trash-mode && root.density-scope-hint-visible : Rectangle {
+                    height: round(34.0 * ThemeTokens.ui-scale) * 1px;
+                    background: ThemeTokens.accent-soft-bg;
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 10px;
+                        spacing: 8px;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 6px;
+                            alignment: start;
+
+                            VectorIcon {
+                                y: (parent.height - self.height) / 2;
+                                icon-source: LucideIcons.rows-3;
+                                icon-size: round(13.0 * ThemeTokens.ui-scale) * 1px;
+                                icon-color: ThemeTokens.accent;
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                background: transparent;
+                                clip: true;
+
+                                Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: I18nStrings.density-scope-hint-text;
+                                    font-size: ThemeTokens.font-caption;
+                                    font-weight: 500;
+                                    color: ThemeTokens.text-primary;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-alignment: ThemeTokens.is-rtl ? right : left;
+                                }
+
+                                hint-text-ta := TouchArea {
+                                    changed has-hover => {
+                                        root.tooltip-text = self.has-hover ? I18nStrings.density-scope-hint-text : "";
+                                        root.tooltip-x = self.absolute-position.x + self.width / 2;
+                                        root.tooltip-y = self.absolute-position.y + self.height + 6px;
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            horizontal-stretch: 0;
+                            spacing: 5px;
+                            alignment: end;
+
+                            Rectangle {
+                                height: round(24.0 * ThemeTokens.ui-scale) * 1px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: round(6.0 * ThemeTokens.ui-scale) * 1px;
+                                background: hint-enable-ta.has-hover ? ThemeTokens.accent-hover : ThemeTokens.accent;
+
+                                HorizontalLayout {
+                                    padding-left: round(9.0 * ThemeTokens.ui-scale) * 1px;
+                                    padding-right: round(9.0 * ThemeTokens.ui-scale) * 1px;
+                                    alignment: center;
+                                    Text {
+                                        text: I18nStrings.density-scope-hint-enable-btn;
+                                        font-size: ThemeTokens.font-caption;
+                                        font-weight: 600;
+                                        color: ThemeTokens.text-on-accent;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                hint-enable-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.tooltip-text = "";
+                                        root.density-scope-hint-enable();
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: round(24.0 * ThemeTokens.ui-scale) * 1px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: round(6.0 * ThemeTokens.ui-scale) * 1px;
+                                background: hint-keep-ta.has-hover ? ThemeTokens.pill-hover : ThemeTokens.pill-bg;
+                                border-width: 1px;
+                                border-color: ThemeTokens.border-subtle;
+
+                                HorizontalLayout {
+                                    padding-left: round(8.0 * ThemeTokens.ui-scale) * 1px;
+                                    padding-right: round(8.0 * ThemeTokens.ui-scale) * 1px;
+                                    alignment: center;
+                                    Text {
+                                        text: I18nStrings.density-scope-hint-keep-btn;
+                                        font-size: ThemeTokens.font-caption;
+                                        font-weight: 550;
+                                        color: ThemeTokens.text-secondary;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                hint-keep-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.tooltip-text = "";
+                                        root.density-scope-hint-keep();
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                width: round(22.0 * ThemeTokens.ui-scale) * 1px;
+                                height: round(22.0 * ThemeTokens.ui-scale) * 1px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 6px;
+                                background: hint-close-ta.has-hover ? ThemeTokens.pill-hover : transparent;
+
+                                VectorIcon {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    icon-source: LucideIcons.close;
+                                    icon-size: round(12.0 * ThemeTokens.ui-scale) * 1px;
+                                    icon-color: ThemeTokens.text-muted;
+                                }
+
+                                hint-close-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.tooltip-text = "";
+                                        root.density-scope-hint-keep();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        y: parent.height - 1px;
+                        width: 100%;
+                        height: 1px;
+                        background: ThemeTokens.accent-subtle-border;
                     }
                 }
 
@@ -2066,6 +2248,9 @@ export component ClipboardPopupWindow inherits Window {
                         editing-active: root.detail-is-editing || root.editing-note-item-id != "";
                         is-scrolling: root.list-is-scrolling;
                         trash-mode: root.trash-mode;
+                        can-reorder-pinned: root.can-reorder-pinned && !root.trash-mode && !(root.multi-select-mode || root.selected-count > 0);
+                        pin-drag-source-row: root.pin-drag-source-row;
+                        pin-drop-indicator-slot: root.pin-drop-indicator-slot;
 
                         card-pointer-down(i) => { root.card-pointer-down(i); }
                         card-clicked(i) => { root.card-clicked(i); }
@@ -2078,6 +2263,10 @@ export component ClipboardPopupWindow inherits Window {
                         card-inline-action(i, act) => { root.card-inline-action(i, act); }
                         card-hover-changed(i, hov, cy) => { root.card-hover-changed(i, hov, cy / 1px); }
                         list-scrolled(r) => { root.list-scrolled(r); }
+                        pin-drag-start(i, ly, vy, rh) => { root.pin-drag-start(i, ly, vy, rh); }
+                        pin-drag-move(i, ly, vy, rh) => { root.pin-drag-move(i, ly, vy, rh); }
+                        pin-drag-end(i, ly, vy, rh) => { root.pin-drag-end(i, ly, vy, rh); }
+                        pin-drag-cancel => { root.pin-drag-cancel(); }
                         pane-interacted => {
                             if (root.window-focused && !root.is-typing-in-editor && root.group-picker-mode == 0 && !root.ctx-menu-open) {
                                 root.reset-focus-to-root();
@@ -2194,6 +2383,11 @@ export component ClipboardPopupWindow inherits Window {
                         open-file-folder(p) => { root.detail-open-file-folder(p); }
                         copy-all-file-paths => { root.detail-copy-file-paths(); }
                         edit-note-clicked => { root.detail-edit-note(); }
+                        hover-tooltip(t, tx, ty) => {
+                            root.tooltip-text = t;
+                            root.tooltip-x = tx;
+                            root.tooltip-y = ty;
+                        }
                     }
                 }
 
@@ -2502,7 +2696,7 @@ export component ClipboardPopupWindow inherits Window {
                 }
 
                 Rectangle {
-                    width: min(round((root.ctx-menu-can-protect ? 244.0 : 188.0) * ThemeTokens.ui-scale) * 1px, parent.width - 16px);
+                    width: min(round((root.ctx-menu-can-protect ? 244.0 : 224.0) * ThemeTokens.ui-scale) * 1px, parent.width - 16px);
                     x: clamp(root.ctx-menu-x, 8px, max(8px, parent.width - self.width - 8px));
                     y: clamp(root.ctx-menu-y, 8px, max(8px, parent.height - self.height - 8px));
                     height: ctx-col.preferred-height + 12px;
@@ -2524,27 +2718,31 @@ export component ClipboardPopupWindow inherits Window {
                         spacing: 2px;
 
                         for entry in [
-                            { id: "restore", label: I18nStrings.trash-restore-btn, icon: LucideIcons.rotate-ccw, danger: false, show: root.trash-mode },
-                            { id: "purge", label: I18nStrings.trash-purge-btn, icon: LucideIcons.trash, danger: true, show: root.trash-mode },
-                            { id: "paste", label: I18nStrings.action-paste, icon: LucideIcons.corner-down-left, danger: false, show: !root.trash-mode },
-                            { id: "pastePlain", label: I18nStrings.action-paste-plain, icon: LucideIcons.file-text, danger: false, show: !root.trash-mode && root.ctx-menu-has-rich },
-                            { id: "copy", label: I18nStrings.action-copy-only, icon: LucideIcons.copy, danger: false, show: !root.trash-mode },
-                            { id: "redactPaste", label: I18nStrings.action-redact-paste, icon: LucideIcons.eye-off, danger: false, show: !root.trash-mode && root.ctx-menu-can-protect },
-                            { id: "redactCopy", label: I18nStrings.action-redact-copy, icon: LucideIcons.copy, danger: false, show: !root.trash-mode && root.ctx-menu-can-protect },
-                            { id: "diffSelected", label: I18nStrings.batch-diff-btn, icon: LucideIcons.split, danger: false, show: !root.trash-mode && root.batch-can-diff },
-                            { id: "protectText", label: I18nStrings.protect-text, icon: LucideIcons.eye-off, danger: false, show: !root.trash-mode && root.ctx-menu-can-protect },
-                            { id: "pinScreen", label: I18nStrings.action-pin-to-screen, icon: LucideIcons.sticky-note, danger: false, show: !root.trash-mode && root.ctx-menu-can-pin-screen },
-                            { id: "queue", label: "+ " + I18nStrings.action-add-to-queue, icon: LucideIcons.circle-dot, danger: false, show: !root.trash-mode },
-                            { id: "editNote", label: I18nStrings.action-edit-note, icon: LucideIcons.pencil, danger: false, show: !root.trash-mode },
-                            { id: "pin", label: root.ctx-menu-pinned ? I18nStrings.action-unpin : I18nStrings.action-pin, icon: root.ctx-menu-pinned ? LucideIcons.pin-off : LucideIcons.pin, danger: false, show: !root.trash-mode },
-                            { id: "group", label: I18nStrings.context-move-to-group, icon: LucideIcons.folder, danger: false, show: !root.trash-mode && root.groups.length > 0 },
-                            { id: "delete", label: I18nStrings.action-delete, icon: LucideIcons.trash, danger: true, show: !root.trash-mode },
+                            { id: "restore", label: I18nStrings.trash-restore-btn, icon: LucideIcons.rotate-ccw, danger: false, show: root.trash-mode, enabled: true },
+                            { id: "purge", label: I18nStrings.trash-purge-btn, icon: LucideIcons.trash, danger: true, show: root.trash-mode, enabled: true },
+                            { id: "paste", label: I18nStrings.action-paste, icon: LucideIcons.corner-down-left, danger: false, show: !root.trash-mode, enabled: true },
+                            { id: "pastePlain", label: I18nStrings.action-paste-plain, icon: LucideIcons.file-text, danger: false, show: !root.trash-mode && root.ctx-menu-has-rich, enabled: true },
+                            { id: "copy", label: I18nStrings.action-copy-only, icon: LucideIcons.copy, danger: false, show: !root.trash-mode, enabled: true },
+                            { id: "redactPaste", label: I18nStrings.action-redact-paste, icon: LucideIcons.eye-off, danger: false, show: !root.trash-mode && root.ctx-menu-can-protect, enabled: true },
+                            { id: "redactCopy", label: I18nStrings.action-redact-copy, icon: LucideIcons.copy, danger: false, show: !root.trash-mode && root.ctx-menu-can-protect, enabled: true },
+                            { id: "diffSelected", label: I18nStrings.batch-diff-btn, icon: LucideIcons.split, danger: false, show: !root.trash-mode && root.batch-can-diff, enabled: true },
+                            { id: "protectText", label: I18nStrings.protect-text, icon: LucideIcons.eye-off, danger: false, show: !root.trash-mode && root.ctx-menu-can-protect, enabled: true },
+                            { id: "pinScreen", label: I18nStrings.action-pin-to-screen, icon: LucideIcons.sticky-note, danger: false, show: !root.trash-mode && root.ctx-menu-can-pin-screen, enabled: true },
+                            { id: "queue", label: "+ " + I18nStrings.action-add-to-queue, icon: LucideIcons.circle-dot, danger: false, show: !root.trash-mode, enabled: true },
+                            { id: "editNote", label: I18nStrings.action-edit-note, icon: LucideIcons.pencil, danger: false, show: !root.trash-mode, enabled: true },
+                            { id: "pin", label: root.ctx-menu-pinned ? I18nStrings.action-unpin : I18nStrings.action-pin, icon: root.ctx-menu-pinned ? LucideIcons.pin-off : LucideIcons.pin, danger: false, show: !root.trash-mode, enabled: true },
+                            { id: "pinMoveTop", label: I18nStrings.action-pin-move-top, icon: LucideIcons.arrow-up-to-line, danger: false, show: !root.trash-mode && root.ctx-menu-show-pin-order, enabled: root.ctx-menu-can-pin-top },
+                            { id: "pinMoveUp", label: I18nStrings.action-pin-move-up, icon: LucideIcons.arrow-up, danger: false, show: !root.trash-mode && root.ctx-menu-show-pin-order, enabled: root.ctx-menu-can-pin-up },
+                            { id: "pinMoveDown", label: I18nStrings.action-pin-move-down, icon: LucideIcons.arrow-down, danger: false, show: !root.trash-mode && root.ctx-menu-show-pin-order, enabled: root.ctx-menu-can-pin-down },
+                            { id: "group", label: I18nStrings.context-move-to-group, icon: LucideIcons.folder, danger: false, show: !root.trash-mode && root.groups.length > 0, enabled: true },
+                            { id: "delete", label: I18nStrings.action-delete, icon: LucideIcons.trash, danger: true, show: !root.trash-mode, enabled: true },
                         ] : Rectangle {
                             height: !entry.show ? 0px
                                 : min(round(30.0 * ThemeTokens.ui-scale) * 1px, max(20px, (root.height - 58px) / 10));
                             visible: entry.show;
+                            opacity: entry.enabled ? 1.0 : 0.42;
                             border-radius: 7px;
-                            background: c-ta.has-hover
+                            background: (entry.enabled && c-ta.has-hover)
                                 ? (entry.danger ? ThemeTokens.danger-soft-bg : ThemeTokens.pill-hover)
                                 : transparent;
 
@@ -2560,17 +2758,23 @@ export component ClipboardPopupWindow inherits Window {
                                     icon-color: entry.danger ? ThemeTokens.danger : ThemeTokens.text-secondary;
                                 }
                                 Text {
+                                    horizontal-stretch: 1;
                                     text: entry.label;
                                     font-size: ThemeTokens.font-small;
                                     font-weight: 600;
                                     color: entry.danger ? ThemeTokens.danger : ThemeTokens.text-primary;
                                     vertical-alignment: center;
+                                    overflow: elide;
                                 }
                             }
 
                             c-ta := TouchArea {
-                                mouse-cursor: pointer;
+                                enabled: entry.enabled;
+                                mouse-cursor: entry.enabled ? pointer : default;
                                 clicked => {
+                                    if (!entry.enabled) {
+                                        return;
+                                    }
                                     let act-id = entry.id;
                                     root.ctx-menu-open = false;
                                     if (act-id == "group") {

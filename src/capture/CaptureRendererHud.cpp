@@ -80,6 +80,7 @@ void renderEraserAndBrushCursorOverlay(ID2D1RenderTarget* rt,
         inRect(state.secondaryToolbarRect) ||
         inRect(state.selectionSideRect) ||
         inRect(state.sizeHudRect) ||
+        (state.historyMode && inRect(state.historyRecall.panelRect)) ||
         (state.qrResultPopup.visible && inRect(state.qrResultPopup.panelRect))) {
         return;
     }
@@ -612,47 +613,6 @@ void CaptureRenderer::drawSelectionLoupe(float cx, float cy, CaptureState& state
     // 7. 全天候明暗背景自适应双层微晶纯白外框（亮色背景显银灰分离丝不融底，暗色背景呈现清脆透亮纯白边框）
     drawAllWeatherWhiteRim(
         m_renderTarget.Get(), fullLoupeRect, outerRadius, scale, CaptureHudRimTokens::forLoupe());
-}
-
-void CaptureRenderer::drawSmartAlignmentGuides(const D2D1_RECT_F& selRect, CaptureState& state) {
-    if (!m_renderTarget) return;
-    auto size = m_renderTarget->GetSize();
-    float scale = (state.dpiScale > 0) ? state.dpiScale : 1.0f;
-
-    ComPtr<ID2D1SolidColorBrush> guideBrush;
-    m_renderTarget->CreateSolidColorBrush(CaptureHudPalette::kSmartAlignmentGuide, guideBrush.GetAddressOf());
-    if (!guideBrush) return;
-
-    float cx = (selRect.left + selRect.right) * 0.5f;
-    float cy = (selRect.top + selRect.bottom) * 0.5f;
-    D2D1_RECT_F monRect{}, workRect{};
-    resolveMonitorBoundsInCanvas(cx, cy, size, monRect, workRect);
-    const D2D1_RECT_F guideBounds =
-        (workRect.right > workRect.left && workRect.bottom > workRect.top) ? workRect : monRect;
-    float midScreenX = (guideBounds.left + guideBounds.right) * 0.5f;
-    float midScreenY = (guideBounds.top + guideBounds.bottom) * 0.5f;
-
-    // 1. 水平中线对齐 (当前物理显示器工作区 50% Y)
-    if (std::abs(cy - midScreenY) < 4.0f * scale) {
-        float seg = 6.0f * scale, sp = 4.0f * scale;
-        for (float x = guideBounds.left; x < guideBounds.right; x += seg + sp) {
-            m_renderTarget->DrawLine(
-                D2D1::Point2F(x, midScreenY),
-                D2D1::Point2F((std::min)(guideBounds.right, x + seg), midScreenY),
-                guideBrush.Get(), 1.0f * scale);
-        }
-    }
-
-    // 2. 垂直中线对齐 (当前物理显示器工作区 50% X)
-    if (std::abs(cx - midScreenX) < 4.0f * scale) {
-        float seg = 6.0f * scale, sp = 4.0f * scale;
-        for (float y = guideBounds.top; y < guideBounds.bottom; y += seg + sp) {
-            m_renderTarget->DrawLine(
-                D2D1::Point2F(midScreenX, y),
-                D2D1::Point2F(midScreenX, (std::min)(guideBounds.bottom, y + seg)),
-                guideBrush.Get(), 1.0f * scale);
-        }
-    }
 }
 
 void CaptureRenderer::drawQrChip(const D2D1_RECT_F& selRect, CaptureState& state) {
@@ -1245,119 +1205,6 @@ void CaptureRenderer::drawCrosshair(float x, float y, CaptureState* pState) {
     }
 }
 
-void CaptureRenderer::updateShortcutHintAvoidance(const CaptureState& state) {
-    if (!ShortcutHintOverlay::instance().isVisible() || !m_renderTarget) return;
-
-    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    RECT winRc{};
-    if (m_hwnd && IsWindow(m_hwnd) && GetWindowRect(m_hwnd, &winRc)) {
-        vx = winRc.left;
-        vy = winRc.top;
-    }
-    const float scale = std::clamp(state.dpiScale > 0.0f ? state.dpiScale : 1.0f, 1.0f, 5.0f);
-    const auto surfaceSize = m_renderTarget->GetSize();
-
-    auto toScreenRect = [&](const D2D1_RECT_F& r) -> RECT {
-        return RECT{
-            static_cast<LONG>(std::lround(r.left)) + vx,
-            static_cast<LONG>(std::lround(r.top)) + vy,
-            static_cast<LONG>(std::lround(r.right)) + vx,
-            static_cast<LONG>(std::lround(r.bottom)) + vy
-        };
-    };
-    auto pushIfValid = [&](std::vector<RECT>& vec, const D2D1_RECT_F& r) {
-        if (r.right > r.left && r.bottom > r.top) {
-            vec.push_back(toScreenRect(r));
-        }
-    };
-
-    std::vector<RECT> avoidRects;
-    avoidRects.reserve(12);
-
-    // 1. 鼠标光标高优先级安全避让区（任何阶段只要鼠标靠近左下角快捷键卡片，提前 72px*scale 主动预判避让！）
-    if (state.currentCursor.x >= 0 && state.currentCursor.y >= 0) {
-        const LONG curScreenX = state.currentCursor.x + vx;
-        const LONG curScreenY = state.currentCursor.y + vy;
-        const LONG cursorPad = static_cast<LONG>(std::lround(72.0f * scale));
-        avoidRects.push_back(RECT{
-            curScreenX - cursorPad,
-            curScreenY - cursorPad,
-            curScreenX + cursorPad,
-            curScreenY + cursorPad
-        });
-    }
-
-    // 2. 像素取色放大镜（Selection Loupe）与动态放大镜（Dynamic Magnifier）
-    pushIfValid(avoidRects, state.loupeHudRect);
-    const auto overlayState = state.state.load();
-    const bool hasLockedSelection =
-        ((int)overlayState == (int)OverlayState::Selected ||
-         (int)overlayState == (int)OverlayState::Marking);
-    if (hasLockedSelection && state.currentTool == MarkupTool::Magnifier &&
-        !state.isMarking && !state.isManipulating) {
-        const float magR = (static_cast<float>(state.dynamicMagnifierRadius) + 14.0f) * scale;
-        const float curFx = static_cast<float>(state.currentCursor.x);
-        const float curFy = static_cast<float>(state.currentCursor.y);
-        pushIfValid(avoidRects, D2D1::RectF(curFx - magR, curFy - magR, curFx + magR, curFy + magR));
-    }
-
-    // 3. 尺寸胶囊、尺寸菜单、层级提示胶囊与二维码胶囊
-    pushIfValid(avoidRects, state.sizeHudRect);
-    if (state.isSizeMenuOpen) {
-        pushIfValid(avoidRects, state.sizeMenuRect);
-    }
-    pushIfValid(avoidRects, state.hierarchyBadgeRect);
-    if (!state.detectedQrText.empty()) {
-        pushIfValid(avoidRects, state.qrChipRect);
-    }
-    if (state.qrResultPopup.visible) {
-        pushIfValid(avoidRects, state.qrResultPopup.panelRect);
-    }
-
-    // 4. 主工具栏、二级属性栏、侧边悬浮栏及展开的二级弹窗/滑块/下拉菜单
-    if (hasLockedSelection) {
-        pushIfValid(avoidRects, state.primaryToolbarRect);
-        if (!state.secondaryToolbarButtons.empty()) {
-            pushIfValid(avoidRects, state.secondaryToolbarRect);
-        }
-        if (!state.selectionSideButtons.empty()) {
-            pushIfValid(avoidRects, state.selectionSideRect);
-        }
-        if (state.openSubmenu != SubmenuType::None) {
-            pushIfValid(avoidRects, state.openSubmenuRect);
-        }
-        if (state.sliderPopup.type != SliderPopupType::None) {
-            pushIfValid(avoidRects, state.sliderPopup.popupRect);
-        }
-        if (state.dropdownMenu.type != DropdownType::None && !state.dropdownMenu.items.empty()) {
-            D2D1_RECT_F dmRect = state.dropdownMenu.items.front().rect;
-            for (const auto& item : state.dropdownMenu.items) {
-                dmRect.left = (std::min)(dmRect.left, item.rect.left);
-                dmRect.top = (std::min)(dmRect.top, item.rect.top);
-                dmRect.right = (std::max)(dmRect.right, item.rect.right);
-                dmRect.bottom = (std::max)(dmRect.bottom, item.rect.bottom);
-            }
-            pushIfValid(avoidRects, dmRect);
-            pushIfValid(avoidRects, state.dropdownMenu.childMenuRect);
-        }
-    }
-
-    // 5. 当前正在拖拽或已锁定的选区矩形（长图模式下仅避让顶栏与右侧 Minimap，使左下角快捷键提示安稳驻留）
-    if (state.isLongImageMode()) {
-        pushIfValid(avoidRects, state.longCanvas.topHeaderRect);
-        pushIfValid(avoidRects, state.longCanvas.minimapPanelRect);
-    } else if (hasLockedSelection || state.dragging) {
-        float x1 = static_cast<float>(std::min(state.dragStart.x, state.dragEnd.x));
-        float y1 = static_cast<float>(std::min(state.dragStart.y, state.dragEnd.y));
-        float x2 = static_cast<float>(std::max(state.dragStart.x, state.dragEnd.x));
-        float y2 = static_cast<float>(std::max(state.dragStart.y, state.dragEnd.y));
-        pushIfValid(avoidRects, D2D1::RectF(x1, y1, x2, y2));
-    }
-
-    ShortcutHintOverlay::instance().updateAvoidance(avoidRects);
-}
-
 bool CaptureRenderer::sampleScreenColor(int x, int y, int& r, int& g, int& b, CaptureState& state) const {
     const cv::Mat& base = state.activeBaseImage();
     if (base.empty()) return false;
@@ -1613,6 +1460,79 @@ void CaptureRenderer::drawLongCanvasTopHeader(const D2D1_RECT_F& docSelRect, Cap
     drawActionChip(1, wBot, lblBot, true, state.longCanvas.btnJumpBottomRect);
     drawActionChip(2, wReset, lblReset, isCropped, state.longCanvas.btnResetCropRect);
     drawActionChip(3, wZoom, lblZoom, true, state.longCanvas.btnZoomToggleRect);
+}
+
+void CaptureRenderer::drawHistoryRecallBar(CaptureState& state) {
+    if (!m_renderTarget || !state.historyMode) return;
+    const int total = (std::max)(1, CaptureHistory::instance().count());
+    const int idx = std::clamp(state.historyIndex, 0, total - 1);
+    const int displayNum = total - idx;
+    const bool canPrev = (idx < total - 1), canNext = (idx > 0), zh = isCaptureUiChinese();
+    const float scale = std::clamp(state.dpiScale > 0.0f ? state.dpiScale : 1.0f, 1.0f, 5.0f);
+    D2D1_RECT_F monRect{}, workRect{};
+    resolveMonitorBoundsInCanvas(0.5f * static_cast<float>(state.dragStart.x + state.dragEnd.x),
+        0.5f * static_cast<float>(state.dragStart.y + state.dragEnd.y), m_renderTarget->GetSize(), monRect, workRect);
+    const D2D1_RECT_F hostRect = (workRect.right - workRect.left > 240.0f) ? workRect : monRect;
+
+    IDWriteTextFormat* labelFmt = m_hudBadgeFormat ? m_hudBadgeFormat.Get() : m_infoTextFormat.Get();
+    const std::wstring counterText = std::format(L"{}  {} / {}", tools3000::core::trWCstrFor(zh, L"历史回溯", L"History Recall"), displayNum, total);
+    const std::wstring exitText = tools3000::core::trWCstrFor(zh, L"返回实时截屏", L"Live Screen");
+    const float counterW = (std::max)(86.0f * scale, measureText(counterText, labelFmt, 360.0f * scale, 40.0f * scale).width + 16.0f * scale);
+    const float exitW = (std::max)(78.0f * scale, measureText(exitText, labelFmt, 240.0f * scale, 40.0f * scale).width + 18.0f * scale);
+    const float navSz = 26.0f * scale, padX = 10.0f * scale, gap = 5.0f * scale, barH = 38.0f * scale;
+    const float barW = padX * 2.0f + navSz * 2.0f + counterW + exitW + gap * 4.0f + 12.0f * scale;
+    const float barLeft = std::clamp(0.5f * (hostRect.left + hostRect.right - barW),
+        hostRect.left + 8.0f * scale, (std::max)(hostRect.left + 8.0f * scale, hostRect.right - barW - 8.0f * scale));
+    const float barTop = hostRect.top + 12.0f * scale, midY = barTop + barH * 0.5f;
+    const D2D1_RECT_F panel = D2D1::RectF(barLeft, barTop, barLeft + barW, barTop + barH);
+    state.historyRecall.panelRect = panel;
+
+    const auto pal = FloatingGlassBar::resolveThemePalette();
+    FloatingGlassBar::drawGlassPanel(m_renderTarget.Get(), panel, 11.0f * scale, pal.isDark, scale);
+    ComPtr<ID2D1SolidColorBrush> priBr, secBr, mutedBr, hovBg, accBg, accBorder, accText;
+    m_renderTarget->CreateSolidColorBrush(pal.primaryText, priBr.GetAddressOf());
+    m_renderTarget->CreateSolidColorBrush(pal.secondaryText, secBr.GetAddressOf());
+    m_renderTarget->CreateSolidColorBrush(pal.mutedText, mutedBr.GetAddressOf());
+    m_renderTarget->CreateSolidColorBrush(pal.hoverBg, hovBg.GetAddressOf());
+    m_renderTarget->CreateSolidColorBrush(pal.accentSoftBg, accBg.GetAddressOf());
+    m_renderTarget->CreateSolidColorBrush(pal.accentBorder, accBorder.GetAddressOf());
+    m_renderTarget->CreateSolidColorBrush(pal.accentText, accText.GetAddressOf());
+
+    float curX = barLeft + padX;
+    auto drawNavBtn = [&](int btnId, bool enabled, bool isLeft, D2D1_RECT_F& outRc) {
+        const D2D1_RECT_F rc = D2D1::RectF(curX, midY - navSz * 0.5f, curX + navSz, midY + navSz * 0.5f);
+        outRc = enabled ? rc : D2D1::RectF(0, 0, 0, 0);
+        const bool hov = enabled && state.historyRecall.hoveredBtn == btnId;
+        if (hov && hovBg) m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(rc, 6.5f * scale, 6.5f * scale), hovBg.Get());
+        if (ID2D1Brush* strokeBr = !enabled ? mutedBr.Get() : (hov ? priBr.Get() : secBr.Get())) {
+            const float cx = 0.5f * (rc.left + rc.right), cy = 0.5f * (rc.top + rc.bottom), arm = 4.2f * scale, dir = isLeft ? 1.0f : -1.0f, sw = 1.7f * scale;
+            m_renderTarget->DrawLine(D2D1::Point2F(cx + dir * arm * 0.6f, cy - arm), D2D1::Point2F(cx - dir * arm * 0.55f, cy), strokeBr, sw);
+            m_renderTarget->DrawLine(D2D1::Point2F(cx - dir * arm * 0.55f, cy), D2D1::Point2F(cx + dir * arm * 0.6f, cy + arm), strokeBr, sw);
+        }
+        curX += navSz + gap;
+    };
+
+    drawNavBtn(0, canPrev, true, state.historyRecall.prevBtnRect);
+    if (labelFmt && priBr) {
+        TextFormatScope s(labelFmt, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP);
+        m_renderTarget->DrawTextW(counterText.c_str(), static_cast<UINT32>(counterText.size()), labelFmt,
+                                  D2D1::RectF(curX, barTop, curX + counterW, barTop + barH), priBr.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+    curX += counterW + gap;
+    drawNavBtn(1, canNext, false, state.historyRecall.nextBtnRect);
+    curX += 2.0f * scale;
+    FloatingGlassBar::drawSeparator(m_renderTarget.Get(), curX, barTop + 9.0f * scale, barTop + barH - 9.0f * scale, 1.0f, pal.isDark);
+    curX += 8.0f * scale;
+
+    const D2D1_RECT_F exitRc = D2D1::RectF(curX, midY - navSz * 0.5f, curX + exitW, midY + navSz * 0.5f);
+    state.historyRecall.exitBtnRect = exitRc;
+    const bool exitHov = (state.historyRecall.hoveredBtn == 2);
+    if (exitHov ? hovBg : accBg) m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(exitRc, 6.5f * scale, 6.5f * scale), (exitHov ? hovBg : accBg).Get());
+    if (accBorder) m_renderTarget->DrawRoundedRectangle(D2D1::RoundedRect(exitRc, 6.5f * scale, 6.5f * scale), accBorder.Get(), 0.9f * scale);
+    if (labelFmt && (exitHov ? priBr : accText)) {
+        TextFormatScope s(labelFmt, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP);
+        m_renderTarget->DrawTextW(exitText.c_str(), static_cast<UINT32>(exitText.size()), labelFmt, exitRc, (exitHov ? priBr : accText).Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
 }
 
 void CaptureRenderer::drawLongCanvasMinimap(const D2D1_RECT_F& docSelRect, CaptureState& state) {
@@ -1875,6 +1795,8 @@ void CaptureRenderer::renderLongImageStudio(CaptureState& state) {
     const float effRadiusScreen = state.effectiveCornerRadius() * z;
     const bool beautyVisualActive = state.beautyShell.enabled &&
         (state.beautyShell.style == BeautyShellStyle::MacOsWindow ||
+         state.beautyShell.style == BeautyShellStyle::MinimalFrame ||
+         state.beautyShell.style == BeautyShellStyle::TornEdge ||
          state.beautyShell.padding == kBeautyPaddingAuto ||
          state.beautyShell.padding > 0);
     if (!beautyVisualActive) {
@@ -2009,9 +1931,6 @@ void CaptureRenderer::render(CaptureState& state) {
         if (!activeImg.empty()) {
             updateScreenBitmap(activeImg);
         }
-        if (state.historyMode) {
-            updateHistoryBitmap(state);
-        }
         m_markupCacheDirty = true;
     }
     if (!m_renderTarget) return;
@@ -2049,101 +1968,12 @@ void CaptureRenderer::render(CaptureState& state) {
         m_renderTarget->GetSize(),
     };
     const FloatingGlassBar::ScopedGlassBackdrop glassBackdropScope(
-        (m_blurredBackdropBitmap && !state.historyMode && !state.isLongImageMode())
+        (m_blurredBackdropBitmap && !state.isLongImageMode())
             ? &glassBackdropCtx
             : nullptr);
 
     if (state.isLongImageMode()) {
         renderLongImageStudio(state);
-        recoverFromDeviceLoss(m_renderTarget->EndDraw());
-        return;
-    }
-
-    if (state.historyMode) {
-        const float scale = std::clamp(state.dpiScale > 0.0f ? state.dpiScale : 1.0f, 1.0f, 5.0f);
-        const bool zh = isCaptureUiChinese();
-        auto size = m_renderTarget->GetSize();
-        m_renderTarget->FillRectangle(D2D1::RectF(0, 0, size.width, size.height), m_dimBrush.Get());
-
-        D2D1_RECT_F monRect{}, workRect{};
-        resolveMonitorBoundsInCanvas(
-            static_cast<float>(state.currentCursor.x),
-            static_cast<float>(state.currentCursor.y),
-            size, monRect, workRect);
-        const D2D1_RECT_F hostRect =
-            (workRect.right - workRect.left > 160.0f && workRect.bottom - workRect.top > 160.0f)
-            ? workRect
-            : monRect;
-        const float hostW = (std::max)(1.0f, hostRect.right - hostRect.left);
-        const float hostH = (std::max)(1.0f, hostRect.bottom - hostRect.top);
-        
-        if (hasHistoryContent()) {
-            float srcW = 0.0f;
-            float srcH = 0.0f;
-            if (m_historyBitmap) {
-                auto bmpSize = m_historyBitmap->GetSize();
-                srcW = bmpSize.width;
-                srcH = bmpSize.height;
-            } else {
-                srcW = static_cast<float>(m_historyTilesW);
-                srcH = static_cast<float>(m_historyTilesH);
-            }
-
-            const float maxDispW = (std::max)(64.0f, hostW * 0.88f);
-            const float maxDispH = (std::max)(64.0f, hostH * 0.88f);
-            float fitScale = 1.0f;
-            if (srcW > maxDispW || srcH > maxDispH) {
-                fitScale = (std::min)(maxDispW / (std::max)(1.0f, srcW),
-                                      maxDispH / (std::max)(1.0f, srcH));
-            }
-            const float dispW = (std::max)(1.0f, srcW * fitScale);
-            const float dispH = (std::max)(1.0f, srcH * fitScale);
-            float x = hostRect.left + (hostW - dispW) * 0.5f;
-            float y = hostRect.top + (hostH - dispH) * 0.5f;
-            D2D1_RECT_F dstRect = D2D1::RectF(x, y, x + dispW, y + dispH);
-            if (m_historyBitmap) {
-                m_renderTarget->DrawBitmap(
-                    m_historyBitmap.Get(), dstRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-            } else {
-                const D2D1_RECT_F fullSrc = D2D1::RectF(0.0f, 0.0f, srcW, srcH);
-                drawTiledRegion(
-                    m_historyTiles, m_historyTilesW, m_historyTilesH,
-                    dstRect, fullSrc, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, true);
-            }
-            if (m_borderBrush) {
-                m_renderTarget->DrawRectangle(dstRect, m_borderBrush.Get(), 2.0f * scale);
-            }
-            
-            const std::wstring info = zh
-                ? std::format(L"历史回放: {} / {}", state.historyIndex + 1, CaptureHistory::instance().count())
-                : std::format(L"History: {} / {}", state.historyIndex + 1, CaptureHistory::instance().count());
-            const float textW = measureText(info, m_infoTextFormat.Get(), 1000.0f * scale, 64.0f * scale).width;
-            const float pillW = (std::max)(160.0f * scale, textW + 28.0f * scale);
-            const float pillH = 28.0f * scale;
-            const float margin = 8.0f * scale;
-            const float pillX = std::clamp(
-                x, hostRect.left + margin, (std::max)(hostRect.left + margin, hostRect.right - pillW - margin));
-            float pillY = y - pillH - 8.0f * scale;
-            if (pillY < hostRect.top + margin) {
-                pillY = (std::min)(y + 8.0f * scale, (std::max)(hostRect.top + margin, hostRect.bottom - pillH - margin));
-            }
-            const D2D1_RECT_F pillRect = D2D1::RectF(pillX, pillY, pillX + pillW, pillY + pillH);
-            drawGlassPanel(pillRect, 7.0f * scale, false);
-            if (m_infoTextFormat && m_infoTextBrush) {
-                TextFormatScope scope(m_infoTextFormat.Get(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP);
-                m_renderTarget->DrawText(info.c_str(), static_cast<UINT32>(info.size()),
-                                         m_infoTextFormat.Get(), pillRect,
-                                         m_infoTextBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            }
-        } else {
-            const std::wstring info = tools3000::core::trWCstrFor(zh, L"暂无历史截图", L"No capture history");
-            if (m_infoTextFormat && m_infoTextBrush) {
-                TextFormatScope scope(m_infoTextFormat.Get(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP);
-                m_renderTarget->DrawText(info.c_str(), static_cast<UINT32>(info.size()), m_infoTextFormat.Get(),
-                                         hostRect, m_infoTextBrush.Get());
-            }
-        }
-        
         recoverFromDeviceLoss(m_renderTarget->EndDraw());
         return;
     }
@@ -2229,7 +2059,16 @@ void CaptureRenderer::render(CaptureState& state) {
         drawToolbar(selRect, state);
         drawSizeMenu(state.sizeHudRect, state);
         drawQrResultPopup(selRect, state);
+        if (state.historyMode) {
+            drawHistoryRecallBar(state);
+        }
     } else {
+        // 防御纵深：非模态贴图编辑态始终为全透明穿透层，绝不允许在任何异常状态回落时铺绘 m_dimBrush 全屏/局部黑幕
+        if (state.modelessPinEdit) {
+            state.sizeHudRect = D2D1::RectF(0, 0, 0, 0);
+            recoverFromDeviceLoss(m_renderTarget->EndDraw());
+            return;
+        }
         // 空闲/选区前 — 全屏变暗 + 十字准星 + 窗口高亮
         auto size = m_renderTarget->GetSize();
         float scale = (state.dpiScale > 0.0f) ? state.dpiScale : 1.0f;
@@ -2444,15 +2283,21 @@ void CaptureRenderer::render(CaptureState& state) {
                    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
         };
 
-        // 录屏取景态顶部悬浮模式舱（选区域 / 选窗口 / 选全屏）
+        // 录屏取景态顶部悬浮模式舱（选区域 / 选窗口 / 选全屏）与普通首次截图微晶引导胶囊
         drawRecordModeDock(state);
+        drawFirstRunGuide(state);
 
+        const bool cursorOverFirstRunGuide =
+            (state.mode == OverlayMode::Screenshot) &&
+            state.firstRunGuide.activeInSession &&
+            ptInRect(state.firstRunGuide.panelRect, curFx, curFy);
         const bool cursorOverRecordUi =
-            (state.mode == OverlayMode::RecordRegion) &&
-            (ptInRect(state.recordModeDock.dockRect, curFx, curFy) ||
-             (state.dropdownMenu.type != DropdownType::None &&
-              (ptInRect(state.dropdownMenu.menuRect, curFx, curFy) ||
-               ptInRect(state.dropdownMenu.childMenuRect, curFx, curFy))));
+            cursorOverFirstRunGuide ||
+            ((state.mode == OverlayMode::RecordRegion) &&
+             (ptInRect(state.recordModeDock.dockRect, curFx, curFy) ||
+              (state.dropdownMenu.type != DropdownType::None &&
+               (ptInRect(state.dropdownMenu.menuRect, curFx, curFy) ||
+                ptInRect(state.dropdownMenu.childMenuRect, curFx, curFy)))));
 
         if (state.options.showCrosshair && !cursorOverRecordUi) {
             drawCrosshair(curFx, curFy, &state);
@@ -2473,182 +2318,6 @@ void CaptureRenderer::render(CaptureState& state) {
     drawFloatingToast(state);
 
     finishFrame();
-}
-
-void CaptureRenderer::drawRecordModeDock(CaptureState& state) {
-    state.recordModeDock.dockRect = {};
-    state.recordModeDock.btnRegionRect = {};
-    state.recordModeDock.btnWindowRect = {};
-    state.recordModeDock.btnFullscreenRect = {};
-
-    if (!m_renderTarget || !m_infoTextFormat || state.mode != OverlayMode::RecordRegion || state.dragging) {
-        return;
-    }
-
-    const auto size = m_renderTarget->GetSize();
-    const float scale = std::clamp(state.dpiScale > 0.0f ? state.dpiScale : 1.0f, 1.0f, 5.0f);
-    D2D1_RECT_F monRect{}, workRect{};
-    resolveMonitorBoundsInCanvas(
-        static_cast<float>(state.currentCursor.x),
-        static_cast<float>(state.currentCursor.y),
-        size, monRect, workRect);
-    const D2D1_RECT_F hostRect = (workRect.right - workRect.left > 240.0f * scale) ? workRect : monRect;
-
-    const bool zh = tools3000::core::isUiLanguageChinese();
-    const bool multiMon = state.recordSetup.cachedMonitors.size() > 1;
-    const std::wstring lblRegion = tools3000::core::trWCstrFor(zh, L"选区域", L"Region");
-    const std::wstring lblWindow = tools3000::core::trWCstrFor(zh, L"选窗口", L"Window");
-    const std::wstring lblFull = tools3000::core::trWCstrFor(zh, L"选全屏", L"Fullscreen");
-
-    const float padX = 12.0f * scale;
-    const float iconSpan = 16.0f * scale;
-    const float iconGap = 6.0f * scale;
-    const float chevronSpan = 10.0f * scale;
-    const float segGap = 4.0f * scale;
-    const float dockPad = 5.0f * scale;
-    const float segH = 32.0f * scale;
-    const float dockH = segH + dockPad * 2.0f;
-
-    auto calcBtnW = [&](const std::wstring& lbl, bool hasChev) -> float {
-        const float tw = measureText(lbl, m_infoTextFormat.Get()).width;
-        return std::ceil(padX * 2.0f + iconSpan + iconGap + tw + (hasChev ? chevronSpan : 0.0f));
-    };
-    const float wRegion = (std::max)(82.0f * scale, calcBtnW(lblRegion, false));
-    const float wWindow = (std::max)(92.0f * scale, calcBtnW(lblWindow, true));
-    const float wFull = (std::max)(86.0f * scale, calcBtnW(lblFull, multiMon));
-
-    const float dockW = dockPad * 2.0f + wRegion + wWindow + wFull + segGap * 2.0f;
-    const float dockLeft = std::clamp(
-        hostRect.left + (hostRect.right - hostRect.left - dockW) * 0.5f,
-        hostRect.left + 12.0f * scale,
-        (std::max)(hostRect.left + 12.0f * scale, hostRect.right - dockW - 12.0f * scale));
-    const float dockTop = hostRect.top + 18.0f * scale;
-
-    const D2D1_RECT_F dockRect = D2D1::RectF(dockLeft, dockTop, dockLeft + dockW, dockTop + dockH);
-    const float segTop = dockTop + dockPad;
-    const float segBot = segTop + segH;
-    const float x0 = dockLeft + dockPad;
-    const float x1 = x0 + wRegion + segGap;
-    const float x2 = x1 + wWindow + segGap;
-
-    state.recordModeDock.dockRect = dockRect;
-    state.recordModeDock.btnRegionRect = D2D1::RectF(x0, segTop, x0 + wRegion, segBot);
-    state.recordModeDock.btnWindowRect = D2D1::RectF(x1, segTop, x1 + wWindow, segBot);
-    state.recordModeDock.btnFullscreenRect = D2D1::RectF(x2, segTop, x2 + wFull, segBot);
-
-    const float dockR = 12.0f * scale;
-    const float segR = 8.5f * scale;
-
-    // 柔和外阴影 + 微晶毛玻璃底座
-    ComPtr<ID2D1SolidColorBrush> shadowBrush, bgBrush, borderBrush, activeBg, hoverBg, textNorm, textActive, iconMuted;
-    m_renderTarget->CreateSolidColorBrush(D2D1::ColorF(0.02f, 0.04f, 0.09f, 0.34f), shadowBrush.GetAddressOf());
-    const bool isDark = m_cachedHudDark;
-    m_renderTarget->CreateSolidColorBrush(
-        isDark ? D2D1::ColorF(0.09f, 0.11f, 0.16f, 0.92f) : D2D1::ColorF(0.99f, 0.99f, 1.0f, 0.94f),
-        bgBrush.GetAddressOf());
-    m_renderTarget->CreateSolidColorBrush(
-        isDark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.16f) : D2D1::ColorF(0.06f, 0.09f, 0.16f, 0.14f),
-        borderBrush.GetAddressOf());
-    m_renderTarget->CreateSolidColorBrush(D2D1::ColorF(0.23f, 0.51f, 0.96f, 0.96f), activeBg.GetAddressOf());
-    m_renderTarget->CreateSolidColorBrush(
-        isDark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f) : D2D1::ColorF(0.06f, 0.09f, 0.16f, 0.07f),
-        hoverBg.GetAddressOf());
-    m_renderTarget->CreateSolidColorBrush(
-        isDark ? D2D1::ColorF(0.91f, 0.94f, 0.98f, 0.95f) : D2D1::ColorF(0.09f, 0.13f, 0.21f, 0.95f),
-        textNorm.GetAddressOf());
-    m_renderTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.98f), textActive.GetAddressOf());
-    m_renderTarget->CreateSolidColorBrush(
-        isDark ? D2D1::ColorF(0.75f, 0.81f, 0.90f, 0.90f) : D2D1::ColorF(0.28f, 0.34f, 0.44f, 0.90f),
-        iconMuted.GetAddressOf());
-
-    if (shadowBrush) {
-        D2D1_RECT_F sh = dockRect;
-        sh.left -= 2.0f * scale;
-        sh.right += 2.0f * scale;
-        sh.top += 3.0f * scale;
-        sh.bottom += 6.0f * scale;
-        m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(sh, dockR + 2.0f * scale, dockR + 2.0f * scale), shadowBrush.Get());
-    }
-    if (bgBrush) {
-        m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(dockRect, dockR, dockR), bgBrush.Get());
-    }
-    if (borderBrush) {
-        m_renderTarget->DrawRoundedRectangle(D2D1::RoundedRect(dockRect, dockR, dockR), borderBrush.Get(), 1.0f * scale);
-    }
-
-    auto drawSeg = [&](int idx, const D2D1_RECT_F& r, const std::wstring& lbl, bool active, bool hasChev) {
-        const bool hovered = (state.recordModeDock.hoveredIndex == idx);
-        if (active && activeBg) {
-            m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(r, segR, segR), activeBg.Get());
-        } else if (hovered && hoverBg) {
-            m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(r, segR, segR), hoverBg.Get());
-        }
-
-        ID2D1Brush* fg = active ? static_cast<ID2D1Brush*>(textActive.Get()) : static_cast<ID2D1Brush*>(textNorm.Get());
-        ID2D1Brush* ic = active ? static_cast<ID2D1Brush*>(textActive.Get()) : static_cast<ID2D1Brush*>(iconMuted.Get());
-        const float cy = (r.top + r.bottom) * 0.5f;
-        const float ix = r.left + padX;
-        const float isz = 13.0f * scale;
-        const float itop = cy - isz * 0.5f;
-        const float sw = 1.5f * scale;
-
-        if (ic) {
-            if (idx == 0) {
-                // 选区域：四角取景虚框图标
-                const float c = 3.5f * scale;
-                const float xL = ix, xR = ix + isz, yT = itop, yB = itop + isz;
-                m_renderTarget->DrawLine({xL, yT + c}, {xL, yT}, ic, sw);
-                m_renderTarget->DrawLine({xL, yT}, {xL + c, yT}, ic, sw);
-                m_renderTarget->DrawLine({xR - c, yT}, {xR, yT}, ic, sw);
-                m_renderTarget->DrawLine({xR, yT}, {xR, yT + c}, ic, sw);
-                m_renderTarget->DrawLine({xL, yB - c}, {xL, yB}, ic, sw);
-                m_renderTarget->DrawLine({xL, yB}, {xL + c, yB}, ic, sw);
-                m_renderTarget->DrawLine({xR - c, yB}, {xR, yB}, ic, sw);
-                m_renderTarget->DrawLine({xR, yB}, {xR, yB - c}, ic, sw);
-            } else if (idx == 1) {
-                // 选窗口：带顶栏的应用窗口图标
-                const D2D1_RECT_F wr = D2D1::RectF(ix, itop + 1.0f * scale, ix + isz, itop + isz - 1.0f * scale);
-                m_renderTarget->DrawRoundedRectangle(D2D1::RoundedRect(wr, 2.2f * scale, 2.2f * scale), ic, sw);
-                const float barY = wr.top + 3.8f * scale;
-                m_renderTarget->DrawLine({wr.left, barY}, {wr.right, barY}, ic, 1.2f * scale);
-            } else {
-                // 选全屏：完整显示器外框+底部支架图标
-                const D2D1_RECT_F mr = D2D1::RectF(ix, itop + 0.5f * scale, ix + isz, itop + isz - 3.0f * scale);
-                m_renderTarget->DrawRoundedRectangle(D2D1::RoundedRect(mr, 1.8f * scale, 1.8f * scale), ic, sw);
-                const float mx = (mr.left + mr.right) * 0.5f;
-                m_renderTarget->DrawLine({mx, mr.bottom}, {mx, itop + isz}, ic, sw);
-                m_renderTarget->DrawLine({mx - 3.5f * scale, itop + isz}, {mx + 3.5f * scale, itop + isz}, ic, sw);
-            }
-        }
-
-        if (fg) {
-            const float textLeft = ix + iconSpan + iconGap - 2.0f * scale;
-            const float textRight = r.right - padX - (hasChev ? chevronSpan : 0.0f) + 2.0f * scale;
-            TextFormatScope scope(m_infoTextFormat.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP);
-            m_renderTarget->DrawTextW(
-                lbl.c_str(), static_cast<UINT32>(lbl.size()),
-                m_infoTextFormat.Get(), D2D1::RectF(textLeft, r.top, (std::max)(textLeft, textRight), r.bottom),
-                fg, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-
-            if (hasChev) {
-                const float cx = r.right - padX - 2.5f * scale;
-                const float cw = 3.2f * scale;
-                const float ch = 2.0f * scale;
-                m_renderTarget->DrawLine({cx - cw, cy - ch * 0.5f}, {cx, cy + ch}, fg, 1.4f * scale);
-                m_renderTarget->DrawLine({cx, cy + ch}, {cx + cw, cy - ch * 0.5f}, fg, 1.4f * scale);
-            }
-        }
-    };
-
-    const bool winActive = (state.recordSetup.scopeMode == RecordScopeMode::Window) ||
-                           (state.dropdownMenu.type == DropdownType::RecordWindowPicker);
-    const bool fullActive = (state.recordSetup.scopeMode == RecordScopeMode::Fullscreen) ||
-                            (state.dropdownMenu.type == DropdownType::RecordMonitorPicker);
-    const bool regActive = !winActive && !fullActive;
-
-    drawSeg(0, state.recordModeDock.btnRegionRect, lblRegion, regActive, false);
-    drawSeg(1, state.recordModeDock.btnWindowRect, lblWindow, winActive, true);
-    drawSeg(2, state.recordModeDock.btnFullscreenRect, lblFull, fullActive, multiMon);
 }
 
 void CaptureRenderer::drawOutlinedText(ID2D1RenderTarget* rt,

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/images/brand-mark-squircle-512.png" alt="Tools3000" width="96" height="96" />
+<img src="https://assets.tools3000.org/images/brand-mark-squircle-512.png" alt="Tools3000" width="96" height="96" />
 
 # Tools3000
 
@@ -37,7 +37,7 @@ Tools3000 unifies **instant NTFS file/app/command/bookmark/Web search (plus CLI 
 ## At a Glance
 
 <p align="center">
-  <img src="docs/images/en-US/feature_bento_overview.png" alt="Tools3000 Core Capabilities Overview" width="100%" />
+  <img src="https://assets.tools3000.org/images/en-US/feature_bento_overview.png" alt="Tools3000 Core Capabilities Overview" width="100%" />
 </p>
 
 ## Core Highlights & Live Demos
@@ -53,21 +53,21 @@ Tools3000 unifies **instant NTFS file/app/command/bookmark/Web search (plus CLI 
 <table>
   <tr>
     <td width="50%" align="center" valign="top">
-      <img src="docs/images/en-US/search_demo.webp" alt="Instant search and Spacebar QuickLook preview" width="100%" /><br />
+      <img src="https://assets.tools3000.org/images/en-US/search_demo.webp" alt="Instant search and Spacebar QuickLook preview" width="100%" /><br />
       <sub><b>Instant Search &amp; Native QuickLook</b> · Files, apps, offline bookmarks &amp; Web Search</sub>
     </td>
     <td width="50%" align="center" valign="top">
-      <img src="docs/images/en-US/ocr_live_text_demo.webp" alt="50-language offline OCR and Live Text" width="100%" /><br />
+      <img src="https://assets.tools3000.org/images/en-US/ocr_live_text_demo.webp" alt="50-language offline OCR and Live Text" width="100%" /><br />
       <sub><b>50-Language Offline OCR &amp; Live Text</b> · Select, annotate, table CSV &amp; Vision OCR</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center" valign="top">
-      <img src="docs/images/en-US/translate_demo.webp" alt="Clean 1:1 in-place screenshot translation" width="100%" /><br />
+      <img src="https://assets.tools3000.org/images/en-US/translate_demo.webp" alt="Clean 1:1 in-place screenshot translation" width="100%" /><br />
       <sub><b>1:1 In-Place &amp; Multi-Engine Translate</b> · Code-safe overlay + standalone GPUI window</sub>
     </td>
     <td width="50%" align="center" valign="top">
-      <img src="docs/images/en-US/screen_recording_demo.webp" alt="Screen recorder and auto-zoom Studio" width="100%" /><br />
+      <img src="https://assets.tools3000.org/images/en-US/screen_recording_demo.webp" alt="Screen recorder and auto-zoom Studio" width="100%" /><br />
       <sub><b>Screen Recorder &amp; Auto-Zoom Studio</b> · Spring follow-zoom, MP4, compact GIF &amp; WebP</sub>
     </td>
   </tr>
@@ -101,7 +101,7 @@ Tools3000 unifies **instant NTFS file/app/command/bookmark/Web search (plus CLI 
 One native C++20 + Rust microkernel vs 8 separate utilities — measured across **40 isolated Windows 11 hardware runs** on **3.08M real NTFS files** with full Private WS, Private Commit, and GPU VRAM disclosure:
 
 <p align="center">
-  <img src="docs/images/compare/memory-showdown-en.svg" alt="Tools3000 vs 8 Separate Utilities: Real-Machine Isolated Memory Benchmark" width="100%" />
+  <img src="https://assets.tools3000.org/images/compare/memory-showdown-en.svg" alt="Tools3000 vs 8 Separate Utilities: Real-Machine Isolated Memory Benchmark" width="100%" />
 </p>
 
 > **v1.7.0 Pure-Native Architecture Note**: The 40 isolated runs above are preserved verbatim from our **v1.5.7 / v1.6.x** hardware audit (when Tools3000 still used a managed WebView2 host) — we never fabricate unmeasured numbers. In **v1.7.0**, all WebView2 / Edge runtimes have been physically removed in favor of pure native **Rust GPUI 0.3 + Slint + Direct2D**, completely eliminating the historical ~312 MB hidden WebView2 commit footprint and 155s teardown wait. Explore interactively at **[tools3000.org/compare.html](https://tools3000.org/compare.html?lang=en)** or audit the **[Full 40-Run Hardware Report](docs/BENCHMARK_AND_COMPARISON.md)**.
@@ -171,6 +171,7 @@ After ten years with Everything and bouncing across Snipaste, FastStone, ShareX,
 </details>
 
 - **Feedback & Co-Creation**: Click **`Give Feedback`** in the bottom-left of Settings for dual-channel reporting (**GitHub Issue** or **No-Login Instant Submit**) with 10-rule automatic local privacy redaction and `Ctrl+V` multi-image attachments, or open a **[Bug Report](https://github.com/yuan278501381/Tools3000/issues/new?template=bug_report.yml)** / **[Feature Request](https://github.com/yuan278501381/Tools3000/issues/new?template=feature_request.yml)** / **[Discussion](https://github.com/yuan278501381/Tools3000/discussions)**.
+- **Support & Sponsorship**: Tools3000 is 100% free, GPL-3.0 open-source, ad-free, and offline-first. If it saves you time every day, you can optionally help cover domains, infrastructure, and AI dev costs on **[Afdian](https://ifdian.net/a/tools3000)** (supports WeChat Pay, Alipay, international cards & PayPal).
 - **Acknowledgments**: Free code signing by **[SignPath.io](https://signpath.io/)** / **[SignPath Foundation](https://signpath.org/)**. Built with **[GPUI](https://www.gpui.rs/)**, **[Slint](https://slint.dev/)**, **[FFmpeg](https://ffmpeg.org/)**, **[OpenCV](https://opencv.org/)**, **[Lua](https://www.lua.org/)** / **[sol2](https://github.com/ThePhD/sol2)**, **[spdlog](https://github.com/gabime/spdlog)**, **[fmt](https://github.com/fmtlib/fmt)**, **[nlohmann/json](https://github.com/nlohmann/json)**, **[Lucide Icons](https://lucide.dev/)**, **[Noto Sans SC](https://fonts.google.com/noto/specimen/Noto+Sans+SC)**, **[PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)** / **[RapidOCR](https://github.com/RapidAI/RapidOCR)**, **[MI-GAN](https://github.com/Picsart-AI-Research/MI-GAN)**, and inspired by **[vibeslop/AltTabio](https://github.com/vibeslop/AltTabio)**.
 - **Documentation & License**: **[Full Features](docs/FEATURES.md)** · **[Developer Guide](docs/DEVELOPER.md)** · **[Pure-Native Architecture](docs/ARCHITECTURE_V2_NATIVE.md)** · **[PRIVACY.md](docs/PRIVACY.md)** · **[SECURITY.md](.github/SECURITY.md)** · **[CONTRIBUTING.md](.github/CONTRIBUTING.md)** · Released under **[GNU GPL v3.0](LICENSE)** (with [Windows System Linking Exception](LICENSE-EXCEPTION.md)).
 

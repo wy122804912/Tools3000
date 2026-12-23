@@ -469,7 +469,13 @@ impl SettingsAppView {
                         div()
                             .flex_1()
                             .min_w(px(200.0))
-                            .child(Input::new(self.lazy_input(super::LazyInputSlot::TeSearch)).cleanable(true)),
+                            .child(
+                                crate::ui_primitives::t3k_input(
+                                    self.lazy_input(super::LazyInputSlot::TeSearch),
+                                    BTN_H_STANDARD,
+                                )
+                                .cleanable(true),
+                            ),
                     )
                     .child(
                         std_button(
@@ -613,7 +619,7 @@ impl SettingsAppView {
                                         }),
                                 ),
                         )
-                        .child(Textarea::new(&import_area))
+                        .child(t3k_textarea(&import_area))
                         .child(
                             h_dir()
                                 .justify_end()
@@ -772,12 +778,14 @@ impl SettingsAppView {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .child(Input::new(self.lazy_input(super::LazyInputSlot::TeTrigger)).cleanable(true)),
+                                        .min_w_0()
+                                        .child(t3k_input(self.lazy_input(super::LazyInputSlot::TeTrigger), BTN_H_STANDARD).cleanable(true)),
                                 )
                                 .child(
                                     div()
                                         .flex_1()
-                                        .child(Input::new(self.lazy_input(super::LazyInputSlot::TeLabel)).cleanable(true)),
+                                        .min_w_0()
+                                        .child(t3k_input(self.lazy_input(super::LazyInputSlot::TeLabel), BTN_H_STANDARD).cleanable(true)),
                                 ),
                         )
                         // 4 项触发与匹配属性（mode / keepDelimiter / caseSensitive / fullwidthSensitive）
@@ -877,7 +885,7 @@ impl SettingsAppView {
                                 .on_key_up(cx.listener(|_, _, _, cx| {
                                     cx.notify();
                                 }))
-                                .child(Textarea::new(&body_area)),
+                                .child(t3k_textarea(&body_area)),
                         )
                         // 展开效果实时预览框（蓝色 | 光标落点指示）
                         .child(
@@ -1290,7 +1298,7 @@ impl SettingsAppView {
                                     )),
                             )
                         })
-                        .child(Textarea::new(&sandbox_area))
+                        .child(t3k_textarea(&sandbox_area))
                     }),
             )
             // ── 短语规则列表 ────────────────────────────────────────────────

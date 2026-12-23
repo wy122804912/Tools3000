@@ -15,6 +15,7 @@
 #include "gesture/GestureRecognizer.h"
 #include "gesture/GestureAction.h"
 #include "gesture/GestureProfile.h"
+#include "gesture/GestureShapeLibrary.h"
 #include "gesture/ScopeRule.h"
 #include "gesture/GestureInputPolicy.h"
 #include "gesture/GestureReinjectGuard.h"
@@ -86,6 +87,18 @@ struct ScreenRecordOptions {
 
 using ScreenRecordCallback = std::function<void(const ScreenRecordResult& result)>;
 using ScreenRecordCancelCallback = std::function<void(const std::string& reason)>;
+
+/// 判断内置命令是否属于屏幕捕获/录屏/区域 OCR 类动作：
+/// 命中时松手必须跳过轨迹淡出动画并执行同步清屏 + DwmFlush 屏障，确保零轨迹残影污染底图与 OCR。
+inline constexpr bool isScreenCaptureBuiltinCommand(BuiltinCommand cmd) noexcept {
+    return cmd == BuiltinCommand::TakeScreenshot ||
+           cmd == BuiltinCommand::TakeScreenshotFromGestureBounds ||
+           cmd == BuiltinCommand::StartRecording ||
+           cmd == BuiltinCommand::CaptureRegionOcr ||
+           cmd == BuiltinCommand::CaptureRegionOcrSilentCopy ||
+           cmd == BuiltinCommand::CaptureRegionOcrSilentCopyFromGestureBounds ||
+           cmd == BuiltinCommand::CaptureRegionTranslate;
+}
 
 class GestureDispatchWorker;
 
@@ -199,6 +212,13 @@ public:
     void setHudPosition(const std::string& position);
     std::string hudPosition() const;
 
+    /// 关闭标签页手势/命令回退策略 ("passthrough" 默认 | "smart_close", Issue #435)
+    void setCloseTabFallbackPolicy(const std::string& policy);
+    std::string closeTabFallbackPolicy() const;
+    CloseTabFallbackPolicy closeTabFallbackPolicyEnum() const noexcept {
+        return m_closeTabFallbackPolicy.load(std::memory_order_acquire);
+    }
+
     /// 定时暂停手势：minutes == 0 提前解除；>0 钳制至 [1, 180] 分钟并在到期后自动恢复
     bool pauseForMinutes(int minutes);
     /// 返回定时暂停剩余秒数（未定时暂停或已恢复时返回 0）
@@ -271,6 +291,21 @@ public:
 
     /// 删除 Profile（用于持久化失败后的回滚）。
     bool removeProfile(const std::string& name);
+
+    // ── 自定义自由形状管理 (/gesture/customShapes) ────────────────────────
+
+    /// 获取全部已保存的用户自定义自由形状快照
+    std::vector<CustomGestureShape> getCustomShapes() const;
+
+    /// 保存或更新用户自定义自由形状（自动归一化为 32 点并可选持久化）
+    std::optional<CustomGestureShape> saveCustomShape(
+        const std::string& name,
+        const std::vector<ShapeSamplePoint>& rawPoints,
+        const std::string& idOverride = "",
+        bool persist = true);
+
+    /// 删除指定用户自定义自由形状并可选持久化
+    bool deleteCustomShape(const std::string& shapeId, bool persist = true);
 
     // ── 作用域规则 ───────────────────────────────────────────────────────
 
@@ -419,7 +454,8 @@ private:
         HWND previousForeground,
         POINT startPt,
         POINT endPt,
-        bool isEdgeTriggered = false);
+        bool isEdgeTriggered = false,
+        std::optional<GestureSpatialContext> spatialContext = std::nullopt);
 
     /// 把被吞掉的触发键点击补发出去 (无有效手势时还原右键/中键的正常点击)
     void reinjectTriggerClick(MouseEventType triggerOverride = MouseEventType::Move,
@@ -439,7 +475,10 @@ private:
     bool checkMissedPhysicalReleaseLocked(std::chrono::steady_clock::time_point now,
                                           bool isFromMoveEvent);
 
-    void enqueueAction(GestureAction action, std::string traceId, HWND targetWindow = nullptr);
+    void enqueueAction(GestureAction action,
+                       std::string traceId,
+                       HWND targetWindow = nullptr,
+                       std::optional<GestureSpatialContext> spatialContext = std::nullopt);
     void enqueueCustomAction(std::string traceId, std::function<void()> task);
     void actionWorkerLoop(std::stop_token stopToken);
 
@@ -458,6 +497,7 @@ private:
     GestureRecognizer m_recognizer;
     ScopeRuleEngine m_scopeRules;
     std::unordered_map<std::string, GestureProfile> m_profiles;
+    std::vector<CustomGestureShape> m_customShapes;
     mutable std::shared_mutex m_profileMutex;
 
     // 状态
@@ -481,6 +521,7 @@ private:
     std::atomic<bool> m_enableRockerGestures{true};
     std::atomic<GestureBypassModifier> m_bypassModifier{GestureBypassModifier::None};
     std::atomic<GestureHudPosition> m_hudPosition{GestureHudPosition::Bottom};
+    std::atomic<CloseTabFallbackPolicy> m_closeTabFallbackPolicy{CloseTabFallbackPolicy::Passthrough};
     std::atomic<int64_t> m_timedPauseUntilMs{0};
     std::atomic<TriggerMode> m_configuredTriggerMode{TriggerMode::RightOnly}; // 持久化 /gesture/triggerButton 原始意图（单一事实源，不受 syncTriggerMask 临时升格污染）
     HWND m_gestureStartWindow = nullptr;  // 手势开始时光标下的顶层窗口（含设置窗）
@@ -510,6 +551,8 @@ private:
     bool m_compiledHasBareFallback = false;
     std::vector<CompiledShapeTemplate> m_compiledPrimaryShapes;
     std::vector<CompiledShapeTemplate> m_compiledBareShapes;
+    std::vector<CompiledNamedShapeTemplate> m_compiledPrimaryNamedShapes;
+    std::vector<CompiledNamedShapeTemplate> m_compiledBareNamedShapes;
     bool m_profileResolvedLocally = false;
     bool m_wheelExecutedDuringTracking = false;    // 按住触发键期间是否执行过滚轮手势
     bool m_rockerExecutedDuringTracking = false;   // 按住右键期间是否执行过 RButton+LClick / RButton+MClick 摇杆手势
@@ -598,6 +641,7 @@ private:
         GestureAction action;
         std::string traceId;
         HWND targetWindow = nullptr;
+        std::optional<GestureSpatialContext> spatialContext;
         std::function<void()> customTask;
     };
     std::mutex m_actionMutex;

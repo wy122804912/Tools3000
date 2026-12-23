@@ -158,6 +158,9 @@ const EXTRA_CLIPBOARD_KEYS: &[&str] = &[
     "densityStandard",
     "densityCompact",
     "tooltipListDensity",
+    "densityScopeHintText",
+    "densityScopeHintEnableBtn",
+    "densityScopeHintKeepBtn",
     "actionEditNote",
     "addNoteHint",
     "notePlaceholder",
@@ -195,6 +198,10 @@ const EXTRA_CLIPBOARD_KEYS: &[&str] = &[
     "devEscapeBtn",
     "devUnescapeBtn",
     "devCopyViewBtn",
+    "actionPinMoveTop",
+    "actionPinMoveUp",
+    "actionPinMoveDown",
+    "tipDragReorderPinned",
 ];
 
 fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
@@ -209,6 +216,9 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "densityStandard" => "标准双行",
             "densityCompact" => "紧凑单行",
             "tooltipListDensity" => "切换列表密度",
+            "densityScopeHintText" => "要按分类记住各自密度吗？（如全部紧凑、图片舒适）· 可随时在「设置 → 剪贴板」修改",
+            "densityScopeHintEnableBtn" => "开启分栏记忆",
+            "densityScopeHintKeepBtn" => "保持统一",
             "actionEditNote" => "编辑备注 (F2)",
             "addNoteHint" => "添加备注 (F2)...",
             "notePlaceholder" => "输入自定义备注，留空清除（另存图片优先使用此名）",
@@ -246,6 +256,10 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "devEscapeBtn" => "转义",
             "devUnescapeBtn" => "去转义",
             "devCopyViewBtn" => "复制当前视图",
+            "actionPinMoveTop" => "移至最顶 (Alt+Home)",
+            "actionPinMoveUp" => "上移一位 (Alt+↑)",
+            "actionPinMoveDown" => "下移一位 (Alt+↓)",
+            "tipDragReorderPinned" => "拖动调整置顶顺序 (Alt+↑/↓)",
             _ => "",
         },
         ClipboardLanguage::ZhTW => match key {
@@ -258,6 +272,9 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "densityStandard" => "標準雙行",
             "densityCompact" => "緊湊單行",
             "tooltipListDensity" => "切換清單密度",
+            "densityScopeHintText" => "要按分類記住各自密度嗎？（如全部緊湊、圖片舒適）· 可隨時在「設定 → 剪貼簿」修改",
+            "densityScopeHintEnableBtn" => "開啟分類記憶",
+            "densityScopeHintKeepBtn" => "保持統一",
             "actionEditNote" => "編輯備註 (F2)",
             "addNoteHint" => "新增備註 (F2)...",
             "notePlaceholder" => "輸入自訂備註，留空清除（另存圖片優先使用此名稱）",
@@ -295,6 +312,10 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "devEscapeBtn" => "轉義",
             "devUnescapeBtn" => "去轉義",
             "devCopyViewBtn" => "複製目前檢視",
+            "actionPinMoveTop" => "移至最頂 (Alt+Home)",
+            "actionPinMoveUp" => "上移一位 (Alt+↑)",
+            "actionPinMoveDown" => "下移一位 (Alt+↓)",
+            "tipDragReorderPinned" => "拖曳調整釘選順序 (Alt+↑/↓)",
             _ => "",
         },
         ClipboardLanguage::EnUS => match key {
@@ -307,6 +328,9 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "densityStandard" => "Standard",
             "densityCompact" => "Compact",
             "tooltipListDensity" => "Switch list density",
+            "densityScopeHintText" => "Remember density per category (e.g. Compact for All, Comfortable for Images)? Change anytime in Settings → Clipboard.",
+            "densityScopeHintEnableBtn" => "Enable Per-Category",
+            "densityScopeHintKeepBtn" => "Keep Unified",
             "actionEditNote" => "Edit Note (F2)",
             "addNoteHint" => "Add note (F2)...",
             "notePlaceholder" => "Enter custom note, leave empty to clear",
@@ -344,6 +368,10 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "devEscapeBtn" => "Escape",
             "devUnescapeBtn" => "Unescape",
             "devCopyViewBtn" => "Copy View",
+            "actionPinMoveTop" => "Move to Top (Alt+Home)",
+            "actionPinMoveUp" => "Move Up (Alt+↑)",
+            "actionPinMoveDown" => "Move Down (Alt+↓)",
+            "tipDragReorderPinned" => "Drag to reorder pinned items (Alt+↑/↓)",
             _ => "",
         },
         ClipboardLanguage::JaJP => match key {
@@ -356,6 +384,9 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "densityStandard" => "標準",
             "densityCompact" => "コンパクト",
             "tooltipListDensity" => "リスト密度を切り替え",
+            "densityScopeHintText" => "カテゴリごとにリスト密度を記憶しますか？（例：すべてはコンパクト、画像はゆったり）設定 → クリップボードでいつでも変更可能。",
+            "densityScopeHintEnableBtn" => "カテゴリ別に記憶",
+            "densityScopeHintKeepBtn" => "統一を維持",
             "actionEditNote" => "メモを編集 (F2)",
             "addNoteHint" => "メモを追加 (F2)...",
             "notePlaceholder" => "カスタムメモを入力（空欄でクリア）",
@@ -393,6 +424,10 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "devEscapeBtn" => "エスケープ",
             "devUnescapeBtn" => "アンエスケープ",
             "devCopyViewBtn" => "表示をコピー",
+            "actionPinMoveTop" => "一番上へ移動 (Alt+Home)",
+            "actionPinMoveUp" => "1つ上へ移動 (Alt+↑)",
+            "actionPinMoveDown" => "1つ下へ移動 (Alt+↓)",
+            "tipDragReorderPinned" => "ドラッグでピン留め順を変更 (Alt+↑/↓)",
             _ => "",
         },
         ClipboardLanguage::KoKR => match key {
@@ -405,6 +440,9 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "densityStandard" => "표준",
             "densityCompact" => "간략히",
             "tooltipListDensity" => "목록 밀도 전환",
+            "densityScopeHintText" => "카테고리별로 목록 밀도를 따로 기억할까요? (예: 전체는 간략히, 이미지는 여유롭게) 설정 → 클립보드에서 언제든 변경 가능합니다.",
+            "densityScopeHintEnableBtn" => "카테고리별 기억 켜기",
+            "densityScopeHintKeepBtn" => "통일 유지",
             "actionEditNote" => "메모 편집 (F2)",
             "addNoteHint" => "메모 추가 (F2)...",
             "notePlaceholder" => "사용자 지정 메모 입력 (비워 두면 삭제)",
@@ -442,6 +480,10 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "devEscapeBtn" => "이스케이프",
             "devUnescapeBtn" => "언이스케이프",
             "devCopyViewBtn" => "보기 복사",
+            "actionPinMoveTop" => "맨 위로 이동 (Alt+Home)",
+            "actionPinMoveUp" => "위로 이동 (Alt+↑)",
+            "actionPinMoveDown" => "아래로 이동 (Alt+↓)",
+            "tipDragReorderPinned" => "드래그하여 고정 순서 변경 (Alt+↑/↓)",
             _ => "",
         },
         ClipboardLanguage::RuRU => match key {
@@ -454,6 +496,9 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "densityStandard" => "Стандартный",
             "densityCompact" => "Компактный",
             "tooltipListDensity" => "Переключить плотность списка",
+            "densityScopeHintText" => "Запоминать плотность для каждой категории отдельно? Можно изменить в Настройки → Буфер обмена.",
+            "densityScopeHintEnableBtn" => "По категориям",
+            "densityScopeHintKeepBtn" => "Оставить единой",
             "actionEditNote" => "Изменить заметку (F2)",
             "addNoteHint" => "Добавить заметку (F2)...",
             "notePlaceholder" => "Введите заметку или оставьте пустым для очистки",
@@ -491,6 +536,10 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "devEscapeBtn" => "Экранировать",
             "devUnescapeBtn" => "Разэкранировать",
             "devCopyViewBtn" => "Копировать вид",
+            "actionPinMoveTop" => "В начало списка (Alt+Home)",
+            "actionPinMoveUp" => "Переместить вверх (Alt+↑)",
+            "actionPinMoveDown" => "Переместить вниз (Alt+↓)",
+            "tipDragReorderPinned" => "Перетащите для смены порядка (Alt+↑/↓)",
             _ => "",
         },
         ClipboardLanguage::PtBR => match key {
@@ -503,6 +552,9 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "densityStandard" => "Padrão",
             "densityCompact" => "Compacto",
             "tooltipListDensity" => "Alternar densidade da lista",
+            "densityScopeHintText" => "Lembrar a densidade por categoria (ex.: Compacto em Tudo, Confortável em Imagens)? Altere quando quiser em Configurações → Área de transferência.",
+            "densityScopeHintEnableBtn" => "Ativar por categoria",
+            "densityScopeHintKeepBtn" => "Manter unificada",
             "actionEditNote" => "Editar nota (F2)",
             "addNoteHint" => "Adicionar nota (F2)...",
             "notePlaceholder" => "Digite uma nota personalizada ou deixe vazio para limpar",
@@ -540,6 +592,10 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "devEscapeBtn" => "Escapar",
             "devUnescapeBtn" => "Desescapar",
             "devCopyViewBtn" => "Copiar vista",
+            "actionPinMoveTop" => "Mover para o topo (Alt+Home)",
+            "actionPinMoveUp" => "Mover para cima (Alt+↑)",
+            "actionPinMoveDown" => "Mover para baixo (Alt+↓)",
+            "tipDragReorderPinned" => "Arraste para reordenar fixados (Alt+↑/↓)",
             _ => "",
         },
         ClipboardLanguage::EsES => match key {
@@ -552,6 +608,9 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "densityStandard" => "Estándar",
             "densityCompact" => "Compacta",
             "tooltipListDensity" => "Cambiar densidad de la lista",
+            "densityScopeHintText" => "¿Recordar la densidad por categoría (p. ej., Compacta en Todo, Cómoda en Imágenes)? Cámbialo en Configuración → Portapapeles.",
+            "densityScopeHintEnableBtn" => "Activar por categoría",
+            "densityScopeHintKeepBtn" => "Mantener unificada",
             "actionEditNote" => "Editar nota (F2)",
             "addNoteHint" => "Añadir nota (F2)...",
             "notePlaceholder" => "Escribe una nota o déjalo vacío para borrar",
@@ -589,6 +648,10 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "devEscapeBtn" => "Escapar",
             "devUnescapeBtn" => "Desescapar",
             "devCopyViewBtn" => "Copiar vista",
+            "actionPinMoveTop" => "Mover al principio (Alt+Home)",
+            "actionPinMoveUp" => "Subir (Alt+↑)",
+            "actionPinMoveDown" => "Bajar (Alt+↓)",
+            "tipDragReorderPinned" => "Arrastra para reordenar fijados (Alt+↑/↓)",
             _ => "",
         },
         ClipboardLanguage::DeDE => match key {
@@ -601,6 +664,9 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "densityStandard" => "Standardansicht",
             "densityCompact" => "Kompakt",
             "tooltipListDensity" => "Listendichte wechseln",
+            "densityScopeHintText" => "Listendichte je Kategorie getrennt merken (z. B. Kompakt für Alle, Komfortabel für Bilder)? Jederzeit unter Einstellungen → Zwischenablage änderbar.",
+            "densityScopeHintEnableBtn" => "Pro Kategorie aktivieren",
+            "densityScopeHintKeepBtn" => "Einheitlich behalten",
             "actionEditNote" => "Notiz bearbeiten (F2)",
             "addNoteHint" => "Notiz hinzufügen (F2)...",
             "notePlaceholder" => "Eigene Notiz eingeben, leer lassen zum Löschen",
@@ -638,6 +704,10 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "devEscapeBtn" => "Maskieren",
             "devUnescapeBtn" => "Demaskieren",
             "devCopyViewBtn" => "Ansicht kopieren",
+            "actionPinMoveTop" => "Ganz nach oben (Alt+Home)",
+            "actionPinMoveUp" => "Nach oben (Alt+↑)",
+            "actionPinMoveDown" => "Nach unten (Alt+↓)",
+            "tipDragReorderPinned" => "Ziehen zum Sortieren (Alt+↑/↓)",
             _ => "",
         },
         ClipboardLanguage::FrFR => match key {
@@ -650,6 +720,9 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "densityStandard" => "Vue standard",
             "densityCompact" => "Vue compacte",
             "tooltipListDensity" => "Changer la densité de la liste",
+            "densityScopeHintText" => "Mémoriser la densité par catégorie (ex. Compacte pour Tout, Confortable pour Images) ? Modifiable dans Paramètres → Presse-papiers.",
+            "densityScopeHintEnableBtn" => "Activer par catégorie",
+            "densityScopeHintKeepBtn" => "Garder unifiée",
             "actionEditNote" => "Modifier la note (F2)",
             "addNoteHint" => "Ajouter une note (F2)...",
             "notePlaceholder" => "Saisissez une note, laissez vide pour effacer",
@@ -687,6 +760,10 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "devEscapeBtn" => "Échapper",
             "devUnescapeBtn" => "Déséchapper",
             "devCopyViewBtn" => "Copier la vue",
+            "actionPinMoveTop" => "Placer en haut (Alt+Home)",
+            "actionPinMoveUp" => "Monter (Alt+↑)",
+            "actionPinMoveDown" => "Descendre (Alt+↓)",
+            "tipDragReorderPinned" => "Glisser pour réordonner (Alt+↑/↓)",
             _ => "",
         },
         ClipboardLanguage::PlPL => match key {
@@ -699,6 +776,9 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "densityStandard" => "Standardowy",
             "densityCompact" => "Kompaktowy",
             "tooltipListDensity" => "Przełącz gęstość listy",
+            "densityScopeHintText" => "Zapamiętywać gęstość osobno dla każdej kategorii? Możesz to zmienić w Ustawienia → Schowek.",
+            "densityScopeHintEnableBtn" => "Włącz wg kategorii",
+            "densityScopeHintKeepBtn" => "Zachowaj jednolitą",
             "actionEditNote" => "Edytuj notatkę (F2)",
             "addNoteHint" => "Dodaj notatkę (F2)...",
             "notePlaceholder" => "Wpisz własną notatkę, pozostaw puste aby wyczyścić",
@@ -736,6 +816,10 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "devEscapeBtn" => "Eskejpuj",
             "devUnescapeBtn" => "Odeskejpuj",
             "devCopyViewBtn" => "Kopiuj widok",
+            "actionPinMoveTop" => "Przenieś na górę (Alt+Home)",
+            "actionPinMoveUp" => "Przenieś w górę (Alt+↑)",
+            "actionPinMoveDown" => "Przenieś w dół (Alt+↓)",
+            "tipDragReorderPinned" => "Przeciągnij, aby zmienić kolejność (Alt+↑/↓)",
             _ => "",
         },
         ClipboardLanguage::TrTR => match key {
@@ -748,6 +832,9 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "densityStandard" => "Standart",
             "densityCompact" => "Sıkı",
             "tooltipListDensity" => "Liste yoğunluğunu değiştir",
+            "densityScopeHintText" => "Liste yoğunluğu kategori başına ayrı hatırlansın mı? Ayarlar → Pano bölümünden istediğiniz zaman değiştirebilirsiniz.",
+            "densityScopeHintEnableBtn" => "Kategori Bazlı Aç",
+            "densityScopeHintKeepBtn" => "Tek Düzen Kalsın",
             "actionEditNote" => "Notu düzenle (F2)",
             "addNoteHint" => "Not ekle (F2)...",
             "notePlaceholder" => "Özel not girin, temizlemek için boş bırakın",
@@ -785,6 +872,10 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "devEscapeBtn" => "Kaçış ekle",
             "devUnescapeBtn" => "Kaçış kaldır",
             "devCopyViewBtn" => "Görünümü kopyala",
+            "actionPinMoveTop" => "En üste taşı (Alt+Home)",
+            "actionPinMoveUp" => "Yukarı taşı (Alt+↑)",
+            "actionPinMoveDown" => "Aşağı taşı (Alt+↓)",
+            "tipDragReorderPinned" => "Sıralamak için sürükleyin (Alt+↑/↓)",
             _ => "",
         },
         ClipboardLanguage::ViVN => match key {
@@ -797,6 +888,9 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "densityStandard" => "Tiêu chuẩn",
             "densityCompact" => "Gọn nhẹ",
             "tooltipListDensity" => "Chuyển mật độ danh sách",
+            "densityScopeHintText" => "Nhớ mật độ riêng cho từng danh mục (vd: Gọn nhẹ cho Tất cả, Thoải mái cho Hình ảnh)? Đổi bất kỳ lúc nào trong Cài đặt → Bảng tạm.",
+            "densityScopeHintEnableBtn" => "Bật theo danh mục",
+            "densityScopeHintKeepBtn" => "Giữ thống nhất",
             "actionEditNote" => "Sửa ghi chú (F2)",
             "addNoteHint" => "Thêm ghi chú (F2)...",
             "notePlaceholder" => "Nhập ghi chú tùy chỉnh, để trống để xóa",
@@ -834,6 +928,10 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "devEscapeBtn" => "Thoát ký tự",
             "devUnescapeBtn" => "Gỡ thoát",
             "devCopyViewBtn" => "Chép chế độ xem",
+            "actionPinMoveTop" => "Đưa lên đầu (Alt+Home)",
+            "actionPinMoveUp" => "Di chuyển lên (Alt+↑)",
+            "actionPinMoveDown" => "Di chuyển xuống (Alt+↓)",
+            "tipDragReorderPinned" => "Kéo để sắp xếp mục đã ghim (Alt+↑/↓)",
             _ => "",
         },
         ClipboardLanguage::ItIT => match key {
@@ -846,6 +944,9 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "densityStandard" => "Predefinita",
             "densityCompact" => "Compatta",
             "tooltipListDensity" => "Cambia densità elenco",
+            "densityScopeHintText" => "Ricordare la densità per ogni categoria (es. Compatta per Tutto, Comoda per Immagini)? Modificabile in Impostazioni → Appunti.",
+            "densityScopeHintEnableBtn" => "Attiva per categoria",
+            "densityScopeHintKeepBtn" => "Mantieni unificata",
             "actionEditNote" => "Modifica nota (F2)",
             "addNoteHint" => "Aggiungi nota (F2)...",
             "notePlaceholder" => "Inserisci una nota, lascia vuoto per cancellare",
@@ -883,6 +984,10 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "devEscapeBtn" => "Sequenza escape",
             "devUnescapeBtn" => "Rimuovi escape",
             "devCopyViewBtn" => "Copia vista",
+            "actionPinMoveTop" => "Sposta in cima (Alt+Home)",
+            "actionPinMoveUp" => "Sposta su (Alt+↑)",
+            "actionPinMoveDown" => "Sposta giù (Alt+↓)",
+            "tipDragReorderPinned" => "Trascina per riordinare (Alt+↑/↓)",
             _ => "",
         },
         ClipboardLanguage::IdID => match key {
@@ -895,6 +1000,9 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "densityStandard" => "Standar",
             "densityCompact" => "Ringkas",
             "tooltipListDensity" => "Ubah kepadatan daftar",
+            "densityScopeHintText" => "Ingat kepadatan terpisah untuk tiap kategori (mis. Ringkas untuk Semua, Nyaman untuk Gambar)? Ubah kapan saja di Pengaturan → Papan Klip.",
+            "densityScopeHintEnableBtn" => "Aktifkan per Kategori",
+            "densityScopeHintKeepBtn" => "Tetap Seragam",
             "actionEditNote" => "Edit catatan (F2)",
             "addNoteHint" => "Tambah catatan (F2)...",
             "notePlaceholder" => "Masukkan catatan khusus, kosongkan untuk menghapus",
@@ -932,6 +1040,10 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "devEscapeBtn" => "Loloskan",
             "devUnescapeBtn" => "Batalkan lolos",
             "devCopyViewBtn" => "Salin tampilan",
+            "actionPinMoveTop" => "Pindahkan ke atas (Alt+Home)",
+            "actionPinMoveUp" => "Geser ke atas (Alt+↑)",
+            "actionPinMoveDown" => "Geser ke bawah (Alt+↓)",
+            "tipDragReorderPinned" => "Seret untuk mengurutkan pin (Alt+↑/↓)",
             _ => "",
         },
         ClipboardLanguage::ArSA => match key {
@@ -944,6 +1056,9 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "densityStandard" => "قياسي",
             "densityCompact" => "مضغوط",
             "tooltipListDensity" => "تبديل كثافة القائمة",
+            "densityScopeHintText" => "هل تريد تذكر كثافة القائمة لكل فئة على حدة؟ يمكنك تغيير ذلك في أي وقت من الإعدادات ← الحافظة.",
+            "densityScopeHintEnableBtn" => "تفعيل حسب الفئة",
+            "densityScopeHintKeepBtn" => "الإبقاء موحداً",
             "actionEditNote" => "تعديل الملاحظة (F2)",
             "addNoteHint" => "إضافة ملاحظة (F2)...",
             "notePlaceholder" => "أدخل ملاحظة مخصصة أو اتركه فارغاً للمسح",
@@ -981,6 +1096,10 @@ fn lookup_extra_builtin(lang: ClipboardLanguage, key: &str) -> &'static str {
             "devEscapeBtn" => "تهريب",
             "devUnescapeBtn" => "إلغاء التهريب",
             "devCopyViewBtn" => "نسخ العرض",
+            "actionPinMoveTop" => "نقل إلى الأعلى (Alt+Home)",
+            "actionPinMoveUp" => "تحريك لأعلى (Alt+↑)",
+            "actionPinMoveDown" => "تحريك لأسفل (Alt+↓)",
+            "tipDragReorderPinned" => "اسحب لإعادة ترتيب المثبتة (Alt+↑/↓)",
             _ => "",
         },
     }
@@ -1039,19 +1158,36 @@ mod tests {
         })
     }
 
+    fn contains_han(s: &str) -> bool {
+        s.chars().any(|c| {
+            let cp = c as u32;
+            (0x4E00..=0x9FFF).contains(&cp) || (0x3400..=0x4DBF).contains(&cp)
+        })
+    }
+
     #[test]
     fn all_16_languages_have_100_percent_non_empty_zero_emoji_keys() {
         assert!(ALL_CLIPBOARD_KEYS.len() >= 120, "expected >= 120 clipboard i18n keys");
         for &lang in &ClipboardLanguage::ALL {
+            let forbid_han = !matches!(
+                lang,
+                ClipboardLanguage::ZhCN | ClipboardLanguage::ZhTW | ClipboardLanguage::JaJP
+            );
             for &key in ALL_CLIPBOARD_KEYS {
                 let val = lookup_builtin(lang, key);
                 assert!(!val.is_empty(), "empty translation for {:?}.{}", lang, key);
                 assert!(!contains_emoji(val), "emoji detected in {:?}.{}: {}", lang, key, val);
+                if forbid_han {
+                    assert!(!contains_han(val), "Han script detected in {:?}.{}: {}", lang, key, val);
+                }
             }
             for &key in EXTRA_CLIPBOARD_KEYS {
                 let val = lookup_extra_builtin(lang, key);
                 assert!(!val.is_empty(), "empty extra translation for {:?}.{}", lang, key);
                 assert!(!contains_emoji(val), "emoji detected in extra {:?}.{}: {}", lang, key, val);
+                if forbid_han {
+                    assert!(!contains_han(val), "Han script detected in extra {:?}.{}: {}", lang, key, val);
+                }
                 if lang != ClipboardLanguage::EnUS {
                     let en_val = lookup_extra_builtin(ClipboardLanguage::EnUS, key);
                     assert_ne!(val, en_val, "untranslated extra key {:?}.{}", lang, key);
