@@ -1,4 +1,4 @@
-//! Google Drive desktop folder sync. Drafts live only on the general page.
+//! Google Drive desktop folder sync. Drafts live only on the backup page.
 //! Never route passphrases through generic configuration or cached RPC results.
 use super::*;
 use gpui_kit::component::input::InputState;
@@ -78,7 +78,7 @@ impl SettingsAppView {
         if saved {
             self.ui_flags.remove(SAVING);
         }
-        if self.active_page != "general" {
+        if self.active_page != "backup" {
             return;
         }
         let Some(form) = settings(&result) else {

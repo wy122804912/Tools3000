@@ -2148,7 +2148,7 @@ impl SettingsAppView {
         let prev_page = self.active_page.clone();
         let target = if find_page_by_id(page).is_some() { page } else { "general" };
         if prev_page != target {
-            if prev_page == "general" {
+            if prev_page == "backup" {
                 self.domains.remove("_drive_sync_draft");
                 self.ui_flags.remove("_drive_requested");
                 self.ui_flags.remove("_drive_loading");
