@@ -790,7 +790,7 @@ impl Toolbox {
                         },
                     )),
                 )
-                .child(
+                .children(self.config.allows(Tool::Json).then(||
                     view::button("bc-to-json", "file-code-2", t("devToolboxBackend.sendToJson"), p, false)
                         .on_click(cx.listener(|this, _, w, cx| {
                             let out = this.backend.convert_output.clone();
@@ -798,8 +798,8 @@ impl Toolbox {
                                 this.switch(Tool::Json, w, cx);
                                 this.submit(Source::Paste(out), w, cx);
                             }
-                        })),
-                ),
+                        }))
+                )),
         )
     }
 }

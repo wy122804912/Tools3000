@@ -9,11 +9,23 @@ use gpui_kit::{
     Div,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostsAction {
+    Load,
+    Save,
+    Groups,
+}
+
 pub(super) struct SysEnvState {
     pub hosts_store: hosts::HostsStore,
     pub selected_host_idx: usize,
     pub hosts_editor: Entity<TextareaState>,
     pub hosts_status: String,
+    system_editor: Entity<TextareaState>,
+    hosts_original: Option<String>,
+    hosts_confirm: Option<HostsAction>,
+    hosts_busy: bool,
+    hosts_system: bool,
 
     pub env_store: env_mgr::EnvProfilesStore,
     pub selected_env_idx: usize,
@@ -30,6 +42,14 @@ pub(super) struct SysEnvState {
 
 impl SysEnvState {
     pub fn new(root: &Path, w: &mut Window, cx: &mut Context<Toolbox>) -> Self {
+        let system_editor = cx.new(|cx| TextareaState::new(w, cx).rows(16).soft_wrap(false));
+        cx.subscribe_in(&system_editor, w, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) && this.sysenv.hosts_confirm.take().is_some() {
+                this.sysenv.hosts_status.clear();
+                cx.notify();
+            }
+        })
+        .detach();
         let hosts_store = hosts::load_store(root);
         let first_host_entries = hosts_store
             .groups
@@ -44,6 +64,10 @@ impl SysEnvState {
         });
         cx.subscribe_in(&hosts_editor, w, |this, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
+                if this.sysenv.hosts_confirm.take().is_some() {
+                    this.sysenv.hosts_status.clear();
+                    cx.notify();
+                }
                 let txt = this.sysenv.hosts_editor.read(cx).value().to_string();
                 let idx = this.sysenv.selected_host_idx;
                 if let Some(g) = this.sysenv.hosts_store.groups.get_mut(idx) {
@@ -114,6 +138,11 @@ impl SysEnvState {
             selected_host_idx: 0,
             hosts_editor,
             hosts_status: String::new(),
+            system_editor,
+            hosts_original: None,
+            hosts_confirm: None,
+            hosts_busy: false,
+            hosts_system: false,
             env_store,
             selected_env_idx: 0,
             env_editor,
@@ -148,6 +177,9 @@ impl Toolbox {
 
     pub(super) fn render_clip_detect_banner(&self, p: GpuiPalette, cx: &mut Context<Self>) -> Option<Div> {
         let det = self.sysenv.detected_clip.as_ref()?;
+        if !self.config.allows(det.tool) {
+            return None;
+        }
         let label = t(det.label_key);
         let det_clone = det.clone();
         Some(
@@ -273,15 +305,148 @@ impl Toolbox {
         bar
     }
 
+    fn hosts_action(&mut self, action: HostsAction, w: &mut Window, cx: &mut Context<Self>) {
+        if self.sysenv.hosts_busy {
+            return;
+        }
+        let original = self.sysenv.hosts_original.clone();
+        let text = self.sysenv.system_editor.read(cx).value().to_string();
+        let dirty = original
+            .as_ref()
+            .is_some_and(|s| hosts::editor_text(s) != text);
+        if action == HostsAction::Groups && dirty {
+            self.sysenv.hosts_status = tr("请先保存或放弃系统 Hosts 修改").to_string();
+            cx.notify();
+            return;
+        }
+        if (action != HostsAction::Load || dirty) && self.sysenv.hosts_confirm != Some(action) {
+            self.sysenv.hosts_confirm = Some(action);
+            self.sysenv.hosts_status = if action == HostsAction::Load {
+                tr("确认放弃修改")
+            } else {
+                tr("保存前请检查内容，系统将保留原文件备份")
+            }
+            .to_string();
+            cx.notify();
+            return;
+        }
+        self.sysenv.hosts_confirm = None;
+        let groups = self.sysenv.hosts_store.clone();
+        if action == HostsAction::Groups {
+            if let Err(e) = hosts::save_store(&self.root, &groups) {
+                self.sysenv.hosts_status = e;
+                cx.notify();
+                return;
+            }
+        }
+        self.sysenv.hosts_busy = true;
+        self.sysenv.hosts_status = tr("处理中…").to_string();
+        cx.notify();
+        cx.spawn_in(w, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match action {
+                        HostsAction::Load => hosts::read_system().map(|s| (s, String::new())),
+                        HostsAction::Save => match original {
+                            Some(s) => hosts::save_system(&s, &text),
+                            None => Err(tr("保存失败或已取消").to_string()),
+                        },
+                        HostsAction::Groups => hosts::apply_to_system_hosts(&groups.groups),
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, w, cx| {
+                this.sysenv.hosts_busy = false;
+                match result {
+                    Ok((raw, status)) => {
+                        let value = hosts::editor_text(&raw);
+                        this.sysenv.hosts_original = Some(raw);
+                        this.sysenv
+                            .system_editor
+                            .update(cx, |ed, cx| ed.set_value(value, w, cx));
+                        this.sysenv.hosts_status = status;
+                    }
+                    Err(e) => this.sysenv.hosts_status = e,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn system_hosts_page(&self, mut root: Div, p: GpuiPalette, cx: &mut Context<Self>) -> Div {
+        let mut bar = h_flex().w_full().flex_wrap().gap(px(6.)).child(
+            view::button("hosts-load", "refresh-cw", tr("重新载入"), p, false).on_click(
+                cx.listener(|this, _, w, cx| this.hosts_action(HostsAction::Load, w, cx)),
+            ),
+        );
+        if self.sysenv.hosts_original.is_some() {
+            bar = bar.child(
+                view::button("hosts-save", "save", tr("保存"), p, true).on_click(
+                    cx.listener(|this, _, w, cx| this.hosts_action(HostsAction::Save, w, cx)),
+                ),
+            );
+        }
+        root = root.child(bar).child(
+            div()
+                .text_color(p.text_muted)
+                .child(hosts::system_hosts_path().display().to_string()),
+        );
+        if self.sysenv.hosts_original.is_some() {
+            root = root.child(
+                div()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .bg(p.surface_bg)
+                    .overflow_hidden()
+                    .child(Textarea::new(&self.sysenv.system_editor)),
+            );
+        }
+        root.child(
+            div()
+                .text_color(p.text_secondary)
+                .child(self.sysenv.hosts_status.clone()),
+        )
+    }
+
     pub(super) fn render_hosts_tool(&self, p: GpuiPalette, cx: &mut Context<Self>) -> Div {
         let mut root = v_flex().w_full().flex_1().min_h_0().gap(px(8.)).py(px(10.));
         let mut tabs = h_flex().w_full().flex_wrap().gap(px(6.));
+        if self.sysenv.hosts_busy {
+            return root.child(self.sysenv.hosts_status.clone());
+        }
+        tabs = tabs.child(
+            view::button(
+                "host-system",
+                "file-code-2",
+                tr("系统 Hosts"),
+                p,
+                self.sysenv.hosts_system,
+            )
+            .on_click(cx.listener(|this, _, w, cx| {
+                this.sysenv.hosts_system = true;
+                this.sysenv.hosts_confirm = None;
+                this.sysenv.hosts_status.clear();
+                if this.sysenv.hosts_original.is_none() {
+                    this.hosts_action(HostsAction::Load, w, cx)
+                }
+                cx.notify();
+            })),
+        );
         for (ix, g) in self.sysenv.hosts_store.groups.iter().enumerate() {
-            let selected = ix == self.sysenv.selected_host_idx;
+            let selected = !self.sysenv.hosts_system && ix == self.sysenv.selected_host_idx;
             let label = format!("{} {}", if g.enabled { "[ON]" } else { "[OFF]" }, g.name);
             tabs = tabs.child(
                 view::button(("host-grp", ix), "", label, p, selected).on_click(cx.listener(
                     move |this, _, w, cx| {
+                        this.sysenv.hosts_system = false;
+                        this.sysenv.hosts_confirm = None;
+                        this.sysenv.hosts_status.clear();
                         this.sysenv.selected_host_idx = ix;
                         if let Some(grp) = this.sysenv.hosts_store.groups.get(ix) {
                             let val = grp.entries.clone();
@@ -295,6 +460,34 @@ impl Toolbox {
             );
         }
         root = root.child(tabs);
+        if let Some(action) = self.sysenv.hosts_confirm {
+            let label = if action == HostsAction::Load {
+                tr("确认放弃修改")
+            } else {
+                tr("确认覆盖并备份")
+            };
+            root = root.child(
+                h_flex()
+                    .gap(px(6.))
+                    .child(
+                        view::button("host-confirm", "check", label, p, true).on_click(
+                            cx.listener(move |this, _, w, cx| this.hosts_action(action, w, cx)),
+                        ),
+                    )
+                    .child(
+                        view::button("host-cancel", "x", tr("取消"), p, false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.sysenv.hosts_confirm = None;
+                                this.sysenv.hosts_status.clear();
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            );
+        }
+        if self.sysenv.hosts_system {
+            return self.system_hosts_page(root, p, cx);
+        }
 
         let enabled = self
             .sysenv
@@ -318,6 +511,8 @@ impl Toolbox {
                         enabled,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.sysenv.hosts_confirm = None;
+                        this.sysenv.hosts_status.clear();
                         let idx = this.sysenv.selected_host_idx;
                         if let Some(g) = this.sysenv.hosts_store.groups.get_mut(idx) {
                             g.enabled = !g.enabled;
@@ -334,14 +529,9 @@ impl Toolbox {
                         p,
                         true,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let _ = hosts::save_store(&this.root, &this.sysenv.hosts_store);
-                        match hosts::apply_to_system_hosts(&this.sysenv.hosts_store.groups) {
-                            Ok(msg) => this.sysenv.hosts_status = msg,
-                            Err(e) => this.sysenv.hosts_status = e,
-                        }
-                        cx.notify();
-                    })),
+                    .on_click(
+                        cx.listener(|this, _, w, cx| this.hosts_action(HostsAction::Groups, w, cx)),
+                    ),
                 )
                 .child(
                     view::button(

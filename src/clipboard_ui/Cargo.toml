@@ -10,6 +10,9 @@ name = "Tools3000_ClipboardUi"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+base64 = "0.22.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+shlex = "2.0.1"
 slint = { version = "1.19.1", default-features = false, features = [
     "std",
     "compat-1-2",

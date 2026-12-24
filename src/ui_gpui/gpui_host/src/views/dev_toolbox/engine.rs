@@ -18,6 +18,8 @@ mod qr;
 pub mod regex_tool;
 pub use credentials::Password;
 mod delimiter;
+pub mod sets;
+pub mod table;
 pub use delimiter::{JoinWith, SplitBy};
 mod json;
 mod math;
@@ -47,6 +49,8 @@ pub enum Tool {
     Calculator,
     Statistics,
     Delimiter,
+    Sets,
+    Table,
     Token,
     Qr,
 }
@@ -81,6 +85,7 @@ pub struct Options {
     pub utc: bool,
     pub image_encode: bool,
     pub qr_generate: bool,
+    pub list: sets::ListOptions,
     pub split_by: SplitBy,
     pub join_with: JoinWith,
     pub auto_detect_clipboard: bool,
@@ -100,6 +105,7 @@ impl Default for Options {
             utc: false,
             image_encode: true,
             qr_generate: true,
+            list: Default::default(),
             split_by: Default::default(),
             join_with: Default::default(),
             auto_detect_clipboard: true,
@@ -109,6 +115,9 @@ impl Default for Options {
 }
 
 impl Options {
+    pub fn list_tool(self) -> bool {
+        matches!(self.tool, Tool::Delimiter | Tool::Sets)
+    }
     pub fn live(self) -> bool {
         matches!(self.tool, Tool::Calculator | Tool::Statistics)
     }
@@ -190,7 +199,7 @@ pub fn run(request: &Request) -> Result<Output, ToolError> {
         return Err(ToolError::new("Input exceeds 10 MiB"));
     }
     let output = match opts.tool {
-        Tool::Diff | Tool::Cron | Tool::Regex | Tool::BackendConvert | Tool::Hosts | Tool::Env => {
+        Tool::Table | Tool::Diff | Tool::Cron | Tool::Regex | Tool::BackendConvert | Tool::Hosts | Tool::Env => {
             return Ok(Output::default())
         }
         Tool::Curl => return Err(ToolError::new("Invalid Bash cURL")),
@@ -200,6 +209,7 @@ pub fn run(request: &Request) -> Result<Output, ToolError> {
         Tool::Image => return picture::convert(request),
         Tool::Password => opts.password.generate()?,
         Tool::Calculator => math::calculate(&request.input)?,
+        Tool::Sets => return sets::convert(request),
         Tool::Delimiter => return delimiter::convert(request),
         Tool::Statistics => {
             return Ok(Output {

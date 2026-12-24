@@ -1,7 +1,9 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // dev_preview.rs — 剪贴板预览面板结构化格式嗅探、美化、压缩、转义与 JSONPath 提取
-//                  纯 Rust 实现（零新 crate 依赖），仅在选中单条详情时按需调用。
+//                  本地离线解析，仅在选中单条详情时按需调用。
 // ─────────────────────────────────────────────────────────────────────────────
+
+mod conversions;
 
 use serde_json::Value;
 
@@ -16,6 +18,9 @@ pub enum DetectedFormat {
     Sql,
     Xml,
     UrlQuery,
+    Jwt,
+    Curl,
+    UnixTime,
 }
 
 impl DetectedFormat {
@@ -26,11 +31,14 @@ impl DetectedFormat {
             Self::Sql => "SQL",
             Self::Xml => "XML",
             Self::UrlQuery => "URL",
+            Self::Curl => "cURL → JSON",
+            Self::Jwt => "JWT",
+            Self::UnixTime => "Unix ⇄ ISO 8601",
         }
     }
 
     pub fn is_json(self) -> bool {
-        matches!(self, Self::Json | Self::EscapedJson)
+        matches!(self, Self::Json | Self::EscapedJson | Self::Curl | Self::Jwt)
     }
 }
 
@@ -71,6 +79,10 @@ pub fn analyze(input: &str) -> Option<StructuredPreview> {
         if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
             return Some(build_json_preview(DetectedFormat::Json, &value));
         }
+    }
+
+    if let Some(preview) = conversions::convert(trimmed) {
+        return Some(preview);
     }
 
     // 2. 转义 JSON（外层为 JSON 字符串包裹的 JSON，或裸露 \"key\": 片段）
@@ -130,7 +142,44 @@ pub fn analyze(input: &str) -> Option<StructuredPreview> {
         }
     }
 
+    if ["http://", "https://", "www.", "ftp://", "http%3a", "https%3a", "ftp%3a"].iter().any(|scheme| {
+        trimmed.get(..scheme.len()).is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+    }) || (trimmed.contains('%') && url_transform(trimmed, true).is_some()) {
+        return Some(StructuredPreview {
+            format: DetectedFormat::UrlQuery,
+            formatted_text: url_transform(trimmed, true).unwrap_or_else(|| trimmed.to_string()),
+            minified_json: None,
+            json_paths: vec![],
+            url_params: vec![],
+        });
+    }
     None
+}
+
+/// Percent encoding for entire links. A literal '+' stays a plus (not form input).
+pub fn url_transform(text: &str, decode: bool) -> Option<String> {
+    if !decode {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(text.len());
+        for b in text.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-'|b'_'|b'.'|b'~') {
+                out.push(b as char);
+            } else {
+                write!(out, "%{b:02X}").unwrap();
+            }
+        }
+        return Some(out);
+    }
+    let mut raw = text.bytes();
+    let mut out = Vec::with_capacity(text.len());
+    while let Some(b) = raw.next() {
+        let byte = if b == b'%' {
+            hex_val(raw.next()?)? * 16 + hex_val(raw.next()?)?
+        } else { b };
+        if byte == 0 { return None; }
+        out.push(byte);
+    }
+    String::from_utf8(out).ok()
 }
 
 pub fn escape_text(input: &str) -> String {
@@ -692,6 +741,21 @@ mod tests {
         assert_eq!(xml.format, DetectedFormat::Xml);
         assert!(xml.formatted_text.contains("\n  <item id=\"1\">hi</item>"));
         assert!(xml.formatted_text.contains("\n  <empty/>"));
+    }
+
+    #[test]
+    fn link_conversions_are_strict_and_reversible() {
+        let link = "https://example.org/路径 1+2";
+        let encoded = url_transform(link, false).unwrap();
+        assert!(encoded.ends_with("%201%2B2"));
+        for text in [link, &encoded] {
+            assert_eq!(analyze(text).unwrap().format, DetectedFormat::UrlQuery);
+        }
+        assert_eq!(url_transform(&encoded, true).as_deref(), Some(link));
+        assert_eq!(url_transform("+", true).as_deref(), Some("+"));
+        for invalid in ["%", "%FF", "%Q0", "%00"] {
+            assert!(url_transform(invalid, true).is_none());
+        }
     }
 
     #[test]

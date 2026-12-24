@@ -32,9 +32,22 @@ inline constexpr HistoryLimit kLimits[] = {
     {"codecMaxDays", 90, 3650}, {"codecMaxItems", 500, 5000}, {"codecMaxMiB", 100, 2048},
 };
 
+inline constexpr const char* kTools[] = {
+    "toolJsonEnabled", "toolTableEnabled", "toolDiffEnabled",
+    "toolCurlEnabled", "toolCronEnabled", "toolRegexEnabled",
+    "toolBackendConvertEnabled", "toolCalculatorEnabled", "toolStatisticsEnabled",
+    "toolDelimiterEnabled", "toolSetsEnabled", "toolTextEnabled",
+    "toolTimeEnabled", "toolImageEnabled", "toolQrEnabled",
+    "toolTokenEnabled", "toolPasswordEnabled", "toolHostsEnabled",
+    "toolEnvEnabled",
+};
+
 inline bool isValidField(const std::string& key, const json& value) {
     if (key == "enabled" || key == "jsonHistoryEnabled" || key == "codecHistoryEnabled") {
         return value.is_boolean();
+    }
+    for (const auto* name : kTools) {
+        if (key == name) return value.is_boolean();
     }
     for (const auto& limit : kLimits) {
         if (key == limit.name) {
@@ -46,6 +59,7 @@ inline bool isValidField(const std::string& key, const json& value) {
 
 inline json settings() {
     json result = {{"jsonHistoryEnabled", true}, {"codecHistoryEnabled", true}};
+    for (const auto* name : kTools) result[name] = true;
     for (const auto& limit : kLimits) result[limit.name] = limit.defaultValue;
     const auto stored = ConfigManager::instance().get<json>("/dev_toolbox");
     if (stored.is_object()) {

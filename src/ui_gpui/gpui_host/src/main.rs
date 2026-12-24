@@ -1911,6 +1911,9 @@ fn execute_quick_add_todo_json(payload: &Value) -> Result<(), String> {
 }
 
 fn main() {
+    if let Some(code) = views::dev_toolbox::hosts_save_helper() {
+        std::process::exit(code);
+    }
     // 5ms 无头零 GPU 快捷入待办模式（当 GPUI 宿主已退场归 0 MB 时供动作流/超级面板瞬时写库不拉起界面）
     if let Some(raw_json) = parse_flag_value("--quick-add-json") {
         let ok = serde_json::from_str::<Value>(&raw_json)

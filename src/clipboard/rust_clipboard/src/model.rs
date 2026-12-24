@@ -130,6 +130,89 @@ pub struct ClipboardEntry {
     pub search_blob_lower: String,
 }
 
+/// 无通配符时沿用包含搜索。% 表示任意长度的字符，\% 搜索字面百分号。
+/// 同一查询的多个词仍按 AND 组合。预拆模式，避免逐条分配或正则回溯。
+pub(crate) enum SearchTerm {
+    Contains(String),
+    Pattern {
+        prefix: String,
+        middle: Vec<String>,
+        suffix: String,
+    },
+}
+
+impl SearchTerm {
+    pub(crate) fn parse(query: &str) -> Vec<Self> {
+        query.split_whitespace().map(|word| {
+            let lower = word.to_lowercase();
+            if !lower.contains('%') {
+                return Self::Contains(lower);
+            }
+            let mut parts = Vec::new();
+            let mut part = String::new();
+            let mut chars = lower.chars().peekable();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' if chars.peek() == Some(&'%') => {
+                        chars.next();
+                        part.push('%');
+                    }
+                    '%' => parts.push(std::mem::take(&mut part)),
+                    _ => part.push(c),
+                }
+            }
+            if parts.is_empty() {
+                return Self::Contains(part);
+            }
+            let prefix = parts.remove(0);
+            parts.retain(|s| !s.is_empty());
+            Self::Pattern { prefix, middle: parts, suffix: part }
+        }).collect()
+    }
+
+    pub(crate) fn matches(&self, text: &str) -> bool {
+        match self {
+            Self::Contains(term) => text.contains(term.as_str()),
+            Self::Pattern { prefix, middle, suffix } => {
+                let Some(mut rest) = text.strip_prefix(prefix.as_str())
+                    .and_then(|v| v.strip_suffix(suffix.as_str())) else {
+                    return false;
+                };
+                for segment in middle {
+                    let Some((_, tail)) = rest.split_once(segment.as_str()) else {
+                        return false;
+                    };
+                    rest = tail;
+                }
+                true
+            }
+        }
+    }
+
+    pub(crate) fn matches_entry(&self, entry: &ClipboardEntry) -> bool {
+        if matches!(self, Self::Contains(_)) {
+            return self.matches(&entry.search_blob_lower);
+        }
+        // 复用 rebuild_derived_fields 的小写缓存，按字段对齐前后缀，正文可以有多行。
+        let mut body = entry.search_blob_lower.as_str();
+        if !entry.note.is_empty() {
+            if let Some((note, rest)) = body.split_once('\n') {
+                if self.matches(note) { return true; }
+                body = rest;
+            }
+        }
+        for field in [&entry.color_hex, &entry.source_app] {
+            if !field.is_empty() {
+                if let Some((rest, value)) = body.rsplit_once('\n') {
+                    if self.matches(value) { return true; }
+                    body = rest;
+                }
+            }
+        }
+        self.matches(body)
+    }
+}
+
 impl ClipboardEntry {
     #[inline]
     pub fn is_trashed(&self) -> bool {

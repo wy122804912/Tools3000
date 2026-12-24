@@ -34,7 +34,7 @@ bool ClipboardManager::activateRedactedItem(
         return false;
     }
 
-    const auto report = tools3000::core::FeedbackDiagnosticService::redactSensitiveText(text);
+    const auto report = tools3000::core::FeedbackDiagnosticService::redactClipboardText(text);
     const std::wstring wtext = tools3000::core::WinUtils::utf8ToWstring(report.redactedText);
     const bool ok = writeTextToSystemClipboard(wtext, {}, {});
     if (!ok) {

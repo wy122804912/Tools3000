@@ -392,8 +392,16 @@ fn same_operation(a: Options, b: Options) -> bool {
             Tool::Image => a.image_encode == b.image_encode,
             Tool::Qr => a.qr_generate == b.qr_generate,
             Tool::Token | Tool::Calculator | Tool::Statistics | Tool::Curl => true,
-            Tool::Delimiter => a.split_by == b.split_by && a.join_with == b.join_with,
-            Tool::Password | Tool::Diff | Tool::Cron | Tool::Regex | Tool::BackendConvert | Tool::Hosts | Tool::Env => false,
+            Tool::Delimiter | Tool::Sets => {
+                a.split_by == b.split_by && a.join_with == b.join_with
+                    && a.list.order == b.list.order && a.list.keep_spaces == b.list.keep_spaces
+                    && if a.tool == Tool::Sets {
+                        a.list.operation == b.list.operation
+                    } else {
+                        a.list.dedup == b.list.dedup
+                    }
+            },
+            Tool::Password | Tool::Table | Tool::Diff | Tool::Cron | Tool::Regex | Tool::BackendConvert | Tool::Hosts | Tool::Env => false,
         }
 }
 
@@ -413,6 +421,10 @@ pub fn save(
         Tool::Curl => {
             let response = output.http.as_ref().ok_or(INVALID_BODY)?;
             snapshot = curl::encode(&request.input, response)?;
+            snapshot.as_slice()
+        }
+        Tool::Sets => {
+            snapshot = engine::sets::pack_body(request);
             snapshot.as_slice()
         }
         Tool::Image => &output.image_bytes[..],
@@ -450,7 +462,7 @@ pub fn save(
         })
         .map(|e| e.body.clone());
     let delimiter =
-        if options.tool == Tool::Delimiter && options.join_with == engine::JoinWith::Custom {
+        if options.tool == Tool::Delimiter {
             request.delimiter.as_str()
         } else {
             ""
@@ -555,6 +567,9 @@ pub fn restore(root: &Path, category: Category, id: &str) -> Result<(Request, Ou
         }
     } else {
         request.input = String::from_utf8(data).map_err(|_| INVALID_BODY)?;
+    }
+    if options.tool == Tool::Sets {
+        engine::sets::restore_body(&mut request)?;
     }
     let output = if options.tool == Tool::Time {
         Output {

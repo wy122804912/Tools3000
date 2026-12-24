@@ -925,11 +925,7 @@ impl StoreInner {
         offset: usize,
         exclude_pinned: bool,
     ) -> String {
-        let terms: Vec<String> = query
-            .split_whitespace()
-            .map(|s| s.to_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let terms = crate::model::SearchTerm::parse(query);
         let kind_filter = filter_kind.trim().to_ascii_lowercase();
         let group_filter = group_id.trim();
         let cap = if limit == 0 { 100 } else { limit.min(5000) };
@@ -946,11 +942,11 @@ impl StoreInner {
             if entry.pinned { total_pinned += 1; }
             if !matches_kind_filter(entry, &kind_filter) { continue; }
             if !group_filter.is_empty() && entry.group_id != group_filter { continue; }
-            if !terms.is_empty() && !terms.iter().all(|term| entry.search_blob_lower.contains(term.as_str())) { continue; }
+            if !terms.is_empty() && !terms.iter().all(|term| term.matches_entry(entry)) { continue; }
             if should_exclude_pinned && entry.pinned { hidden_pinned += 1; continue; }
             if !terms.is_empty() && !entry.note.is_empty() {
                 let nl = entry.note.to_lowercase();
-                if terms.iter().all(|t| nl.contains(t.as_str())) { note_hits.push(entry); total_matched += 1; continue; }
+                if terms.iter().all(|t| t.matches(&nl)) { note_hits.push(entry); total_matched += 1; continue; }
             }
             body_hits.push(entry);
             total_matched += 1;

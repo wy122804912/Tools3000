@@ -111,6 +111,8 @@ public:
 
     /// 对任意文本执行 10 维本地隐私正则脱敏（纯函数，可用于离线单测验证）
     static RedactionReport redactSensitiveText(const std::string& input);
+    /// 剪贴板专用，手机号保留前三位和后四位，诊断及反馈仍整号隐藏。
+    static RedactionReport redactClipboardText(const std::string& input);
 
     /// 采集脱敏运行环境快照与最近 N 行主程序/搜索服务日志及近期崩溃摘要（绝不唤醒已停服的搜索服务）
     static FeedbackBundlePreview buildDiagnosticPreview(const FeedbackSubmissionInput& input,

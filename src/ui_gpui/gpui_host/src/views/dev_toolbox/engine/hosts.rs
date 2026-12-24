@@ -2,14 +2,14 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 pub const MANAGED_BEGIN: &str = "# >>> Tools3000 Hosts Managed >>>";
 pub const MANAGED_END: &str = "# <<< Tools3000 Hosts Managed <<<";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[path="hosts_system.rs"]
+mod system;
+pub use system::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
@@ -85,14 +85,6 @@ pub fn save_store(root: &Path, store: &HostsStore) -> Result<(), String> {
     fs::write(path, data).map_err(|e| e.to_string())
 }
 
-pub fn system_hosts_path() -> PathBuf {
-    let windir = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    windir.join("System32").join("drivers").join("etc").join("hosts")
-}
-
 pub fn build_managed_block(groups: &[HostGroup]) -> String {
     let mut lines = Vec::new();
     for g in groups {
@@ -153,33 +145,6 @@ pub fn merge_hosts_content(existing: &str, groups: &[HostGroup]) -> String {
         out.push_str(eol);
     }
     out
-}
-
-pub fn apply_to_system_hosts(groups: &[HostGroup]) -> Result<String, String> {
-    let path = system_hosts_path();
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    let merged = merge_hosts_content(&existing, groups);
-    fs::write(&path, merged.as_bytes()).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
-            "Permission denied writing system hosts (run as Administrator or copy the managed block)".to_string()
-        } else {
-            format!("Failed to write hosts: {e}")
-        }
-    })?;
-    let flush_ok = flush_dns();
-    Ok(if flush_ok {
-        "Applied and flushed DNS".to_string()
-    } else {
-        "Applied (flushdns returned non-zero)".to_string()
-    })
-}
-
-pub fn flush_dns() -> bool {
-    Command::new("ipconfig")
-        .arg("/flushdns")
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .is_ok_and(|s| s.success())
 }
 
 #[cfg(test)]

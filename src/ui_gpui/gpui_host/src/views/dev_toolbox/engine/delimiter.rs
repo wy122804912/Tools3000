@@ -53,33 +53,10 @@ fn continued_ids(text: &str) -> bool {
     continued
 }
 
-pub(super) fn convert(request: &Request) -> Result<Output, ToolError> {
+pub(super) fn items<'a>(request: &Request, text: &'a str) -> Result<Vec<&'a str>, ToolError> {
     let source = request.options.split_by;
-    let target = request.options.join_with;
-    let sql = target == JoinWith::SqlIn;
-    let separator = match target {
-        JoinWith::SqlIn => ", ",
-        JoinWith::Pipe => "|",
-        JoinWith::Comma => ",",
-        JoinWith::Lines => "\n",
-        JoinWith::Tab => "\t",
-        JoinWith::Custom => {
-            if request.delimiter.is_empty() {
-                return Err(ToolError::new("请输入自定义分隔符"));
-            }
-            if request.delimiter.chars().count() > 256 {
-                return Err(ToolError::new("自定义分隔符最多 256 个字符"));
-            }
-            &request.delimiter
-        }
-    };
-    let text = &request.input;
     let continued = source == SplitBy::Auto && text.contains('\\') && continued_ids(text);
-    let mut output = String::new();
-    let mut item_count = 0;
-    if sql {
-        output.push_str("IN (");
-    }
+    let mut values = Vec::new();
     for raw in text.split(|c: char| match source {
         SplitBy::Auto => c.is_whitespace(),
         SplitBy::Lines => matches!(c, '\r' | '\n'),
@@ -88,37 +65,108 @@ pub(super) fn convert(request: &Request) -> Result<Output, ToolError> {
         SplitBy::Comma => matches!(c, ',' | '，'),
         SplitBy::Pipe => c == '|',
     }) {
-        let item = raw.trim();
+        let item = if request.options.list.keep_spaces {
+            raw
+        } else {
+            raw.trim()
+        };
         if item.is_empty() {
             continue;
         }
-        let item = if continued {
+        if values.len() >= 1_000_000 {
+            return Err(ToolError::new("每组最多支持 100 万项"));
+        }
+        values.push(if continued {
             item.trim_end_matches('\\')
         } else {
             item
+        });
+    }
+    Ok(values)
+}
+
+pub(super) fn reorder(request: &Request, values: &mut Vec<&str>, unique: bool) {
+    use super::sets::Order;
+    if unique || request.options.list.dedup {
+        let mut seen = std::collections::HashSet::new();
+        values.retain(|v| seen.insert(*v));
+    }
+    match request.options.list.order {
+        Order::Original => {}
+        Order::Ascending => values.sort_unstable(),
+        Order::Descending => values.sort_unstable_by(|a, b| b.cmp(a)),
+    }
+}
+
+pub(super) fn convert(request: &Request) -> Result<Output, ToolError> {
+    let (custom, prefix, suffix, _) = super::sets::decode(&request.delimiter);
+    let mut values = items(request, &request.input)?;
+    reorder(request, &mut values, false);
+    render(request, values, &custom, &prefix, &suffix, false)
+}
+
+pub(super) fn render(
+    request: &Request,
+    values: Vec<&str>,
+    custom: &str,
+    prefix: &str,
+    suffix: &str,
+    allow_empty: bool,
+) -> Result<Output, ToolError> {
+    if prefix.chars().count() > 256 || suffix.chars().count() > 256 {
+        return Err(ToolError::new("前后缀各最多 256 个字符"));
+    }
+    let sql = request.options.join_with == JoinWith::SqlIn;
+    let separator = match request.options.join_with {
+        JoinWith::SqlIn => ", ",
+        JoinWith::Pipe => "|",
+        JoinWith::Comma => ",",
+        JoinWith::Lines => "\n",
+        JoinWith::Tab => "\t",
+        JoinWith::Custom => {
+            if custom.is_empty() {
+                return Err(ToolError::new("请输入自定义分隔符"));
+            }
+            if custom.chars().count() > 256 {
+                return Err(ToolError::new("自定义分隔符最多 256 个字符"));
+            }
+            custom
+        }
+    };
+    if values.is_empty() {
+        return if allow_empty {
+            Ok(Output::default())
+        } else {
+            Err(ToolError::new("请输入需要转换的内容"))
         };
-        if output.len() + separator.len() + 2 * item.len() + 3 > 64 * 1024 * 1024 {
+    }
+    let item_count = values.len();
+    let mut output = String::new();
+    if sql {
+        output.push_str("IN (");
+    }
+    for (index, item) in values.into_iter().enumerate() {
+        if output.len() + separator.len() + 2 * (prefix.len() + item.len() + suffix.len()) + 3
+            > 64 * 1024 * 1024
+        {
             return Err(ToolError::new("转换结果过大"));
         }
-        if item_count != 0 {
+        if index > 0 {
             output.push_str(separator);
         }
         if sql {
             output.push('\'');
-            for c in item.chars() {
-                if c == '\'' {
-                    output.push(c);
-                }
-                output.push(c);
-            }
-            output.push('\'');
-        } else {
-            output.push_str(item);
         }
-        item_count += 1;
-    }
-    if item_count == 0 {
-        return Err(ToolError::new("请输入需要转换的内容"));
+        for part in [prefix, item, suffix] {
+            if sql && part.contains('\'') {
+                output.push_str(&part.replace('\'', "''"));
+            } else {
+                output.push_str(part);
+            }
+        }
+        if sql {
+            output.push('\'');
+        }
     }
     if sql {
         output.push(')');
@@ -128,6 +176,27 @@ pub(super) fn convert(request: &Request) -> Result<Output, ToolError> {
         item_count,
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::super::sets::{encode, Order};
+    use super::*;
+    #[test]
+    fn transforms_before_sql_quoting() {
+        let mut req = Request::default();
+        req.input = " z ,a,a ".into();
+        req.options.split_by = SplitBy::Comma;
+        req.options.list.dedup = true;
+        req.options.list.order = Order::Ascending;
+        req.delimiter = encode(String::new(), "P'", "!", "");
+        assert_eq!(convert(&req).unwrap().output, "IN ('P''a!', 'P''z!')");
+        req.options.list.keep_spaces = true;
+        req.options.list.order = Order::Descending;
+        req.options.join_with = JoinWith::Pipe;
+        req.delimiter.clear();
+        assert_eq!(convert(&req).unwrap().output, "a |a| z ");
+    }
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ pub(super) fn sync_dev_preview_for_text(
     win: &ClipboardPopupWindow,
     kind: &str,
     full_text: &str,
+    locale: &crate::i18n::LocaleBundle,
 ) {
     if kind != "text" {
         clear_dev_preview(win);
@@ -19,7 +20,11 @@ pub(super) fn sync_dev_preview_for_text(
         clear_dev_preview(win);
         return;
     };
-    let fmt_badge = preview.format.badge_label().to_string();
+    let fmt_badge = if preview.format == dev_preview::DetectedFormat::Jwt {
+        locale.tr("devJwtUnverified")
+    } else {
+        preview.format.badge_label().to_string()
+    };
     let is_json = preview.format.is_json();
     let paths: Vec<DevKvItemView> = preview
         .json_paths
@@ -202,11 +207,36 @@ pub(super) fn register_dev_callbacks(win: &ClipboardPopupWindow) {
     win.on_detail_dev_transform(|op| {
         run_ui_callback_guarded(|| {
             let Some(w) = clone_window() else { return };
+            if op.as_str() == "imageBase64" {
+                let queued = with_state(|st| {
+                    let inner = st.list_model.inner.borrow();
+                    if inner.trash_mode { return None; }
+                    let item = inner.items.get(inner.selection.active_index)?;
+                    if item.kind != "image" { return None; }
+                    let media = inner.media.as_ref()?.lock().ok()?;
+                    Some(media.request_base64(&item.image_file))
+                }).flatten();
+                if queued != Some(true) {
+                    if let Some(locale) = with_state(|st| st.locale.clone()) {
+                        show_transient_toast(&w, locale.tr("imageBase64Error"));
+                    }
+                }
+                return;
+            }
             let src = w.get_detail_text().to_string();
             if src.is_empty() {
                 return;
             }
             let transformed = match op.as_str() {
+                "urlEncode" | "urlDecode" => {
+                    let Some(value) = dev_preview::url_transform(src.trim(), op.as_str() == "urlDecode") else {
+                        if let Some(locale) = with_state(|st| st.locale.clone()) {
+                            show_transient_toast(&w, locale.tr("urlInvalid"));
+                        }
+                        return;
+                    };
+                    value
+                }
                 "escape" => dev_preview::escape_text(&src),
                 "unescape" => dev_preview::unescape_text(&src),
                 "minify" => dev_preview::minify_json_text(&src).unwrap_or(src),

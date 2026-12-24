@@ -70,9 +70,10 @@ bool handleSettingsRequest(UINT msg, WPARAM wParam, LPARAM lParam, ShowSettings 
 bool openWithDiff(const std::string& leftLabel, const std::string& leftText,
                   const std::string& rightLabel, const std::string& rightText) {
     using namespace tools3000::core;
+    auto& cfg = ConfigManager::instance();
+    if (!cfg.get<bool>("/dev_toolbox/toolDiffEnabled", true)) return false;
     const auto exe = tools3000::ui::NativeUiHostClient::resolveHostExePath();
     const auto root = WinUtils::getAppDataDirectory();
-    auto& cfg = ConfigManager::instance();
     if (exe.empty() || !root.is_absolute()) {
         LOG_WARN("DevToolboxHost: openWithDiff skipped because host exe or app data dir is unavailable");
         return false;

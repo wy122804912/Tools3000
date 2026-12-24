@@ -55,6 +55,7 @@ pub struct ImageCacheKey {
 
 #[derive(Debug, Clone)]
 pub enum DecodedMediaResult {
+    Base64(Option<String>),
     Thumb {
         key: ImageCacheKey,
         bitmap: RgbaBitmap,
@@ -105,6 +106,7 @@ struct AppIconJob {
 }
 
 enum ScheduledWork {
+    Base64(PathBuf, String),
     Preview(PreviewJob),
     FileProbe(FileProbeJob),
     Thumb(ThumbJob),
@@ -114,6 +116,7 @@ enum ScheduledWork {
 
 struct MediaJobQueue {
     shutdown: bool,
+    base64: Option<(PathBuf, String)>,
     preview: Option<PreviewJob>,
     file_probe: Option<FileProbeJob>,
     thumbs: VecDeque<ThumbJob>,
@@ -128,6 +131,7 @@ impl MediaJobQueue {
     fn new() -> Self {
         Self {
             shutdown: false,
+            base64: None,
             preview: None,
             file_probe: None,
             thumbs: VecDeque::new(),
@@ -160,6 +164,7 @@ impl MediaJobQueue {
 
     fn has_pending_work(&self) -> bool {
         self.shutdown
+            || self.base64.is_some()
             || self.preview.is_some()
             || self.file_probe.is_some()
             || !self.thumbs.is_empty()
@@ -170,6 +175,9 @@ impl MediaJobQueue {
     fn pop_next_work(&mut self) -> Option<ScheduledWork> {
         if self.shutdown {
             return Some(ScheduledWork::Shutdown);
+        }
+        if let Some((dir, file)) = self.base64.take() {
+            return Some(ScheduledWork::Base64(dir, file));
         }
         if let Some(preview) = self.preview.take() {
             return Some(ScheduledWork::Preview(preview));
@@ -265,6 +273,9 @@ impl MediaCache {
 
                         match work {
                             ScheduledWork::Shutdown => break,
+                            ScheduledWork::Base64(dir, file) => {
+                                on_decoded(DecodedMediaResult::Base64(image_base64(&dir, &file)));
+                            }
                             ScheduledWork::FileProbe(job) => {
                                 if worker_file_probe_gen.load(Ordering::Acquire) != job.gen {
                                     continue;
@@ -367,6 +378,17 @@ impl MediaCache {
             file_probe_gen,
             max_thumbs: 180,
         }
+    }
+
+    pub fn request_base64(&self, name: &str) -> bool {
+        let (lock, wake) = &*self.queue;
+        let Ok(mut queue) = lock.lock() else { return false };
+        if queue.shutdown || self.worker.is_none() || queue.base64.is_some() {
+            return false;
+        }
+        queue.base64 = Some((self.blobs_dir.clone(), name.to_owned()));
+        wake.notify_one();
+        true
     }
 
     pub fn set_blobs_dir(&mut self, dir: PathBuf) {
@@ -572,7 +594,7 @@ impl MediaCache {
                 }
                 self.app_icons.insert(app_key, bitmap);
             }
-            DecodedMediaResult::FileEntries { .. } => {}
+            DecodedMediaResult::FileEntries { .. } | DecodedMediaResult::Base64(_) => {}
         }
     }
 
@@ -788,6 +810,56 @@ pub fn decode_base64_data_url(url: &str) -> Option<Vec<u8>> {
 }
 
 /// 供多线程共享缓存访问的便捷包装
+// Only read original clipboard image blobs, never a thumbnail or an arbitrary path.
+fn image_base64(dir: &Path, name: &str) -> Option<String> {
+    use std::io::Read;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    const LIMIT: u64 = 10 * 1024 * 1024;
+    if !dir.is_absolute() || name.is_empty() || name.contains(['/', '\\', ':'])
+        || name.starts_with('.') {
+        return None;
+    }
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp") {
+        return None;
+    }
+    let root = dir.canonicalize().ok()?;
+    let path = root.join(name).canonicalize().ok()?;
+    if path.parent()? != root { return None; }
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > LIMIT { return None; }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT { return None; }
+    let valid = match ext.as_str() {
+        "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpg" | "jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
+        "gif" => bytes.starts_with(b"GIF89a") || bytes.starts_with(b"GIF87a"),
+        "bmp" => bytes.starts_with(b"BM") && bytes.len() >= 26,
+        "webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+        _ => false,
+    };
+    if !valid { return None; }
+    Some(STANDARD.encode(bytes))
+}
+
+#[test]
+fn clipboard_base64_reads_only_image_blobs() {
+    let dir = std::env::temp_dir().join(format!("tools-b64-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("sample.png");
+    std::fs::write(&file, b"\x89PNG\r\n\x1a\n").unwrap();
+    assert_eq!(image_base64(&dir, "sample.png").as_deref(), Some("iVBORw0KGgo="));
+    for bad in ["../sample.png", "a:sample.png", "sample.png:other.png", "missing.png"] {
+        assert!(image_base64(&dir, bad).is_none());
+    }
+    std::fs::write(&file, b"other").unwrap();
+    assert!(image_base64(&dir, "sample.png").is_none());
+    std::fs::remove_file(&file).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
 pub type SharedMediaCache = Arc<Mutex<MediaCache>>;
 
 #[cfg(test)]

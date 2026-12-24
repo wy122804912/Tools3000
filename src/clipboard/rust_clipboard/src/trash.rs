@@ -390,11 +390,7 @@ impl StoreInner {
             }
         }
 
-        let terms: Vec<String> = query
-            .split_whitespace()
-            .map(|s| s.to_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let terms = crate::model::SearchTerm::parse(query);
         let cap = if limit == 0 { 100 } else { limit.min(MAX_TRASH_MAX_ITEMS) };
 
         let mut all_trashed: Vec<&ClipboardEntry> =
@@ -413,13 +409,13 @@ impl StoreInner {
             if !terms.is_empty()
                 && !terms
                     .iter()
-                    .all(|term| entry.search_blob_lower.contains(term.as_str()))
+                    .all(|term| term.matches_entry(entry))
             {
                 continue;
             }
             if !terms.is_empty() && !entry.note.is_empty() {
                 let nl = entry.note.to_lowercase();
-                if terms.iter().all(|t| nl.contains(t.as_str())) {
+                if terms.iter().all(|t| t.matches(&nl)) {
                     note_hits.push(entry);
                     continue;
                 }

@@ -7924,6 +7924,20 @@ TEST(CrossCodepagePathTest, EightLanguagesRoundTripAndFilesystemExists) {
     std::filesystem::remove_all(dir, ec);
 }
 
+TEST(FeedbackAndArchiveTest, ClipboardPhoneMasksMiddleFourOnly) {
+    using tools3000::core::FeedbackDiagnosticService;
+    const std::string sample = "13812345678,15987654321 +86 186-1234-9876";
+    const auto clip = FeedbackDiagnosticService::redactClipboardText(sample);
+    EXPECT_EQ(clip.redactedText, "138****5678,159****4321 +86 186-****-9876");
+    EXPECT_EQ(clip.totalReplacements, 3u);
+    EXPECT_EQ(FeedbackDiagnosticService::redactSensitiveText("13812345678").redactedText,
+              "[REDACTED_PHONE]");
+    EXPECT_EQ(FeedbackDiagnosticService::redactClipboardText("3138123456789").redactedText,
+              "3138123456789");
+    EXPECT_EQ(FeedbackDiagnosticService::redactClipboardText("password=13812345678").redactedText,
+              "password=[REDACTED_SECRET]");
+}
+
 TEST(FeedbackAndArchiveTest, TenRulePrivacyRedactionAndZipRoundTrip) {
     using tools3000::core::FeedbackDiagnosticService;
     using tools3000::core::FeedbackSubmissionInput;

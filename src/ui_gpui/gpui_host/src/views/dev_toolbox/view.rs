@@ -77,6 +77,8 @@ fn name(tool: Tool) -> SharedString {
         Tool::Calculator => "数学计算器",
         Tool::Statistics => "文本统计",
         Tool::Delimiter => "分隔转换",
+        Tool::Sets => "数据集合运算",
+        Tool::Table => "数据表格",
         Tool::Text => "文本编码",
         Tool::Time => "Unix 时间戳",
         Tool::Image => "Base64 图片",
@@ -133,29 +135,14 @@ impl Toolbox {
             .p(px(10.))
             .gap(px(5.))
             .bg(p.sidebar_bg);
-        for (ix, (tool, icon)) in [
-            (Tool::Json, "file-code-2"),
-            (Tool::Diff, "columns-2"),
-            (Tool::Curl, "terminal"),
-            (Tool::Cron, "calendar-clock"),
-            (Tool::Regex, "regex"),
-            (Tool::BackendConvert, "arrow-left-right"),
-            (Tool::Calculator, "calculator"),
-            (Tool::Statistics, "chart-column"),
-            (Tool::Delimiter, "columns-3"),
-            (Tool::Text, "binary"),
-            (Tool::Time, "clock"),
-            (Tool::Image, "image"),
-            (Tool::Qr, "layout-grid"),
-            (Tool::Token, "shield"),
-            (Tool::Password, "lock"),
-            (Tool::Hosts, "globe"),
-            (Tool::Env, "sliders-horizontal"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if tool == Tool::Text {
+        let mut encoding_heading = false;
+        let mut system_heading = false;
+        for (ix, &(tool, _, icon)) in runtime::TOOLS.iter().enumerate() {
+            if !self.config.allows(tool) {
+                continue;
+            }
+            if !encoding_heading && matches!(tool, Tool::Text | Tool::Time | Tool::Image | Tool::Qr | Tool::Token | Tool::Password) {
+                encoding_heading = true;
                 side = side.child(
                     div()
                         .mt(px(16.))
@@ -166,7 +153,8 @@ impl Toolbox {
                         .child(tr("编码转换")),
                 );
             }
-            if tool == Tool::Hosts {
+            if !system_heading && matches!(tool, Tool::Hosts | Tool::Env) {
+                system_heading = true;
                 side = side.child(
                     div()
                         .mt(px(16.))
@@ -573,7 +561,7 @@ impl Toolbox {
                     );
                 }
             }
-            Tool::Delimiter => {
+            Tool::Delimiter | Tool::Sets => {
                 let mut sources = h_flex()
                     .w_full()
                     .gap(px(4.))
@@ -678,6 +666,7 @@ impl Toolbox {
             | Tool::Json
             | Tool::Calculator
             | Tool::Statistics
+            | Tool::Table
             | Tool::Diff
             | Tool::Cron
             | Tool::Regex
@@ -796,6 +785,8 @@ impl Toolbox {
             tr("密码选项")
         } else if image {
             tr("图片预览")
+        } else if input && self.options.tool == Tool::Sets {
+            tr("集合 A")
         } else if input {
             tr("输入")
         } else if json {
@@ -973,7 +964,7 @@ impl Toolbox {
         if let Some(e) = &self.fail {
             if matches!(
                 self.options.tool,
-                Tool::Password | Tool::Token | Tool::Qr | Tool::Delimiter
+                Tool::Password | Tool::Token | Tool::Qr | Tool::Delimiter | Tool::Sets
             ) || (self.options.tool == Tool::Curl && e.range.is_empty())
             {
                 return row.child(
@@ -1019,7 +1010,7 @@ impl Toolbox {
                     size_label(http.body.len()),
                     self.note
                 )
-            } else if self.options.tool == Tool::Delimiter && self.media.item_count != 0 {
+            } else if self.options.list_tool() && self.output.is_some() {
                 format!(
                     "{} {}  ·  {}    {}",
                     self.media.item_count,
@@ -1059,6 +1050,8 @@ impl Toolbox {
                         "Ctrl + Enter".to_owned()
                     }
                     Tool::Token => tr("粘贴 JWT 或 Bearer Token").to_string(),
+                    Tool::Sets => tr("集合 A").to_string(),
+                    Tool::Table => tr("数据表格").to_string(),
                     Tool::Delimiter => tr("粘贴多行文本，按指定分隔符重新连接").to_string(),
                     Tool::Qr => tr(if self.options.qr_generate {
                         "输入要生成二维码的文本或网址"
@@ -1104,40 +1097,54 @@ impl Toolbox {
                     );
             }
             if !self.options.image_output() {
+                if self.config.allows(Tool::Table) && (self.options.tool == Tool::Json || (self.options.tool == Tool::Curl && self.media.http.is_some())) {
+                    row = row.child(
+                        button("to-table", "layout-grid", tr("数据表格"), p, false)
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                let body = match &this.media.http {
+                                    Some(http) => http.body.clone(),
+                                    None => this.input(cx),
+                                };
+                                this.open_table(&body, w, cx);
+                            })),
+                    );
+                }
                 if let Some(http) = &self.media.http {
                     if !http.body.is_empty() && self.options.tool == Tool::Curl {
-                        let body_j = http.body.clone();
-                        let body_l = http.body.clone();
-                        let body_r = http.body.clone();
-                        row = row
-                            .child(
+                        if self.config.allows(Tool::Json) {
+                            row = row.child(
                                 button("curl-to-json", "file-code-2", t("devToolboxBackend.sendToJson"), p, false)
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        let b = body_j.clone();
-                                        this.switch(Tool::Json, w, cx);
-                                        this.submit(Source::Paste(b), w, cx);
-                                    })),
-                            )
-                            .child(
-                                button("curl-to-diff-l", "columns-2", t("devToolboxBackend.sendToDiffLeft"), p, false)
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        let b = body_l.clone();
-                                        this.switch(Tool::Diff, w, cx);
-                                        this.diff.left_label = "cURL Left".to_string();
-                                        this.diff.left_input.update(cx, |ed, cx| ed.set_value(&b, w, cx));
-                                        this.schedule_diff_compute(cx);
-                                    })),
-                            )
-                            .child(
-                                button("curl-to-diff-r", "columns-2", t("devToolboxBackend.sendToDiffRight"), p, false)
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        let b = body_r.clone();
-                                        this.switch(Tool::Diff, w, cx);
-                                        this.diff.right_label = "cURL Right".to_string();
-                                        this.diff.right_input.update(cx, |ed, cx| ed.set_value(&b, w, cx));
-                                        this.schedule_diff_compute(cx);
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        if let Some(http) = &this.media.http {
+                                            let body = http.body.clone();
+                                            this.switch(Tool::Json, w, cx);
+                                            this.submit(Source::Paste(body), w, cx);
+                                        }
                                     })),
                             );
+                        }
+                        if self.config.allows(Tool::Diff) {
+                            for (id, key, left) in [
+                                ("curl-to-diff-l", "devToolboxBackend.sendToDiffLeft", true),
+                                ("curl-to-diff-r", "devToolboxBackend.sendToDiffRight", false),
+                            ] {
+                                row = row.child(button(id, "columns-2", t(key), p, false)
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        let Some(http) = &this.media.http else { return };
+                                        let body = http.body.clone();
+                                        this.switch(Tool::Diff, w, cx);
+                                        let editor = if left {
+                                            this.diff.left_label = "cURL Left".into();
+                                            &this.diff.left_input
+                                        } else {
+                                            this.diff.right_label = "cURL Right".into();
+                                            &this.diff.right_input
+                                        };
+                                        editor.update(cx, |ed, cx| ed.set_value(&body, w, cx));
+                                        this.schedule_diff_compute(cx);
+                                    })));
+                            }
+                        }
                     }
                 }
                 row = row.child(
@@ -1231,15 +1238,21 @@ impl Toolbox {
 impl Render for Toolbox {
     fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = GpuiPalette::from_tokens(self.dark, &self.accent);
-        if matches!(
+        let empty = self.config.first_tool().is_none();
+        if empty || matches!(
             self.options.tool,
-            Tool::Diff | Tool::Cron | Tool::Regex | Tool::BackendConvert | Tool::Hosts | Tool::Env
+            Tool::Table | Tool::Diff | Tool::Cron | Tool::Regex | Tool::BackendConvert | Tool::Hosts | Tool::Env
         ) {
             let mut work = v_flex().flex_1().min_w_0().h_full().px(px(14.)).bg(p.window_bg);
             if let Some(banner) = self.render_clip_detect_banner(p, cx) {
                 work = work.child(banner);
             }
             work = match self.options.tool {
+                _ if empty => work.justify_center().items_center().gap(px(12.))
+                    .child(tr("所有工具均已关闭"))
+                    .child(button("enable-tools", "settings", tr("打开设置中心"), p, true)
+                        .on_click(cx.listener(|this, _, _, _| { runtime::settings(this.pid); }))),
+                Tool::Table => work.child(self.render_table(p, cx)),
                 Tool::Diff => work.child(self.diff_toolbar(p, cx)).child(self.diff_body(p, cx)),
                 Tool::Cron => work.child(self.render_cron_tool(p, cx)),
                 Tool::Regex => work.child(self.render_regex_tool(p, cx)),
@@ -1260,6 +1273,15 @@ impl Render for Toolbox {
                 .text_color(p.text_primary)
                 .text_size(fpx(crate::typography::TYPE_BODY))
                 .track_focus(&self.focus)
+                .capture_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
+                    if this.options.tool == Tool::Table && this.config.allows(Tool::Table)
+                        && e.keystroke.modifiers.control && e.keystroke.key == "enter"
+                    {
+                        this.refresh_table(cx);
+                        w.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }))
                 .child(
                     TitleBar::new()
                         .bg(p.sidebar_bg)
@@ -1303,12 +1325,19 @@ impl Render for Toolbox {
             if !matches!(self.options.tool, Tool::Json | Tool::Password) {
                 work = work.child(self.parameters(p, cx));
             }
+            if self.options.list_tool() {
+                work = work.child(self.set_controls(p, cx));
+            }
             let split = h_resizable("editors")
                 .with_state(&self.panels)
                 .child(
                     resizable_panel()
                         .size_range(px(130.)..px(5000.))
-                        .child(self.pane(true, p, cx)),
+                        .child(if self.options.tool == Tool::Sets {
+                            self.set_inputs(self.pane(true, p, cx))
+                        } else {
+                            self.pane(true, p, cx)
+                        }),
                 )
                 .child(
                     resizable_panel()
@@ -1551,10 +1580,12 @@ impl Toolbox {
                 Some(Tool::Calculator),
                 Some(Tool::Statistics),
                 Some(Tool::Delimiter),
+                Some(Tool::Sets),
             ]
             .into_iter()
             .enumerate()
             {
+                if k.is_some_and(|tool| !self.config.allows(tool)) { continue; }
                 choices = choices.child(
                     button(
                         ("filter", ix),

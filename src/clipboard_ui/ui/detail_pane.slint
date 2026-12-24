@@ -370,6 +370,16 @@ export component ClipDetailPane inherits Rectangle {
                         hover-tooltip(t, tx, ty) => { root.hover-tooltip(t, tx, ty); }
                         clicked => { root.save-image-as-clicked(); }
                     }
+                    ActionButton {
+                        btn-height: ThemeTokens.action-btn-compact-height;
+                        label: "Base64";
+                        icon-source: LucideIcons.copy;
+                        icon-only: root.norm-inner-w < 340.0;
+                        compact-pad: root.compact-action-pad;
+                        tooltip-text: I18nStrings.copy-base64;
+                        hover-tooltip(t, tx, ty) => { root.hover-tooltip(t, tx, ty); }
+                        clicked => { root.dev-transform-clicked("imageBase64"); }
+                    }
                 }
             }
 
@@ -603,6 +613,23 @@ export component ClipDetailPane inherits Rectangle {
                                 TouchArea { mouse-cursor: pointer; clicked => { root.dev-set-view-mode(1); } }
                             }
 
+                            for action in [
+                                { op: "urlEncode", label: I18nStrings.url-encode },
+                                { op: "urlDecode", label: I18nStrings.url-decode },
+                            ] : Rectangle {
+                                visible: root.dev-format-badge == "URL";
+                                height: round(22.0 * ThemeTokens.ui-scale) * 1px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 5px;
+                                background: url-ta.has-hover ? ThemeTokens.pill-hover : transparent;
+                                border-width: 1px;
+                                border-color: ThemeTokens.border-subtle;
+                                HorizontalLayout {
+                                    padding-left: 7px; padding-right: 7px; alignment: center;
+                                    Text { text: action.label; font-size: ThemeTokens.font-caption; font-weight: 600; color: ThemeTokens.text-secondary; vertical-alignment: center; }
+                                }
+                                url-ta := TouchArea { mouse-cursor: pointer; clicked => { root.dev-transform-clicked(action.op); } }
+                            }
                             if root.dev-json-paths.length > 0 || root.dev-url-params.length > 0 : Rectangle {
                                 height: round(22.0 * ThemeTokens.ui-scale) * 1px;
                                 y: (parent.height - self.height) / 2;

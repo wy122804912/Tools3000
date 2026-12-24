@@ -36,12 +36,12 @@ impl Toolbox {
                 .await;
             let _ = this.update_in(cx, |this, w, cx| {
                 if this.generation != version
-                    || !(this.options.live() || this.options.tool == Tool::Delimiter)
+                    || !(this.options.live() || this.options.list_tool())
                 {
                     return;
                 }
                 let text = this.input(cx);
-                if !text.is_empty() {
+                if !text.is_empty() || this.options.tool == Tool::Sets {
                     this.submit(Source::Preview(text), w, cx);
                 }
             });

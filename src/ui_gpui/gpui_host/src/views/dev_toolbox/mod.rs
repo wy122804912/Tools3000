@@ -12,6 +12,8 @@ mod private_clipboard;
 mod runtime;
 mod selection;
 mod sys_env_views;
+mod sets_view;
+mod table_view;
 mod view;
 
 use crate::{i18n::tr_zh as tr, theme_bridge::GpuiPalette};
@@ -29,6 +31,7 @@ use gpui_kit::{
 };
 use history::{Category, Limits};
 use jobs::Source;
+pub use engine::hosts::hosts_save_helper;
 pub use runtime::{claim_instance, open};
 use std::{
     fs,
@@ -41,6 +44,8 @@ struct Toolbox {
     root: PathBuf,
     pid: u32,
     diff_launch_override: bool,
+    sets: sets_view::SetsState,
+    table: table_view::TableState,
     diff: diff_view::DiffState,
     backend: backend_views::BackendViewsState,
     sysenv: sys_env_views::SysEnvState,
@@ -172,7 +177,7 @@ impl Toolbox {
             &custom_delimiter,
             w,
             |this, _, event: &InputEvent, w, cx| {
-                if this.options.tool == Tool::Delimiter
+                if this.options.list_tool()
                     && this.options.join_with == engine::JoinWith::Custom
                 {
                     match event {
@@ -187,7 +192,7 @@ impl Toolbox {
         cx.subscribe_in(&editor, w, |this, _, event: &InputEvent, w, cx| {
             if matches!(event, InputEvent::Change) {
                 this.large = None;
-                if this.options.tool == Tool::Delimiter {
+                if this.options.list_tool() {
                     this.preview_live(w, cx);
                 } else {
                     this.reset_result();
@@ -217,15 +222,20 @@ impl Toolbox {
             },
         )
         .detach();
-        let options = fs::read(root.join("dev_toolbox/view.json"))
+        let mut options = fs::read(root.join("dev_toolbox/view.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Options>(&b).ok())
             .unwrap_or_default();
         let pending_diff = diff_view::read_and_consume_pending_diff(&root);
-        let diff_launch_override = pending_diff.is_some();
+
         let mut stamp = None;
         let config = runtime::Config::read(&root, &mut stamp)
             .unwrap_or_else(|| runtime::Config::parse(&serde_json::Value::Null));
+        let pending_diff = pending_diff.filter(|_| config.allows(Tool::Diff));
+        let diff_launch_override = pending_diff.is_some();
+        if !config.allows(options.tool) {
+            options.tool = config.first_tool().unwrap_or_default();
+        }
         if pid != 0 && !config.enabled && !diff_launch_override {
             cx.defer(|cx| cx.quit());
         }
@@ -246,7 +256,7 @@ impl Toolbox {
             stamp = modified;
             if this
                 .update_in(cx, |this, w, cx| {
-                    if let Some(payload) = incoming_diff {
+                    if let Some(payload) = incoming_diff.filter(|_| changed.as_ref().unwrap_or(&this.config).allows(Tool::Diff)) {
                         this.diff_launch_override = true;
                         this.apply_pending_diff(payload, w, cx);
                     }
@@ -269,6 +279,17 @@ impl Toolbox {
                             crate::sync_theme_font_for_current_locale(cx);
                         }
                         this.config = cfg;
+                        if !this.config.allows(this.options.tool) {
+                            this.show_history = false;
+                            if let Some(next) = this.config.first_tool() {
+                                this.switch(next, w, cx);
+                            } else {
+                                this.reset_result();
+                            }
+                        }
+                        if this.kind.is_some_and(|tool| !this.config.allows(tool)) {
+                            this.kind = None;
+                        }
                         this.prune(cx);
                         if this.show_history {
                             this.refresh(w, cx);
@@ -315,6 +336,8 @@ impl Toolbox {
             root,
             pid,
             diff_launch_override,
+            sets: sets_view::SetsState::new(w, cx),
+            table: table_view::TableState::new(w, cx),
             diff,
             backend,
             sysenv,
@@ -484,7 +507,9 @@ impl Toolbox {
         self.hit = 0..0;
     }
     fn focus_input(&self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.options.tool == Tool::Calculator {
+        if self.options.tool == Tool::Table {
+            self.table.input.update(cx, |ed, cx| ed.focus(w, cx));
+        } else if self.options.tool == Tool::Calculator {
             self.expression.update(cx, |ed, cx| ed.focus(w, cx));
         } else if self.options.tool == Tool::Statistics {
             self.stats_text.update(cx, |ed, cx| ed.focus(w, cx));
@@ -500,6 +525,7 @@ impl Toolbox {
         self.reset_result();
         self.large = None;
         self.searching = false;
+        self.clear_lists(w, cx);
         self.search.update(cx, |s, cx| s.set_value("", w, cx));
         self.menu = None;
         self.expression.update(cx, |ed, cx| ed.set_value("", w, cx));
@@ -509,13 +535,13 @@ impl Toolbox {
         cx.notify();
     }
     fn switch(&mut self, tool: Tool, w: &mut Window, cx: &mut Context<Self>) {
-        if tool == self.options.tool {
+        if !self.config.allows(tool) || tool == self.options.tool {
             return;
         }
         self.options.tool = tool;
         self.revision += 1;
         self.confirm = false;
-        if tool == Tool::Password {
+        if matches!(tool, Tool::Password | Tool::Table) {
             self.show_history = false;
         }
         if tool == Tool::Env && self.sysenv.path_entries.is_empty() {
@@ -580,7 +606,7 @@ impl Toolbox {
     fn locate_error(&self, w: &mut Window, cx: &mut Context<Self>) {
         if self.options.live()
             || self.options.image_input()
-            || matches!(self.options.tool, Tool::Password | Tool::Delimiter)
+            || matches!(self.options.tool, Tool::Password | Tool::Delimiter | Tool::Sets)
         {
             return;
         }

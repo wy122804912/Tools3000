@@ -35,11 +35,12 @@ protected:
 };
 
 TEST_F(DevToolboxTest, DefaultsAndBuiltInPlugin) {
-    const json expected = {
+    json expected = {
         {"enabled", false},
         {"jsonHistoryEnabled", true}, {"jsonMaxDays", 90}, {"jsonMaxItems", 500}, {"jsonMaxMiB", 100},
         {"codecHistoryEnabled", true}, {"codecMaxDays", 90}, {"codecMaxItems", 500}, {"codecMaxMiB", 100}
     };
+    for (const auto* field : dev_toolbox::kTools) expected[field] = true;
     EXPECT_EQ(bridge.invokeHandler("devToolbox.getSettings"), expected);
     EXPECT_EQ(dev_toolbox::configuredHotkey().toString(), "Ctrl+Alt+J");
 
@@ -53,6 +54,22 @@ TEST_F(DevToolboxTest, DefaultsAndBuiltInPlugin) {
         EXPECT_FALSE(plugin.at("restartRequired").get<bool>());
     }
     EXPECT_EQ(found, 1);
+}
+
+TEST_F(DevToolboxTest, ToolSwitchesDefaultOnAndValidateAtomically) {
+    const auto initial = bridge.invokeHandler("devToolbox.getSettings");
+    for (const auto* field : dev_toolbox::kTools) EXPECT_TRUE(initial.at(field).get<bool>());
+    const auto update = [this](const json& patch) {
+        return bridge.invokeHandler("devToolbox.updateSettings", patch).value("success", false);
+    };
+    ASSERT_TRUE(update({{"toolJsonEnabled", false}, {"toolTableEnabled", false}}));
+    EXPECT_FALSE(update({{"toolJsonEnabled", true}, {"toolCurlEnabled", 0}}));
+    EXPECT_FALSE(update({{"toolUnknownEnabled", true}}));
+    ASSERT_TRUE(update({{"jsonMaxDays", 60}}));
+    const auto saved = bridge.invokeHandler("devToolbox.getSettings");
+    EXPECT_FALSE(saved.at("toolJsonEnabled").get<bool>());
+    EXPECT_FALSE(saved.at("toolTableEnabled").get<bool>());
+    EXPECT_TRUE(saved.at("toolCurlEnabled").get<bool>());
 }
 
 TEST_F(DevToolboxTest, IndependentHistoryLimitsAndAtomicValidation) {

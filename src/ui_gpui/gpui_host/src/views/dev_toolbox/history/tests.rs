@@ -345,6 +345,24 @@ fn note_matches_image_without_reading_binary_and_pins_do_not_extend_retention() 
 }
 
 #[test]
+fn set_history_restores_both_inputs_and_operation() {
+    let sandbox = Sandbox::new();
+    let mut req = request(Tool::Sets, "北京 上海 上海");
+    req.options.list.operation = engine::sets::Operation::LeftOnly;
+    req.options.join_with = engine::JoinWith::Custom;
+    req.delimiter = engine::sets::encode(" + ".into(), "[", "]", "北京 广州");
+    let first = insert(&sandbox.0, &req);
+    assert!(first.delimiter.is_empty());
+    assert_eq!(first.id, insert(&sandbox.0, &req).id);
+    req.delimiter = engine::sets::encode(" + ".into(), "[", "]", "上海");
+    assert_ne!(first.id, insert(&sandbox.0, &req).id);
+    let (restored, output) = restore(&sandbox.0, Codec, &first.id).unwrap();
+    assert_eq!(restored.input, "北京 上海 上海");
+    assert_eq!(engine::sets::decode(&restored.delimiter).3, "北京 广州");
+    assert_eq!(output.output, "[上海]");
+}
+
+#[test]
 fn different_custom_delimiters_replay_independently() {
     let sandbox = Sandbox::new();
     let root = &sandbox.0;

@@ -216,16 +216,16 @@ impl Toolbox {
             || sending
             || (matches!(source, Source::Run(..))
                 && (self.large.is_some() || self.options.tool != Tool::Image));
-        let source = if options.tool == Tool::Delimiter {
+        let source = if options.list_tool() {
             match source {
                 Source::Preview(input) | Source::Run(input, _) => Source::Delimited {
                     input,
                     preview,
-                    custom: if options.join_with == engine::JoinWith::Custom {
+                    custom: self.pack_list(if options.join_with == engine::JoinWith::Custom {
                         self.custom_delimiter.read(cx).value().to_string()
                     } else {
                         String::new()
-                    },
+                    }, cx),
                 },
                 other => other,
             }
@@ -251,6 +251,7 @@ impl Toolbox {
                 this.pending_http = None;
                 match result {
                     Ok(data) => {
+                        if !this.config.allows(data.options.tool) { return; }
                         let old = this.options;
                         this.options = data.options;
                         if old.tool != this.options.tool
@@ -262,9 +263,10 @@ impl Toolbox {
                         if !preview {
                             this.remember();
                         }
-                        if !keep && this.options.tool == Tool::Delimiter {
+                        if !keep && this.options.list_tool() {
+                            let custom = this.unpack_list(data.delimiter, w, cx);
                             this.custom_delimiter
-                                .update(cx, |field, cx| field.set_value(data.delimiter, w, cx));
+                                .update(cx, |field, cx| field.set_value(custom, w, cx));
                         }
                         if !keep || data.large.is_some() {
                             match this.options.tool {
@@ -355,6 +357,7 @@ impl Toolbox {
         } else {
             Tool::Image
         };
+        if !self.config.allows(tool) { return; }
         if self.options.tool != tool {
             self.kind = None;
             self.reset_history_panel();
@@ -521,7 +524,7 @@ impl Toolbox {
             let _ = this.update_in(cx, |this, _, cx| {
                 if version == this.revision {
                     match rows {
-                        Ok(rows) => this.rows = rows,
+                        Ok(rows) => this.rows = rows.into_iter().filter(|r| this.config.allows(r.options.tool)).collect(),
                         Err(e) => this.history_error = Some(errors::localize(&e)),
                     }
                     cx.notify();

@@ -1133,7 +1133,7 @@ pub(crate) fn sync_detail_pane_to_window(win: &ClipboardPopupWindow) {
             win.set_detail_pinned(item.pinned);
             win.set_detail_group_label(SharedString::from(group_label));
             win.set_detail_text(SharedString::from(full_text.as_str()));
-            dev_actions::sync_dev_preview_for_text(win, &item.kind, &full_text);
+            dev_actions::sync_dev_preview_for_text(win, &item.kind, &full_text, &locale);
 
             let split_cnt = if item.kind == "text" || item.kind == "color" {
                 count_split_lines(&full_text)
@@ -3627,6 +3627,18 @@ fn ensure_slint_thread() -> bool {
 }
 
 fn handle_media_decoded(decoded: DecodedMediaResult) {
+    if let DecodedMediaResult::Base64(value) = decoded {
+        let key = if let Some(text) = value {
+            emit_host_action(json!({"action":"copyRawText","text":text}));
+            "copiedToast"
+        } else {
+            "imageBase64Error"
+        };
+        if let (Some(w), Some(locale)) = (clone_window(), with_state(|st| st.locale.clone())) {
+            show_transient_toast(&w, locale.tr(key));
+        }
+        return;
+    }
     let media = global_media_cache().lock().ok().and_then(|g| g.clone());
     if let Some(mc) = media {
         if let Ok(mut guard) = mc.lock() {
@@ -3635,6 +3647,7 @@ fn handle_media_decoded(decoded: DecodedMediaResult) {
     }
     let Some(win) = clone_window() else { return };
     match decoded {
+        DecodedMediaResult::Base64(_) => return,
         DecodedMediaResult::Thumb { key, .. } => {
             let rows: Vec<usize> = with_state(|st| {
                 st.list_model

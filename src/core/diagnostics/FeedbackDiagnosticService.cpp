@@ -1001,9 +1001,7 @@ struct ScopedHGlobal {
     ScopedHGlobal& operator=(const ScopedHGlobal&) = delete;
 };
 
-}  // namespace
-
-RedactionReport FeedbackDiagnosticService::redactSensitiveText(const std::string& input) {
+RedactionReport redactText(const std::string& input, bool partialPhone) {
     RedactionReport report;
     report.redactedText = input;
     if (input.empty()) return report;
@@ -1092,9 +1090,10 @@ RedactionReport FeedbackDiagnosticService::redactSensitiveText(const std::string
         }
 
         // 9. 中国大陆 11 位手机号 (精准边界，避免误伤长数字串)
+        // 右边界不消耗分隔符，使逗号相邻的两个号码都能匹配。
         static const std::regex kCnPhone(
-            R"((^|[^0-9])(1[3-9]\d{9})($|[^0-9]))");
-        applyRule(kCnPhone, "$1[REDACTED_PHONE]$3");
+            R"((^|[^0-9])((?:\+?86[ -]?)?)(1[3-9]\d)([ -]?)\d{4}([ -]?)(\d{4})(?![0-9]))");
+        applyRule(kCnPhone, partialPhone ? "$1$2$3$4****$5$6" : "$1[REDACTED_PHONE]");
 
         // 10. 18 位中国大陆居民身份证号
         static const std::regex kCnIdCard(
@@ -1105,6 +1104,16 @@ RedactionReport FeedbackDiagnosticService::redactSensitiveText(const std::string
     }
 
     return report;
+}
+
+}  // namespace
+
+RedactionReport FeedbackDiagnosticService::redactSensitiveText(const std::string& input) {
+    return redactText(input, false);
+}
+
+RedactionReport FeedbackDiagnosticService::redactClipboardText(const std::string& input) {
+    return redactText(input, true);
 }
 
 FeedbackBundlePreview FeedbackDiagnosticService::buildDiagnosticPreview(

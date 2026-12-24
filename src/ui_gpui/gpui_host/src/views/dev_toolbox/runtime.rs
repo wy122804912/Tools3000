@@ -143,13 +143,61 @@ pub fn open(dark: bool, accent: String, cx: &mut App) {
 
 pub(super) struct Config {
     pub enabled: bool,
+    disabled: Vec<Tool>,
     pub limits: [Limits; 2],
     pub theme: String,
     pub accent: String,
     pub language: String,
 }
 
+#[cfg(test)]
+#[test]
+fn toolbox_switches_cover_schema_and_allow_empty() {
+    let mut value = serde_json::json!({"dev_toolbox":{}});
+    let initial = Config::parse(&value);
+    for &(tool, key, _) in TOOLS {
+        assert!(initial.allows(tool));
+        assert!(tools3000_settings_model::schema::SETTINGS_SCHEMA.iter()
+            .any(|d| d.domain == "dev_toolbox" && d.field_path == key && d.default_json == "true"));
+        value["dev_toolbox"][key] = false.into();
+        assert!(!Config::parse(&value).allows(tool));
+    }
+    assert_eq!(Config::parse(&value).first_tool(), None);
+    value["dev_toolbox"]["toolTableEnabled"] = true.into();
+    assert_eq!(Config::parse(&value).first_tool(), Some(Tool::Table));
+}
+
+pub(super) const TOOLS: &[(Tool, &str, &str)] = &[
+        (Tool::Json, "toolJsonEnabled", "file-code-2"),
+        (Tool::Table, "toolTableEnabled", "layout-grid"),
+        (Tool::Diff, "toolDiffEnabled", "columns-2"),
+        (Tool::Curl, "toolCurlEnabled", "terminal"),
+        (Tool::Cron, "toolCronEnabled", "calendar-clock"),
+        (Tool::Regex, "toolRegexEnabled", "regex"),
+        (Tool::BackendConvert, "toolBackendConvertEnabled", "arrow-left-right"),
+        (Tool::Calculator, "toolCalculatorEnabled", "calculator"),
+        (Tool::Statistics, "toolStatisticsEnabled", "chart-column"),
+        (Tool::Delimiter, "toolDelimiterEnabled", "columns-3"),
+        (Tool::Sets, "toolSetsEnabled", "layers"),
+        (Tool::Text, "toolTextEnabled", "binary"),
+        (Tool::Time, "toolTimeEnabled", "clock"),
+        (Tool::Image, "toolImageEnabled", "image"),
+        (Tool::Qr, "toolQrEnabled", "layout-grid"),
+        (Tool::Token, "toolTokenEnabled", "shield"),
+        (Tool::Password, "toolPasswordEnabled", "lock"),
+        (Tool::Hosts, "toolHostsEnabled", "globe"),
+        (Tool::Env, "toolEnvEnabled", "sliders-horizontal"),
+];
+
 impl Config {
+    pub fn allows(&self, tool: Tool) -> bool {
+        !self.disabled.contains(&tool)
+    }
+
+    pub fn first_tool(&self) -> Option<Tool> {
+        TOOLS.iter().map(|entry| entry.0).find(|tool| self.allows(*tool))
+    }
+
     pub fn parse(val: &serde_json::Value) -> Self {
         let obj = &val["dev_toolbox"];
         let limits = |prefix: &str| {
@@ -174,6 +222,9 @@ impl Config {
                 .as_bool()
                 .or_else(|| obj["enabled"].as_bool())
                 .unwrap_or(false),
+            disabled: TOOLS.iter().filter_map(|&(tool, key, _)| {
+                (obj[key].as_bool() == Some(false)).then_some(tool)
+            }).collect(),
             limits: [limits("json"), limits("codec")],
             theme: general("theme"),
             accent: general("accentColor"),

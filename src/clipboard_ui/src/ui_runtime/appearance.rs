@@ -144,6 +144,9 @@ pub(super) fn apply_i18n_and_theme_to_window(win: &ClipboardPopupWindow) {
     tr.set_dev_view_raw(SharedString::from(locale.tr("devViewRaw")));
     tr.set_dev_view_pretty(SharedString::from(locale.tr("devViewPretty")));
     tr.set_dev_view_paths(SharedString::from(locale.tr("devViewPaths")));
+    tr.set_url_encode(SharedString::from(locale.tr("urlEncode")));
+    tr.set_url_decode(SharedString::from(locale.tr("urlDecode")));
+    tr.set_copy_base64(SharedString::from(locale.tr("copyBase64")));
     tr.set_dev_view_params(SharedString::from(locale.tr("devViewParams")));
     tr.set_dev_minify_btn(SharedString::from(locale.tr("devMinifyBtn")));
     tr.set_dev_escape_btn(SharedString::from(locale.tr("devEscapeBtn")));
