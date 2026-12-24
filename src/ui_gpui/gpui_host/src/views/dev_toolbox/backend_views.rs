@@ -10,7 +10,7 @@ use engine::cron::{
 };
 use engine::regex_tool::{self, RegexResult, REGEX_TEMPLATES};
 use gpui_kit::{
-    component::input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    component::input::{InputEvent, InputState, Textarea, TextareaState},
     Div,
 };
 

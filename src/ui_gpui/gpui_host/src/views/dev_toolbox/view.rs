@@ -7,7 +7,7 @@ use gpui_kit::{component::tooltip::Tooltip, Focusable as _};
 use gpui_kit::{
     component::{
         h_resizable,
-        input::{Editor, Input},
+        input::Editor,
         resizable_panel, TitleBar,
     },
     prelude::FluentBuilder as _,

@@ -1,7 +1,7 @@
 use super::*;
 use crate::typography::{fpx, TYPE_DISPLAY, TYPE_SUBHEAD, WEIGHT_STRONG};
 use gpui_kit::{
-    component::input::{Input, Textarea},
+    component::input::Textarea,
     prelude::FluentBuilder as _,
 };
 
