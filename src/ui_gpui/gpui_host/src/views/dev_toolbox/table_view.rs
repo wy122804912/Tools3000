@@ -20,6 +20,12 @@ pub(super) struct TableState {
 }
 
 impl TableState {
+    pub(super) fn refresh_placeholders(&self, w: &mut Window, cx: &mut Context<Toolbox>) {
+        self.input.update(cx, |ed, cx| ed.set_placeholder(tr("粘贴 JSON 对象数组、CSV 或 Excel 表格，首行为列名"), w, cx));
+        self.query.update(cx, |ed, cx| ed.set_placeholder(tr("筛选整行 · 导出仅含筛选结果"), w, cx));
+        self.name.update(cx, |ed, cx| ed.set_placeholder(tr("MySQL 表名"), w, cx));
+    }
+
     pub(super) fn new(w: &mut Window, cx: &mut Context<Toolbox>) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(w, cx)

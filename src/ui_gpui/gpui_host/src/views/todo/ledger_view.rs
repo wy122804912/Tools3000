@@ -76,6 +76,10 @@ impl TodoLedgerUiState {
             || self.resolve_input.focus_handle(cx).is_focused(window)
     }
 
+    pub fn is_composing(&self, cx: &gpui_kit::App) -> bool {
+        self.compose_input.read(cx).is_composing() || self.resolve_input.read(cx).is_composing()
+    }
+
     pub fn attach_subscriptions(
         &self,
         window: &mut Window,
@@ -261,6 +265,7 @@ impl TodoAppView {
                     .compose_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.status_notice = Some(i18n::tr_zh_str("已写入来龙去脉记账本"));
+                self.reconcile_selected_task_context(Some(window), cx);
             }
             Err(e) => self.report_store_error(&e),
         }
@@ -292,6 +297,7 @@ impl TodoAppView {
                     .resolve_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.status_notice = Some(i18n::tr_zh_str("已标记解决并自动更新任务状态"));
+                self.reconcile_selected_task_context(Some(window), cx);
             }
             Err(e) => self.report_store_error(&e),
         }

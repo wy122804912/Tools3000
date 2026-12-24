@@ -5,6 +5,8 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "capture/TransientResultOverlay.h"
+#include "core/utils/SharedGpuContext.h"
+#include "capture/CaptureFilenameTemplate.h"
 #include "capture/ClipboardUtils.h"
 #include "capture/OcrPresentationPolicy.h"
 #include "capture/TextReplaceEngine.h"
@@ -24,9 +26,12 @@
 #include "ocr/DeepOcrEngine.h"
 #include "ocr/OcrModelGuidePolicy.h"
 
+#include <imm.h>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <windowsx.h>
+
+#pragma comment(lib, "imm32.lib")
 
 #include <algorithm>
 #include <chrono>
@@ -60,15 +65,13 @@ bool isZhUi() noexcept {
     return tools3000::core::isUiLanguageChinese();
 }
 
-std::wstring buildTimestampedTranslatedFileName() {
-    std::time_t now = std::time(nullptr);
-    std::tm localTm{};
-    localtime_s(&localTm, &now);
-    std::wostringstream oss;
-    oss << L"Tools3000_Translated_"
-        << std::put_time(&localTm, L"%Y%m%d_%H%M%S")
-        << L".png";
-    return oss.str();
+std::wstring buildTimestampedTranslatedFileName(int width = 0, int height = 0) {
+    auto& cfg = tools3000::core::ConfigManager::instance();
+    const std::string nameUtf8 = formatSaveAsCaptureFilenameNow(
+        loadConfiguredSaveAsFilenameTemplate(cfg),
+        cfg.get<std::string>(kCaptureFilenameTemplateConfigKey, kDefaultCaptureFilenameTemplate),
+        "Tools3000_Translated", "png", {}, {}, width, height);
+    return tools3000::core::WinUtils::utf8ToWstring(nameUtf8);
 }
 
 std::filesystem::path resolveOverlaySaveDirectory() {
@@ -460,6 +463,7 @@ bool TransientResultOverlay::initWindow() {
         LOG_ERROR("TransientResultOverlay window creation failed, error={}", GetLastError());
         return false;
     }
+    ImmAssociateContextEx(m_hwnd, nullptr, 0);
     SetWindowDisplayAffinity(m_hwnd, WDA_NONE);
     if (!createResources()) {
         DestroyWindow(m_hwnd);
@@ -475,8 +479,7 @@ bool TransientResultOverlay::initWindow() {
 }
 
 bool TransientResultOverlay::createResources() {
-    if (!m_d2dFactory && FAILED(D2D1CreateFactory(
-            D2D1_FACTORY_TYPE_SINGLE_THREADED, m_d2dFactory.GetAddressOf()))) {
+    if (!m_d2dFactory && FAILED(tools3000::core::gpu::acquireSharedD2DFactory(m_d2dFactory.GetAddressOf()))) {
         return false;
     }
     if (!m_dwriteFactory && FAILED(DWriteCreateFactory(
@@ -1026,7 +1029,7 @@ bool TransientResultOverlay::saveTranslatedImage() {
     req.mode = tools3000::core::FileDialogMode::SaveFile;
     req.ownerHwnd = m_hwnd;
     req.defaultExtension = L"png";
-    req.defaultFileName = buildTimestampedTranslatedFileName();
+    req.defaultFileName = buildTimestampedTranslatedFileName(m_translatedImageRaw.cols, m_translatedImageRaw.rows);
     req.initialDirectory = resolveOverlaySaveDirectory();
     req.filters = {
         {tools3000::core::trWCstrFor(zh, L"PNG 图片 (*.png)", L"PNG Image (*.png)"), L"*.png"},

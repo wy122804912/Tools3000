@@ -17,6 +17,7 @@
 
 #include "ocr/OcrEngine.h"
 #include "core/network/ResilientModelDownloader.h"
+#include "core/utils/ReapableThreadSlot.h"
 
 #include <array>
 #include <atomic>
@@ -217,6 +218,20 @@ struct CtcDecodeOutput {
     std::vector<CtcDecodedChar> chars;
 };
 
+struct DetProbMapDiagnostics {
+    bool isEmpty = true;
+    bool hasNonFinite = false;
+    float minVal = 0.0f;
+    float maxVal = 0.0f;
+    float meanVal = 0.0f;
+    size_t totalPixels = 0;
+    size_t aboveBinaryThreshPixels = 0;
+
+    [[nodiscard]] constexpr float dynamicRange() const noexcept {
+        return maxVal - minVal;
+    }
+};
+
 class DeepOcrEngine {
 public:
     static DeepOcrEngine& instance();
@@ -296,7 +311,18 @@ public:
     /// 查询当前实际激活的深度推理后端 ("winml_dml_gpu" | "winml_cpu" | "opencv_dnn_cpu" | "none")
     std::string lastActiveBackendName() const;
 
-    /// 校验自检探针 DBNet 概率图是否有限且存在有效文字响应峰值（纯算法，可离线单测）
+    /// 提取 DBNet 概率图健康诊断快照（空/非有限/最小最大均值/前景像素统计，纯算法，可离线单测）
+    static DetProbMapDiagnostics analyzeDetProbabilityMap(
+        const cv::Mat& probMap,
+        float binaryThresh = DeepOcrConstants::kDetBinaryThresh) noexcept;
+
+    /// 构建含高对比度文字笔画特征的轻量合成 Canary 自检图（96x320，宽高均为 32 的倍数，与 CPU 动态 32 对齐完全一致）
+    static cv::Mat buildSyntheticOcrCanaryImage();
+
+    /// 检测输入图像是否显著包含高对比度文字笔画边缘特征（用于区分空白/渐变图与真文字图，实现运行时 Canary 复检零误杀）
+    static bool hasStrongTextLikeEdgeContrast(const cv::Mat& bgr);
+
+    /// 校验自检探针 DBNet 概率图是否有限、非恒定且存在有效文字响应峰值（纯算法，可离线单测）
     static bool validateDetProbeProbabilityMap(
         const cv::Mat& probMap,
         float* outMaxProb,
@@ -520,7 +546,8 @@ private:
         WinMlContext& ctx,
         bool forGpu,
         const std::vector<std::string>& dictKeys,
-        std::string& outReason);
+        std::string& outReason,
+        DetProbMapDiagnostics* outDetDiag = nullptr);
     void precompileFixedBucketsLocked();
     void touchActivityAndScheduleIdleUnload();
     void idleUnloadWorkerLoop(std::stop_token stopToken);
@@ -549,10 +576,10 @@ private:
     std::vector<std::string> m_dictKeys;
 
     mutable std::mutex m_warmupMutex;
-    std::jthread m_warmupThread;
+    tools3000::core::ReapableThreadSlot m_warmupThread;
     mutable std::mutex m_idleMutex;
     std::condition_variable m_idleCv;
-    std::jthread m_idleUnloadThread;
+    tools3000::core::ReapableThreadSlot m_idleUnloadThread;
     std::chrono::steady_clock::time_point m_lastActivityTime{};
     std::atomic<int> m_idleUnloadTimeoutSec{DeepOcrConstants::kIdleUnloadTimeoutSeconds};
     std::atomic<bool> m_shuttingDown{false};
@@ -577,7 +604,7 @@ private:
     OcrStageCallback m_stageCallback;
 
     mutable std::mutex m_downloadMutex;
-    std::jthread m_downloadThread;
+    tools3000::core::ReapableThreadSlot m_downloadThread;
     std::shared_ptr<tools3000::core::net::DownloadCancelToken> m_downloadCancelToken;
     std::atomic<bool> m_downloading{false};
     std::atomic<bool> m_downloadingServer{false};

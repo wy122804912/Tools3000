@@ -78,6 +78,16 @@ pub(super) mod settings_modals;
 mod settings_topbar;
 #[path = "settings_sticky.rs"]
 mod settings_sticky;
+#[path = "settings_hotkey.rs"]
+mod settings_hotkey;
+#[allow(unused_imports)]
+pub use self::settings_hotkey::{
+    classify_global_hotkey_safety, detect_solo_modifier, extract_shift_only_typing_key,
+    format_recorded_hotkey_ex, is_reserved_or_invalid_hotkey_token,
+    is_valid_recorded_hotkey_combo, parse_recorded_hotkey_ex, HotkeySafetyTier,
+    RecordedHotkeyOutcome,
+};
+use self::settings_hotkey::inline_hotkey_allows_system_combos;
 #[path = "gesture_studio.rs"]
 pub(super) mod gesture_studio;
 #[path = "settings_system/mod.rs"]
@@ -563,199 +573,6 @@ pub(super) fn flat_trash_button(
         .child(lucide_svg("trash-2", scale_dim(13.5)).text_color(pal.text_muted))
 }
 
-/// 识别单独按下的修饰键标准名（用于 Double+Ctrl / Double+Alt / Double+Shift 双击修饰键录制）
-pub fn detect_solo_modifier(ev: &KeyDownEvent) -> Option<&'static str> {
-    let lower = ev.keystroke.key.trim().to_ascii_lowercase();
-    let m = ev.keystroke.modifiers;
-    match lower.as_str() {
-        "control" | "ctrl" if !m.alt && !m.shift && !m.platform => Some("Ctrl"),
-        "alt" if !m.control && !m.shift && !m.platform => Some("Alt"),
-        "shift" if !m.control && !m.alt && !m.platform => Some("Shift"),
-        _ => None,
-    }
-}
-
-/// 将 GPUI KeyDownEvent 规范化为 C++ HotkeyDef 可解析的标准快捷键串（如 "Ctrl+Shift+A" / "F1"）
-/// `allow_single_key = true` 时放行无修饰单键（用于截图内 5 键、触发角单 Win、手势/改键触发键）。
-pub fn format_recorded_hotkey_ex(ev: &KeyDownEvent, allow_single_key: bool) -> Option<String> {
-    let raw_key = ev.keystroke.key.trim();
-    if raw_key.is_empty() {
-        return None;
-    }
-    let lower = raw_key.to_ascii_lowercase();
-    // 单独按下修饰键不直接结束组合键录制（双击修饰键由上层状态机处理）
-    if matches!(
-        lower.as_str(),
-        "control" | "ctrl" | "alt" | "shift" | "super" | "meta" | "win" | "platform" | "capslock"
-    ) {
-        if allow_single_key && matches!(lower.as_str(), "super" | "meta" | "win" | "platform") {
-            return Some("Win".to_string());
-        }
-        return None;
-    }
-    let key_token = match lower.as_str() {
-        "space" | " " => "Space".to_string(),
-        "enter" | "return" => "Enter".to_string(),
-        "tab" => "Tab".to_string(),
-        "backspace" => "Backspace".to_string(),
-        "delete" => "Delete".to_string(),
-        "insert" => "Insert".to_string(),
-        "home" => "Home".to_string(),
-        "end" => "End".to_string(),
-        "pageup" => "PageUp".to_string(),
-        "pagedown" => "PageDown".to_string(),
-        "up" => "Up".to_string(),
-        "down" => "Down".to_string(),
-        "left" => "Left".to_string(),
-        "right" => "Right".to_string(),
-        "`" | "backquote" => "`".to_string(),
-        "printscreen" | "prtsc" | "snapshot" => "PrintScreen".to_string(),
-        "pause" => "Pause".to_string(),
-        "scrolllock" => "ScrollLock".to_string(),
-        "numpadadd" | "num+" => "Num+".to_string(),
-        "numpadsubtract" | "num-" => "Num-".to_string(),
-        "numpadmultiply" | "num*" => "Num*".to_string(),
-        "numpaddivide" | "num/" => "Num/".to_string(),
-        "numpaddecimal" | "num." => "Num.".to_string(),
-        other if other.starts_with("numpad") && other.len() == 7 && other.as_bytes()[6].is_ascii_digit() => {
-            format!("Num{}", other.as_bytes()[6] as char)
-        }
-        "volumemute" | "audiovolumemute" => "VolumeMute".to_string(),
-        "volumedown" | "audiovolumedown" => "VolumeDown".to_string(),
-        "volumeup" | "audiovolumeup" => "VolumeUp".to_string(),
-        "medianext" | "mediatracknext" => "MediaNext".to_string(),
-        "mediaprev" | "mediatrackprevious" => "MediaPrev".to_string(),
-        "mediastop" => "MediaStop".to_string(),
-        "mediaplaypause" => "MediaPlayPause".to_string(),
-        other if other.starts_with('f') && other.len() <= 3 && other[1..].chars().all(|c| c.is_ascii_digit()) => {
-            other.to_ascii_uppercase()
-        }
-        other if other.len() == 1 => other.to_ascii_uppercase(),
-        other => {
-            let mut chars = other.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-                None => return None,
-            }
-        }
-    };
-
-    let m = ev.keystroke.modifiers;
-    let is_safe_solo = pages_media::capture_toolbar::is_safe_solo_global_key_token(&key_token);
-    // 非单键模式（全局热键）：与 C++ HotkeyDef::isSafe() 1:1 对齐，放行 Ctrl/Alt/Win 组合与安全独立功能键
-    if !allow_single_key && !m.control && !m.alt && !m.platform && !is_safe_solo {
-        return None;
-    }
-
-    let mut parts: Vec<&str> = Vec::new();
-    if m.control {
-        parts.push("Ctrl");
-    }
-    if m.alt {
-        parts.push("Alt");
-    }
-    if m.shift {
-        parts.push("Shift");
-    }
-    if m.platform {
-        parts.push("Win");
-    }
-    parts.push(&key_token);
-    Some(parts.join("+"))
-}
-
-/// 全局热键安全分级（1:1 对齐 C++ 后端安全策略）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HotkeySafetyTier {
-    /// 常规安全组合键，可直接绑定
-    Safe,
-    /// 高频系统/编辑器通用单 Ctrl 组合键（如 Ctrl+C / Ctrl+F / Ctrl+Tab），需弹窗二次确认
-    DangerousCommon,
-    /// 系统核心保留键（Win+L / Ctrl+Alt+Delete / Alt+Tab / Ctrl+Shift+Esc / Alt+F4），绝对禁止绑定
-    HardBlocked,
-}
-
-/// 判定给定全局快捷键组合的安全分级（与 C++ 后端 1:1 对齐）
-pub fn classify_global_hotkey_safety(combo: &str) -> HotkeySafetyTier {
-    let trimmed = combo.trim();
-    if trimmed.is_empty() {
-        return HotkeySafetyTier::Safe;
-    }
-    let mut ctrl = false;
-    let mut alt = false;
-    let mut shift = false;
-    let mut win = false;
-    let mut is_double = false;
-    let mut main_key = String::new();
-
-    for raw_tok in trimmed.split('+') {
-        let tok = raw_tok.trim();
-        if tok.is_empty() {
-            continue;
-        }
-        match tok.to_ascii_lowercase().as_str() {
-            "double" => is_double = true,
-            "ctrl" | "control" => ctrl = true,
-            "alt" | "menu" => alt = true,
-            "shift" => shift = true,
-            "win" | "super" | "meta" | "platform" => win = true,
-            "del" | "delete" => main_key = "DELETE".to_string(),
-            "esc" | "escape" => main_key = "ESC".to_string(),
-            "ret" | "return" | "enter" => main_key = "ENTER".to_string(),
-            "back" | "backspace" => main_key = "BACKSPACE".to_string(),
-            "tab" => main_key = "TAB".to_string(),
-            other => main_key = other.to_ascii_uppercase(),
-        }
-    }
-
-    if is_double || main_key.is_empty() {
-        return HotkeySafetyTier::Safe;
-    }
-
-    // 1. 绝对禁止的系统核心保留组合键（1:1 对齐 C++ HotkeyPolicy::classifyHotkeySafety）
-    let is_win_l = win && !ctrl && !alt && !shift && main_key == "L";
-    let is_ctrl_alt_del = ctrl && alt && !win && main_key == "DELETE";
-    let is_alt_tab = alt && !ctrl && !shift && !win && main_key == "TAB";
-    let is_ctrl_shift_esc = ctrl && shift && !alt && !win && main_key == "ESC";
-    let is_alt_f4 = alt && !ctrl && !shift && !win && main_key == "F4";
-    if is_win_l || is_ctrl_alt_del || is_alt_tab || is_ctrl_shift_esc || is_alt_f4 {
-        return HotkeySafetyTier::HardBlocked;
-    }
-
-    // 2. 单 Ctrl + 高频编辑键（设为全局热键将全局劫持复制/粘贴/查找/保存/撤销等基础操作）
-    if ctrl && !alt && !shift && !win {
-        let dangerous_key = matches!(
-            main_key.as_str(),
-            "A" | "C" | "F" | "N" | "P" | "R" | "S" | "T" | "V" | "W" | "X" | "Y" | "Z"
-                | "TAB" | "ENTER" | "BACKSPACE"
-        );
-        if dangerous_key {
-            return HotkeySafetyTier::DangerousCommon;
-        }
-    }
-
-    // 3. 无修饰或仅 Shift 修饰的字母/数字/空格（与 C++ classifyHotkeySafety 镜像一致）
-    if !ctrl && !alt && !win {
-        let is_plain_typing_key = main_key == "SPACE"
-            || (main_key.len() == 1
-                && main_key
-                    .as_bytes()
-                    .first()
-                    .is_some_and(|b| b.is_ascii_alphanumeric()));
-        if is_plain_typing_key {
-            return HotkeySafetyTier::DangerousCommon;
-        }
-    }
-
-    HotkeySafetyTier::Safe
-}
-
-/// 仅动作发送器（手势/触发角/键盘映射目标输出）与透传白名单录制允许 `allowSystemCombos: true`；
-/// 所有全局触发热键录制一律强制 `false`，防止录键时按 Alt+Tab 切窗或按 Win 被底层直接劫持误绑。
-pub(super) fn inline_hotkey_allows_system_combos(target: &str) -> bool {
-    matches!(target, "gst-hotkey" | "hc-hotkey" | "rm-to" | "rm-pt")
-}
-
 /// 全局触发类内联热键（WindowKit 热键、动作流热键、远控急救热键等）须拦截系统硬保留键
 /// 全站设置页唯一内容区最大宽度（单一事实源 SSOT）：
 /// 1280px 笔记本 / 竖屏 / 1080p@125%-150% 自动 100% 铺满；
@@ -1087,6 +904,8 @@ pub struct SettingsAppView {
     // ── 通用控件惰性输入框 & 快捷键录制态 ──
     pub(super) text_inputs: HashMap<String, Entity<InputState>>,
     pub(super) textarea_inputs: HashMap<String, Entity<TextareaState>>,
+    pub(super) text_input_placeholders: HashMap<String, SharedString>,
+    pub(super) textarea_placeholders: HashMap<String, SharedString>,
     pub(super) text_input_last_backend: HashMap<String, String>,
     pub(super) recording_hotkey: Option<String>,
     pub(super) inline_hotkey_target: Option<String>,
@@ -1177,6 +996,7 @@ pub struct SettingsAppView {
     pub(super) history_starred_only: bool,
     pub(super) history_app_filter: String,
     pub(super) cap_tmpl_debounce_seq: u64,
+    pub(super) cap_saveas_tmpl_debounce_seq: u64,
     pub(super) ocr_status: Value,
     pub(super) inpaint_status: Value,
     pub(super) clipboard_stats: Value,
@@ -1304,7 +1124,7 @@ impl SettingsAppView {
                 .map(|ent| {
                     let s = ent.read(cx);
                     let rec = s.recording_hotkey.is_some() || s.inline_hotkey_target.is_some();
-                    let modal_esc = (s.active_modal.is_some() || s.gesture_editor_open)
+                    let modal_esc = (s.active_modal.is_some() || s.gesture_editor_open || s.wf_create_open)
                         && key.eq_ignore_ascii_case("escape");
                     let fb_form = !rec
                         && matches!(s.active_modal, Some(ActiveModal::Feedback))
@@ -1386,22 +1206,31 @@ impl SettingsAppView {
             }
         }));
 
+        // 拦截关闭按钮：托管模式先落盘跨屏位置、释放瞬态重型缓存再温和隐藏（0ms 秒开复用 + 零句柄泄漏 + 纳入空闲 SwapChain 回收）；
+        // 独立 CLI 预览模式仍直接关闭退出。
         let weak_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
-            if weak_close
-                .update(cx, |this, cx| {
-                    this.cancel_hotkey_recording(cx);
-                })
-                .is_err()
-                && is_ipc_connected()
-            {
-                call_rpc_fire_and_forget(
-                    "settings",
-                    "hotkey.setPaused",
-                    json!({ "paused": false, "nativeCapture": false }),
-                );
-            }
             crate::window_shell::save_settings_window_placement("Tools3000 设置中心");
+            if !is_ipc_connected() {
+                if weak_close
+                    .update(cx, |this, cx| {
+                        this.cancel_hotkey_recording(cx);
+                    })
+                    .is_err()
+                {}
+                return true;
+            }
+            if let Some(ent) = weak_close.upgrade() {
+                ent.update(cx, |this, cx| {
+                    this.hide_self(cx);
+                });
+                return false;
+            }
+            call_rpc_fire_and_forget(
+                "settings",
+                "hotkey.setPaused",
+                json!({ "paused": false, "nativeCapture": false }),
+            );
             true
         });
 
@@ -1589,6 +1418,8 @@ impl SettingsAppView {
             proc_icon_inflight: HashSet::new(),
             text_inputs: HashMap::new(),
             textarea_inputs: HashMap::new(),
+            text_input_placeholders: HashMap::new(),
+            textarea_placeholders: HashMap::new(),
             text_input_last_backend: HashMap::new(),
             recording_hotkey: None,
             inline_hotkey_target: None,
@@ -1667,6 +1498,7 @@ impl SettingsAppView {
             history_starred_only: false,
             history_app_filter: String::new(),
             cap_tmpl_debounce_seq: 0,
+            cap_saveas_tmpl_debounce_seq: 0,
             ocr_status: json!({}),
             inpaint_status: json!({}),
             clipboard_stats: json!({}),
@@ -1868,48 +1700,9 @@ impl SettingsAppView {
             let ph = slot.localized_placeholder();
             ent.update(cx, |st, cx| st.set_placeholder(ph, window, cx));
         }
-        let modal_input_placeholders: &[(&str, &str, &str)] = &[
-            (
-                "wn-search-input",
-                "搜索版本号、功能名称、快捷键或修复关键词...",
-                "Search version, feature, shortcut or fix...",
-            ),
-            (
-                "wp-filter-input",
-                "过滤窗口标题、进程名或常用软件...",
-                "Filter window title, process name, or common apps...",
-            ),
-            (
-                "wp-manual-input",
-                "或直接输入进程名（支持分号批量，如 cs2.exe;Photoshop.exe）",
-                "Or enter process names directly (semicolon-separated, e.g. cs2.exe;Photoshop.exe)",
-            ),
-            (
-                "hk-excl-add-input",
-                "输入进程名（支持逗号/分号批量，如 Photoshop.exe;Code.exe）",
-                "Enter process names (comma/semicolon-separated, e.g. Photoshop.exe;Code.exe)",
-            ),
-        ];
-        for &(key, zh, en) in modal_input_placeholders {
-            if let Some(ent) = self.text_inputs.get(key).cloned() {
-                let ph = i18n::t_or("", zh, en);
-                ent.update(cx, |st, cx| st.set_placeholder(ph, window, cx));
-            }
-        }
-        // 清理尚未填写内容的模态窗文本域，使其下次渲染自动使用新语种占位符
-        let empty_modal_areas: Vec<String> = ["fb-desc-area", "fb-steps-area"]
-            .into_iter()
-            .filter(|k| {
-                self.textarea_inputs
-                    .get(*k)
-                    .map(|ent| ent.read(cx).value().is_empty())
-                    .unwrap_or(false)
-            })
-            .map(String::from)
-            .collect();
-        for k in empty_modal_areas {
-            self.textarea_inputs.remove(&k);
-        }
+        // 注：所有动态 text_inputs / textarea_inputs 均由惰性工厂内的幂等同步原语
+        // (`sync_cached_input_placeholder` / `sync_cached_textarea_placeholder`) 在渲染帧按当前语种自动无损刷新，
+        // 无需人工维护易遗漏的硬编码 key 列表，也不破坏用户正在输入的草稿内容。
     }
 
     /// 判断设置窗口当前是否持有外部交互/后台操作租约（屏幕准星抓窗、屏幕手势录制、按键录制、弹窗或提交中）。
@@ -1921,6 +1714,7 @@ impl SettingsAppView {
             || self.inline_hotkey_target.is_some()
             || self.active_modal.is_some()
             || self.gesture_editor_open
+            || self.wf_create_open
             || self.feedback_submitting
     }
 
@@ -2118,6 +1912,36 @@ impl SettingsAppView {
         }
     }
 
+    pub fn hide_self(&mut self, cx: &mut Context<Self>) {
+        self.cancel_hotkey_recording(cx);
+        self.active_modal = None;
+        self.active_topbar_popover = None;
+        crate::window_shell::save_settings_window_placement("Tools3000 设置中心");
+        self.release_transient_caches(cx);
+        Self::clear_all_settings_static_caches();
+        let _ = crate::window_shell::hide_own_window_by_title("Tools3000 设置中心");
+        // 关窗隐藏 450ms 后在冷路径执行一次温和工作集修剪（避开隐藏动画热路径并遵守 HDD 护栏），
+        // 兼得二次秒开零句柄泄漏与关窗后低物理内存占用。
+        let is_hdd = crate::memory_governor::current_host_is_hdd();
+        cx.spawn(async move |_this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(450))
+                .await;
+            if !crate::window_shell::is_own_window_visible("Tools3000 设置中心") {
+                let _ = crate::memory_governor::trim_own_working_set(false, is_hdd);
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn refresh_current_page_on_reopen(&mut self, cx: &mut Context<Self>) {
+        let cur = self.active_page.clone();
+        self.fetch_domain_for_page(&cur, cx);
+        self.prefetch_process_icons_for_current_state(cx);
+        cx.notify();
+    }
+
     pub fn release_transient_caches(&mut self, cx: &mut Context<Self>) {
         if self.active_page != "history" {
             self.domains.remove("_history");
@@ -2138,6 +1962,7 @@ impl SettingsAppView {
         self.proc_icon_queried.clear();
         self.proc_icon_inflight.clear();
         self.text_inputs.clear();
+        self.text_input_placeholders.clear();
         cx.notify();
     }
 
@@ -2163,6 +1988,7 @@ impl SettingsAppView {
                 pages_wm_tabs::clear_ws_app_icon_cache();
             }
             self.text_inputs.clear();
+            self.text_input_placeholders.clear();
             self.page_anim_seq = self.page_anim_seq.wrapping_add(1);
         }
         self.active_page = target.to_string();
@@ -2228,6 +2054,9 @@ impl SettingsAppView {
                     .filter(|s| !s.is_empty())
                     .map(String::from);
                 if let Some(combo) = captured {
+                    if !is_valid_recorded_hotkey_combo(&combo) {
+                        return;
+                    }
                     if let Some(hk_name) = self.recording_hotkey.clone() {
                         self.apply_hotkey_binding(&hk_name, &combo, cx);
                     } else if let Some(target) = self.inline_hotkey_target.clone() {
@@ -2553,6 +2382,12 @@ impl SettingsAppView {
             "keyboardRemapper:stateChanged" => {
                 if self.active_page == "keyboard_remapper" {
                     self.fetch_rpc_into("keyboard_remapper", "keyboardRemapper.getSettings", json!({}), cx);
+                }
+            }
+            "mouseRemapper:stateChanged" => {
+                if self.active_page == "keyboard_remapper" {
+                    self.fetch_rpc_into("_mouse_remapper", "mouseRemapper.getSettings", json!({}), cx);
+                    self.fetch_rpc_into("_mouse_devices", "mouseRemapper.listDevices", json!({}), cx);
                 }
             }
             "dialog:configChanged" => {
@@ -3125,6 +2960,8 @@ impl SettingsAppView {
             }
             "keyboard_remapper" => {
                 self.fetch_rpc_into("keyboard_remapper", "keyboardRemapper.getSettings", json!({}), cx);
+                self.fetch_rpc_into("_mouse_remapper", "mouseRemapper.getSettings", json!({}), cx);
+                self.fetch_rpc_into("_mouse_devices", "mouseRemapper.listDevices", json!({}), cx);
                 self.fetch_rpc_into("window_manager", "windowManager.getSettings", json!({}), cx);
                 self.fetch_rpc_into("_open_windows", "window.getOpenWindows", json!({}), cx);
                 self.fetch_rpc_into("_workflows", "workflow.getAll", json!({}), cx);
@@ -4099,7 +3936,9 @@ impl SettingsAppView {
                 match serde_json::to_string_pretty(&val) {
                     Ok(pretty_json) => {
                         cx.write_to_clipboard(ClipboardItem::new_string(pretty_json.clone()));
-                        let export_dir = tools3000_todo_engine::app_data_root().join("exports");
+                        let export_dir = tools3000_win32_shell::resolve_tools3000_data_dir()
+                            .unwrap_or_else(|| std::env::temp_dir().join("Tools3000"))
+                            .join("exports");
                         let export_path = export_dir.join("text_expander_export.json");
                         let write_res = std::fs::create_dir_all(&export_dir)
                             .and_then(|_| std::fs::write(&export_path, pretty_json.as_bytes()));
@@ -4421,7 +4260,7 @@ impl SettingsAppView {
             }
         }
 
-        // 实时同步语言、RTL 方向与字族栈
+        // 实时同步语言、RTL 方向与字族栈（动态输入框由渲染期幂等占位符同步自动更新，保留用户草稿）
         if def.id == "gen-language" {
             if let Some(lg) = normalized.as_str() {
                 self.lang = lg.to_string();
@@ -4429,7 +4268,6 @@ impl SettingsAppView {
                 let clear_ov = if is_custom { None } else { Some(HashMap::new()) };
                 i18n::set_locale_state(lg, None, None, None, clear_ov);
                 sync_theme_font_for_current_locale(cx);
-                self.text_inputs.clear();
             }
         }
         // 实时同步全局界面缩放倍率并刷新全部窗口
@@ -4717,6 +4555,48 @@ impl SettingsAppView {
         cx.notify();
     }
 
+    /// 统一构造高危常用全局热键（`DangerousCommon`）的二次确认弹窗标题与正文（#475 方案 B）：
+    /// - 纯 `Shift + 字母`：明确提示将导致无法直接输入对应大写字母，并推荐 `Alt+键` / `Ctrl+Shift+键`；
+    /// - 纯 `Shift + 数字/空格/标点`：明确提示将拦截日常打字中的对应输入，并给出替代建议；
+    /// - 单 `Ctrl + 高频编辑键`：提示将覆盖页内查找、复制粘贴等通用快捷操作。
+    fn build_dangerous_hotkey_confirm_copy(combo: &str, target_name: &str) -> (String, String) {
+        if let Some(key) = extract_shift_only_typing_key(combo) {
+            let title = i18n::t_or_str(
+                "",
+                "确认强制绑定高危 Shift 组合键",
+                "Confirm High-Risk Shift Shortcut",
+            );
+            let is_ascii_letter =
+                key.len() == 1 && key.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+            let message = if is_ascii_letter {
+                fmt_bilingual(
+                    "将 {{combo}} 设为「{{name}}」的全局热键会导致日常无法直接输入大写字母 {{key}}，建议改用 Alt+{{key}} 或 Ctrl+Shift+{{key}}。确定仍要强制绑定吗？",
+                    "Binding {{combo}} globally to \"{{name}}\" will prevent typing uppercase {{key}} in daily use. Consider Alt+{{key}} or Ctrl+Shift+{{key}} instead. Force bind anyway?",
+                    &[("combo", combo), ("name", target_name), ("key", key.as_str())],
+                )
+            } else {
+                fmt_bilingual(
+                    "将 {{combo}} 设为「{{name}}」的全局热键会拦截日常打字中的 {{combo}} 输入，建议改用 Alt+{{key}} 或 Ctrl+Shift+{{key}}。确定仍要强制绑定吗？",
+                    "Binding {{combo}} globally to \"{{name}}\" will intercept {{combo}} during normal typing. Consider Alt+{{key}} or Ctrl+Shift+{{key}} instead. Force bind anyway?",
+                    &[("combo", combo), ("name", target_name), ("key", key.as_str())],
+                )
+            };
+            (title, message)
+        } else {
+            let title = i18n::t_or_str(
+                "",
+                "确认绑定常用通用快捷键",
+                "Confirm Common Shortcut Binding",
+            );
+            let message = fmt_bilingual(
+                "{{combo}} 是系统与所有软件的通用常用快捷键，设为「{{name}}」的全局热键将覆盖页内查找、复制粘贴等基础操作。确定仍要强制绑定吗？",
+                "{{combo}} is a universal shortcut across Windows and apps. Binding it globally to \"{{name}}\" will override basic actions like find, copy, or save. Force bind anyway?",
+                &[("combo", combo), ("name", target_name)],
+            );
+            (title, message)
+        }
+    }
+
     pub(super) fn finish_inline_hotkey_recording(
         &mut self,
         target: &str,
@@ -4733,6 +4613,10 @@ impl SettingsAppView {
                 "hotkey.setPaused",
                 json!({ "paused": false, "nativeCapture": false }),
             );
+        }
+        if !combo.is_empty() && !is_valid_recorded_hotkey_combo(combo) {
+            cx.notify();
+            return;
         }
         if !combo.is_empty()
             && inline_hotkey_blocks_hard_reserved(target)
@@ -4760,13 +4644,11 @@ impl SettingsAppView {
             if !combo.is_empty()
                 && classify_global_hotkey_safety(combo) == HotkeySafetyTier::DangerousCommon
             {
+                let (modal_title, modal_msg) =
+                    Self::build_dangerous_hotkey_confirm_copy(combo, wf_label.as_str());
                 self.open_confirm_modal(
-                    i18n::t_or_str("", "确认绑定常用通用快捷键", "Confirm Common Shortcut Binding"),
-                    fmt_bilingual(
-                        "{{combo}} 是系统与所有软件的通用常用快捷键，设为「{{name}}」的全局热键将覆盖页内查找、复制粘贴等基础操作。确定仍要强制绑定吗？",
-                        "{{combo}} is a universal shortcut across Windows and apps. Binding it globally to \"{{name}}\" will override basic actions like find, copy, or save. Force bind anyway?",
-                        &[("combo", combo), ("name", wf_label.as_str())],
-                    ),
+                    modal_title,
+                    modal_msg,
                     i18n::t_or_str("", "仍要强制绑定", "Force Bind Anyway"),
                     true,
                     "workflow.setHotkey",
@@ -4825,6 +4707,61 @@ impl SettingsAppView {
             cx.notify();
             return;
         }
+        if let Some(hk_field) = target.strip_prefix("wm-hk:") {
+            if !combo.is_empty()
+                && classify_global_hotkey_safety(combo) == HotkeySafetyTier::DangerousCommon
+            {
+                let (target_label, rpc_method, payload) = if hk_field == "openWorkspaceHub" {
+                    (
+                        i18n::t_or_str("", "工作区中枢", "Workspace Hub"),
+                        "hotkey.rebind",
+                        json!({
+                            "name": "WindowKit: Open Workspace Hub",
+                            "hotkey": combo,
+                            "allowDangerousCommon": true
+                        }),
+                    )
+                } else if hk_field == "sameAppHotkey" {
+                    (
+                        i18n::t_or_str("", "同应用窗口速切", "Same-App Quick Switch"),
+                        "windowManager.updateSettings",
+                        json!({ "settings": { "quickSwitch": { "sameAppHotkey": combo } } }),
+                    )
+                } else {
+                    let mut hk_obj = self
+                        .domains
+                        .get("window_manager")
+                        .and_then(|d| d.pointer("/settings/hotkeys"))
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    hk_obj.insert(hk_field.to_string(), json!(combo));
+                    (
+                        i18n::t_or_str("", "窗口管理热键", "WindowKit Shortcut"),
+                        "windowManager.updateSettings",
+                        json!({ "settings": { "hotkeys": hk_obj } }),
+                    )
+                };
+                let (modal_title, modal_msg) =
+                    Self::build_dangerous_hotkey_confirm_copy(combo, target_label.as_str());
+                self.open_confirm_modal(
+                    modal_title,
+                    modal_msg,
+                    i18n::t_or_str("", "仍要强制绑定", "Force Bind Anyway"),
+                    true,
+                    rpc_method,
+                    payload,
+                    fmt_bilingual(
+                        "已将「{{name}}」强制绑定为 {{combo}}",
+                        "Force-bound \"{{name}}\" to {{combo}}",
+                        &[("name", target_label.as_str()), ("combo", combo)],
+                    ),
+                    "window_manager",
+                    cx,
+                );
+                return;
+            }
+        }
         if let Some(setting_id) = target.strip_prefix("setting:") {
             if let Some(def) = tools3000_settings_model::find_setting_by_id(setting_id) {
                 self.commit_setting(def, json!(combo), cx);
@@ -4881,8 +4818,12 @@ impl SettingsAppView {
             );
         }
 
-        // 全局热键高危键分级拦截：HardBlocked 直接红字拒绝；DangerousCommon 弹二次确认框，取消则不留痕迹
+        // 全局热键高危键分级拦截：非法保留虚键 (如 0xE8/0xFF) 与 HardBlocked 直接拒绝；DangerousCommon 弹二次确认框
         if !combo.is_empty() {
+            if !is_valid_recorded_hotkey_combo(combo) {
+                cx.notify();
+                return;
+            }
             match classify_global_hotkey_safety(combo) {
                 HotkeySafetyTier::HardBlocked => {
                     self.toast_text = Some((
@@ -4897,13 +4838,11 @@ impl SettingsAppView {
                     return;
                 }
                 HotkeySafetyTier::DangerousCommon => {
+                    let (modal_title, modal_msg) =
+                        Self::build_dangerous_hotkey_confirm_copy(combo, disp.as_str());
                     self.open_confirm_modal(
-                        i18n::t_or_str("", "确认绑定常用通用快捷键", "Confirm Common Shortcut Binding"),
-                        fmt_bilingual(
-                            "{{combo}} 是系统与所有软件的通用常用快捷键，设为「{{name}}」的全局热键将覆盖页内查找、复制粘贴等基础操作。确定仍要强制绑定吗？",
-                            "{{combo}} is a universal shortcut across Windows and apps. Binding it globally to \"{{name}}\" will override basic actions like find, copy, or save. Force bind anyway?",
-                            &[("combo", combo), ("name", disp.as_str())],
-                        ),
+                        modal_title,
+                        modal_msg,
                         i18n::t_or_str("", "仍要强制绑定", "Force Bind Anyway"),
                         true,
                         "hotkey.rebind",
@@ -5134,8 +5073,22 @@ impl SettingsAppView {
                 cx.notify();
                 return;
             }
-            if let Some(combo) = format_recorded_hotkey_ex(ev, false) {
-                self.apply_hotkey_binding(&hk_name, &combo, cx);
+            match parse_recorded_hotkey_ex(ev, false) {
+                RecordedHotkeyOutcome::Combo(combo) => {
+                    self.apply_hotkey_binding(&hk_name, &combo, cx);
+                }
+                RecordedHotkeyOutcome::RejectedBareTypingKey(key_token) => {
+                    self.toast_text = Some((
+                        fmt_bilingual(
+                            "不能单独绑定普通输入键 {{key}}，请搭配 Ctrl / Alt / Win（或按 Shift+{{key}} 确认高危绑定）",
+                            "Cannot bind bare typing key {{key}} alone. Combine with Ctrl / Alt / Win (or press Shift+{{key}} to confirm a high-risk binding)",
+                            &[("key", key_token.as_str())],
+                        ),
+                        true,
+                    ));
+                    cx.notify();
+                }
+                RecordedHotkeyOutcome::IgnoreModifierOnly => {}
             }
             return;
         }
@@ -5152,11 +5105,25 @@ impl SettingsAppView {
                 self.finish_inline_hotkey_recording(&target, "", cx);
                 return;
             }
-            if let Some(combo) = format_recorded_hotkey_ex(ev, self.inline_hotkey_allow_single) {
-                if combo == "Win" && !inline_hotkey_allows_system_combos(&target) {
-                    return;
+            match parse_recorded_hotkey_ex(ev, self.inline_hotkey_allow_single) {
+                RecordedHotkeyOutcome::Combo(combo) => {
+                    if combo == "Win" && !inline_hotkey_allows_system_combos(&target) {
+                        return;
+                    }
+                    self.finish_inline_hotkey_recording(&target, &combo, cx);
                 }
-                self.finish_inline_hotkey_recording(&target, &combo, cx);
+                RecordedHotkeyOutcome::RejectedBareTypingKey(key_token) => {
+                    self.toast_text = Some((
+                        fmt_bilingual(
+                            "不能单独绑定普通输入键 {{key}}，请搭配 Ctrl / Alt / Win（或按 Shift+{{key}} 确认高危绑定）",
+                            "Cannot bind bare typing key {{key}} alone. Combine with Ctrl / Alt / Win (or press Shift+{{key}} to confirm a high-risk binding)",
+                            &[("key", key_token.as_str())],
+                        ),
+                        true,
+                    ));
+                    cx.notify();
+                }
+                RecordedHotkeyOutcome::IgnoreModifierOnly => {}
             }
             return;
         }
@@ -5212,6 +5179,11 @@ impl SettingsAppView {
             } else {
                 self.close_gesture_editor(cx);
             }
+            return;
+        }
+        // 1.65 动作流可拖动居中编辑弹窗打开时按 Esc 优雅关闭（保留底层列表滚动位置）
+        if self.wf_create_open && key == "escape" {
+            self.close_workflow_editor_modal(window, cx);
             return;
         }
         // 2. 模态窗打开时按 Esc 立即关闭，Onboarding 支持左右方向键切步
@@ -5290,6 +5262,36 @@ impl SettingsAppView {
         }
     }
 
+    /// 幂等同步已缓存单行输入框的多语言占位符（O(1) 相等短路，常态 0 重绘，热切语言首帧即刻刷新）
+    pub(super) fn sync_cached_input_placeholder(
+        &mut self,
+        key: &str,
+        ent: &Entity<InputState>,
+        next: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.text_input_placeholders.get(key) != Some(&next) {
+            ent.update(cx, |st, cx| st.set_placeholder(next.clone(), window, cx));
+            self.text_input_placeholders.insert(key.to_string(), next);
+        }
+    }
+
+    /// 幂等同步已缓存多行文本域的多语言占位符（O(1) 相等短路，常态 0 重绘，热切语言首帧即刻刷新）
+    pub(super) fn sync_cached_textarea_placeholder(
+        &mut self,
+        key: &str,
+        ent: &Entity<TextareaState>,
+        next: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.textarea_placeholders.get(key) != Some(&next) {
+            ent.update(cx, |st, cx| st.set_placeholder(next.clone(), window, cx));
+            self.textarea_placeholders.insert(key.to_string(), next);
+        }
+    }
+
     /// 按键名惰性获取或创建通用动态文本输入框（统一缓存于 self.text_inputs，供各工具页与异步浏览回填共用）
     pub(super) fn get_or_create_input(
         &mut self,
@@ -5298,11 +5300,12 @@ impl SettingsAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        if let Some(existing) = self.text_inputs.get(key) {
-            return existing.clone();
-        }
         let ph = i18n::tr_zh(placeholder);
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
+        if let Some(existing) = self.text_inputs.get(key).cloned() {
+            self.sync_cached_input_placeholder(key, &existing, ph, window, cx);
+            return existing;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(ph.clone()));
         if key == "gst-search-query" {
             let sub = cx.subscribe_in(&input, window, |this, state, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
@@ -5313,6 +5316,7 @@ impl SettingsAppView {
             self._subscriptions.push(sub);
         }
         self.text_inputs.insert(key.to_string(), input.clone());
+        self.text_input_placeholders.insert(key.to_string(), ph);
         input
     }
 
@@ -5326,19 +5330,21 @@ impl SettingsAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TextareaState> {
-        if let Some(existing) = self.textarea_inputs.get(key) {
-            return existing.clone();
-        }
         let ph = i18n::tr_zh(placeholder);
+        if let Some(existing) = self.textarea_inputs.get(key).cloned() {
+            self.sync_cached_textarea_placeholder(key, &existing, ph, window, cx);
+            return existing;
+        }
         let min_r = min_rows.max(2);
         let max_r = max_rows.max(min_r + 2);
         let area = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder(ph)
+                .placeholder(ph.clone())
                 .soft_wrap(true)
                 .auto_grow(min_r, max_r)
         });
         self.textarea_inputs.insert(key.to_string(), area.clone());
+        self.textarea_placeholders.insert(key.to_string(), ph);
         area
     }
 
@@ -5353,19 +5359,21 @@ impl SettingsAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TextareaState> {
-        if let Some(existing) = self.textarea_inputs.get(key) {
-            return existing.clone();
-        }
         let ph = i18n::t_or("", placeholder_zh, placeholder_en);
+        if let Some(existing) = self.textarea_inputs.get(key).cloned() {
+            self.sync_cached_textarea_placeholder(key, &existing, ph, window, cx);
+            return existing;
+        }
         let min_r = min_rows.max(2);
         let max_r = max_rows.max(min_r + 2);
         let area = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder(ph)
+                .placeholder(ph.clone())
                 .soft_wrap(true)
                 .auto_grow(min_r, max_r)
         });
         self.textarea_inputs.insert(key.to_string(), area.clone());
+        self.textarea_placeholders.insert(key.to_string(), ph);
         area
     }
 
@@ -5377,12 +5385,16 @@ impl SettingsAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
+        let ph = if def.kind == ControlKind::PathPicker {
+            i18n::t_or("", "输入或浏览文件夹路径...", "Enter or browse folder path...")
+        } else if def.id == "cap-saveas-tmpl" {
+            i18n::t_or("capture.saveAsTemplatePlaceholder", "留空则自动沿用自动保存规则（如 Tools3000_{datetime}）", "Leave blank to inherit auto-save rule (e.g. Tools3000_{datetime})")
+        } else {
+            i18n::t_or(def.label_key, def.fallback_zh, def.fallback_en)
+        };
         if let Some(existing) = self.text_inputs.get(def.id).cloned() {
-            let prev_synced = self
-                .text_input_last_backend
-                .get(def.id)
-                .map(String::as_str)
-                .unwrap_or("");
+            self.sync_cached_input_placeholder(def.id, &existing, ph, window, cx);
+            let prev_synced = self.text_input_last_backend.get(def.id).map(String::as_str).unwrap_or("");
             if prev_synced != cur_val {
                 let ui_cur = existing.read(cx).value().to_string();
                 // 仅当输入框尚未被用户手改（仍等于上次同步值）时，将最新异步后端值回刷进输入框
@@ -5390,58 +5402,36 @@ impl SettingsAppView {
                     let next_s = cur_val.to_string();
                     existing.update(cx, |st, cx| st.set_value(next_s, window, cx));
                 }
-                self.text_input_last_backend
-                    .insert(def.id.to_string(), cur_val.to_string());
+                self.text_input_last_backend.insert(def.id.to_string(), cur_val.to_string());
             }
             return existing;
         }
         let lower_id = def.id.to_ascii_lowercase();
         let lower_fp = def.field_path.to_ascii_lowercase();
-        let is_secret = lower_id.contains("key") && lower_id.contains("api")
-            || lower_fp.contains("apikey")
-            || lower_fp.contains("secret")
-            || lower_fp.contains("password");
+        let is_secret = (lower_id.contains("key") && lower_id.contains("api"))
+            || lower_fp.contains("apikey") || lower_fp.contains("secret") || lower_fp.contains("password");
         let init_text = cur_val.to_string();
-        let ph = if def.kind == ControlKind::PathPicker {
-            i18n::t_or("", "输入或浏览文件夹路径...", "Enter or browse folder path...")
-        } else {
-            i18n::t_or(def.label_key, def.fallback_zh, def.fallback_en)
-        };
         let input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx)
-                .placeholder(ph)
-                .default_value(init_text.clone());
-            if is_secret {
-                st = st.masked(true);
-            }
+            let mut st = InputState::new(window, cx).placeholder(ph.clone()).default_value(init_text.clone());
+            if is_secret { st = st.masked(true); }
             st
         });
+        self.text_input_placeholders.insert(def.id.to_string(), ph);
         let sub = cx.subscribe_in(&input, window, move |this, state, ev: &InputEvent, window, cx| {
-            if def.id == "cap-filename-tmpl" && matches!(ev, InputEvent::Change) {
-                let next = state.read(cx).value().to_string();
-                this.cap_tmpl_debounce_seq = this.cap_tmpl_debounce_seq.wrapping_add(1);
-                let seq = this.cap_tmpl_debounce_seq;
-                let commit_val = next.clone();
+            if Self::is_capture_filename_template_setting(def.id) && matches!(ev, InputEvent::Change) {
+                let commit_val = state.read(cx).value().to_string();
+                let seq = this.bump_capture_template_debounce_seq(def.id);
                 cx.spawn(async move |weak, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(280))
-                        .await;
+                    cx.background_executor().timer(Duration::from_millis(280)).await;
                     let _ = weak.update(cx, |view, cx| {
-                        if view.cap_tmpl_debounce_seq != seq {
-                            return;
-                        }
-                        let existing = resolve_setting_display_string(&resolve_domain_value(
-                            &view.domains,
-                            def,
-                        ));
+                        if view.capture_template_debounce_seq(def.id) != seq { return; }
+                        let existing = resolve_setting_display_string(&resolve_domain_value(&view.domains, def));
                         if existing != commit_val {
-                            view.text_input_last_backend
-                                .insert(def.id.to_string(), commit_val.clone());
+                            view.text_input_last_backend.insert(def.id.to_string(), commit_val.clone());
                             view.commit_setting(def, json!(commit_val), cx);
                         }
                     });
-                })
-                .detach();
+                }).detach();
                 cx.notify();
                 return;
             }
@@ -5468,18 +5458,16 @@ impl SettingsAppView {
                     return;
                 }
                 if next != existing {
-                    if def.id == "cap-filename-tmpl" {
-                        this.cap_tmpl_debounce_seq = this.cap_tmpl_debounce_seq.wrapping_add(1);
+                    if Self::is_capture_filename_template_setting(def.id) {
+                        this.bump_capture_template_debounce_seq(def.id);
                     }
-                    this.text_input_last_backend
-                        .insert(def.id.to_string(), next.clone());
+                    this.text_input_last_backend.insert(def.id.to_string(), next.clone());
                     this.commit_setting(def, json!(next), cx);
                 }
             }
         });
         self._subscriptions.push(sub);
-        self.text_input_last_backend
-            .insert(def.id.to_string(), cur_val.to_string());
+        self.text_input_last_backend.insert(def.id.to_string(), cur_val.to_string());
         self.text_inputs.insert(def.id.to_string(), input.clone());
         input
     }
@@ -6110,7 +6098,7 @@ impl SettingsAppView {
                             )
                         })
                         .into_any_element()
-                } else if def.id == "cap-filename-tmpl" {
+                } else if Self::is_capture_filename_template_setting(def.id) {
                     self.render_capture_filename_template_editor(def, &cur_str, pal, window, cx)
                         .into_any_element()
                 } else {
@@ -7949,7 +7937,7 @@ impl Render for SettingsAppView {
             )
             // 4. 顶栏语言 / 外观与材质实体浮卡层（严防 Mica 透字重影，与模态窗互斥）
             .when_some(
-                if self.active_modal.is_none() && !self.gesture_editor_open {
+                if self.active_modal.is_none() && !self.gesture_editor_open && !self.wf_create_open {
                     self.render_topbar_popover_overlay(
                         pal,
                         f32::from(viewport_w),
@@ -7969,6 +7957,15 @@ impl Render for SettingsAppView {
                     None
                 },
                 |root, gst_modal_el| root.child(gst_modal_el),
+            )
+            // 5.5 动作流新建 / 编辑 / 复制改写可拖动居中悬浮模态窗（独立于列表滚动条，保留底层浏览位置）
+            .when_some(
+                if self.active_modal.is_none() {
+                    self.render_workflow_editor_modal(pal, window, cx)
+                } else {
+                    None
+                },
+                |root, wf_modal_el| root.child(wf_modal_el),
             )
             // 6. 全局内嵌模态窗层 (Onboarding / Feedback / WhatsNew / Confirm / WindowPicker / HotkeyExclusion)
             .when_some(self.render_active_modal(pal, window, cx), |root, modal_el| {

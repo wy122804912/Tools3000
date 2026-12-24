@@ -203,6 +203,7 @@ set(CAPTURE_OBJECT_SOURCES
     src/capture/ScreenRecorder.cpp
     src/capture/StudioBackdropCatalog.cpp
     src/capture/StudioExportWorker.cpp
+    src/capture/StudioSessionStore.cpp
     src/capture/StudioTimeline.cpp
     src/capture/StudioAudioPlayer.cpp
     src/capture/StudioVideoCompositor.cpp
@@ -234,6 +235,7 @@ set(CAPTURE_OBJECT_SOURCES
     src/capture/PinContextMenuModel.cpp
     src/capture/PinContextMenu.cpp
     src/capture/PinFloatingBarWindow.cpp
+    src/capture/PinFoldPeekWindow.cpp
     src/capture/PinNotePopup.cpp
     src/capture/PinNoteCaptionWindow.cpp
     src/capture/PinBorderChromeWindow.cpp
@@ -423,6 +425,7 @@ add_custom_target(tools3000_kbd_remap_rs_target DEPENDS "${RUST_KBD_REMAP_LIB}")
 
 set(UI_OBJECT_SOURCES
     src/keyboard_remapper/KeyboardRemapper.cpp
+    src/keyboard_remapper/MouseRemapper.cpp
     src/clipboard/ClipboardManager.cpp
     src/clipboard/ClipboardBackup.cpp
     src/clipboard/DriveSync.cpp
@@ -462,11 +465,12 @@ target_link_libraries(ui_objects PUBLIC "${RUST_CLIPBOARD_LIB}" "${RUST_KBD_REMA
     shlwapi shell32 user32 gdi32 ole32 oleaut32 advapi32 comctl32 shcore d2d1 dwrite wtsapi32 dwmapi windowscodecs version ${TOOLS3000_RUST_STD_WIN_LIBS}
 )
 
-# 7. ocr_objects (12 个源文件 — 供 Plugin_Capture 与 Capture/OCR 单测零重复编译共享)
+# 7. ocr_objects (13 个源文件 — 供 Plugin_Capture 与 Capture/OCR 单测零重复编译共享)
 set(OCR_OBJECT_SOURCES
     src/ocr/OcrEngine.cpp
     src/ocr/OcrParagraphMergePolicy.cpp
     src/ocr/DeepOcrEngine.cpp
+    src/ocr/DeepOcrEngineCanary.cpp
     src/ocr/DeepOcrEngineModel.cpp
     src/ocr/DeepOcrEnginePostprocess.cpp
     src/ocr/DeepOcrTileDetector.cpp
@@ -531,9 +535,11 @@ set(CAPTURE_OTHER_SOURCES
     src/capture/CaptureCollageInput.cpp
     src/capture/CaptureDelayLoadHook.cpp
     src/capture/CaptureOverlay.cpp
+    src/capture/CaptureOverlayMultiMonitor.cpp
     src/capture/CaptureWorkerEntry.cpp
     src/capture/MediaProbeWorker.cpp
     src/capture/CaptureRenderer.cpp
+    src/capture/CaptureRendererMultiMonitor.cpp
     src/capture/CaptureRendererHud.cpp
     src/capture/CaptureCollageRenderer.cpp
     src/capture/CollageEditorWindow.cpp
@@ -547,6 +553,7 @@ set(CAPTURE_OTHER_SOURCES
     src/capture/PinWindow.cpp
     src/capture/PinFoldPreview.cpp
     src/capture/PinWindowInput.cpp
+    src/capture/PinWindowContextMenuActions.cpp
     src/capture/PinWindowOcr.cpp
     src/capture/PinWindowRender.cpp
     src/capture/PinWindowLayeredAlpha.cpp
@@ -971,14 +978,14 @@ if(BUILD_TESTING)
             "${RUST_CLIPBOARD_LIB}" "${RUST_KBD_REMAP_LIB}"
             user32 shell32 gdi32 msimg32 dwmapi windowscodecs d2d1 dwrite
             ole32 oleaut32 shcore advapi32 shlwapi wtsapi32 version propsys uiautomationcore ${TOOLS3000_RUST_STD_WIN_LIBS}
-        OWNED_DIRS src/ui src/tray src/keycast src/text_expander src/core/remote
+        OWNED_DIRS src/ui src/tray src/keycast src/text_expander src/core/remote src/keyboard_remapper
         TEST_SOURCES
             tests/unit/test_ui_lifecycle.inc
             tests/unit/test_screen_annotator.inc
             tests/unit/test_remote.inc
             tests/unit/test_keycast_translator.inc
             tests/unit/test_text_expander.inc
-        FALLBACK_DIRS src/ui src/tray src/keycast src/text_expander src/core/remote
+        FALLBACK_DIRS src/ui src/tray src/keycast src/text_expander src/core/remote src/keyboard_remapper
     )
 
     # 6. Capture + Pin + Markup + Studio Recorder
@@ -1002,7 +1009,7 @@ if(BUILD_TESTING)
             ${AVCODEC_LIBRARY} ${AVFORMAT_LIBRARY} ${AVUTIL_LIBRARY}
             ${SWSCALE_LIBRARY} ${SWRESAMPLE_LIBRARY} ${WEBP_LIBRARY} ${WEBPMUX_LIBRARY} ${OpenCV_LIBS} ZXing::ZXing
         OWNED_DIRS src/capture
-        TEST_SOURCES tests/unit/test_capture.inc tests/unit/test_studio_recorder.inc tests/unit/test_capture_feedback_sound.inc tests/unit/test_hud_avoidance_h1.inc tests/unit/test_scroll_capture_v2.inc tests/unit/test_beauty_shell_443.inc
+        TEST_SOURCES tests/unit/test_capture.inc tests/unit/test_studio_recorder.inc tests/unit/test_capture_feedback_sound.inc tests/unit/test_hud_avoidance_h1.inc tests/unit/test_scroll_capture_v2.inc tests/unit/test_beauty_shell_443.inc tests/unit/test_pin_fold_drag.inc tests/unit/test_capture_multi_monitor.inc tests/unit/test_capture_window_frame_snap.inc
         FALLBACK_DIRS src/capture src/ocr
     )
 
@@ -1026,7 +1033,7 @@ if(BUILD_TESTING)
             ${AVCODEC_LIBRARY} ${AVFORMAT_LIBRARY} ${AVUTIL_LIBRARY}
             ${SWSCALE_LIBRARY} ${SWRESAMPLE_LIBRARY} ${WEBP_LIBRARY} ${WEBPMUX_LIBRARY} ${OpenCV_LIBS} ZXing::ZXing
         OWNED_DIRS src/ocr
-        TEST_SOURCES tests/unit/test_live_ocr.inc
+        TEST_SOURCES tests/unit/test_live_ocr.inc tests/unit/test_ocr_homoglyph.inc
         FALLBACK_DIRS src/ocr src/capture
         FIXTURE_DIRS tests/fixtures/ocr
     )
@@ -1096,6 +1103,7 @@ if(BUILD_TESTING)
         src/ocr/OcrEngine.cpp
         src/ocr/OcrParagraphMergePolicy.cpp
         src/ocr/DeepOcrEngine.cpp
+        src/ocr/DeepOcrEngineCanary.cpp
         src/ocr/DeepOcrEngineModel.cpp
         src/ocr/DeepOcrEnginePostprocess.cpp
         src/ocr/DeepOcrTileDetector.cpp

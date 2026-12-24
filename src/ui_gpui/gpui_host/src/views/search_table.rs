@@ -709,7 +709,7 @@ impl TableColId {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 列配置持久化模型 (`<data>/search_columns.json`)
+// 列配置持久化模型 (`<Tools3000DataDir>\search_columns.json`)
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -966,10 +966,14 @@ impl SearchColumnsConfig {
     }
 
     pub fn default_storage_path() -> Option<PathBuf> {
-        Some(tools3000_todo_engine::app_data_root().join(COLUMNS_CONFIG_FILE_NAME))
+        let root = tools3000_win32_shell::portable_paths::resolve_tools3000_data_dir()?;
+        Some(root.join(COLUMNS_CONFIG_FILE_NAME))
     }
 
     pub fn load_from_default_path() -> Self {
+        tools3000_win32_shell::portable_paths::migrate_legacy_file_if_portable(
+            COLUMNS_CONFIG_FILE_NAME,
+        );
         let Some(path) = Self::default_storage_path() else {
             return Self::default();
         };

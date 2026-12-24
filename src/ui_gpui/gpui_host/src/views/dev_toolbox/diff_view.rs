@@ -57,6 +57,11 @@ pub(super) struct DiffState {
 }
 
 impl DiffState {
+    pub(super) fn refresh_placeholders(&self, w: &mut Window, cx: &mut Context<Toolbox>) {
+        self.left_input.update(cx, |ed, cx| ed.set_placeholder(t("devToolboxDiff.leftPlaceholder"), w, cx));
+        self.right_input.update(cx, |ed, cx| ed.set_placeholder(t("devToolboxDiff.rightPlaceholder"), w, cx));
+    }
+
     pub fn new(w: &mut Window, cx: &mut Context<Toolbox>) -> Self {
         let left_input = cx.new(|cx| {
             TextareaState::new(w, cx)

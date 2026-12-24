@@ -11,6 +11,12 @@ pub(super) struct SetsState {
 }
 
 impl SetsState {
+    pub(super) fn refresh_placeholders(&self, w: &mut Window, cx: &mut Context<Toolbox>) {
+        self.second.update(cx, |ed, cx| ed.set_placeholder(tr("粘贴集合 B，使用上方输入分隔符"), w, cx));
+        self.prefix.update(cx, |ed, cx| ed.set_placeholder(tr("每项前缀"), w, cx));
+        self.suffix.update(cx, |ed, cx| ed.set_placeholder(tr("每项后缀"), w, cx));
+    }
+
     pub(super) fn new(w: &mut Window, cx: &mut Context<Toolbox>) -> Self {
         let second = cx.new(|cx| {
             TextareaState::new(w, cx)

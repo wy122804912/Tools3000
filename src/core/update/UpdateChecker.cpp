@@ -1899,7 +1899,6 @@ bool UpdateChecker::checkAsync(bool force) {
 
     std::lock_guard lock(m_workerMutex);
     if (m_stopping.load() || m_downloading.load() || m_launchingInstaller.load() || m_busy.exchange(true)) return false;
-    if (m_worker.joinable()) m_worker.join();
     config.set("/update/lastAttemptUnix", now);
     const bool autoDl = config.get<bool>("/general/autoDownloadUpdates", true);
     {
@@ -1909,7 +1908,7 @@ bool UpdateChecker::checkAsync(bool force) {
             m_state.error.clear();
         }
     }
-    m_worker = std::jthread([this, autoDl](std::stop_token stopToken) {
+    m_worker.start([this, autoDl](std::stop_token stopToken) {
         workerMain(stopToken, autoDl);
     });
     return true;
@@ -1953,8 +1952,7 @@ bool UpdateChecker::startDownloadInternal(bool isAutoTriggered) {
 
     std::lock_guard lock(m_workerMutex);
     if (m_stopping.load() || m_busy.load() || m_launchingInstaller.load() || m_downloading.exchange(true)) return false;
-    if (m_downloadWorker.joinable()) m_downloadWorker.join();
-    m_downloadWorker = std::jthread([this, isAutoTriggered](std::stop_token stopToken) {
+    m_downloadWorker.start([this, isAutoTriggered](std::stop_token stopToken) {
         downloadWorkerMain(stopToken, isAutoTriggered);
     });
     return true;
@@ -3222,18 +3220,10 @@ bool UpdateChecker::hasPendingUpgradeChangelog() const {
 
 void UpdateChecker::shutdown() {
     m_stopping = true;
-    std::jthread worker;
-    std::jthread dlWorker;
     {
         std::lock_guard lock(m_workerMutex);
-        if (m_worker.joinable()) {
-            m_worker.request_stop();
-            worker = std::move(m_worker);
-        }
-        if (m_downloadWorker.joinable()) {
-            m_downloadWorker.request_stop();
-            dlWorker = std::move(m_downloadWorker);
-        }
+        m_worker.requestStop();
+        m_downloadWorker.requestStop();
     }
     {
         std::lock_guard lock(m_requestMutex);
@@ -3246,8 +3236,8 @@ void UpdateChecker::shutdown() {
             m_activeDownloadRequest = nullptr;
         }
     }
-    if (worker.joinable()) worker.join();
-    if (dlWorker.joinable()) dlWorker.join();
+    m_worker.join();
+    m_downloadWorker.join();
     {
         std::lock_guard stLock(m_stateMutex);
         m_exitForUpdateCallback = nullptr;

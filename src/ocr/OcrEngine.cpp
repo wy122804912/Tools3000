@@ -7,6 +7,7 @@
 
 #include "ocr/OcrEngine.h"
 #include "ocr/DeepOcrEngine.h"
+#include "ocr/OcrHomoglyphCorrector.h"
 #include "core/config/ConfigManager.h"
 #include "core/i18n/UiI18n.h"
 #include "core/logger/Logger.h"
@@ -1576,13 +1577,9 @@ bool runWinOcrOnPreparedMat(
     outBorderPad = plan.borderPad;
     outScaleFactor = plan.scaleFactor;
 
-    cv::Mat prepared = srcImg;
-    if (plan.borderPad > 0) {
-        cv::copyMakeBorder(
-            srcImg, prepared,
-            plan.borderPad, plan.borderPad, plan.borderPad, plan.borderPad,
-            cv::BORDER_REPLICATE);
-    }
+    cv::Mat prepared = (plan.borderPad > 0)
+        ? padImageForWindowsOcr(srcImg, plan.borderPad)
+        : srcImg;
     if (plan.targetWidth > 0 && plan.targetHeight > 0 &&
         (plan.targetWidth != prepared.cols || plan.targetHeight != prepared.rows)) {
         const int interp = (plan.targetWidth < prepared.cols || plan.targetHeight < prepared.rows)
@@ -1747,10 +1744,13 @@ WindowsOcrScalePlan OcrEngine::planWindowsOcrScaling(int srcWidth, int srcHeight
 
     const int maxPreparedSide = (std::max)(preparedW, preparedH);
     if (maxPreparedSide < 1280) {
-        // 小尺寸选区（弹窗/徽章/局部表格）：适度放大至最高 2.0x（上限 2560px）并温和锐化
+        // 小尺寸选区（弹窗/徽章/局部表格）：适度放大至最高 2.0x（上限 2560px）并温和锐化；
+        // 超矮单行小字条（如 Excel 单元格 380x36 px）放宽至 2.5x~3.0x，拉开细宋体 '-' 与 '_' 的纵坐标像素差
         const int smallUpscaleCap = (std::min)(safeMaxDim, 2560);
         const float maxAllowedScale = static_cast<float>(smallUpscaleCap) / static_cast<float>((std::max)(1, maxPreparedSide));
-        const float desiredScale = (std::min)(2.0f, std::floor(maxAllowedScale * 10.0f) * 0.1f);
+        const bool isNarrowSingleLine = (srcHeight <= 56 && srcWidth >= 80);
+        const float targetScaleCap = isNarrowSingleLine ? (srcHeight <= 44 ? 3.0f : 2.5f) : 2.0f;
+        const float desiredScale = (std::min)(targetScaleCap, std::floor(maxAllowedScale * 10.0f) * 0.1f);
         if (desiredScale >= 1.35f) {
             const int upW = (std::min)(smallUpscaleCap, (std::max)(1, static_cast<int>(std::round(static_cast<float>(preparedW) * desiredScale))));
             const int upH = (std::min)(smallUpscaleCap, (std::max)(1, static_cast<int>(std::round(static_cast<float>(preparedH) * desiredScale))));
@@ -1758,8 +1758,8 @@ WindowsOcrScalePlan OcrEngine::planWindowsOcrScaling(int srcWidth, int srcHeight
             plan.targetHeight = upH;
             plan.scaleFactor = static_cast<float>(upW) / static_cast<float>(preparedW);
             plan.applyUnsharpMask = true;
-            plan.unsharpSigma = 0.85;
-            plan.unsharpAmount = 0.24;
+            plan.unsharpSigma = isNarrowSingleLine ? 0.90 : 0.85;
+            plan.unsharpAmount = isNarrowSingleLine ? 0.22 : 0.24;
         }
     } else if (maxPreparedSide <= 2800 && safeMaxDim >= 3840) {
         // 中大宽屏桌面/ERP 小字表单（如 1920x1080 ~ 2560x1440）：
@@ -1983,8 +1983,21 @@ cv::Mat padQuietZone(const cv::Mat& gray, int padPx, uint8_t borderVal) {
 } // namespace
 
 std::vector<OcrQrResult> OcrEngine::detectQrCodes(const cv::Mat& image) {
+    return detectQrCodes(image, {});
+}
+
+std::vector<OcrQrResult> OcrEngine::detectQrCodes(
+    const cv::Mat& image,
+    const std::function<bool()>& shouldCancel) {
     std::vector<OcrQrResult> qrResults;
-    if (image.empty() || image.cols < 16 || image.rows < 16) {
+    auto isCancelled = [&shouldCancel]() noexcept -> bool {
+        try {
+            return shouldCancel && shouldCancel();
+        } catch (...) {
+            return false;
+        }
+    };
+    if (isCancelled() || image.empty() || image.cols < 16 || image.rows < 16) {
         return qrResults;
     }
 
@@ -2290,6 +2303,7 @@ std::vector<OcrQrResult> OcrEngine::detectQrCodes(const cv::Mat& image) {
         auto runArtisticEnhancementPasses = [&](const cv::Mat& targetGray,
                                                 float passInvScale,
                                                 cv::Point2f passOffset) -> bool {
+            if (isCancelled()) return false;
             const int minDim = (std::min)(targetGray.cols, targetGray.rows);
             const int padPx = std::clamp(minDim / 16, kQuietZoneMinPx, kQuietZoneMaxPx);
             const uint8_t borderVal = estimateQuietZoneFillValue(targetGray);
@@ -2298,6 +2312,7 @@ std::vector<OcrQrResult> OcrEngine::detectQrCodes(const cv::Mat& image) {
             const auto matrixFormats = ZXing::BarcodeFormat::MatrixCodes;
 
             // L2.1: GlobalHistogram 二值化器（对纯白/纯黑 UI 弹窗截图比局部块阈值更抗空白漂移）
+            if (isCancelled()) return false;
             if (runZxingPass(padded, passInvScale, padPx, passOffset,
                              ZXing::Binarizer::GlobalHistogram, ZXing::BarcodeFormat::Any)) {
                 hitLayer = "L2-global-hist";
@@ -2316,18 +2331,20 @@ std::vector<OcrQrResult> OcrEngine::detectQrCodes(const cv::Mat& image) {
                 return bridged;
             };
 
+            if (isCancelled()) return false;
             {
                 const cv::Mat bridged3 = applyDotBridge(padded, 3, cv::MORPH_ELLIPSE);
                 if (runZxingPass(bridged3, passInvScale, padPx, passOffset,
                                  ZXing::Binarizer::LocalAverage, matrixFormats) ||
-                    runZxingPass(bridged3, passInvScale, padPx, passOffset,
-                                 ZXing::Binarizer::GlobalHistogram, matrixFormats)) {
+                    (!isCancelled() && runZxingPass(bridged3, passInvScale, padPx, passOffset,
+                                 ZXing::Binarizer::GlobalHistogram, matrixFormats))) {
                     hitLayer = "L2-dot-bridge-3x3";
                     return true;
                 }
             }
 
             // L2.3: 高斯柔化 + Otsu 全局二值化（将分离圆点与圆角定位框柔化连通为规范等高线方块）
+            if (isCancelled()) return false;
             {
                 cv::Mat blurred, otsu;
                 cv::GaussianBlur(padded, blurred, cv::Size(3, 3), 0.0);
@@ -2337,7 +2354,7 @@ std::vector<OcrQrResult> OcrEngine::detectQrCodes(const cv::Mat& image) {
                     hitLayer = "L2-blur-otsu-3x3";
                     return true;
                 }
-                if (minDim >= 320) {
+                if (minDim >= 320 && !isCancelled()) {
                     cv::GaussianBlur(padded, blurred, cv::Size(5, 5), 0.0);
                     cv::threshold(blurred, otsu, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
                     if (runZxingPass(otsu, passInvScale, padPx, passOffset,
@@ -2349,7 +2366,7 @@ std::vector<OcrQrResult> OcrEngine::detectQrCodes(const cv::Mat& image) {
             }
 
             // L2.4: 适度降采样 0.5x + 3x3 轻桥接（专克高清大尺寸圆点码：把 3~5px 粗点间隙压至 1~2px 后一拍即连）
-            if (minDim >= 260) {
+            if (minDim >= 260 && !isCancelled()) {
                 cv::Mat halfGray;
                 cv::resize(targetGray, halfGray, cv::Size(), 0.5, 0.5, cv::INTER_AREA);
                 const int halfPad = std::clamp((std::min)(halfGray.cols, halfGray.rows) / 16,
@@ -2362,18 +2379,19 @@ std::vector<OcrQrResult> OcrEngine::detectQrCodes(const cv::Mat& image) {
                     hitLayer = "L2-half-scale";
                     return true;
                 }
+                if (isCancelled()) return false;
                 const cv::Mat halfBridged = applyDotBridge(halfPadded, 3, cv::MORPH_ELLIPSE);
                 if (runZxingPass(halfBridged, halfInvScale, halfPad, passOffset,
                                  ZXing::Binarizer::LocalAverage, matrixFormats) ||
-                    runZxingPass(halfBridged, halfInvScale, halfPad, passOffset,
-                                 ZXing::Binarizer::GlobalHistogram, matrixFormats)) {
+                    (!isCancelled() && runZxingPass(halfBridged, halfInvScale, halfPad, passOffset,
+                                 ZXing::Binarizer::GlobalHistogram, matrixFormats))) {
                     hitLayer = "L2-half-dot-bridge";
                     return true;
                 }
             }
 
             // L2.5: 强力 5x5 圆点桥接（仅在模块尺寸较大的中高清截选上启用）
-            if (minDim >= 360) {
+            if (minDim >= 360 && !isCancelled()) {
                 const cv::Mat bridged5 = applyDotBridge(padded, 5, cv::MORPH_ELLIPSE);
                 if (runZxingPass(bridged5, passInvScale, padPx, passOffset,
                                  ZXing::Binarizer::GlobalHistogram, matrixFormats)) {
@@ -2383,7 +2401,7 @@ std::vector<OcrQrResult> OcrEngine::detectQrCodes(const cv::Mat& image) {
             }
 
             // L2.6: 低对比度 / 灰底水印码 CLAHE 增强 + 2x 放大微码兜底
-            if ((std::max)(targetGray.cols, targetGray.rows) <= 1200) {
+            if ((std::max)(targetGray.cols, targetGray.rows) <= 1200 && !isCancelled()) {
                 cv::Mat claheImg;
                 auto clahe = cv::createCLAHE(2.5, cv::Size(8, 8));
                 clahe->apply(padded, claheImg);
@@ -2392,7 +2410,7 @@ std::vector<OcrQrResult> OcrEngine::detectQrCodes(const cv::Mat& image) {
                     hitLayer = "L2-clahe";
                     return true;
                 }
-                if ((std::max)(targetGray.cols, targetGray.rows) <= 640) {
+                if ((std::max)(targetGray.cols, targetGray.rows) <= 640 && !isCancelled()) {
                     cv::Mat up2;
                     cv::resize(targetGray, up2, cv::Size(), 2.0, 2.0, cv::INTER_CUBIC);
                     const int upPad = kQuietZoneMinPx * 2;
@@ -2406,7 +2424,7 @@ std::vector<OcrQrResult> OcrEngine::detectQrCodes(const cv::Mat& image) {
             }
 
             // L2.7: 若边缘估测为暗底但其实是浅色弹窗嵌入深色桌面，补一次纯白 Quiet Zone 复核
-            if (isDarkCanvas) {
+            if (isDarkCanvas && !isCancelled()) {
                 const cv::Mat whitePadded = padQuietZone(targetGray, padPx, 255);
                 if (runZxingPass(whitePadded, passInvScale, padPx, passOffset,
                                  ZXing::Binarizer::LocalAverage, matrixFormats)) {
@@ -2420,6 +2438,7 @@ std::vector<OcrQrResult> OcrEngine::detectQrCodes(const cv::Mat& image) {
         // ═════════════════════════════════════════════════════════════════════
         // L1：ZXing-C++ 原生全格式极速直出（自动补齐 Quiet Zone 静默边）
         // ═════════════════════════════════════════════════════════════════════
+        if (isCancelled()) return {};
         {
             const int minBaseDim = (std::min)(baseGray.cols, baseGray.rows);
             const int basePadPx = std::clamp(minBaseDim / 16, kQuietZoneMinPx, kQuietZoneMaxPx);
@@ -2429,7 +2448,7 @@ std::vector<OcrQrResult> OcrEngine::detectQrCodes(const cv::Mat& image) {
             if (runZxingPass(basePadded, baseInvScale, basePadPx, {0.0f, 0.0f},
                              ZXing::Binarizer::LocalAverage, ZXing::BarcodeFormat::Any)) {
                 hitLayer = "L1-zxing";
-            } else if (minBaseDim < kCompactSmallSide) {
+            } else if (minBaseDim < kCompactSmallSide && !isCancelled()) {
                 cv::Mat up2;
                 cv::resize(baseGray, up2, cv::Size(), 2.0, 2.0, cv::INTER_CUBIC);
                 const int upPad = kQuietZoneMinPx * 2;
@@ -2444,15 +2463,19 @@ std::vector<OcrQrResult> OcrEngine::detectQrCodes(const cv::Mat& image) {
         // ═════════════════════════════════════════════════════════════════════
         // L2：艺术圆点/Logo 形态学增强 + 大图局部 ROI 聚焦解码
         // ═════════════════════════════════════════════════════════════════════
+        if (isCancelled()) return {};
         if (qrResults.empty()) {
             const bool enhancedHit = runArtisticEnhancementPasses(baseGray, baseInvScale, {0.0f, 0.0f});
+            if (isCancelled()) return {};
             if (!enhancedHit && (std::max)(baseGray.cols, baseGray.rows) > 640) {
                 std::vector<cv::Rect> candidateRois = findQrCandidateRois(baseGray);
+                if (isCancelled()) return {};
                 if (candidateRois.empty() && isDarkBackgroundImage(image)) {
                     cv::Mat invGray = 255 - baseGray;
                     candidateRois = findQrCandidateRois(invGray);
                 }
                 for (const auto& rawRoi : candidateRois) {
+                    if (isCancelled()) return {};
                     const cv::Rect roi = rawRoi & cv::Rect(0, 0, baseGray.cols, baseGray.rows);
                     if (roi.width < 24 || roi.height < 24) continue;
                     const cv::Mat patch = baseGray(roi).clone();
@@ -2468,6 +2491,7 @@ std::vector<OcrQrResult> OcrEngine::detectQrCodes(const cv::Mat& image) {
                         hitLayer = "L2-roi-zxing";
                         break;
                     }
+                    if (isCancelled()) return {};
                     if (runArtisticEnhancementPasses(patch, baseInvScale, offset)) {
                         hitLayer = "L2-roi-artistic";
                         break;
@@ -2479,6 +2503,7 @@ std::vector<OcrQrResult> OcrEngine::detectQrCodes(const cv::Mat& image) {
         // ═════════════════════════════════════════════════════════════════════
         // L3：OpenCV QRCodeDetector / BarcodeDetector 最终兜底（仅前两层全空时触发）
         // ═════════════════════════════════════════════════════════════════════
+        if (isCancelled()) return {};
         if (qrResults.empty()) {
             cv::Mat fbGray = baseGray;
             float fbInvScale = baseInvScale;
@@ -2488,6 +2513,7 @@ std::vector<OcrQrResult> OcrEngine::detectQrCodes(const cv::Mat& image) {
                 cv::resize(baseGray, fbGray, cv::Size(), sc, sc, cv::INTER_AREA);
                 fbInvScale = baseInvScale / sc;
             }
+            if (isCancelled()) return {};
 
             const int fbPad = kQuietZoneMinPx;
             const uint8_t fbBorder = estimateQuietZoneFillValue(fbGray);
@@ -2504,7 +2530,7 @@ std::vector<OcrQrResult> OcrEngine::detectQrCodes(const cv::Mat& image) {
                 for (int i = 0; i < static_cast<int>(decoded.size()); ++i) {
                     appendOpenCvDecoded(decoded[static_cast<size_t>(i)], points, i, fbInvScale, "QR_CODE", fbOffset);
                 }
-                if (qrResults.empty()) {
+                if (qrResults.empty() && !isCancelled()) {
                     cv::Mat singlePoints;
                     std::string singleDecoded = detector.detectAndDecode(fbPadded, singlePoints);
                     appendOpenCvDecoded(singleDecoded, singlePoints, 0, fbInvScale, "QR_CODE", fbOffset);
@@ -2515,7 +2541,7 @@ std::vector<OcrQrResult> OcrEngine::detectQrCodes(const cv::Mat& image) {
             } catch (...) {
             }
 
-            if (qrResults.empty()) {
+            if (qrResults.empty() && !isCancelled()) {
                 try {
                     cv::barcode::BarcodeDetector barcodeDetector;
                     std::vector<std::string> barInfos;
@@ -3318,6 +3344,12 @@ std::vector<OcrResult> OcrEngine::extractWithWindowsOcr(const cv::Mat& image) {
 
         results = assembleLinesWithXYCut(
             std::move(chosenTokens), chosenScale, chosenPad, image.cols, image.rows, image);
+        const auto homoglyphStats = correctLinesAsciiHomoglyphs(results, image);
+        if (homoglyphStats.totalCorrected() > 0) {
+            LOG_DEBUG("OcrHomoglyphCorrector: windows_ocr lines={} hyphen={} underscore={} punct={}",
+                      results.size(), homoglyphStats.dashToHyphenCount,
+                      homoglyphStats.dashToUnderscoreCount, homoglyphStats.punctNormalizedCount);
+        }
 
         LOG_INFO("OCR 完成, 识别行数: {}", results.size());
     } catch (winrt::hresult_error const& e) {
@@ -3452,6 +3484,7 @@ std::vector<OcrResult> OcrEngine::extractText(const cv::Mat& image, const std::s
                      enginePref, DeepOcrEngine::instance().installedEngineGeneration(), activeBackend, image.cols, image.rows);
         }
         if (!deepResults.empty() || (enginePref == "ppocr_v4" && !deepFailed)) {
+            (void)correctLinesAsciiHomoglyphs(deepResults, image);
             const auto runStats = DeepOcrEngine::instance().lastRunStats();
             const long long wallMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - tStart).count();
@@ -3638,6 +3671,7 @@ OcrPageExtraction OcrEngine::extractPage(const cv::Mat& image, const std::string
                      enginePref, DeepOcrEngine::instance().installedEngineGeneration(), activeBackend, image.cols, image.rows);
         }
         if (!page.lines.empty() || (enginePref == "ppocr_v4" && !deepFailed)) {
+            (void)correctLinesAsciiHomoglyphs(page.lines, image);
             const auto runStats = DeepOcrEngine::instance().lastRunStats();
             const long long wallMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - tStart).count();

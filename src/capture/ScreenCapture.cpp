@@ -535,7 +535,8 @@ bool ScreenCapture::initialize(HINSTANCE hInstance) {
                 const std::string path = decision.shouldSaveExplicitly
                     ? completion.filePath
                     : activeOpts.savePath.empty()
-                        ? generateSavePath(saveFormat, completion.sourceApp, completion.windowTitle)
+                        ? generateSavePath(saveFormat, completion.sourceApp, completion.windowTitle,
+                                           deliverableImage.cols, deliverableImage.rows)
                         : activeOpts.savePath;
                 const bool flushToDisk = decision.shouldSaveExplicitly;
                 result.filePath = saveToFile(*encodedPtr, path, saveFormat, flushToDisk);
@@ -793,6 +794,9 @@ void ScreenCapture::runOcrOnCapturedImage(const CaptureRegion& region, const cv:
         }
     }
 
+    const uint64_t loadingSessionToken = (useWorkbench || showResultWindow)
+        ? tools3000::ocr::OcrResultWindow::instance().beginLoadingSession()
+        : 0;
     if (useWorkbench) {
         tools3000::ocr::OcrResultWindow::instance().showWorkbenchLoading(img, &anchorRc);
     } else if (showResultWindow) {
@@ -806,13 +810,10 @@ void ScreenCapture::runOcrOnCapturedImage(const CaptureRegion& region, const cv:
 
     const DWORD startClipSeq = GetClipboardSequenceNumber();
     std::string traceId = tools3000::core::TraceId::current();
-    std::jthread prevWorker = std::move(m_ocrWorker);
-    m_ocrWorker = std::jthread([this, prev = std::move(prevWorker), img = std::move(img),
-                                weakLivePin, anchorRc, presentation, usePin, useWorkbench,
-                                myGen, startClipSeq, traceId]() mutable {
-        if (prev.joinable()) {
-            prev.join();
-        }
+    m_ocrWorker.startChained([this, img = std::move(img),
+                              weakLivePin, anchorRc, presentation, usePin, useWorkbench,
+                              showResultWindow, loadingSessionToken,
+                              myGen, startClipSeq, traceId]() mutable {
         if (m_ocrGeneration.load(std::memory_order_acquire) != myGen) {
             if (weakLivePin.lock()) {
                 tools3000::core::MainThreadDispatcher::instance().post([weakLivePin]() {
@@ -889,8 +890,13 @@ void ScreenCapture::runOcrOnCapturedImage(const CaptureRegion& region, const cv:
         if (useWorkbench) {
             tools3000::core::MainThreadDispatcher::instance().post(
                 [img = std::move(img), page = std::move(page),
-                 text = std::move(displayText), source, anchorRc,
+                 text = std::move(displayText), source, anchorRc, loadingSessionToken,
                  ocrBadge = std::move(ocrBadge), ocrDetail = std::move(ocrDetail)]() mutable {
+                    if (!tools3000::ocr::OcrResultWindow::instance().isLoadingSessionActive(loadingSessionToken)) {
+                        LOG_INFO("ScreenCapture: skipped late OCR workbench popup because loading window was dismissed (token={})",
+                                 loadingSessionToken);
+                        return;
+                    }
                     auto payload = buildOcrWorkbenchPayload(
                         img, std::move(page), {std::move(text), source},
                         std::move(ocrBadge), std::move(ocrDetail));
@@ -903,7 +909,7 @@ void ScreenCapture::runOcrOnCapturedImage(const CaptureRegion& region, const cv:
                  lines = std::move(page.lines), qrs = std::move(page.qrCodes),
                  sources = std::move(page.engineSources), elapsedMs = page.elapsedMs,
                  ocrBadge = std::move(ocrBadge), ocrDetail = std::move(ocrDetail),
-                 shouldShowPanel, text = displayText, source]() mutable {
+                 shouldShowPanel, showResultWindow, loadingSessionToken, text = displayText, source]() mutable {
                     RECT currentAnchor = anchorRc;
                     if (auto pin = weakLivePin.lock()) {
                         if (hasLiveContent) {
@@ -917,6 +923,12 @@ void ScreenCapture::runOcrOnCapturedImage(const CaptureRegion& region, const cv:
                         }
                     }
                     if (shouldShowPanel) {
+                        if (showResultWindow &&
+                            !tools3000::ocr::OcrResultWindow::instance().isLoadingSessionActive(loadingSessionToken)) {
+                            LOG_INFO("ScreenCapture: skipped late OCR panel popup because loading window was dismissed (token={})",
+                                     loadingSessionToken);
+                            return;
+                        }
                         tools3000::ocr::OcrResultWindow::instance().showResult(
                             text, hasLiveContent ? &currentAnchor : nullptr, ocrBadge, ocrDetail, source);
                     }
@@ -968,7 +980,7 @@ void ScreenCapture::finishScrollCaptureDelivery(const cv::Mat& finalImage, int f
     std::string savedPath;
     if (shouldSave && m_activeOptions.format == ImageFormat::PNG && !sharedPngBytes.empty()) {
         std::string path = m_activeOptions.savePath.empty()
-            ? generateSavePath(m_activeOptions.format)
+            ? generateSavePath(m_activeOptions.format, "", "", deliveredImage.cols, deliveredImage.rows)
             : m_activeOptions.savePath;
         savedPath = saveToFile(sharedPngBytes, path, m_activeOptions.format, forceSave);
     }
@@ -984,7 +996,7 @@ void ScreenCapture::finishScrollCaptureDelivery(const cv::Mat& finalImage, int f
         auto encoded = encodeImage(deliveredImage, m_activeOptions.format, m_activeOptions.quality);
         if (!encoded.empty()) {
             std::string path = m_activeOptions.savePath.empty()
-                ? generateSavePath(m_activeOptions.format)
+                ? generateSavePath(m_activeOptions.format, "", "", deliveredImage.cols, deliveredImage.rows)
                 : m_activeOptions.savePath;
             savedPath = saveToFile(encoded, path, m_activeOptions.format, forceSave);
         }
@@ -1056,9 +1068,9 @@ void ScreenCapture::finishScrollCaptureDelivery(const cv::Mat& finalImage, int f
                                    : (defFmt == ImageFormat::WebP) ? "webp" : "png";
             auto& cfg = tools3000::core::ConfigManager::instance();
             const std::string defNameUtf8 = formatSaveAsCaptureFilenameNow(
-                cfg.get<std::string>("/capture/saveAsFilenameTemplate", "Tools3000_{datetime}"),
-                cfg.get<std::string>("/capture/filenameTemplate", "Tools3000_{datetime}"),
-                "Tools3000_LongCapture", defExtUtf8);
+                loadConfiguredSaveAsFilenameTemplate(cfg),
+                cfg.get<std::string>(kCaptureFilenameTemplateConfigKey, kDefaultCaptureFilenameTemplate),
+                "Tools3000_LongCapture", defExtUtf8, {}, {}, imgToSave.cols, imgToSave.rows);
             tools3000::core::FileDialogRequest req;
             req.mode = tools3000::core::FileDialogMode::SaveFile;
             req.defaultExtension = defExt;
@@ -1138,16 +1150,14 @@ void ScreenCapture::finishScrollCaptureDelivery(const cv::Mat& finalImage, int f
 
 void ScreenCapture::shutdown() {
     m_clipboardRetryGen.fetch_add(1, std::memory_order_acq_rel);
-    if (m_clipboardRetryWorker.joinable()) {
-        m_clipboardRetryWorker.request_stop();
-        m_clipboardRetryWorker.join();
-    }
+    m_clipboardRetryWorker.requestStop();
+    m_clipboardRetryWorker.join();
     cancelDelayedCapture();
     m_delayedController.reset();
     ScrollCapture::instance().shutdown();
     ScrollCaptureOverlay::instance().hide();
     ScrollCaptureEditorOverlay::instance().hide();
-    if (m_ocrWorker.joinable()) m_ocrWorker.join();
+    m_ocrWorker.join();
     m_ocrRunning.store(false);
     CaptureOverlay::instance().shutdown();
     m_capturing.store(false);
@@ -1383,7 +1393,8 @@ CaptureResult ScreenCapture::captureRegion(const CaptureRegion& region, const Ca
     // 保存到文件（PNG 格式先写盘到 OS 页缓存再供剪贴板 CF_HDROP 复用，0 重复编码）
     if (options.saveToFile && options.format == ImageFormat::PNG && !sharedPngBytes.empty()) {
         std::string path = options.savePath.empty()
-            ? generateSavePath(options.format, sourceMeta.appName, sourceMeta.windowTitle)
+            ? generateSavePath(options.format, sourceMeta.appName, sourceMeta.windowTitle,
+                               deliverableImage.cols, deliverableImage.rows)
             : options.savePath;
         result.filePath = saveToFile(sharedPngBytes, path, options.format, /*flushToDisk=*/false);
         if (!result.filePath.empty()) {
@@ -1413,7 +1424,8 @@ CaptureResult ScreenCapture::captureRegion(const CaptureRegion& region, const Ca
         auto encoded = encodeImage(deliverableImage, options.format, options.quality);
         if (!encoded.empty()) {
             std::string path = options.savePath.empty()
-                ? generateSavePath(options.format, sourceMeta.appName, sourceMeta.windowTitle)
+                ? generateSavePath(options.format, sourceMeta.appName, sourceMeta.windowTitle,
+                                   deliverableImage.cols, deliverableImage.rows)
                 : options.savePath;
             result.filePath = saveToFile(encoded, path, options.format, /*flushToDisk=*/false);
             if (!result.filePath.empty()) {
@@ -1671,17 +1683,10 @@ void ScreenCapture::scheduleClipboardCopyRetry(const cv::Mat& image,
         regionCopy = *sourceRegion;
     }
 
-    std::jthread prevRetry = std::move(m_clipboardRetryWorker);
-    if (prevRetry.joinable()) {
-        prevRetry.request_stop();
-    }
-    m_clipboardRetryWorker = std::jthread(
-        [this, prev = std::move(prevRetry), retryGen, baselineSeq,
+    m_clipboardRetryWorker.startChained(
+        [this, retryGen, baselineSeq,
          imgCopy = std::move(imgCopy), filePath, regionCopy, padX, padY,
          preEncodedPng = std::move(preEncodedPng), recordedHistory, emitSuccessToast](std::stop_token st) mutable {
-            if (prev.joinable()) {
-                prev.join();
-            }
             static constexpr int kRetryDelaysMs[3] = {120, 300, 600};
             bool copied = false;
             bool superseded = false;
@@ -1735,7 +1740,8 @@ void ScreenCapture::scheduleClipboardCopyRetry(const cv::Mat& image,
                               L"剪贴板被占用，复制失败，请重试",
                               L"Clipboard is busy; copy failed, please retry")});
             }
-        });
+        },
+        /*requestStopPrevious=*/true);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1798,7 +1804,9 @@ std::string ScreenCapture::saveCapturedImage(const cv::Mat& image,
 
 std::string ScreenCapture::generateSavePath(ImageFormat format,
                                             const std::string& sourceApp,
-                                            const std::string& windowTitle) const {
+                                            const std::string& windowTitle,
+                                            int width,
+                                            int height) const {
     const auto now = std::chrono::system_clock::now();
     const auto time_t = std::chrono::system_clock::to_time_t(now);
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1826,6 +1834,8 @@ std::string ScreenCapture::generateSavePath(ImageFormat format,
     ctx.windowTitle = windowTitle;
     ctx.sequenceNumber = nextDailySequenceNumber(&localTime);
     ctx.defaultPrefix = "Tools3000";
+    ctx.width = width;
+    ctx.height = height;
 
     const std::string fileName = formatCaptureFilename(tmpl, ctx, formatExtension(format));
 

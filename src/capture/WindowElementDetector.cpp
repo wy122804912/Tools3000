@@ -7,6 +7,7 @@
 
 #include "core/i18n/UiI18n.h"
 #include "core/logger/Logger.h"
+#include "core/utils/DpiUtils.h"
 #include "core/utils/WinUtils.h"
 
 #include <windows.h>
@@ -23,6 +24,7 @@
 #include <chrono>
 #include <cmath>
 #include <cwctype>
+#include <limits>
 #include <unordered_set>
 
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
@@ -959,6 +961,11 @@ void WindowElementDetector::beginSession(
     const cv::Mat* frozenScreen,
     std::shared_ptr<const FrozenSurfaceLease> frozenLease) {
     m_generation.fetch_add(1, std::memory_order_acq_rel);
+    m_sessionId.fetch_add(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lock(m_pointCacheMutex);
+        m_pointCache.clear();
+    }
 
     m_excludeHwnd = excludeOverlayHwnd;
     m_originX = virtualOriginX;
@@ -1116,7 +1123,12 @@ void WindowElementDetector::beginSession(
 
 void WindowElementDetector::endSession() {
     m_generation.fetch_add(1, std::memory_order_acq_rel);
+    m_sessionId.fetch_add(1, std::memory_order_acq_rel);
     m_windows.clear();
+    {
+        std::lock_guard<std::mutex> lock(m_pointCacheMutex);
+        m_pointCache.clear();
+    }
     {
         std::lock_guard<std::mutex> lock(m_frozenMutex);
         m_frozenCopy.release();
@@ -1219,6 +1231,11 @@ std::vector<DetectedElementCandidate> WindowElementDetector::querySync(POINT scr
         scanChildHwndsForWindow(*hitWin);
         for (const auto& child : hitWin->children) {
             if (PtInRect(&child.localRect, localPt)) {
+                // #488 跳过与顶层窗口外框像素级重合的 XAML/D3D 宿主桥接子窗（如 DesktopWindowContentBridge），
+                // 避免其覆盖真正的 WindowFrame 身份、DWM 精确外框圆角与整窗外缘磁性吸附锚点。
+                if (isNearlySameRect(child.localRect, hitWin->localFrameRect, kHierarchyNearSameEdgeTolPx)) {
+                    continue;
+                }
                 DetectedElementCandidate cand;
                 cand.rect = child.localRect;
                 cand.description = child.description;
@@ -1251,6 +1268,42 @@ std::vector<DetectedElementCandidate> WindowElementDetector::querySync(POINT scr
             cand.zPriority = defaultPriorityForKind(cand.kind);
             cand.isContainerFallback = true;
             raw.push_back(std::move(cand));
+        }
+    } else {
+        // #488 机制 B：Win11 极薄边框 4 DIP 外扩阴影宽容吸附（排除桌面与任务栏）
+        // 当光标未落入任何顶层窗口精确矩形内（原本会掉回整个显示器）时，顺次检查是否落在某顶层可见窗口
+        // 外扩 kWindowFrameOuterSlopDip（按光标所在显示器物理 DPI 缩放）的细窄阴影带内；
+        // 若命中则直接附加该窗口的 WindowFrame 作为优先候选，防止鼠标贴边偏出 1~3px 瞬间丢失整窗框选。
+        const float monitorDpiScale = tools3000::core::dpi::scaleAtPoint(screenPt);
+        WindowSnapshot* outerSlopWin = nullptr;
+        int bestOuterDist = (std::numeric_limits<int>::max)();
+        for (auto& win : m_windows) {
+            if (!isEligibleForWindowFrameOuterSlop(win.isTaskbar, win.className)) {
+                continue;
+            }
+            if (!isPointInWindowFrameOuterSlop(win.localFrameRect, localPt, monitorDpiScale)) {
+                continue;
+            }
+            const int dist = distanceOutsideHierarchyRectPx(win.localFrameRect, localPt);
+            if (dist < bestOuterDist) {
+                bestOuterDist = dist;
+                outerSlopWin = &win;
+            }
+        }
+        if (outerSlopWin) {
+            if (outTopHwnd) *outTopHwnd = outerSlopWin->hwnd;
+            DetectedElementCandidate cand;
+            cand.rect = outerSlopWin->localFrameRect;
+            cand.description = outerSlopWin->frameDescription;
+            cand.cornerRadius = outerSlopWin->frameCornerRadius;
+            cand.kind = DetectedCandidateKind::WindowFrame;
+            cand.zPriority = defaultPriorityForKind(cand.kind);
+            cand.isContainerFallback = true;
+            raw.push_back(std::move(cand));
+            LOG_DEBUG("WindowElementDetector: outer-slop snap matched WindowFrame class='{}' distPx={} dpiScale={:.2f}",
+                      tools3000::core::WinUtils::wstringToUtf8(outerSlopWin->className),
+                      bestOuterDist,
+                      monitorDpiScale);
         }
     }
 
@@ -1315,7 +1368,7 @@ uint64_t WindowElementDetector::requestAsyncRefine(
     for (const auto& win : m_windows) {
         if (win.hwnd == topHwnd) {
             topLocalBounds = win.localFrameRect;
-            skipDeepUia = win.skipDeepUia;
+            skipDeepUia = win.skipDeepUia || (PtInRect(&win.localFrameRect, localPt) == FALSE);
             foundSnapshot = true;
             int64_t bestEntryArea = INT64_MAX;
             for (const auto& contentChild : win.browserContentChildren) {
@@ -1336,6 +1389,7 @@ uint64_t WindowElementDetector::requestAsyncRefine(
     {
         std::lock_guard<std::mutex> lock(m_workerMutex);
         m_pendingRequest.generation = gen;
+        m_pendingRequest.sessionId = m_sessionId.load(std::memory_order_acquire);
         m_pendingRequest.notifyHwnd = notifyHwnd;
         m_pendingRequest.excludeOverlayHwnd = m_excludeHwnd;
         m_pendingRequest.topHwnd = topHwnd;
@@ -1363,6 +1417,14 @@ bool WindowElementDetector::consumeRefinedResult(AsyncRefinedHierarchyResult& ou
     }
     outResult = std::move(m_readyResult);
     return !outResult.candidates.empty();
+}
+
+bool WindowElementDetector::lookupFrozenPointCache(
+    HWND topHwnd,
+    POINT screenPt,
+    std::vector<DetectedElementCandidate>& outCandidates) {
+    std::lock_guard<std::mutex> lock(m_pointCacheMutex);
+    return m_pointCache.lookup(reinterpret_cast<std::uintptr_t>(topHwnd), screenPt, outCandidates);
 }
 
 void WindowElementDetector::workerLoop() {
@@ -2026,9 +2088,9 @@ void WindowElementDetector::workerLoop() {
                 faultedHwnds.count(req.topHwnd) > 0 ||
                 shouldSkipDeepAccessibilityProbeForWindow(req.topHwnd);
 
+            bool uiaFaultedThisReq = false;
             if (!skipUia) {
                 const auto startClock = std::chrono::steady_clock::now();
-                bool uiaFaultedThisReq = false;
                 const RECT topScreenBounds{
                     req.topLocalBounds.left + originX,
                     req.topLocalBounds.top + originY,
@@ -2240,6 +2302,14 @@ void WindowElementDetector::workerLoop() {
             }
 
             if (req.generation != m_generation.load(std::memory_order_acquire)) continue;
+
+            if (!uiaFaultedThisReq && !uiaCircuitBroken && !normalized.empty() &&
+                req.sessionId == m_sessionId.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lock(m_pointCacheMutex);
+                if (req.sessionId == m_sessionId.load(std::memory_order_acquire)) {
+                    m_pointCache.put(reinterpret_cast<std::uintptr_t>(req.topHwnd), req.screenPt, normalized);
+                }
+            }
 
             {
                 std::lock_guard<std::mutex> lock(m_resultMutex);

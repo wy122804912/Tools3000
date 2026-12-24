@@ -14,6 +14,7 @@
 #define TOOLS3000_CAPTURE_PINWINDOW_H
 
 #include "capture/PinContextMenuModel.h"
+#include "capture/PinFoldThumbnailPolicy.h"
 #include "capture/PinGridLayout.h"
 #include "capture/PinGroupManager.h"
 #include "capture/PinInputController.h"
@@ -144,6 +145,17 @@ public:
         }
     }
 
+    static constexpr PinFoldThumbnailMode parseFoldThumbnailMode(std::string_view value) noexcept {
+        return PinFoldThumbnailPolicy::parseMode(value);
+    }
+
+    static constexpr const char* foldThumbnailModeToString(PinFoldThumbnailMode mode) noexcept {
+        return PinFoldThumbnailPolicy::modeToString(mode);
+    }
+
+    static PinFoldThumbnailMode configuredFoldThumbnailMode() noexcept;
+    static bool isFoldHoverPeekEnabled() noexcept;
+
     /// 决策双击空白处后的实际行为（处于折叠态时优先展开，原位改字编辑中绝不误关或折叠）
     static constexpr DoubleClickAction resolveEffectiveDoubleClickAction(
         DoubleClickAction configured,
@@ -192,6 +204,7 @@ public:
     /// 折叠 / 展开贴图 (微晶迷你胶囊, 快捷键 M)
     void toggleFold(const POINT* triggerClientPt = nullptr);
     bool isFolded() const { return m_folded; }
+    bool hasFoldedMoved() const noexcept { return m_foldedMoved; }
 
     /// 贴图内直接像素取色（默认 HEX，complementaryFormat=true 输出 rgb(r, g, b)），写入剪贴板并展示 1.6s 微晶色块 Toast
     bool pickColorAtClientPoint(POINT clientPt, bool complementaryFormat = false);
@@ -454,13 +467,13 @@ public:
     void focusWindowPreserveZOrder();
 
     /// 贴图阴影独立开关（#247）：与边框样式彻底解耦，支持全局配置与单张贴图即时切换
-    static void setGlobalShowShadow(bool show);
+    static void setGlobalShowShadow(bool show, bool persistToConfig = true);
     static bool globalShowShadow();
     void setShowShadow(bool show);
     bool showShadow() const;
 
     /// 贴图边框独立开关与一键「纯净无边框」（#417）：支持全局同步、单张切换与会话持久化
-    static void setGlobalShowBorder(bool show);
+    static void setGlobalShowBorder(bool show, bool persistToConfig = true);
     static void syncGlobalBorderStyle();
     static void syncGlobalVisualsFromConfig(bool syncShadow, bool syncBorder, bool syncBorderStyle);
     static bool defaultShowBorderForNewPin() noexcept;
@@ -559,9 +572,15 @@ public:
 
     /// 当前贴图交互偏好单一事实源读取
     static PinHoverToolbarOptions configuredHoverToolbarOptions() noexcept;
+    static PinToolbarTriggerMode configuredToolbarTriggerMode() noexcept;
     static bool isDragFirstInteractionMode() noexcept;
     static bool isPinBorderEnabled() noexcept;
     static PinBorderStyle pinBorderStyle() noexcept;
+
+    /// Click 触发模式下贴图外置工具栏粘滞展开态查询与显式收起（供主流程与测试验证）
+    bool isClickToolbarPinned() const noexcept { return m_clickToolbarPinned; }
+    void dismissClickToolbar(bool triggerRender = true);
+    static bool shouldCollapseClickToolbarAfterButton(int btnId) noexcept;
 
     /// 当前贴图数量
     static size_t count() { return s_instances.size(); }
@@ -592,7 +611,9 @@ public:
 
     /// ── 跨重启贴图会话持久化与启动无感恢复（模板化按需实例化，零外部符号泄漏至纯单测 TU） ──
     template <typename StoreT = PinSessionStore>
-    static void initializeSessionPersistence();
+    static void initializeSessionPersistence(
+        bool previousSessionUnclean = false,
+        std::function<void(size_t recoveredCount, bool fromCrashRecovery)> onRestoreCompleted = {});
 
     template <typename StoreT = PinSessionStore>
     static void shutdownSessionPersistence();
@@ -620,8 +641,13 @@ private:
     float measureUiTextWidth(const std::wstring& text, float dpiScale);
     SIZE computeFoldCapsuleSize(float dpiScale);
     bool prepareFoldPreviewCache(const POINT* triggerClientPt);
+    void prepareFoldPeekCacheFromSource(const cv::Mat& src, bool& hasTransparentPixels);
+    bool rebuildFoldPreviewForCurrentMode();
     bool ensureFoldPreviewBitmap();
     void clearFoldPreviewCache() noexcept;
+    void onFoldedMouseMove();
+    void onFoldHoverPeekTimer();
+    void cancelFoldHoverPeek() noexcept;
     void renderFoldedThumbnail(D2D1_SIZE_F size, bool isDark, const D2D1_COLOR_F& textPrimary);
     void applySharpWindowCorners();
     void updateWindowCornerRegion();
@@ -654,6 +680,7 @@ private:
     static constexpr UINT_PTR kTimerIdTranslatePillHide = 7;
     static constexpr UINT_PTR kTimerIdGifAnim = 8;
     static constexpr UINT_PTR kTimerIdColorToast = 9;
+    static constexpr UINT_PTR kTimerIdFoldHoverPeek = 10;
 
     void scheduleNextGifFrameTimer();
     void stopGifAnimTimer() noexcept;
@@ -694,6 +721,11 @@ private:
     POINT m_pressStartClientPt{};
     bool m_dragThresholdExceeded = false;
     bool m_pendingCtrlDragOut = false;
+    bool m_hadSelectionOnLeftPress = false;
+    bool m_leftPressMovedBeyondThreshold = false;
+    bool m_leftPressStartedOnCanvas = false;
+    bool m_dragDidMoveWindow = false;
+    bool m_clickToolbarPinned = false;
     POINT m_lastRightClickClientPt{0, 0};
 
     // 贴图内直接取色微晶色块 Toast 状态 (1.6s 平滑淡出)
@@ -733,6 +765,7 @@ private:
     bool m_inverted = false;
     bool m_grayscale = false;
     bool m_folded = false;
+    bool m_foldedMoved = false;
     int m_groupId = 0;
     RECT m_unfoldedRect{};
     cv::Mat m_colorBackup;
@@ -949,8 +982,12 @@ private:
     Microsoft::WRL::ComPtr<ID2D1Bitmap> m_bitmap;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> m_foldPreviewBitmap;
     cv::Mat m_foldPreviewBgra;
+    cv::Mat m_foldPeekBgra;
     bool m_foldPreviewHasAlpha = false;
     bool m_foldPreviewCenteredFit = false;
+    bool m_foldPreviewContainFit = false;
+    bool m_foldPeekTimerArmed = false;
+    PinFoldThumbnailMode m_foldCachedMode = PinFoldThumbnailMode::Smart;
     std::vector<PinBitmapTile> m_bitmapTiles;
     Microsoft::WRL::ComPtr<IDWriteFactory> m_dwriteFactory;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_uiLeadTextFormat;
@@ -1251,14 +1288,17 @@ inline size_t PinWindow::applyRestoredSessionFromStore(StoreT& store, PinSession
 }
 
 template <typename StoreT>
-inline void PinWindow::initializeSessionPersistence() {
+inline void PinWindow::initializeSessionPersistence(
+    bool previousSessionUnclean,
+    std::function<void(size_t recoveredCount, bool fromCrashRecovery)> onRestoreCompleted) {
     auto& store = StoreT::instance();
     PinSessionHooks hooks{};
     hooks.captureSnapshot = [&store]() -> PinSessionSnapshot {
         return PinWindow::captureSessionSnapshotForStore(store);
     };
     hooks.applyRestoredSession = [&store](PinSessionSnapshot&& session) {
-        (void)PinWindow::applyRestoredSessionFromStore(store, std::move(session));
+        const size_t applied = PinWindow::applyRestoredSessionFromStore(store, std::move(session));
+        store.noteAppliedRestoreCount(applied);
     };
     hooks.postToUiThread = [](std::function<void()> task) {
         auto& dispatcher = tools3000::core::MainThreadDispatcher::instance();
@@ -1268,8 +1308,9 @@ inline void PinWindow::initializeSessionPersistence() {
             task();
         }
     };
+    hooks.onRestoreCompleted = std::move(onRestoreCompleted);
     store.initialize(std::move(hooks));
-    (void)store.startAsyncRestoreIfEnabled();
+    (void)store.startAsyncRestoreIfEnabled(previousSessionUnclean);
 }
 
 template <typename StoreT>

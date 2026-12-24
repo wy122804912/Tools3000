@@ -724,6 +724,21 @@
             ("capture.updateSettings", json!({ "filenameTemplate": "Shot_{date}_{app}_{seq}" }))
         );
 
+        let saveas_tmpl = find_setting_by_id("cap-saveas-tmpl").expect("cap-saveas-tmpl must exist");
+        assert_eq!(saveas_tmpl.page_id, "capture");
+        assert_eq!(saveas_tmpl.tab_id, "screenshot");
+        assert_eq!(saveas_tmpl.level, SettingLevel::Standard);
+        assert_eq!(saveas_tmpl.kind, ControlKind::TextInput);
+        assert_eq!(saveas_tmpl.domain, "capture");
+        assert_eq!(saveas_tmpl.field_path, "saveAsFilenameTemplate");
+        assert_eq!(saveas_tmpl.rpc_method, "capture.updateSettings");
+        assert_eq!(default_value(saveas_tmpl), json!(""));
+        let (m, p) = build_domain_update_rpc(saveas_tmpl, json!("")).unwrap();
+        assert_eq!(
+            (m.as_str(), p),
+            ("capture.updateSettings", json!({ "saveAsFilenameTemplate": "" }))
+        );
+
         let hk_delayed = find_setting_by_id("cap-hk-delayed").expect("cap-hk-delayed must exist");
         assert_eq!(hk_delayed.page_id, "capture");
         assert_eq!(hk_delayed.tab_id, "screenshot");
@@ -1362,4 +1377,129 @@
         assert_eq!(evaluate_dependency(&domains, def), DependencyEval::Hidden);
         domains.insert("capture".into(), json!({ "autoDetectWindow": true }));
         assert_eq!(evaluate_dependency(&domains, def), DependencyEval::Met);
+    }
+
+    #[test]
+    fn issue_473_pin_toolbar_trigger_and_issue_474_gen_admin_ime_hint_schema_contracts() {
+        let domains = HashMap::new();
+        let i18n = SettingsI18n::from_tag("zh-CN");
+
+        // 1. #473 贴图工具栏显示时机 3 档分段开关契约
+        let trigger = find_setting_by_id("cap-pin-toolbar-trigger")
+            .expect("cap-pin-toolbar-trigger must exist");
+        assert_eq!(trigger.page_id, "capture");
+        assert_eq!(trigger.tab_id, "pin_region");
+        assert_eq!(trigger.level, SettingLevel::Standard);
+        assert_eq!(trigger.kind, ControlKind::Choice);
+        assert_eq!(trigger.domain, "capture");
+        assert_eq!(trigger.field_path, "pinToolbarTriggerMode");
+        assert_eq!(trigger.rpc_method, "capture.updateSettings");
+        assert_eq!(default_value(trigger), json!("hover"));
+        let vals: Vec<&str> = trigger.choices.iter().map(|c| c.value).collect();
+        assert_eq!(vals, vec!["hover", "click", "never"]);
+        assert_eq!(trigger.choices[0].fallback_zh, "悬停显示");
+        assert_eq!(trigger.choices[0].fallback_en, "On Hover");
+        assert_eq!(trigger.choices[1].fallback_zh, "单击显隐");
+        assert_eq!(trigger.choices[1].fallback_en, "Click to Toggle");
+        assert_eq!(trigger.choices[2].fallback_zh, "始终隐藏");
+        assert_eq!(trigger.choices[2].fallback_en, "Always Hidden");
+        let (tm, tp) = build_domain_update_rpc(trigger, json!("click")).unwrap();
+        assert_eq!(
+            (tm.as_str(), tp),
+            ("capture.updateSettings", json!({ "pinToolbarTriggerMode": "click" }))
+        );
+
+        // 确认紧邻 cap-pin-dbl 出现在 pin_region -> 贴图选字与交互分组
+        let pin_res = query_settings(
+            &domains,
+            &i18n,
+            &QueryFilter {
+                page_id: "capture",
+                sub_tab: "pin_region",
+                ..Default::default()
+            },
+        );
+        let ids: Vec<&str> = pin_res.ordered_visible_items.iter().map(|d| d.id).collect();
+        let dbl_idx = ids
+            .iter()
+            .position(|&id| id == "cap-pin-dbl")
+            .expect("cap-pin-dbl visible");
+        let trig_idx = ids
+            .iter()
+            .position(|&id| id == "cap-pin-toolbar-trigger")
+            .expect("cap-pin-toolbar-trigger visible");
+        assert_eq!(
+            trig_idx,
+            dbl_idx + 1,
+            "cap-pin-toolbar-trigger must sit right after cap-pin-dbl"
+        );
+
+        // 2. #474 常规设置 gen-admin 提权与第三方输入法权限隔离提示
+        let gen_admin = find_setting_by_id("gen-admin").expect("gen-admin must exist");
+        assert!(gen_admin.desc_fallback_zh.contains("输入法"));
+        assert!(gen_admin.desc_fallback_en.contains("IME"));
+    }
+
+    #[test]
+    fn issue_471_pin_fold_thumbnail_mode_and_hover_peek_schema_contract() {
+        let mode_def = find_setting_by_id("cap-pin-fold-mode")
+            .expect("cap-pin-fold-mode must exist");
+        assert_eq!(mode_def.page_id, "capture");
+        assert_eq!(mode_def.tab_id, "pin_region");
+        assert_eq!(mode_def.level, SettingLevel::Standard);
+        assert_eq!(mode_def.kind, ControlKind::Choice);
+        assert_eq!(mode_def.domain, "capture");
+        assert_eq!(mode_def.field_path, "pinFoldThumbnailMode");
+        assert_eq!(mode_def.rpc_method, "capture.updateSettings");
+        assert_eq!(default_value(mode_def), json!("smart"));
+        let vals: Vec<&str> = mode_def.choices.iter().map(|c| c.value).collect();
+        assert_eq!(vals, vec!["smart", "full", "corner"]);
+        let (mm, mp) = build_domain_update_rpc(mode_def, json!("corner")).unwrap();
+        assert_eq!((mm.as_str(), mp), ("capture.updateSettings", json!({ "pinFoldThumbnailMode": "corner" })));
+
+        let peek_def = find_setting_by_id("cap-pin-fold-hover-peek")
+            .expect("cap-pin-fold-hover-peek must exist");
+        assert_eq!(peek_def.page_id, "capture");
+        assert_eq!(peek_def.tab_id, "pin_region");
+        assert_eq!(peek_def.level, SettingLevel::Standard);
+        assert_eq!(peek_def.kind, ControlKind::Toggle);
+        assert_eq!(peek_def.domain, "capture");
+        assert_eq!(peek_def.field_path, "pinFoldHoverPeek");
+        assert_eq!(peek_def.rpc_method, "capture.updateSettings");
+        assert_eq!(default_value(peek_def), json!(true));
+        let (pm, pp) = build_domain_update_rpc(peek_def, json!(false)).unwrap();
+        assert_eq!((pm.as_str(), pp), ("capture.updateSettings", json!({ "pinFoldHoverPeek": false })));
+
+        // 校验两项紧邻位于 cap-pin-toolbar-trigger 正下方（capture / pin_region）
+        let domains = HashMap::new();
+        let i18n = SettingsI18n::from_tag("zh-CN");
+        let res = query_settings(
+            &domains,
+            &i18n,
+            &QueryFilter {
+                page_id: "capture",
+                sub_tab: "pin_region",
+                view_mode: SettingsViewMode::Standard,
+                ..Default::default()
+            },
+        );
+        let ids: Vec<&str> = res.ordered_visible_items.iter().map(|d| d.id).collect();
+        let trig_idx = ids
+            .iter()
+            .position(|&id| id == "cap-pin-toolbar-trigger")
+            .expect("cap-pin-toolbar-trigger visible");
+        assert_eq!(ids.get(trig_idx + 1), Some(&"cap-pin-fold-mode"));
+        assert_eq!(ids.get(trig_idx + 2), Some(&"cap-pin-fold-hover-peek"));
+
+        // 校验全部 16 语种词典键值非空且不回退英文到中文
+        for &(code, _, _) in crate::i18n::SUPPORTED_LANGUAGES {
+            let loc = SettingsI18n::from_tag(code);
+            assert!(!loc.t(mode_def.label_key, "").is_empty(), "missing mode title in {code}");
+            assert!(!loc.t(mode_def.desc_key, "").is_empty(), "missing mode desc in {code}");
+            assert!(!loc.t(peek_def.label_key, "").is_empty(), "missing peek title in {code}");
+            assert!(!loc.t(peek_def.desc_key, "").is_empty(), "missing peek desc in {code}");
+            for ch in mode_def.choices {
+                assert!(!loc.t(ch.label_key, "").is_empty(), "missing choice {} in {code}", ch.value);
+            }
+        }
     }

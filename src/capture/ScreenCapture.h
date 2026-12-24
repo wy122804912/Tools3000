@@ -13,6 +13,7 @@
 #ifndef TOOLS3000_CAPTURE_SCREENCAPTURE_H
 #define TOOLS3000_CAPTURE_SCREENCAPTURE_H
 
+#include "core/utils/ReapableThreadSlot.h"
 #include "core/utils/WinUtils.h"
 #include <windows.h>
 #include <filesystem>
@@ -354,7 +355,9 @@ private:
     /// 生成自动保存路径（接入自定义文件名模板与重名防覆写保护）
     std::string generateSavePath(ImageFormat format,
                                  const std::string& sourceApp = "",
-                                 const std::string& windowTitle = "") const;
+                                 const std::string& windowTitle = "",
+                                 int width = 0,
+                                 int height = 0) const;
 
     /// 格式对应的文件扩展名
     static std::string formatExtension(ImageFormat format);
@@ -372,10 +375,10 @@ private:
     HINSTANCE m_hInstance = nullptr;
     CaptureOptions m_activeOptions;
     std::unique_ptr<DelayedCaptureController> m_delayedController;
-    std::jthread m_ocrWorker;
+    tools3000::core::ReapableThreadSlot m_ocrWorker;
     std::atomic<bool> m_ocrRunning{false};
     std::atomic<uint64_t> m_ocrGeneration{0};
-    std::jthread m_clipboardRetryWorker;
+    tools3000::core::ReapableThreadSlot m_clipboardRetryWorker;
     std::atomic<uint64_t> m_clipboardRetryGen{0};
 };
 

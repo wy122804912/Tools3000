@@ -96,6 +96,19 @@ struct Toolbox {
 }
 
 impl Toolbox {
+    pub(super) fn refresh_placeholders(&self, w: &mut Window, cx: &mut Context<Toolbox>) {
+        self.expression.update(cx, |ed, cx| ed.set_placeholder(SharedString::from("123*2"), w, cx));
+        self.stats_text.update(cx, |ed, cx| ed.set_placeholder(tr("输入文字…"), w, cx));
+        self.search.update(cx, |ed, cx| ed.set_placeholder(tr("搜索结果"), w, cx));
+        self.filter.update(cx, |ed, cx| ed.set_placeholder(tr("搜索内容或备注"), w, cx));
+        self.remark.update(cx, |ed, cx| ed.set_placeholder(tr("留空可清除备注"), w, cx));
+        self.custom_delimiter.update(cx, |ed, cx| ed.set_placeholder(tr("自定义分隔符"), w, cx));
+        self.sets.refresh_placeholders(w, cx);
+        self.table.refresh_placeholders(w, cx);
+        self.backend.refresh_placeholders(w, cx);
+        self.diff.refresh_placeholders(w, cx);
+    }
+
     fn new(
         root: PathBuf,
         pid: u32,
@@ -271,12 +284,11 @@ impl Toolbox {
                     let mut dirty = this.options.tool == Tool::Time;
                     if let Some(cfg) = changed {
                         system = cfg.theme == "system";
-                        if !cfg.language.is_empty()
-                            && cfg.language != "auto"
-                            && cfg.language != crate::i18n::configured_tag()
+                        if !cfg.language.is_empty() && cfg.language != crate::i18n::configured_tag()
                         {
                             crate::i18n::set_locale_state(&cfg.language, None, None, None, None);
                             crate::sync_theme_font_for_current_locale(cx);
+                            this.refresh_placeholders(w, cx);
                         }
                         this.config = cfg;
                         if !this.config.allows(this.options.tool) {

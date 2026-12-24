@@ -48,6 +48,14 @@ pub(super) struct BackendViewsState {
 }
 
 impl BackendViewsState {
+    pub(super) fn refresh_placeholders(&self, w: &mut Window, cx: &mut Context<Toolbox>) {
+        self.cron_input.update(cx, |ed, cx| ed.set_placeholder(SharedString::from("*/5 * * * *"), w, cx));
+        self.regex_pattern.update(cx, |ed, cx| ed.set_placeholder(t("devToolboxBackend.regexPlaceholder"), w, cx));
+        self.regex_replace.update(cx, |ed, cx| ed.set_placeholder(t("devToolboxBackend.replacePlaceholder"), w, cx));
+        self.regex_text.update(cx, |ed, cx| ed.set_placeholder(t("devToolboxBackend.sampleTextPlaceholder"), w, cx));
+        self.convert_input.update(cx, |ed, cx| ed.set_placeholder(t("devToolboxBackend.convertPlaceholder"), w, cx));
+    }
+
     pub fn new(w: &mut Window, cx: &mut Context<Toolbox>) -> Self {
         let cron_input = cx.new(|cx| {
             InputState::new(w, cx)

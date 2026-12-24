@@ -99,6 +99,151 @@ inline constexpr const char* hotkeySafetyLevelToString(HotkeySafetyLevel level) 
     }
 }
 
+/// 纯函数：判断虚拟键码是否为 Windows 保留 / 未分配 / 合成掩码虚键（绝对不可作为快捷键主键或录键输入）。
+/// 重点覆盖 0xE8（PowerToys / AutoHotkey / Tools3000 / WindowKit 开始菜单与 Alt 菜单抑制掩码键）、
+/// 0xFC (VK_NONAME)、0xE7 (VK_PACKET) 及 0xFF 等 Microsoft winuser.h 未分配/保留区间。
+inline constexpr bool isReservedOrUnassignedVirtualKey(UINT virtualKey) noexcept {
+    if (virtualKey == 0x00 || virtualKey > 0xFF) {
+        return true;
+    }
+    if (virtualKey == 0x07 ||
+        virtualKey == 0x0A || virtualKey == 0x0B ||
+        virtualKey == 0x0E || virtualKey == 0x0F ||
+        virtualKey == 0x16 || virtualKey == 0x1A ||
+        (virtualKey >= 0x3A && virtualKey <= 0x40) ||
+        virtualKey == 0x5E ||
+        (virtualKey >= 0x88 && virtualKey <= 0x8F) ||
+        (virtualKey >= 0x97 && virtualKey <= 0x9F) ||
+        virtualKey == 0xB8 || virtualKey == 0xB9 ||
+        (virtualKey >= 0xC1 && virtualKey <= 0xDA) ||
+        virtualKey == 0xE0 ||
+        virtualKey == 0xE7 ||
+        virtualKey == 0xE8 ||
+        (virtualKey >= 0xFC && virtualKey <= 0xFF)) {
+        return true;
+    }
+    return false;
+}
+
+/// 纯函数：判断虚拟键码是否可作为快捷键的合法主键（排除空键、鼠标按钮、修饰键本体以及所有 Windows 保留/未分配 VK）。
+inline constexpr bool isValidHotkeyMainVirtualKey(UINT virtualKey) noexcept {
+    if (isReservedOrUnassignedVirtualKey(virtualKey)) {
+        return false;
+    }
+    // 排除鼠标按键 VK_LBUTTON..VK_XBUTTON2 (0x01..0x06)
+    if (virtualKey >= 0x01 && virtualKey <= 0x06) {
+        return false;
+    }
+    // 排除修饰键本体（单独修饰键走 Double+* 或独立单 Win 动作通道，不可作为带修饰键的常规主键）
+    if (virtualKey == VK_SHIFT || virtualKey == VK_CONTROL || virtualKey == VK_MENU ||
+        virtualKey == VK_LWIN || virtualKey == VK_RWIN ||
+        (virtualKey >= VK_LSHIFT && virtualKey <= VK_RMENU)) {
+        return false;
+    }
+    return true;
+}
+
+/// 纯函数：判断虚拟键码是否属于无修饰键即可安全全局绑定的独立功能键/控制键/媒体键。
+inline constexpr bool isSafeStandaloneVirtualKey(UINT virtualKey) noexcept {
+    if (virtualKey >= VK_F1 && virtualKey <= VK_F24) {
+        return true;
+    }
+    if (virtualKey == VK_SNAPSHOT || virtualKey == VK_PAUSE ||
+        virtualKey == VK_SCROLL || virtualKey == VK_INSERT ||
+        virtualKey == VK_NUMLOCK) {
+        return true;
+    }
+    if (virtualKey == VK_MULTIPLY || virtualKey == VK_ADD || virtualKey == VK_SUBTRACT ||
+        virtualKey == VK_DIVIDE || virtualKey == VK_DECIMAL) {
+        return true;
+    }
+    if (virtualKey == VK_VOLUME_MUTE || virtualKey == VK_VOLUME_DOWN ||
+        virtualKey == VK_VOLUME_UP || virtualKey == VK_MEDIA_NEXT_TRACK ||
+        virtualKey == VK_MEDIA_PREV_TRACK || virtualKey == VK_MEDIA_STOP ||
+        virtualKey == VK_MEDIA_PLAY_PAUSE) {
+        return true;
+    }
+    return false;
+}
+
+/// 纯函数：判断虚拟键码是否为键盘 OEM 标点符号键。
+inline constexpr bool isOemPunctuationVirtualKey(UINT virtualKey) noexcept {
+    switch (virtualKey) {
+        case VK_OEM_1:
+        case VK_OEM_PLUS:
+        case VK_OEM_COMMA:
+        case VK_OEM_MINUS:
+        case VK_OEM_PERIOD:
+        case VK_OEM_2:
+        case VK_OEM_3:
+        case VK_OEM_4:
+        case VK_OEM_5:
+        case VK_OEM_6:
+        case VK_OEM_7:
+        case VK_OEM_8:
+        case VK_OEM_102:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// 纯函数：判断是否为「纯 Shift + 字母/数字/小键盘数字/空格/OEM 标点」高危组合（如 Shift+V、Shift+Space、Shift+1）。
+/// 默认拦截防止误抢大小写输入，经用户二次确认 (allowDangerousCommon=true) 后可合法绑定并通过底层钩子完整生效。
+inline constexpr bool isDangerousShiftChord(
+    UINT modifiers,
+    UINT virtualKey,
+    bool isDoubleTap = false) noexcept {
+    if (isDoubleTap || virtualKey == 0) {
+        return false;
+    }
+    const UINT mods = modifiers & ~(static_cast<UINT>(MOD_NOREPEAT));
+    if (mods != MOD_SHIFT) {
+        return false;
+    }
+    const bool isLetter = (virtualKey >= 'A' && virtualKey <= 'Z');
+    const bool isDigit  = (virtualKey >= '0' && virtualKey <= '9');
+    const bool isNumpad = (virtualKey >= VK_NUMPAD0 && virtualKey <= VK_NUMPAD9);
+    const bool isSpace  = (virtualKey == VK_SPACE);
+    return isLetter || isDigit || isNumpad || isSpace || isOemPunctuationVirtualKey(virtualKey);
+}
+
+/// 纯函数：校验热键是否满足“可全局绑定不锁死常规打字”安全基线。
+/// - allowDangerousCommon == false：保持默认严苛基线（拒绝裸单字母/数字/空格/标点以及纯 Shift+字母/数字/空格/标点）；
+/// - allowDangerousCommon == true：放行经二次确认的纯 Shift+字母/数字/小键盘数字/空格/OEM标点，但依然绝对禁止裸单字母/数字/空格/标点。
+inline constexpr bool isSafeHotkeyChord(
+    UINT modifiers,
+    UINT virtualKey,
+    bool isDoubleTap,
+    bool allowDangerousCommon = false) noexcept {
+    if (isDoubleTap) {
+        const UINT mods = modifiers & ~(static_cast<UINT>(MOD_NOREPEAT));
+        return virtualKey == 0 && (mods == MOD_CONTROL || mods == MOD_ALT || mods == MOD_SHIFT);
+    }
+    if (virtualKey == 0) {
+        return true;
+    }
+    if (!isValidHotkeyMainVirtualKey(virtualKey)) {
+        return false;
+    }
+
+    const UINT mods = modifiers & ~(static_cast<UINT>(MOD_NOREPEAT));
+    const bool hasCommandMod = (mods & (MOD_CONTROL | MOD_ALT | MOD_WIN)) != 0;
+    if (hasCommandMod) {
+        return true;
+    }
+
+    if (isSafeStandaloneVirtualKey(virtualKey)) {
+        return true;
+    }
+
+    if (allowDangerousCommon && isDangerousShiftChord(mods, virtualKey, false)) {
+        return true;
+    }
+
+    return false;
+}
+
 /// 纯函数：按统一安全分级矩阵判定热键安全级别。
 inline HotkeySafetyLevel classifyHotkeySafety(
     UINT modifiers,
@@ -106,6 +251,9 @@ inline HotkeySafetyLevel classifyHotkeySafety(
     bool isDoubleTap = false) noexcept {
     if (isDoubleTap || virtualKey == 0) {
         return HotkeySafetyLevel::Safe;
+    }
+    if (!isValidHotkeyMainVirtualKey(virtualKey)) {
+        return HotkeySafetyLevel::HardBlocked;
     }
 
     const UINT mods = modifiers & ~(static_cast<UINT>(MOD_NOREPEAT));
@@ -130,7 +278,7 @@ inline HotkeySafetyLevel classifyHotkeySafety(
         return HotkeySafetyLevel::HardBlocked;  // Alt+F4 关闭前景窗口
     }
 
-    // 2. DangerousCommon：单 Ctrl + 通用基础编辑键，或无修饰/纯 Shift + 字母/数字/空格
+    // 2. DangerousCommon：单 Ctrl + 通用基础编辑键，纯 Shift + 字母/数字/空格/标点，或裸字母/数字/空格
     if (mods == MOD_CONTROL) {
         switch (virtualKey) {
             case 'A': case 'C': case 'F': case 'N': case 'P':
@@ -143,6 +291,10 @@ inline HotkeySafetyLevel classifyHotkeySafety(
             default:
                 break;
         }
+    }
+
+    if (isDangerousShiftChord(mods, virtualKey, false)) {
+        return HotkeySafetyLevel::DangerousCommon;
     }
 
     if (!hasCtrl && !hasAlt && !hasWin) {
@@ -176,6 +328,40 @@ inline bool isEditorCommandPaletteChord(UINT modifiers, UINT virtualKey) noexcep
     return chord == (MOD_CONTROL | MOD_SHIFT) && virtualKey == 'P';
 }
 
+/// 纯函数：判定全局常驻快捷键是否落入「主流高频前台应用（浏览器/IDE/系统）」的黄金快捷键领地。
+/// 对标前端 `settings_model::hotkey_advisory` 单一事实源：
+/// - Ctrl+Shift+R：全浏览器强制刷新（含第三方鼠标手势「倒V」）、JetBrains 全局替换、VS Code 重构、Picasa 逆时针旋转；
+/// - Ctrl+Shift+O：Chrome/Edge 书签管理器、VS Code 跳转符号、Picasa 识图；
+/// - Ctrl+Shift+P/T/N/I/S/F/C/V：命令面板、恢复标签、无痕窗、开发者工具、另存/截网页、全局搜索、元素审查、纯文本粘贴。
+/// 注：仅用于非会话期常驻热键的温和冲突预警与出厂默认值防回退门禁，绝不强制阻断用户显式绑定。
+inline constexpr bool isMainstreamAppConflictChord(
+    UINT modifiers,
+    UINT virtualKey,
+    bool isDoubleTap = false) noexcept {
+    if (isDoubleTap || virtualKey == 0) {
+        return false;
+    }
+    const UINT chord = modifiers & ~(static_cast<UINT>(MOD_NOREPEAT));
+    if (chord != (MOD_CONTROL | MOD_SHIFT)) {
+        return false;
+    }
+    switch (virtualKey) {
+        case 'R':
+        case 'O':
+        case 'P':
+        case 'T':
+        case 'N':
+        case 'I':
+        case 'S':
+        case 'F':
+        case 'C':
+        case 'V':
+            return true;
+        default:
+            return false;
+    }
+}
+
 /// 有绑定且本应占用系统热键，但 RegisterHotKey 失败，才算外部冲突。
 /// 会话外主动卸下的热键不是冲突。
 inline bool hotkeyLooksExternallyConflicted(bool hasKey, bool armed, bool registered) noexcept {
@@ -196,7 +382,7 @@ inline bool shouldNativeCaptureHotkeyDown(
     bool hasWin,
     bool allowSystemCombos,
     bool soloSafeWithoutMods) noexcept {
-    if (vk == 0) return false;
+    if (!isValidHotkeyMainVirtualKey(static_cast<UINT>(vk))) return false;
     const bool isWinLock = (hasWin && vk == 'L' && !hasCtrl && !hasAlt && !hasShift);
     const bool isSas = (vk == VK_DELETE && hasCtrl && hasAlt);
     if (isWinLock || isSas) {

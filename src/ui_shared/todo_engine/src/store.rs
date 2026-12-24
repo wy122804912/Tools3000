@@ -429,7 +429,11 @@ impl TodoStore {
                 return PathBuf::from(trimmed);
             }
         }
-        crate::app_data_root().join("todo")
+        tools3000_win32_shell::portable_paths::migrate_legacy_dir_if_portable("todo");
+        if let Some(root) = tools3000_win32_shell::portable_paths::resolve_tools3000_data_dir() {
+            return root.join("todo");
+        }
+        std::env::temp_dir().join("Tools3000").join("todo")
     }
 
     pub fn attachments_dir(&self) -> PathBuf {

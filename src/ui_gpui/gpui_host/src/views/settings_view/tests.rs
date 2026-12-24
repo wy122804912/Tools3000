@@ -82,18 +82,20 @@ fn format_recorded_hotkey_builds_canonical_strings_and_blocks_bare_letters() {
     ev.keystroke.key = "space".to_string();
     assert_eq!(format_recorded_hotkey(&ev).as_deref(), Some("Ctrl+Space"));
 
-    // 全局模式 (!allow_single_key) 严禁纯 Shift + 字母/数字/空格，但放行 Shift+F1 与 Ctrl+Shift+A
+    // #475 方案 B：全局模式 (!allow_single_key) 放行纯 Shift + 字母/数字/空格（随后由高危二次确认弹窗拦截确认），
+    // 同时继续放行 Shift+F1 与 Ctrl+Shift+A，仅拦截无任何修饰符的裸普通输入键。
     ev.keystroke.modifiers.control = false;
     ev.keystroke.modifiers.alt = false;
     ev.keystroke.modifiers.platform = false;
     ev.keystroke.modifiers.shift = true;
     ev.keystroke.key = "a".to_string();
-    assert_eq!(format_recorded_hotkey_ex(&ev, false), None);
+    assert_eq!(format_recorded_hotkey_ex(&ev, false).as_deref(), Some("Shift+A"));
     assert_eq!(format_recorded_hotkey_ex(&ev, true).as_deref(), Some("Shift+A"));
+    assert_eq!(classify_global_hotkey_safety("Shift+A"), HotkeySafetyTier::DangerousCommon);
     ev.keystroke.key = "1".to_string();
-    assert_eq!(format_recorded_hotkey_ex(&ev, false), None);
+    assert_eq!(format_recorded_hotkey_ex(&ev, false).as_deref(), Some("Shift+1"));
     ev.keystroke.key = "space".to_string();
-    assert_eq!(format_recorded_hotkey_ex(&ev, false), None);
+    assert_eq!(format_recorded_hotkey_ex(&ev, false).as_deref(), Some("Shift+Space"));
     ev.keystroke.key = "f1".to_string();
     assert_eq!(format_recorded_hotkey_ex(&ev, false).as_deref(), Some("Shift+F1"));
     ev.keystroke.modifiers.control = true;

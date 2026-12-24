@@ -1,4 +1,5 @@
 #include "capture/CaptureBindings.h"
+#include "core/utils/SharedGpuContext.h"
 #include "capture/ShortcutHintOverlay.h"
 #include "core/i18n/UiI18n.h"
 #include "core/accessibility/OverlayAnnouncement.h"
@@ -390,7 +391,7 @@ ShortcutHintOverlay::itemsFor(ShortcutHintContext context) const {
                     ? (context == ShortcutHintContext::RecordingPaused ? L"继续录制" : L"暂停录制")
                     : (context == ShortcutHintContext::RecordingPaused ? L"Resume" : L"Pause")});
             }
-            if (const auto stop = configuredShortcut("Record", L"Ctrl+Shift+R"); !stop.empty()) {
+            if (const auto stop = configuredShortcut("Record", L"Alt+Shift+R"); !stop.empty()) {
                 items.push_back({stop, tools3000::core::trWCstrFor(zh, L"停止并保存", L"Stop and save")});
             }
             if (const auto mute = configuredShortcut("Mute Microphone", L""); !mute.empty()) {
@@ -551,8 +552,7 @@ bool ShortcutHintOverlay::createWindow() {
 }
 
 bool ShortcutHintOverlay::createResources(float scale) {
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
-                                 m_d2dFactory.ReleaseAndGetAddressOf()))) return false;
+    if (FAILED(tools3000::core::gpu::acquireSharedD2DFactory(m_d2dFactory.ReleaseAndGetAddressOf()))) return false;
     if (FAILED(DWriteCreateFactory(
             DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
             reinterpret_cast<IUnknown**>(m_dwriteFactory.ReleaseAndGetAddressOf())))) return false;

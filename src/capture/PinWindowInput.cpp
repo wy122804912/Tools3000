@@ -51,257 +51,6 @@ namespace tools3000::capture {
 
 using namespace pin_detail;
 
-namespace pin_detail {
-PinContextMenuSnapshot buildPinContextMenuSnapshot(const PinWindow* self) {
-    PinContextMenuSnapshot snap;
-    if (!self) return snap;
-
-    const bool isZh = tools3000::core::isUiLanguageChinese();
-    snap.isChinese = isZh;
-    snap.isFolded = self->isFolded();
-    snap.isInverted = self->isInverted();
-    snap.isGrayscale = self->isGrayscale();
-    snap.isClickThrough = self->isClickThrough();
-    snap.isAlwaysOnTop = self->isAlwaysOnTop();
-    snap.showBorder = self->showBorder() && (PinWindow::pinBorderStyle() != PinBorderStyle::None);
-    snap.showShadow = self->showShadow();
-    snap.doubleClickAction = PinWindow::doubleClickActionToString(PinWindow::parseDoubleClickAction(
-        tools3000::core::ConfigManager::instance().get<std::string>("/capture/pinDoubleClickAction", "edit")));
-    snap.isTextSelectionMode = self->isTextSelectionMode();
-    snap.hasSelectedText = (self->selectedTextBlockCount() > 0);
-    snap.hasPinnedSourceText = !self->pinnedSourceText().empty();
-    snap.hasTranslation = self->hasTranslationResult();
-    snap.isShowingTranslation = self->isShowingTranslation();
-    snap.isTranslationInFlight = self->isTranslationInFlight();
-    snap.activeTranslateTargetLang = PinWindow::configuredTranslateTargetLang();
-    snap.activeOcrScriptMode = self->effectiveOcrScriptMode();
-    snap.hasOcrScriptOverride = self->hasOcrScriptModeOverride();
-    snap.ocrEngineBadge = self->ocrEngineShort();
-    {
-        const auto& deepOcr = tools3000::ocr::DeepOcrEngine::instance();
-        snap.engineIsV6 = (deepOcr.installedEngineGeneration() == "v6");
-        snap.scriptPackJapanInstalled = deepOcr.isScriptPackInstalled("japan");
-        snap.scriptPackKoreanInstalled = deepOcr.isScriptPackInstalled("korean");
-        snap.scriptPackCyrillicInstalled = deepOcr.isScriptPackInstalled("cyrillic");
-        snap.scriptPackLatinInstalled = deepOcr.isScriptPackInstalled("latin");
-        snap.scriptPackArabicInstalled = deepOcr.isScriptPackInstalled("arabic");
-        snap.scriptPackThaiInstalled = deepOcr.isScriptPackInstalled("thai");
-    }
-    snap.scale = self->scale();
-    snap.opacity = self->opacity();
-
-    snap.currentGroupId = self->groupId();
-    snap.activeGroupFilter = PinWindow::activeGroupFilter();
-    snap.nextAvailableGroupId = PinWindow::nextAvailableGroupId();
-    snap.totalPinCount = PinWindow::count();
-    snap.ungroupedPinCount = PinWindow::countInGroup(PinGroupConstants::kUngroupedId);
-    snap.closedRecycleCount = PinWindow::closedRecycleCount();
-    snap.isAnimatedGif = self->isAnimatedGif();
-    snap.isGifPlaying = self->isGifPlaying();
-    snap.isCropMode = self->isCropMode();
-    snap.noteUtf8 = self->noteUtf8();
-    snap.allPinsHidden = PinWindow::isAllHidden();
-    {
-        const std::string configuredHideAll = tools3000::core::ConfigManager::instance().get<std::string>(
-            "/hotkeys/Pin Hide All", "Ctrl+Alt+Shift+H");
-        snap.hideAllShortcutText = tools3000::core::WinUtils::utf8ToWstring(configuredHideAll);
-    }
-
-    if (snap.currentGroupId >= PinGroupConstants::kMinGroupId) {
-        snap.currentGroupHasCustomization = PinGroupPalette::hasCustomization(snap.currentGroupId);
-        snap.currentGroupShortLabel = PinGroupPalette::shortLabel(snap.currentGroupId, isZh);
-        snap.currentGroupAccentColor = PinGroupPalette::accentColor(snap.currentGroupId, 1.0f);
-
-        const std::string curHex = PinGroupPalette::accentHex(snap.currentGroupId);
-        const auto& presets = PinGroupPalette::presetPaletteHexes();
-        snap.currentGroupColorPresets.reserve(presets.size());
-        for (int idx = 0; idx < static_cast<int>(presets.size()); ++idx) {
-            PinContextMenuSnapshot::ColorPresetInfo pInfo;
-            pInfo.slotIndex = idx + 1;
-            pInfo.name = PinGroupPalette::presetColorName(idx + 1, isZh);
-            pInfo.color = PinGroupPalette::defaultColor(idx + 1, 1.0f);
-            pInfo.isCurrent = (curHex == presets[static_cast<size_t>(idx)]);
-            snap.currentGroupColorPresets.push_back(std::move(pInfo));
-        }
-    }
-
-    snap.groups.reserve(PinGroupConstants::kMaxGroupId);
-    for (int g = PinGroupConstants::kMinGroupId; g <= PinGroupConstants::kMaxGroupId; ++g) {
-        const size_t cnt = PinWindow::countInGroup(g);
-        const bool explicitCreated = PinWindow::isExplicitGroupCreated(g);
-        const bool customized = PinGroupPalette::hasCustomization(g);
-        const bool showAssign = (g <= PinGroupConstants::kDefaultQuickGroupCount) ||
-                                (cnt > 0) ||
-                                explicitCreated ||
-                                (snap.currentGroupId == g) ||
-                                (snap.activeGroupFilter == g) ||
-                                customized;
-        const bool showView = (cnt > 0) || explicitCreated || (snap.activeGroupFilter == g);
-        if (!showAssign && !showView && g != snap.nextAvailableGroupId) {
-            continue;
-        }
-
-        PinContextMenuSnapshot::GroupEntryInfo entry;
-        entry.groupId = g;
-        entry.count = cnt;
-        entry.showInAssignList = showAssign;
-        entry.showInViewList = showView;
-        entry.shortLabel = PinGroupPalette::shortLabel(g, isZh);
-        entry.fullLabel = PinGroupPalette::fullLabel(g, isZh);
-        entry.accentColor = PinGroupPalette::accentColor(g, 1.0f);
-        snap.groups.push_back(std::move(entry));
-    }
-
-    return snap;
-}
-
-void executePinContextMenuCommand(PinWindow* self, HWND hwnd, const PinMenuCommand& cmd) {
-    if (!self || !self->isAlive() || !cmd.isValid()) return;
-
-    switch (cmd.action) {
-        case PinMenuAction::CopyImage:
-            self->copyPinImageWithFeedback();
-            break;
-        case PinMenuAction::CopySelectedText:
-            self->copySelectedText();
-            break;
-        case PinMenuAction::CopyNoteText:
-        case PinMenuAction::CopyAllText:
-            self->copyAllText();
-            break;
-        case PinMenuAction::EditMarkup:
-            self->editMarkup();
-            break;
-        case PinMenuAction::ExtractTextDialog:
-            self->extractText();
-            break;
-        case PinMenuAction::TranslateInPlace:
-            self->translateInPlace(self->selectedTextBlockCount() > 0, /*forceRetranslate=*/false);
-            break;
-        case PinMenuAction::RetranslateInPlace:
-            self->translateInPlace(/*selectedOnly=*/false, /*forceRetranslate=*/true);
-            break;
-        case PinMenuAction::ToggleTranslationOverlay:
-            self->toggleTranslationOverlay();
-            break;
-        case PinMenuAction::CopyTranslatedText:
-            self->copyTranslatedText();
-            break;
-        case PinMenuAction::SetTranslateTargetLang:
-            self->setTranslateTargetLangPreference(PinTranslateTargetParam::toLangCode(cmd.param));
-            break;
-        case PinMenuAction::OpenTranslateSettings:
-            tools3000::core::EventBus::instance().publish(
-                tools3000::core::ActionOpenTranslateSettingsEvent{});
-            break;
-        case PinMenuAction::ToggleTextSelectionMode:
-            self->toggleTextSelectionMode();
-            break;
-        case PinMenuAction::SelectAllText:
-            self->selectAllText();
-            break;
-        case PinMenuAction::SetOcrScriptMode:
-            self->setOcrScriptModeOverride(PinOcrScriptParam::toModeString(cmd.param));
-            break;
-        case PinMenuAction::EditNote: self->openNoteEditor(); break;
-        case PinMenuAction::SaveImage:
-            if (hwnd && IsWindow(hwnd)) {
-                savePinnedImage(hwnd, self->activeDisplayImage(), self->noteUtf8());
-            }
-            break;
-        case PinMenuAction::ResetScale: self->resetScale(); break;
-        case PinMenuAction::RotateRight90: self->rotate(PinInteractionConstants::kRotateClockwiseDeg); break;
-        case PinMenuAction::RotateLeft90: self->rotate(PinInteractionConstants::kRotateCounterClockwiseDeg); break;
-        case PinMenuAction::FlipHorizontal: self->flip(true); break;
-        case PinMenuAction::FlipVertical: self->flip(false); break;
-        case PinMenuAction::ToggleInvert: self->invertColors(); break;
-        case PinMenuAction::ToggleGrayscale: self->toggleGrayscale(); break;
-        case PinMenuAction::ToggleFold: self->toggleFold(); break;
-        case PinMenuAction::ToggleClickThrough: self->setClickThrough(!self->isClickThrough()); break;
-        case PinMenuAction::ToggleAlwaysOnTop: self->setAlwaysOnTop(!self->isAlwaysOnTop()); break;
-        case PinMenuAction::ToggleBorder: self->toggleSingleBorderWithFeedback(); break;
-        case PinMenuAction::ToggleShadow: self->setShowShadow(!self->showShadow()); break;
-        case PinMenuAction::ToggleBorderlessPure: self->toggleBorderlessPureMode(true); break;
-        case PinMenuAction::SetDoubleClickAction: PinWindow::applyDoubleClickActionPreference(cmd.param); break;
-        case PinMenuAction::ArrangeAllPins: PinWindow::arrangeAll(); break;
-        case PinMenuAction::MergeAllPinsToCollage: PinWindow::openCollageFromVisiblePins(); break;
-        case PinMenuAction::ToggleHideAllPins: PinWindow::toggleHideAll(); break;
-        case PinMenuAction::CloseOtherPins: PinWindow::closeAllExcept(self); break;
-        case PinMenuAction::CloseAllPins: PinWindow::closeAll(); break;
-        case PinMenuAction::ClosePin: self->close(); break;
-        case PinMenuAction::UndoClosePin: PinWindow::undoLastClosed(); break;
-        case PinMenuAction::PickPixelColor: self->pickColorAtClientPoint(self->lastRightClickClientPt(), cmd.param != 0); break;
-        case PinMenuAction::StartCropMode: self->startCropMode(); break;
-        case PinMenuAction::ToggleGifPlayback: self->toggleGifPlayback(); break;
-        case PinMenuAction::DragOutFile: self->startDragOutFile(); break;
-
-        case PinMenuAction::GroupAssign:
-            self->toggleAssignGroup(cmd.param);
-            break;
-        case PinMenuAction::GroupCreateAndAssign:
-            PinWindow::createAndActivateNewGroup(self);
-            break;
-        case PinMenuAction::GroupRemoveCurrent:
-            self->setGroupId(PinGroupConstants::kUngroupedId);
-            break;
-        case PinMenuAction::GroupAutoGroupUngrouped:
-            PinWindow::groupAllUngrouped();
-            break;
-        case PinMenuAction::GroupViewAll:
-            PinWindow::setActiveGroupFilter(PinGroupConstants::kFilterAllGroups);
-            break;
-        case PinMenuAction::GroupViewOnly:
-            if (PinWindow::activeGroupFilter() == cmd.param) {
-                PinWindow::setActiveGroupFilter(PinGroupConstants::kFilterAllGroups);
-            } else {
-                PinWindow::setActiveGroupFilter(cmd.param);
-            }
-            break;
-        case PinMenuAction::GroupArrangeCurrent:
-            if (self->groupId() >= PinGroupConstants::kMinGroupId) {
-                PinWindow::arrangeGroup(self->groupId());
-            }
-            break;
-        case PinMenuAction::GroupDissolveCurrent:
-            if (self->groupId() >= PinGroupConstants::kMinGroupId) {
-                PinWindow::dissolveGroup(self->groupId());
-            }
-            break;
-        case PinMenuAction::GroupCloseCurrent:
-            if (self->groupId() >= PinGroupConstants::kMinGroupId) {
-                PinWindow::closeGroup(self->groupId());
-            }
-            break;
-        case PinMenuAction::GroupRenameCurrent:
-            if (self->groupId() >= PinGroupConstants::kMinGroupId) {
-                PinGroupBarOverlay::instance().beginInlineRename(self->groupId());
-            }
-            break;
-        case PinMenuAction::GroupSetColorPreset: {
-            const auto& presets = PinGroupPalette::presetPaletteHexes();
-            const int slot = cmd.param - 1;
-            if (self->groupId() >= PinGroupConstants::kMinGroupId &&
-                slot >= 0 && static_cast<size_t>(slot) < presets.size()) {
-                if (PinGroupPalette::setGroupColor(self->groupId(), presets[static_cast<size_t>(slot)])) {
-                    PinWindow::refreshAllVisualsAndGroupBar();
-                }
-            }
-            break;
-        }
-        case PinMenuAction::GroupResetMeta:
-            if (self->groupId() >= PinGroupConstants::kMinGroupId) {
-                PinGroupPalette::resetGroupCustomization(self->groupId());
-                PinWindow::refreshAllVisualsAndGroupBar();
-            }
-            break;
-        case PinMenuAction::None:
-        default:
-            break;
-    }
-}
-
-} // namespace pin_detail
-
 void PinWindow::showGroupPopupMenu(POINT screenPt) {
     if (!m_hwnd || !IsWindow(m_hwnd)) return;
     focusWindow();
@@ -806,9 +555,10 @@ void PinWindow::onExternalFloatingBarHoverLeave() {
 void PinWindow::onExternalFloatingBarOwnershipLost() {
     if (!m_hwnd || !IsWindow(m_hwnd)) return;
     KillTimer(m_hwnd, 1);
-    const bool hadHoverVisual = m_isHovering || (m_hoverAlpha > 0.01f);
+    const bool hadHoverVisual = m_isHovering || (m_hoverAlpha > 0.01f) || m_clickToolbarPinned;
     m_isHovering = false;
     m_hoverAlpha = 0.0f;
+    m_clickToolbarPinned = false;
     m_hoverGroupBadge = false;
     m_hoverCardQuickCopy = false;
     m_hoverCardSelectText = false;
@@ -916,7 +666,27 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         }
 
         case WM_SETCURSOR: {
-            if (self && !self->m_folded) {
+            if (self) {
+                if (self->m_folded) {
+                    if (self->m_clickThrough) {
+                        break;
+                    }
+                    PinLiveTextState cursorState{};
+                    cursorState.isFolded = true;
+                    cursorState.isDragging = self->m_isDragging;
+                    switch (PinInputController::resolveCursorKind(cursorState)) {
+                        case PinCursorKind::HandButton:
+                            SetCursor(LoadCursor(nullptr, IDC_HAND));
+                            return TRUE;
+                        case PinCursorKind::TextBeam:
+                            SetCursor(LoadCursor(nullptr, IDC_IBEAM));
+                            return TRUE;
+                        case PinCursorKind::MoveWindow:
+                        default:
+                            SetCursor(LoadCursor(nullptr, IDC_SIZEALL));
+                            return TRUE;
+                    }
+                }
                 if (self->m_cropMode) {
                     SetCursor(LoadCursor(nullptr, IDC_CROSS));
                     return TRUE;
@@ -989,6 +759,7 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
         case WM_LBUTTONDOWN: {
             if (!self) break;
+            self->cancelFoldHoverPeek();
             if (self->m_zoomAnimating || self->m_zoomStageActive) {
                 self->stopZoomAnimation(true);
             }
@@ -1002,6 +773,10 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             self->m_dragOffset = {clickX, clickY};
             self->m_dragThresholdExceeded = false;
             self->m_pendingCtrlDragOut = false;
+            self->m_hadSelectionOnLeftPress = false;
+            self->m_leftPressMovedBeyondThreshold = false;
+            self->m_leftPressStartedOnCanvas = false;
+            self->m_dragDidMoveWindow = false;
             self->m_isDragging = false;
 
             // 局部二次裁剪模式：左键拖拽框选裁剪区域
@@ -1190,12 +965,14 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 self->m_selectEnd = {clickX, clickY};
                 {
                     std::lock_guard<std::mutex> lock(self->m_ocrMutex);
+                    self->m_hadSelectionOnLeftPress = !self->m_selectedBlockIndices.empty();
                     self->m_selectedBlockIndices.clear();
                     self->m_selectedCharSpans.clear();
                     if (hitOcrBlock >= 0 && !self->m_isCharStreamSelecting) {
                         self->m_selectedBlockIndices.push_back(static_cast<size_t>(hitOcrBlock));
                     }
                 }
+                self->m_leftPressStartedOnCanvas = !alt;
                 SetCapture(hwnd);
                 self->render();
                 return 0;
@@ -1210,6 +987,8 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     self->m_selectedBlockIndices.clear();
                     self->m_selectedCharSpans.clear();
                 }
+                self->m_hadSelectionOnLeftPress = hadSel;
+                self->m_leftPressStartedOnCanvas = !self->m_folded;
                 if (hadSel) {
                     self->render();
                 }
@@ -1240,6 +1019,14 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (self) {
                 self->m_focused = false;
                 self->endResizeDrag();
+                const HWND newFocusHwnd = reinterpret_cast<HWND>(wParam);
+                const bool focusMovedToOwnedAuxiliary =
+                    (newFocusHwnd != nullptr && newFocusHwnd == PinFloatingBarWindow::instance().hwnd()) ||
+                    PinContextMenu::instance().isOpen() ||
+                    PinNotePopup::instance().isOwnedBy(hwnd);
+                if (self->m_clickToolbarPinned && !focusMovedToOwnedAuxiliary) {
+                    self->dismissClickToolbar(/*triggerRender=*/false);
+                }
                 if (self->shouldHideBorderChromeOnBlur()) {
                     PinBorderChromeWindow::instance().hideIfOwnedBy(hwnd);
                 }
@@ -1349,7 +1136,11 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 }
                 return 0;
             }
-            if (!ctrl && !alt && !shift && wParam == VK_F2) { self->openNoteEditor(); return 0; }
+            if (!ctrl && !alt && !shift && wParam == VK_F2) {
+                self->dismissClickToolbar(/*triggerRender=*/false);
+                self->openNoteEditor();
+                return 0;
+            }
             if (!ctrl && !alt && !shift && wParam == 'K' && !self->m_folded) {
                 self->startCropMode();
                 return 0;
@@ -1400,14 +1191,22 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 case PinShortcutAction::Nudge: {
                     RECT rc{};
                     if (GetWindowRect(hwnd, &rc)) {
+                        if (self->m_folded) {
+                            self->cancelFoldHoverPeek();
+                        }
                         SetWindowPos(hwnd, nullptr,
                                      rc.left + decision.nudgeDx,
                                      rc.top + decision.nudgeDy,
                                      0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        if (self->m_folded && (decision.nudgeDx != 0 || decision.nudgeDy != 0)) {
+                            self->m_foldedMoved = true;
+                        }
+                        PinSessionStore::instance().scheduleSave();
                     }
                     return 0;
                 }
                 case PinShortcutAction::EditMarkup:
+                    self->dismissClickToolbar(/*triggerRender=*/false);
                     self->editMarkup();
                     return 0;
                 case PinShortcutAction::InvertColors:
@@ -1417,6 +1216,7 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     self->toggleGrayscale();
                     return 0;
                 case PinShortcutAction::ToggleFold:
+                    self->dismissClickToolbar(/*triggerRender=*/false);
                     self->toggleFold();
                     return 0;
                 case PinShortcutAction::ToggleClickThrough:
@@ -1536,19 +1336,24 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 case PinShortcutAction::RedoPinMarkup:
                     self->redoPinMarkup();
                     return 0;
-                case PinShortcutAction::EscapeOrClose:
-                    if (!self->m_selectedBlockIndices.empty()) {
+                case PinShortcutAction::EscapeOrClose: {
+                    const PinEscapeAction escAct = resolvePinEscapeAction(
+                        !self->m_selectedBlockIndices.empty(),
+                        self->m_textSelectionMode,
+                        self->m_clickToolbarPinned);
+                    if (escAct == PinEscapeAction::ClearTextSelection) {
                         self->clearTextSelection();
                         self->render();
                         return 0;
                     }
-                    if (self->m_textSelectionMode) {
+                    if (escAct == PinEscapeAction::ExitTextSelectionMode) {
                         self->m_textSelectionMode = false;
                         self->render();
                         return 0;
                     }
                     self->close();
                     return 0;
+                }
                 case PinShortcutAction::ClosePin:
                     self->close();
                     return 0;
@@ -1627,6 +1432,7 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 }
             }
             const bool shouldSelfHealHoverBar =
+                PinWindow::configuredToolbarTriggerMode() == PinToolbarTriggerMode::Hover &&
                 !self->m_folded && !self->m_isDragging && !self->m_resizeDrag.active() &&
                 !self->m_isSelectingText && self->m_editingTextReplaceIdx < 0 &&
                 !PinFloatingBarWindow::instance().isVisibleFor(hwnd);
@@ -1638,8 +1444,11 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 if (!wasHovering || self->m_hoverAlpha < 0.25f) {
                     self->m_hoverTime = nowTick;
                     // 首帧直接跳过 16ms 淡入盲窗：立即将 m_hoverAlpha 拉至 0.25 并同步呈现外置工具栏
-                    self->m_hoverAlpha = (std::max)(self->m_hoverAlpha, 0.25f);
-                    SetTimer(hwnd, 1, 16, nullptr);
+                    // 折叠态拖拽中不重启 hover 淡入定时器，防止无效重绘或浮条闪出
+                    if (!(self->m_folded && self->m_isDragging)) {
+                        self->m_hoverAlpha = (std::max)(self->m_hoverAlpha, 0.25f);
+                        SetTimer(hwnd, 1, 16, nullptr);
+                    }
                 }
                 if (!self->m_isDragging && !self->m_resizeDrag.active()) {
                     self->render();
@@ -1753,7 +1562,20 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 self->m_isDragging = false;
                 self->m_dragThresholdExceeded = false;
                 self->m_pendingCtrlDragOut = false;
+                self->m_hadSelectionOnLeftPress = false;
+                self->m_leftPressMovedBeyondThreshold = false;
+                self->m_leftPressStartedOnCanvas = false;
+                self->m_dragDidMoveWindow = false;
                 self->m_cropDragging = false;
+            }
+
+            // 窗口拖拽起始阈值 (4 DIP) 与 m_leftPressStartedOnCanvas 彻底解耦：
+            // 折叠态与展开态在任意工具栏模式下均统一基于按下点测算微位移阈值，根治 Click 模式折叠拖动死锁。
+            if (leftHeld && (self->m_isDragging || self->m_leftPressStartedOnCanvas) &&
+                !self->m_leftPressMovedBeyondThreshold) {
+                if (hasExceededPinDragStartThreshold(self->m_pressStartClientPt, {x, y}, self->m_dpiScale)) {
+                    self->m_leftPressMovedBeyondThreshold = true;
+                }
             }
 
             // Drag-First 阈值跃迁：在工具栏按钮上使用防手抖 10 DIP 阈值（避免点击小图标手轻晃 4~8px 误吞点击），
@@ -1767,11 +1589,26 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 if (moveDist >= btnDragCancelDip * safeScale) {
                     self->m_pressedToolbarBtn = kPinBtnNone;
                     self->m_dragThresholdExceeded = true;
+                    self->m_leftPressMovedBeyondThreshold = true;
                     self->m_isDragging = true;
                 }
             }
 
             if (self->m_isDragging) {
+                const PinWindowDragMoveInput dragMoveIn{
+                    PinWindow::configuredToolbarTriggerMode(),
+                    self->m_folded,
+                    self->m_isDragging,
+                    self->m_leftPressMovedBeyondThreshold
+                };
+                if (!shouldApplyPinWindowDragMove(dragMoveIn)) {
+                    return 0;
+                }
+                self->cancelFoldHoverPeek();
+                if (self->m_folded) {
+                    KillTimer(hwnd, 1);
+                    PinFloatingBarWindow::instance().hideIfOwnedBy(hwnd);
+                }
                 if (self->m_zoomAnimating) {
                     self->stopZoomAnimation(true);
                 }
@@ -1814,10 +1651,17 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                              targetPos.x,
                              targetPos.y,
                              0, 0, SWP_NOSIZE | SWP_NOZORDER);
+                if (targetPos.x != winRc.left || targetPos.y != winRc.top) {
+                    self->m_dragDidMoveWindow = true;
+                    if (self->m_folded) {
+                        self->m_foldedMoved = true;
+                    }
+                }
                 return 0;
             }
             
             if (self->m_folded) {
+                self->onFoldedMouseMove();
                 if (self->m_hoverGroupBadge || self->m_hoverFold || self->m_hoverRotate || self->m_hoverInvert || self->m_hoverEdit ||
                     self->m_hoverText || self->m_hoverTranslate || self->m_hoverCopy || self->m_hoverSave || self->m_hoverClose ||
                     self->m_hoverTranslateStatus || self->m_hoverTranslateBarBtn != PinTranslateBarButton::None) {
@@ -2343,6 +2187,7 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
         case WM_MOUSELEAVE: {
             if (!self) break;
+            self->cancelFoldHoverPeek();
             // Win32 契约：WM_MOUSELEAVE 触发瞬间 TME_LEAVE 已被消费注销，必须立刻清零以备下次重注册
             self->m_trackingMouseLeave = false;
 
@@ -2401,6 +2246,7 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             self->m_isHovering = false;
             self->m_hoverTime = GetTickCount64();
             SetTimer(hwnd, 1, 16, nullptr);
+            if (self->m_folded) { self->render(); }
             return 0;
         }
 
@@ -2471,6 +2317,8 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 } else if (self->m_colorToastUntilTick - nowTick <= 420ULL) {
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
+            } else if (self && wParam == PinWindow::kTimerIdFoldHoverPeek) {
+                self->onFoldHoverPeekTimer();
             }
             return 0;
         }
@@ -2478,10 +2326,13 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_CANCELMODE:
         case WM_CAPTURECHANGED: {
             if (self) {
+                self->cancelFoldHoverPeek();
                 self->endResizeDrag();
                 self->m_pressedToolbarBtn = kPinBtnNone;
                 self->m_pressedTranslateBarBtn = PinTranslateBarButton::None;
                 self->m_isDragging = self->m_dragThresholdExceeded = self->m_pendingCtrlDragOut = false;
+                self->m_hadSelectionOnLeftPress = self->m_leftPressMovedBeyondThreshold = self->m_leftPressStartedOnCanvas = false;
+                self->m_dragDidMoveWindow = false;
                 self->m_cropDragging = self->m_isSelectingText = self->m_isSelectingReplaceText = false;
                 self->m_isDraggingReplacePos = self->m_isCharStreamSelecting = self->m_showCrossRegionRectGuide = false;
                 if (msg == WM_CANCELMODE && GetCapture() == hwnd) ReleaseCapture();
@@ -2544,6 +2395,11 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     self->m_isSelectingText = false;
                     self->m_isCharStreamSelecting = false;
                     self->m_showCrossRegionRectGuide = false;
+                    const bool startedOnCanvas = std::exchange(self->m_leftPressStartedOnCanvas, false);
+                    const bool hadSelOnPress = std::exchange(self->m_hadSelectionOnLeftPress, false);
+                    const float safeScale = (self->m_dpiScale > 0.0f) ? self->m_dpiScale : 1.0f;
+                    const bool movedBeyond = std::exchange(self->m_leftPressMovedBeyondThreshold, false) ||
+                        hasExceededPinDragStartThreshold(self->m_pressStartClientPt, {upX, upY}, safeScale);
                     ReleaseCapture();
                     bool hasLiveSel = false;
                     {
@@ -2552,12 +2408,34 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     }
                     if (hasLiveSel) {
                         tools3000::core::StatsManager::instance().recordFeatureUsage("use_pin_live");
+                    } else if (startedOnCanvas) {
+                        const auto clickAct = resolvePinCanvasClickRelease(PinCanvasClickReleaseInput{
+                            PinWindow::configuredToolbarTriggerMode(),
+                            self->m_folded,
+                            self->m_cropMode,
+                            self->m_editingTextReplaceIdx >= 0,
+                            movedBeyond,
+                            /*wasResizing=*/false,
+                            /*hitInteractiveButton=*/false,
+                            hadSelOnPress,
+                            /*hasTextSelectionNow=*/false
+                        });
+                        if (clickAct == PinCanvasClickReleaseAction::ToggleClickToolbar) {
+                            self->m_clickToolbarPinned = !self->m_clickToolbarPinned;
+                        }
                     }
                     self->render();
                     return 0;
                 }
                 const int pressedBtn = self->m_pressedToolbarBtn;
                 const bool wasDragging = self->m_isDragging || self->m_dragThresholdExceeded;
+                const bool didMoveWindow = std::exchange(self->m_dragDidMoveWindow, false);
+                const bool startedOnCanvas = std::exchange(self->m_leftPressStartedOnCanvas, false);
+                const bool hadSelOnPress = std::exchange(self->m_hadSelectionOnLeftPress, false);
+                const float safeScale = (self->m_dpiScale > 0.0f) ? self->m_dpiScale : 1.0f;
+                const bool movedBeyond = std::exchange(self->m_leftPressMovedBeyondThreshold, false) ||
+                    self->m_dragThresholdExceeded ||
+                    hasExceededPinDragStartThreshold(self->m_pressStartClientPt, {upX, upY}, safeScale);
                 self->m_pressedToolbarBtn = kPinBtnNone;
                 self->m_isDragging = false;
                 self->m_dragThresholdExceeded = false;
@@ -2565,23 +2443,65 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 self->m_cropDragging = false;
                 ReleaseCapture();
 
-                const float clickSlopPx = 8.0f * ((self->m_dpiScale > 0.0f) ? self->m_dpiScale : 1.0f);
+                const PinToolbarTriggerMode triggerMode = PinWindow::configuredToolbarTriggerMode();
+                const float clickSlopPx = 8.0f * safeScale;
                 if (!wasDragging && pressedBtn != kPinBtnNone &&
                     self->isInteractiveButtonHitWithSlop(pressedBtn, upX, upY, clickSlopPx)) {
                     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                     self->executeInteractiveButton(pressedBtn, upX, upY, shift);
+                } else if (startedOnCanvas && !movedBeyond && pressedBtn == kPinBtnNone) {
+                    const auto clickAct = resolvePinCanvasClickRelease(PinCanvasClickReleaseInput{
+                        triggerMode,
+                        self->m_folded,
+                        self->m_cropMode,
+                        self->m_editingTextReplaceIdx >= 0,
+                        /*wasDragging=*/false,
+                        /*wasResizing=*/false,
+                        /*hitInteractiveButton=*/false,
+                        hadSelOnPress,
+                        /*hasTextSelectionNow=*/false
+                    });
+                    if (clickAct == PinCanvasClickReleaseAction::ToggleClickToolbar) {
+                        self->m_clickToolbarPinned = !self->m_clickToolbarPinned;
+                        self->render();
+                    } else if (triggerMode == PinToolbarTriggerMode::Hover && wasDragging) {
+                        POINT curPt{};
+                        RECT winRc{};
+                        if (GetCursorPos(&curPt) && GetWindowRect(hwnd, &winRc) && PtInRect(&winRc, curPt)) {
+                            self->m_isHovering = true;
+                            self->m_hoverAlpha = (std::max)(self->m_hoverAlpha, 0.25f);
+                            self->m_hoverTime = GetTickCount64();
+                            SetTimer(hwnd, 1, 16, nullptr);
+                            self->render();
+                        }
+                    } else {
+                        self->render();
+                    }
+                    if (didMoveWindow) {
+                        PinSessionStore::instance().scheduleSave();
+                    }
                 } else if (wasDragging) {
-                    // 拖动贴图松手后若光标仍在贴图内，立即恢复外置伴随工具栏显现，无需二次晃动鼠标
-                    POINT curPt{};
-                    RECT winRc{};
-                    if (GetCursorPos(&curPt) && GetWindowRect(hwnd, &winRc) && PtInRect(&winRc, curPt)) {
+                    bool cursorInside = false;
+                    if (!self->m_folded && triggerMode == PinToolbarTriggerMode::Hover) {
+                        POINT curPt{};
+                        RECT winRc{};
+                        cursorInside = GetCursorPos(&curPt) && GetWindowRect(hwnd, &winRc) && PtInRect(&winRc, curPt);
+                    }
+                    const auto releaseDec = resolvePinDragReleaseDecision(
+                        triggerMode, self->m_folded, didMoveWindow, cursorInside);
+                    if (releaseDec.shouldRestoreHoverToolbar) {
+                        // Hover 模式展开态：拖动贴图松手后若光标仍在贴图内，立即恢复外置伴随工具栏显现，无需二次晃动鼠标
                         self->m_isHovering = true;
                         self->m_hoverAlpha = (std::max)(self->m_hoverAlpha, 0.25f);
                         self->m_hoverTime = GetTickCount64();
                         SetTimer(hwnd, 1, 16, nullptr);
+                    }
+                    if (releaseDec.shouldRenderCanvas) {
                         self->render();
                     }
-                    PinSessionStore::instance().scheduleSave();
+                    if (releaseDec.shouldScheduleSessionSave) {
+                        PinSessionStore::instance().scheduleSave();
+                    }
                 }
             }
             return 0;
@@ -2590,10 +2510,16 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_LBUTTONDBLCLK: {
             // 双击：若折叠则展开；若点在按钮上走连击；若点在文字热区上自动双击选词；空白处进入标注编辑模式
             if (self) {
+                self->m_hadSelectionOnLeftPress = false;
+                self->m_leftPressMovedBeyondThreshold = false;
+                self->m_leftPressStartedOnCanvas = false;
+                self->m_dragDidMoveWindow = false;
+                self->cancelFoldHoverPeek();
                 if (self->m_zoomAnimating || self->m_zoomStageActive) {
                     self->stopZoomAnimation(true);
                 }
                 if (self->m_folded) {
+                    self->dismissClickToolbar(/*triggerRender=*/false);
                     self->toggleFold();
                 } else if (self->m_cropMode) {
                     const int dblX = GET_X_LPARAM(lParam);
@@ -2637,6 +2563,8 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                         SetCapture(hwnd);
                         return 0;
                     }
+                    // 触发双击（标注/折叠/关闭/选词/原位改字）前先零延迟收起点击展开的工具栏
+                    self->dismissClickToolbar(/*triggerRender=*/false);
                     // 双击已修改过的原位文字图层 -> 立即无缝重新进入二次编辑
                     if (self->tryStartInPlaceTextReplaceAtClientPoint(dblX, dblY)) {
                         return 0;
@@ -2668,6 +2596,7 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_MBUTTONUP: {
             // 鼠标中键单击：默认恢复 1:1 原始物理像素尺寸，支持按用户偏好配置为关闭或折叠（原位改字编辑中防误关）
             if (self) {
+                self->cancelFoldHoverPeek();
                 self->endResizeDrag();
                 if (self->m_zoomAnimating || self->m_zoomStageActive) {
                     self->stopZoomAnimation(false);
@@ -2699,9 +2628,15 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             return 0;
         }
 
+        case WM_RBUTTONDOWN: {
+            if (self) self->cancelFoldHoverPeek();
+            return 0;
+        }
+
         case WM_RBUTTONUP: {
             // Direct2D 微晶自绘右键复合菜单（顶栏 6 枚快捷图标 + 实时不透明度滑块 + 精简列表）
             if (!self) break;
+            self->cancelFoldHoverPeek();
             self->endResizeDrag();
             if (self->m_zoomAnimating || self->m_zoomStageActive) {
                 self->stopZoomAnimation(true);
@@ -2749,6 +2684,7 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             self->m_uiLeadTextFormat.Reset();
             self->m_uiCenterTextFormat.Reset();
             if (self->m_folded) {
+                self->cancelFoldHoverPeek();
                 RECT curRc{};
                 GetWindowRect(hwnd, &curRc);
                 if (const auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
@@ -2813,6 +2749,7 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             PinNoteCaptionWindow::instance().removeOwner(hwnd);
             PinBorderChromeWindow::instance().removeOwner(hwnd);
             if (self) {
+                self->cancelFoldHoverPeek();
                 self->stopZoomAnimation(false);
                 self->stopGifAnimTimer();
                 if (self->m_hwnd == hwnd) {
