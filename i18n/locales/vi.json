@@ -4423,7 +4423,8 @@
     "pwCopied": "Đã sao chép. Nhấn Ctrl+V trong vòng 30 giây.",
     "pwSearch": "Tìm theo mô tả",
     "pwLocked": "Đã khóa",
-    "pwQueue": "Trước tiên, hãy xóa mục này khỏi hàng đợi dán và dừng tự động điền."
+    "pwQueue": "Trước tiên, hãy xóa mục này khỏi hàng đợi dán và dừng tự động điền.",
+    "actionSendToPhone": "Gửi tới điện thoại"
   },
   "clipboardPage": {
     "overviewGroup": "Lịch sử Bảng nhớ tạm bền vững",
@@ -11796,6 +11797,10 @@
     "openReceivedDir": "Open received folder",
     "fileOffered": "File sent to online phone(s)",
     "fileOfferFailed": "Failed to send file",
-    "noOnlineDevice": "No online phone connected"
+    "noOnlineDevice": "No online phone connected",
+    "sendToPhone": "Gửi tới điện thoại",
+    "textSent": "Đã gửi văn bản tới điện thoại trực tuyến",
+    "sendNeedEngine": "Gửi tới điện thoại cần kết nối công cụ chính",
+    "queuedOffline": "Điện thoại ngoại tuyến, đã đưa vào hàng đợi để tự gửi khi trực tuyến"
   }
 }

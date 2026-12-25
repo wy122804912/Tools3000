@@ -4423,7 +4423,8 @@
     "pwCopied": "コピーしました。30 秒以内に Ctrl+V を押してください。",
     "pwSearch": "説明を検索",
     "pwLocked": "ロック中",
-    "pwQueue": "貼り付けキューから項目を削除し、自動入力を停止してください。"
+    "pwQueue": "貼り付けキューから項目を削除し、自動入力を停止してください。",
+    "actionSendToPhone": "スマホへ送信"
   },
   "clipboardPage": {
     "overviewGroup": "永続クリップボード履歴",
@@ -11796,6 +11797,10 @@
     "openReceivedDir": "Open received folder",
     "fileOffered": "File sent to online phone(s)",
     "fileOfferFailed": "Failed to send file",
-    "noOnlineDevice": "No online phone connected"
+    "noOnlineDevice": "No online phone connected",
+    "sendToPhone": "スマホへ送信",
+    "textSent": "テキストをオンラインのスマホへ送信しました",
+    "sendNeedEngine": "スマホへ送信するにはメインエンジンへの接続が必要です",
+    "queuedOffline": "スマホがオフラインのため送信キューに追加しました（オンライン時に自動送信）"
   }
 }

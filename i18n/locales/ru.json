@@ -4423,7 +4423,8 @@
     "pwCopied": "Скопировано. Нажмите Ctrl+V в течение 30 секунд.",
     "pwSearch": "Поиск по описанию",
     "pwLocked": "Заблокировано",
-    "pwQueue": "Сначала уберите запись из очереди вставки и остановите автозаполнение."
+    "pwQueue": "Сначала уберите запись из очереди вставки и остановите автозаполнение.",
+    "actionSendToPhone": "Отправить на телефон"
   },
   "clipboardPage": {
     "overviewGroup": "Постоянная история буфера обмена",
@@ -11796,6 +11797,10 @@
     "openReceivedDir": "Open received folder",
     "fileOffered": "File sent to online phone(s)",
     "fileOfferFailed": "Failed to send file",
-    "noOnlineDevice": "No online phone connected"
+    "noOnlineDevice": "No online phone connected",
+    "sendToPhone": "Отправить на телефон",
+    "textSent": "Текст отправлен на телефон в сети",
+    "sendNeedEngine": "Для отправки на телефон требуется основной движок",
+    "queuedOffline": "Телефон не в сети, добавлено в очередь отправки (автодоставка при подключении)"
   }
 }

@@ -4423,7 +4423,8 @@
     "pwCopied": "Skopiowano. Naciśnij Ctrl+V w ciągu 30 sekund.",
     "pwSearch": "Szukaj w opisach",
     "pwLocked": "Zablokowano",
-    "pwQueue": "Najpierw usuń wpis z kolejki wklejania i zatrzymaj autouzupełnianie."
+    "pwQueue": "Najpierw usuń wpis z kolejki wklejania i zatrzymaj autouzupełnianie.",
+    "actionSendToPhone": "Wyślij na telefon"
   },
   "clipboardPage": {
     "overviewGroup": "Trwała historia Schowka",
@@ -11796,6 +11797,10 @@
     "openReceivedDir": "Open received folder",
     "fileOffered": "File sent to online phone(s)",
     "fileOfferFailed": "Failed to send file",
-    "noOnlineDevice": "No online phone connected"
+    "noOnlineDevice": "No online phone connected",
+    "sendToPhone": "Wyślij na telefon",
+    "textSent": "Wysłano tekst na telefon online",
+    "sendNeedEngine": "Wysłanie na telefon wymaga uruchomionego silnika głównego",
+    "queuedOffline": "Telefon offline, dodano do kolejki do wysłania po połączeniu"
   }
 }

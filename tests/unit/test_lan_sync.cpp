@@ -1,8 +1,12 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
+#include "clipboard/ClipboardManager.h"
 #include "clipboard/LanSync.h"
 
 namespace tools3000::clipboard::lan_sync {
@@ -65,6 +69,62 @@ TEST(LanSyncTest, SanitizeFileNamePreventsTraversal) {
     EXPECT_EQ(sanitizeFileName("dir\\sub/test:name?.png"), "test_name_.png");
     EXPECT_EQ(sanitizeFileName("..."), "file.bin");
     EXPECT_EQ(sanitizeFileName("截图_2026.png"), "截图_2026.png");
+}
+
+TEST(LanSyncTest, SendHelpersRejectWhenNoClientOnline) {
+    const auto fileRes = sendFilePathToPhones(Path("nonexistent.txt"));
+    EXPECT_FALSE(fileRes.value("ok", true));
+    EXPECT_EQ(fileRes.value("error", ""), "no_online_device");
+
+    const auto textRes = sendTextToPhones("hello");
+    EXPECT_FALSE(textRes.value("ok", true));
+    EXPECT_EQ(textRes.value("error", ""), "no_online_device");
+
+    const auto clipRes = sendClipboardItemToPhones(1);
+    EXPECT_FALSE(clipRes.value("ok", true));
+    EXPECT_EQ(clipRes.value("error", ""), "no_online_device");
+}
+
+TEST(LanSyncTest, StaticImageExtensionClassification) {
+    EXPECT_TRUE(ClipboardManager::isStaticImageFileExtension(".png"));
+    EXPECT_TRUE(ClipboardManager::isStaticImageFileExtension(".PNG"));
+    EXPECT_TRUE(ClipboardManager::isStaticImageFileExtension(".jpg"));
+    EXPECT_TRUE(ClipboardManager::isStaticImageFileExtension(".jpeg"));
+    EXPECT_TRUE(ClipboardManager::isStaticImageFileExtension(".bmp"));
+    EXPECT_TRUE(ClipboardManager::isStaticImageFileExtension(".webp"));
+
+    EXPECT_FALSE(ClipboardManager::isStaticImageFileExtension(".gif"));
+    EXPECT_FALSE(ClipboardManager::isStaticImageFileExtension(".svg"));
+    EXPECT_FALSE(ClipboardManager::isStaticImageFileExtension(".pdf"));
+    EXPECT_FALSE(ClipboardManager::isStaticImageFileExtension(".zip"));
+    EXPECT_FALSE(ClipboardManager::isStaticImageFileExtension(".mp4"));
+    EXPECT_FALSE(ClipboardManager::isStaticImageFileExtension(""));
+}
+
+TEST(LanSyncTest, ImportExternalFileRejectsMissingPath) {
+    const auto res = ClipboardManager::instance().importExternalFileToClipboard(
+        Path("nonexistent_t3k_file.bin"), "手机", false);
+    EXPECT_EQ(res.historyId, 0u);
+    EXPECT_FALSE(res.copiedToClipboard);
+    EXPECT_FALSE(res.importedAsImage);
+}
+
+TEST(LanSyncTest, ImportExternalFileAutoCopyDisabledDoesNotCrash) {
+    namespace fs = std::filesystem;
+    const auto uniqueTag = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const fs::path tmpFile = fs::temp_directory_path() / ("t3k_lan_recv_" + uniqueTag + ".txt");
+    {
+        std::ofstream ofs(tmpFile, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(ofs.is_open());
+        ofs << "lan sync test payload";
+    }
+    const auto res = ClipboardManager::instance().importExternalFileToClipboard(
+        tmpFile, "手机 · Test", false);
+    std::error_code ec;
+    fs::remove(tmpFile, ec);
+    EXPECT_FALSE(res.copiedToClipboard);
+    EXPECT_FALSE(res.importedAsImage);
 }
 
 }  // namespace tools3000::clipboard::lan_sync

@@ -75,6 +75,7 @@ pub(super) fn apply_i18n_and_theme_to_window(win: &ClipboardPopupWindow) {
     tr.set_action_cancel_edit(SharedString::from(locale.tr("actionCancelEdit")));
     tr.set_action_pin_image(SharedString::from(locale.tr("actionPinImage")));
     tr.set_action_pin_to_screen(SharedString::from(locale.tr("actionPinToScreen")));
+    tr.set_action_send_to_phone(SharedString::from(locale.tr("actionSendToPhone")));
     tr.set_action_ocr_image(SharedString::from(locale.tr("actionOcrImage")));
     tr.set_action_translate_image(SharedString::from(locale.tr("actionTranslateImage")));
     tr.set_action_pin(SharedString::from(locale.tr("actionPin")));

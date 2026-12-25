@@ -4423,7 +4423,8 @@
     "pwCopied": "Copié. Appuyez sur Ctrl+V sous 30 s.",
     "pwSearch": "Rechercher une description",
     "pwLocked": "Verrouillé",
-    "pwQueue": "Retirez cette entrée de la file et arrêtez le remplissage automatique."
+    "pwQueue": "Retirez cette entrée de la file et arrêtez le remplissage automatique.",
+    "actionSendToPhone": "Envoyer au téléphone"
   },
   "clipboardPage": {
     "overviewGroup": "Historique persistant du presse-papiers",
@@ -11796,6 +11797,10 @@
     "openReceivedDir": "Open received folder",
     "fileOffered": "File sent to online phone(s)",
     "fileOfferFailed": "Failed to send file",
-    "noOnlineDevice": "No online phone connected"
+    "noOnlineDevice": "No online phone connected",
+    "sendToPhone": "Envoyer au téléphone",
+    "textSent": "Texte envoyé au téléphone en ligne",
+    "sendNeedEngine": "Envoyer au téléphone nécessite le moteur principal",
+    "queuedOffline": "Téléphone hors ligne, mis en file d’attente pour envoi dès la reconnexion"
   }
 }

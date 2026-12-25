@@ -1503,6 +1503,7 @@ impl SearchAppView {
         let is_bm = hit.result_type == "bookmark";
         let is_disk = is_local_file || is_app;
         let is_img = is_file && !hit.is_dir && is_pinnable_image_name(&hit.name);
+        let can_send_phone = (is_file && !hit.is_dir) || is_bm || is_cmd;
         let can_admin = can_run_as_admin_hit(&hit);
 
         let open_label = if is_cmd {
@@ -1861,6 +1862,22 @@ impl SearchAppView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.context_menu = None;
                                 this.pin_hit_image(&h8, cx);
+                            })),
+                        )
+                    })
+                    // 8b. 发送到手机
+                    .when(can_send_phone, |col| {
+                        let h_phone = hit.clone();
+                        col.child(
+                            menu_row(
+                                "ctx-send-phone",
+                                "smartphone",
+                                i18n::t("lanSync.sendToPhone"),
+                                "",
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.send_hit_to_phone(&h_phone, cx);
                             })),
                         )
                     })

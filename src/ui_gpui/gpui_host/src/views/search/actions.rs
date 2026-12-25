@@ -1546,6 +1546,50 @@ impl SearchAppView {
         }
     }
 
+    pub(super) fn send_hit_to_phone(&mut self, hit: &SearchHit, cx: &mut Context<Self>) {
+        if !is_ipc_connected() {
+            self.action_notice = Some(i18n::t_str("lanSync.sendNeedEngine"));
+            cx.notify();
+            return;
+        }
+        let is_file = hit.result_type == "file" && !hit.is_dir;
+        let is_text = hit.result_type == "bookmark" || hit.result_type == "command";
+        if !is_file && !is_text {
+            return;
+        }
+        let method = if is_file {
+            "clipboard.lanSendPath"
+        } else {
+            "clipboard.lanSendText"
+        };
+        let payload = if is_file {
+            json!({ "path": hit.path })
+        } else {
+            json!({ "text": hit.path })
+        };
+        let ok_msg = if is_file {
+            i18n::t_str("lanSync.fileOffered")
+        } else {
+            i18n::t_str("lanSync.textSent")
+        };
+        let q = self.async_queue.clone();
+        self.ensure_async_pump(cx);
+        call_rpc("search", method, payload, move |val| {
+            let notice = if val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                if val.get("queued").and_then(Value::as_bool).unwrap_or(false) {
+                    i18n::t_str("lanSync.queuedOffline")
+                } else {
+                    ok_msg
+                }
+            } else if val.get("error").and_then(Value::as_str) == Some("no_online_device") {
+                i18n::t_str("lanSync.noOnlineDevice")
+            } else {
+                i18n::t_str("lanSync.fileOfferFailed")
+            };
+            Self::push_async(&q, AsyncUiUpdate::ActionNotice(notice));
+        });
+    }
+
     pub(super) fn pin_hit_image(&mut self, hit: &SearchHit, cx: &mut Context<Self>) {
         if hit.is_dir || !is_pinnable_image_name(&hit.name) {
             self.action_notice = Some(i18n::tr_zh_str("仅图片文件支持一键桌面贴图"));
@@ -1840,7 +1884,7 @@ impl SearchAppView {
         let raw_x: f32 = ev.position.x.into();
         let raw_y: f32 = ev.position.y.into();
         let menu_w = 268.0f32;
-        let menu_h = 452.0f32;
+        let menu_h = 484.0f32;
         let clamped_x = raw_x.min((vp_w - menu_w - 10.0).max(10.0)).max(10.0);
         let clamped_y = raw_y.min((vp_h - menu_h - 10.0).max(40.0)).max(40.0);
         self.history_dropdown_open = false;

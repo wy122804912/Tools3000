@@ -241,7 +241,7 @@ export component ClipboardPopupWindow inherits Window {
     callback pin-drag-move(int, float, float, float);
     callback pin-drag-end(int, float, float, float);
     callback pin-drag-cancel();
-    callback ctx-action(string); // "paste"|"pastePlain"|"copy"|"redactPaste"|"redactCopy"|"diffSelected"|"protectText"|"pinScreen"|"queue"|"editNote"|"pin"|"pinMoveTop"|"pinMoveUp"|"pinMoveDown"|"group"|"delete"
+    callback ctx-action(string); // "paste"|"pastePlain"|"copy"|"redactPaste"|"redactCopy"|"diffSelected"|"protectText"|"pinScreen"|"sendToPhone"|"queue"|"editNote"|"pin"|"pinMoveTop"|"pinMoveUp"|"pinMoveDown"|"group"|"delete"
     callback submit-item-note(string, string);
     callback detail-edit-note();
 
@@ -2728,6 +2728,7 @@ export component ClipboardPopupWindow inherits Window {
                             { id: "diffSelected", label: I18nStrings.batch-diff-btn, icon: LucideIcons.split, danger: false, show: !root.trash-mode && root.batch-can-diff, enabled: true },
                             { id: "protectText", label: I18nStrings.protect-text, icon: LucideIcons.eye-off, danger: false, show: !root.trash-mode && root.ctx-menu-can-protect, enabled: true },
                             { id: "pinScreen", label: I18nStrings.action-pin-to-screen, icon: LucideIcons.sticky-note, danger: false, show: !root.trash-mode && root.ctx-menu-can-pin-screen, enabled: true },
+                            { id: "sendToPhone", label: I18nStrings.action-send-to-phone, icon: LucideIcons.smartphone, danger: false, show: !root.trash-mode, enabled: true },
                             { id: "queue", label: "+ " + I18nStrings.action-add-to-queue, icon: LucideIcons.circle-dot, danger: false, show: !root.trash-mode, enabled: true },
                             { id: "editNote", label: I18nStrings.action-edit-note, icon: LucideIcons.pencil, danger: false, show: !root.trash-mode, enabled: true },
                             { id: "pin", label: root.ctx-menu-pinned ? I18nStrings.action-unpin : I18nStrings.action-pin, icon: root.ctx-menu-pinned ? LucideIcons.pin-off : LucideIcons.pin, danger: false, show: !root.trash-mode, enabled: true },

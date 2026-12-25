@@ -213,6 +213,24 @@ public:
                       HWND targetHwnd = nullptr, bool recoveredFromFocusLoss = false, bool promote = true);
     void notifyDriveChanged();
 
+    struct ExternalFileImportResult {
+        uint64_t historyId = 0;
+        bool copiedToClipboard = false;
+        bool importedAsImage = false;
+    };
+
+    /// 判断扩展名是否属于可按剪贴板静态图片处理的格式（.png/.jpg/.jpeg/.bmp/.webp，不含 .gif 动图）
+    static bool isStaticImageFileExtension(std::string_view extUtf8) noexcept;
+
+    /// 将外部已落盘文本直接写入系统剪贴板（带内部旁路防自重采集，用于历史关闭时 autoCopy 兜底）
+    bool copyTextToSystemClipboard(const std::string& textUtf8);
+
+    /// 将外部接收的本地文件（如手机互传）导入剪贴板历史，并在 autoCopy 为 true 时写入系统剪贴板
+    ExternalFileImportResult importExternalFileToClipboard(
+        const std::filesystem::path& filePath,
+        const std::string& sourceLabelUtf8,
+        bool autoCopy);
+
     /// 按选定顺序合并多条文本记录写回系统剪贴板并可选无感贴出
     bool activateItemsBatch(const std::vector<uint64_t>& ids, const std::string& separator,
                             bool autoPaste, HWND targetHwnd = nullptr,
@@ -625,6 +643,7 @@ private:
         const std::vector<uint8_t>& htmlBytes = {},
         const std::vector<uint8_t>& rtfBytes = {});
     bool writeFilesToSystemClipboard(const std::vector<std::wstring>& files);
+    bool writePngBytesToSystemClipboard(const std::vector<uint8_t>& rawPng);
     bool writePngImageToSystemClipboard(const std::filesystem::path& pngPath);
     std::filesystem::path resolveSafeBlobFile(const std::string& relName) const;
     void sendCtrlVPasteAsync(HWND targetHwnd, bool recoveredFromFocusLoss = false);

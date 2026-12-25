@@ -4423,7 +4423,8 @@
     "pwCopied": "Copied. Press Ctrl+V within 30 seconds.",
     "pwSearch": "Search descriptions",
     "pwLocked": "Locked",
-    "pwQueue": "Remove this entry from the paste queue and stop autofill first."
+    "pwQueue": "Remove this entry from the paste queue and stop autofill first.",
+    "actionSendToPhone": "Send to Phone"
   },
   "clipboardPage": {
     "overviewGroup": "Persistent Clipboard History",
@@ -11796,6 +11797,10 @@
     "openReceivedDir": "Open received folder",
     "fileOffered": "File sent to online phone(s)",
     "fileOfferFailed": "Failed to send file",
-    "noOnlineDevice": "No online phone connected"
+    "noOnlineDevice": "No online phone connected",
+    "sendToPhone": "Send to Phone",
+    "textSent": "Sent text to online phone",
+    "sendNeedEngine": "Sending to phone requires the main engine",
+    "queuedOffline": "Phone offline, queued for delivery once online"
   }
 }

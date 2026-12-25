@@ -4423,7 +4423,8 @@
     "pwCopied": "Kopiert. Innerhalb von 30 Sekunden Strg+V drücken.",
     "pwSearch": "Beschreibung suchen",
     "pwLocked": "Gesperrt",
-    "pwQueue": "Eintrag aus der Warteschlange entfernen und automatisches Ausfüllen beenden."
+    "pwQueue": "Eintrag aus der Warteschlange entfernen und automatisches Ausfüllen beenden.",
+    "actionSendToPhone": "An Smartphone senden"
   },
   "clipboardPage": {
     "overviewGroup": "Dauerhafter Zwischenablage-Verlauf",
@@ -11796,6 +11797,10 @@
     "openReceivedDir": "Open received folder",
     "fileOffered": "File sent to online phone(s)",
     "fileOfferFailed": "Failed to send file",
-    "noOnlineDevice": "No online phone connected"
+    "noOnlineDevice": "No online phone connected",
+    "sendToPhone": "An Smartphone senden",
+    "textSent": "Text an verbundenes Smartphone gesendet",
+    "sendNeedEngine": "Zum Senden an das Smartphone muss die Hauptengine laufen",
+    "queuedOffline": "Smartphone offline, für den automatischen Versand eingereiht"
   }
 }

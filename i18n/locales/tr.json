@@ -4423,7 +4423,8 @@
     "pwCopied": "Kopyalandı. 30 saniye içinde Ctrl+V tuşlarına basın.",
     "pwSearch": "Açıklamalarda ara",
     "pwLocked": "Kilitli",
-    "pwQueue": "Önce kaydı yapıştırma sırasından kaldırın ve otomatik doldurmayı durdurun."
+    "pwQueue": "Önce kaydı yapıştırma sırasından kaldırın ve otomatik doldurmayı durdurun.",
+    "actionSendToPhone": "Telefona gönder"
   },
   "clipboardPage": {
     "overviewGroup": "Kalıcı Pano Geçmişi",
@@ -11796,6 +11797,10 @@
     "openReceivedDir": "Open received folder",
     "fileOffered": "File sent to online phone(s)",
     "fileOfferFailed": "Failed to send file",
-    "noOnlineDevice": "No online phone connected"
+    "noOnlineDevice": "No online phone connected",
+    "sendToPhone": "Telefona gönder",
+    "textSent": "Metin çevrimiçi telefona gönderildi",
+    "sendNeedEngine": "Telefona göndermek için ana motorun çalışması gerekir",
+    "queuedOffline": "Telefon çevrimdışı, çevrimiçi olunca gönderilmek üzere kuyruğa alındı"
   }
 }

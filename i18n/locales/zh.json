@@ -4423,7 +4423,8 @@
     "pwCopied": "已复制，请在 30 秒内按 Ctrl+V 粘贴。",
     "pwSearch": "搜索描述",
     "pwLocked": "已锁定",
-    "pwQueue": "请先从粘贴队列中移除该记录并停止自动填充。"
+    "pwQueue": "请先从粘贴队列中移除该记录并停止自动填充。",
+    "actionSendToPhone": "发送到手机"
   },
   "clipboardPage": {
     "overviewGroup": "持久化剪贴板历史",
@@ -11796,6 +11797,10 @@
     "openReceivedDir": "打开接收目录",
     "fileOffered": "已推送文件到在线手机，正在下载",
     "fileOfferFailed": "发送文件失败，请检查文件是否有效",
-    "noOnlineDevice": "当前没有在线手机连接"
+    "noOnlineDevice": "当前没有在线手机连接",
+    "sendToPhone": "发送到手机",
+    "textSent": "已发送文本到在线手机",
+    "sendNeedEngine": "发送到手机需联机主引擎运行",
+    "queuedOffline": "手机离线，已加入待发队列（上线后自动推送）"
   }
 }

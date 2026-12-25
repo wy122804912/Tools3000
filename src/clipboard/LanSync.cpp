@@ -57,6 +57,9 @@ constexpr size_t kGcmTagLen = 16;
 constexpr size_t kMaxHttpHeaderBytes = 16u * 1024u;
 constexpr size_t kMaxHttpBodyBytes = 64u * 1024u;
 constexpr int64_t kMaxDeltaItems = 30;
+constexpr size_t kMaxPendingOutbound = 64;
+constexpr size_t kMaxOfferedFiles = 128;
+constexpr int64_t kPendingOutboundTtlMs = 24LL * 60LL * 60LL * 1000LL;
 
 int64_t nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -414,6 +417,13 @@ struct OfferedFile {
     int64_t createdAtMs = 0;
 };
 
+struct PendingOutbound {
+    std::string msgId;
+    Json msg;
+    int64_t createdAtMs = 0;
+    std::unordered_set<std::string> pendingDeviceIds;
+};
+
 struct Runtime {
     Path root;
     bool enabled = false;
@@ -428,6 +438,9 @@ struct Runtime {
     std::mutex filesMutex;
     std::unordered_map<std::string, OfferedFile> offeredFiles;
     int64_t receivedCount = 0;
+
+    std::mutex pendingMutex;
+    std::vector<PendingOutbound> pendingOutbound;
 
     std::mutex mutex;
     std::mutex clientsMutex;
@@ -567,6 +580,156 @@ size_t onlineClientCount() {
     return state.clients.size();
 }
 
+std::unordered_set<std::string> allPairedDeviceIds() {
+    auto& state = rt();
+    std::lock_guard lock(state.mutex);
+    std::unordered_set<std::string> ids;
+    ids.reserve(state.devices.size());
+    for (const auto& [devId, _] : state.devices) {
+        if (!devId.empty()) ids.insert(devId);
+    }
+    return ids;
+}
+
+void enqueuePendingOutbound(
+    const std::string& msgId,
+    const Json& msg,
+    const std::unordered_set<std::string>& targetDeviceIds) {
+    if (msgId.empty() || targetDeviceIds.empty()) return;
+    auto& state = rt();
+    const int64_t now = nowMs();
+    std::lock_guard lock(state.pendingMutex);
+    state.pendingOutbound.erase(
+        std::remove_if(
+            state.pendingOutbound.begin(),
+            state.pendingOutbound.end(),
+            [now](const PendingOutbound& item) {
+                return item.pendingDeviceIds.empty() || (now - item.createdAtMs) > kPendingOutboundTtlMs;
+            }),
+        state.pendingOutbound.end());
+    while (state.pendingOutbound.size() >= kMaxPendingOutbound) {
+        state.pendingOutbound.erase(state.pendingOutbound.begin());
+    }
+    PendingOutbound entry;
+    entry.msgId = msgId;
+    entry.msg = msg;
+    entry.createdAtMs = now;
+    entry.pendingDeviceIds = targetDeviceIds;
+    state.pendingOutbound.push_back(std::move(entry));
+}
+
+void flushPendingOutboundForClient(const std::shared_ptr<WsClient>& client) {
+    if (!client || client->closed.load()) return;
+    auto& state = rt();
+    const int64_t now = nowMs();
+    std::vector<std::pair<std::string, Json>> toSend;
+    {
+        std::lock_guard lock(state.pendingMutex);
+        state.pendingOutbound.erase(
+            std::remove_if(
+                state.pendingOutbound.begin(),
+                state.pendingOutbound.end(),
+                [now](const PendingOutbound& item) {
+                    return item.pendingDeviceIds.empty() || (now - item.createdAtMs) > kPendingOutboundTtlMs;
+                }),
+            state.pendingOutbound.end());
+        for (const auto& item : state.pendingOutbound) {
+            if (item.pendingDeviceIds.count(client->deviceId) > 0) {
+                toSend.emplace_back(item.msgId, item.msg);
+            }
+        }
+    }
+    if (toSend.empty()) return;
+
+    std::vector<std::string> deliveredMsgIds;
+    for (const auto& [msgId, msg] : toSend) {
+        if (sendEncryptedText(client, msg)) {
+            deliveredMsgIds.push_back(msgId);
+        } else {
+            break;
+        }
+    }
+    if (deliveredMsgIds.empty()) return;
+
+    {
+        std::lock_guard lock(state.pendingMutex);
+        std::unordered_set<std::string> doneSet(deliveredMsgIds.begin(), deliveredMsgIds.end());
+        for (auto& item : state.pendingOutbound) {
+            if (doneSet.count(item.msgId) > 0) {
+                item.pendingDeviceIds.erase(client->deviceId);
+            }
+        }
+        state.pendingOutbound.erase(
+            std::remove_if(
+                state.pendingOutbound.begin(),
+                state.pendingOutbound.end(),
+                [](const PendingOutbound& item) { return item.pendingDeviceIds.empty(); }),
+            state.pendingOutbound.end());
+    }
+    LOG_INFO("LanSync: flushed {} queued message(s) to {}", deliveredMsgIds.size(), client->name);
+}
+
+Json deliverOrQueueToPhones(
+    const Json& msg,
+    const std::string& msgId,
+    const std::string& extraKey = {},
+    const std::string& extraVal = {}) {
+    auto& state = rt();
+    std::vector<std::shared_ptr<WsClient>> snapshot;
+    {
+        std::lock_guard lock(state.clientsMutex);
+        snapshot = state.clients;
+    }
+    const auto pairedIds = allPairedDeviceIds();
+    if (snapshot.empty() && pairedIds.empty()) {
+        return {{"ok", false}, {"error", "no_online_device"}};
+    }
+
+    int sentCount = 0;
+    std::unordered_set<std::string> deliveredIds;
+    for (const auto& c : snapshot) {
+        if (sendEncryptedText(c, msg)) {
+            ++sentCount;
+            deliveredIds.insert(c->deviceId);
+        }
+    }
+
+    std::unordered_set<std::string> offlineIds;
+    for (const auto& devId : pairedIds) {
+        if (deliveredIds.count(devId) == 0) {
+            offlineIds.insert(devId);
+        }
+    }
+    if (!offlineIds.empty()) {
+        enqueuePendingOutbound(msgId, msg, offlineIds);
+    }
+
+    auto attachExtra = [&](Json& resp) {
+        if (!extraKey.empty()) resp[extraKey] = extraVal;
+        return resp;
+    };
+
+    if (sentCount > 0) {
+        Json resp = {
+            {"ok", true},
+            {"queued", false},
+            {"count", sentCount},
+            {"queuedCount", offlineIds.size()},
+        };
+        return attachExtra(resp);
+    }
+    if (!offlineIds.empty()) {
+        Json resp = {
+            {"ok", true},
+            {"queued", true},
+            {"count", 0},
+            {"queuedCount", offlineIds.size()},
+        };
+        return attachExtra(resp);
+    }
+    return {{"ok", false}, {"error", "no_online_device"}};
+}
+
 Json buildStatusViewLocked(const Runtime& state) {
     Json devs = Json::array();
     std::unordered_set<std::string> onlineIds;
@@ -669,15 +832,11 @@ Json collectRecentDeltaItems(int64_t limit = kMaxDeltaItems) {
 void applyIncomingClipboardItem(const Json& payload, const std::string& originName) {
     const std::string text = payload.value("text", "");
     if (text.empty() || text.size() > 512u * 1024u || text.find('\0') != std::string::npos) return;
-    const std::string kindStr = payload.value("kind", "text");
-    const uint8_t kindVal = (kindStr == "color") ? 2 : 0;
-    const std::string note = payload.value("note", "");
+    if (PasswordVault::protectedText(text)) return;
 
-    auto guard = PasswordVault::guardHistoryWrite();
-    auto& mgr = ClipboardManager::instance();
-    if (!mgr.isEnabled()) return;
-    const auto s = mgr.getSettings();
-    if (s.maxItems == 0) return;
+    const std::string kindStr = payload.value("kind", "text");
+    const uint8_t kindVal = (kindStr == "color") ? 3 : 0;
+    const std::string note = payload.value("note", "");
 
     const std::string hash = Crypto::sha256Hex(text);
     auto& state = rt();
@@ -690,29 +849,65 @@ void applyIncomingClipboardItem(const Json& payload, const std::string& originNa
         showDevice = state.showDevice;
         autoCopy = state.autoCopy;
     }
-    const std::string sourceLabel = showDevice ? ("手机 · " + originName) : "手机";
-    const uint64_t id = t3k_clip_add_item(
-        kindVal,
-        text.c_str(),
-        "",
-        0,
-        0,
-        "",
-        sourceLabel.c_str(),
-        static_cast<uint64_t>(text.size()),
-        static_cast<uint32_t>(s.maxItems),
-        static_cast<uint32_t>(s.maxDays),
-        "",
-        "");
-    if (id > 0) {
-        if (!note.empty()) {
-            t3k_clip_set_item_note(id, note.c_str());
+
+    auto guard = PasswordVault::guardHistoryWrite();
+    auto& mgr = ClipboardManager::instance();
+    bool copied = false;
+    if (mgr.isEnabled()) {
+        if (!mgr.isStoreReady()) {
+            (void)mgr.waitForStoreReady(1500u);
         }
-        mgr.notifyDriveChanged();
-        if (autoCopy) {
-            mgr.activateItem(id, false, false, nullptr, false, false);
+        const auto s = mgr.getSettings();
+        if (s.maxItems > 0) {
+            const std::string sourceLabel = showDevice ? ("手机 · " + originName) : "手机";
+            const uint64_t id = t3k_clip_add_item(
+                kindVal,
+                text.c_str(),
+                "",
+                0,
+                0,
+                "",
+                sourceLabel.c_str(),
+                static_cast<uint64_t>(text.size()),
+                static_cast<uint32_t>(s.maxItems),
+                static_cast<uint32_t>(s.maxDays),
+                "",
+                "");
+            if (id > 0) {
+                if (!note.empty()) {
+                    t3k_clip_set_item_note(id, note.c_str());
+                }
+                mgr.notifyDriveChanged();
+                if (autoCopy) {
+                    copied = mgr.activateItem(id, false, false, nullptr, false, false);
+                }
+            }
         }
     }
+    if (autoCopy && !copied) {
+        (void)mgr.copyTextToSystemClipboard(text);
+    }
+}
+
+ClipboardManager::ExternalFileImportResult applyIncomingReceivedFile(
+    const Path& filePath,
+    const std::string& originName) {
+    bool showDevice = true;
+    bool autoCopy = true;
+    {
+        std::lock_guard lock(rt().mutex);
+        showDevice = rt().showDevice;
+        autoCopy = rt().autoCopy;
+    }
+    const std::string sourceLabel = showDevice ? ("手机 · " + originName) : "手机";
+    const auto res = ClipboardManager::instance().importExternalFileToClipboard(
+        filePath, sourceLabel, autoCopy);
+    LOG_INFO(
+        "LanSync: imported received file to clipboard (historyId={}, asImage={}, copied={})",
+        res.historyId,
+        res.importedAsImage,
+        res.copiedToClipboard);
+    return res;
 }
 
 void handlePairRequest(SOCKET sock, const HttpRequest& req) {
@@ -810,12 +1005,30 @@ void handleWsSession(SOCKET sock, const HttpRequest& req) {
 
     {
         auto& state = rt();
-        std::lock_guard lock(state.clientsMutex);
-        state.clients.push_back(client);
+        std::vector<std::shared_ptr<WsClient>> staleClients;
+        {
+            std::lock_guard lock(state.clientsMutex);
+            auto it = state.clients.begin();
+            while (it != state.clients.end()) {
+                if ((*it)->deviceId == deviceId) {
+                    staleClients.push_back(*it);
+                    it = state.clients.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            state.clients.push_back(client);
+        }
+        for (const auto& old : staleClients) {
+            old->closed.store(true);
+            shutdown(old->sock, SD_BOTH);
+            closesocket(old->sock);
+        }
     }
     LOG_INFO("LanSync: ws client connected (device={}, name={})", deviceId, mobileName);
     DWORD timeoutMs = 90000;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+    flushPendingOutboundForClient(client);
 
     uint8_t opcode = 0;
     std::vector<uint8_t> payload;
@@ -1039,6 +1252,7 @@ void handleFileUpload(SOCKET sock, const HttpRequest& req, const std::string& le
         ++rt().receivedCount;
     }
     const std::string savedName = Win::wstringToUtf8(finalPath.filename().wstring());
+    const auto clipRes = applyIncomingReceivedFile(finalPath, mobileName);
     LOG_INFO("LanSync: received file {} ({} bytes) from {}", savedName, req.contentLength, mobileName);
     Json resp = {
         {"ok", true},
@@ -1046,6 +1260,8 @@ void handleFileUpload(SOCKET sock, const HttpRequest& req, const std::string& le
         {"savedPath", Win::wstringToUtf8(finalPath.wstring())},
         {"sizeBytes", req.contentLength},
         {"sha256", actualSha},
+        {"clipboardCopied", clipRes.copiedToClipboard},
+        {"clipboardHistoryId", clipRes.historyId},
     };
     sendHttpResponse(sock, 200, "OK", "application/json", resp.dump());
 }
@@ -1617,8 +1833,87 @@ Json openReceivedDir() {
     return {{"ok", true}, {"path", Win::wstringToUtf8(dirW)}};
 }
 
+Json offerLocalFilePath(const Path& filePath, const std::string& displayNameOverride = {}) {
+    if (onlineClientCount() == 0 && allPairedDeviceIds().empty()) {
+        return {{"ok", false}, {"error", "no_online_device"}};
+    }
+    std::error_code ec;
+    if (filePath.empty() || !fs::is_regular_file(filePath, ec)) {
+        return {{"ok", false}, {"error", "invalid_file"}};
+    }
+    uint64_t sizeBytes = 0;
+    const std::string sha256 = sha256FileHex(filePath, sizeBytes);
+    if (sizeBytes == 0 || sizeBytes > kMaxFileBytes || sha256.empty()) {
+        return {{"ok", false}, {"error", "invalid_file"}};
+    }
+
+    const int64_t now = nowMs();
+    OfferedFile offered;
+    offered.fileId = randomHex(16);
+    offered.path = filePath;
+    const std::string rawName = displayNameOverride.empty()
+        ? Win::wstringToUtf8(filePath.filename().wstring())
+        : displayNameOverride;
+    offered.fileName = sanitizeFileName(rawName);
+    offered.mimeType = guessMimeType(filePath);
+    offered.sizeBytes = sizeBytes;
+    offered.sha256 = sha256;
+    offered.createdAtMs = now;
+
+    {
+        std::lock_guard lock(rt().filesMutex);
+        if (rt().offeredFiles.size() > kMaxOfferedFiles) {
+            for (auto it = rt().offeredFiles.begin(); it != rt().offeredFiles.end();) {
+                if ((now - it->second.createdAtMs) > kPendingOutboundTtlMs) {
+                    it = rt().offeredFiles.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (rt().offeredFiles.size() > kMaxOfferedFiles) {
+                auto oldest = rt().offeredFiles.begin();
+                for (auto it = rt().offeredFiles.begin(); it != rt().offeredFiles.end(); ++it) {
+                    if (it->second.createdAtMs < oldest->second.createdAtMs) {
+                        oldest = it;
+                    }
+                }
+                if (oldest != rt().offeredFiles.end()) {
+                    rt().offeredFiles.erase(oldest);
+                }
+            }
+        }
+        rt().offeredFiles[offered.fileId] = offered;
+    }
+
+    const std::string msgId = newUuidLike();
+    Json msg = {
+        {"type", "file.offer"},
+        {"msgId", msgId},
+        {"originName", deviceName()},
+        {"sentAtMs", now},
+        {"payload",
+         {
+             {"fileId", offered.fileId},
+             {"fileName", offered.fileName},
+             {"mimeType", offered.mimeType},
+             {"sizeBytes", offered.sizeBytes},
+             {"sha256", offered.sha256},
+         }},
+    };
+
+    const auto res = deliverOrQueueToPhones(msg, msgId, "fileName", offered.fileName);
+    if (res.value("queued", false)) {
+        LOG_INFO("LanSync: queued file {} ({} bytes) for {} offline device(s)",
+                 offered.fileName, offered.sizeBytes, res.value("queuedCount", 0));
+    } else {
+        LOG_INFO("LanSync: offered file {} ({} bytes) to {} client(s)",
+                 offered.fileName, offered.sizeBytes, res.value("count", 0));
+    }
+    return res;
+}
+
 Json sendFileToPhones() {
-    if (onlineClientCount() == 0) {
+    if (onlineClientCount() == 0 && allPairedDeviceIds().empty()) {
         return {{"ok", false}, {"error", "no_online_device"}};
     }
     wchar_t fileBuf[4096]{};
@@ -1631,56 +1926,124 @@ Json sendFileToPhones() {
     if (!GetOpenFileNameW(&ofn)) {
         return {{"ok", false}, {"cancelled", true}};
     }
-    const Path filePath(fileBuf);
-    uint64_t sizeBytes = 0;
-    const std::string sha256 = sha256FileHex(filePath, sizeBytes);
-    if (sizeBytes == 0 || sizeBytes > kMaxFileBytes || sha256.empty()) {
-        return {{"ok", false}, {"error", "invalid_file"}};
+    return offerLocalFilePath(Path(fileBuf));
+}
+
+Json sendFilePathToPhones(const Path& filePath, const std::string& displayNameOverride) {
+    return offerLocalFilePath(filePath, displayNameOverride);
+}
+
+Json sendTextToPhones(const std::string& text, const std::string& kind, const std::string& note) {
+    if (onlineClientCount() == 0 && allPairedDeviceIds().empty()) {
+        return {{"ok", false}, {"error", "no_online_device"}};
+    }
+    if (text.empty() || text.size() > 512u * 1024u || text.find('\0') != std::string::npos) {
+        return {{"ok", false}, {"error", "invalid_text"}};
+    }
+    if (PasswordVault::protectedText(text)) {
+        return {{"ok", false}, {"error", "protected_password"}};
     }
 
-    OfferedFile offered;
-    offered.fileId = randomHex(16);
-    offered.path = filePath;
-    offered.fileName = sanitizeFileName(Win::wstringToUtf8(filePath.filename().wstring()));
-    offered.mimeType = guessMimeType(filePath);
-    offered.sizeBytes = sizeBytes;
-    offered.sha256 = sha256;
-    offered.createdAtMs = nowMs();
-
+    auto& state = rt();
+    std::string devId;
     {
-        std::lock_guard lock(rt().filesMutex);
-        if (rt().offeredFiles.size() > 64) {
-            rt().offeredFiles.clear();
-        }
-        rt().offeredFiles[offered.fileId] = offered;
+        std::lock_guard lock(state.mutex);
+        devId = state.installation;
     }
-
+    const std::string normalizedKind = (kind == "color") ? "color" : "text";
+    const std::string hash = Crypto::sha256Hex(text);
+    const int64_t ts = nowMs();
+    const std::string msgId = newUuidLike();
     Json msg = {
-        {"type", "file.offer"},
-        {"msgId", newUuidLike()},
+        {"type", "clipboard.upsert"},
+        {"msgId", msgId},
+        {"originDeviceId", devId},
         {"originName", deviceName()},
-        {"sentAtMs", nowMs()},
+        {"sentAtMs", ts},
         {"payload",
          {
-             {"fileId", offered.fileId},
-             {"fileName", offered.fileName},
-             {"mimeType", offered.mimeType},
-             {"sizeBytes", offered.sizeBytes},
-             {"sha256", offered.sha256},
+             {"kind", normalizedKind},
+             {"text", text},
+             {"contentHash", hash},
+             {"pinned", false},
+             {"note", note},
+             {"updatedAtMs", ts},
          }},
     };
 
-    std::vector<std::shared_ptr<WsClient>> snapshot;
-    {
-        std::lock_guard lock(rt().clientsMutex);
-        snapshot = rt().clients;
+    const auto res = deliverOrQueueToPhones(msg, msgId);
+    if (res.value("queued", false)) {
+        LOG_INFO("LanSync: queued text ({} bytes) for {} offline device(s)",
+                 text.size(), res.value("queuedCount", 0));
+    } else {
+        LOG_INFO("LanSync: sent text ({} bytes) to {} client(s)",
+                 text.size(), res.value("count", 0));
     }
-    int sentCount = 0;
-    for (const auto& c : snapshot) {
-        if (sendEncryptedText(c, msg)) ++sentCount;
+    return res;
+}
+
+Json sendClipboardItemToPhones(uint64_t itemId) {
+    if (onlineClientCount() == 0 && allPairedDeviceIds().empty()) {
+        return {{"ok", false}, {"error", "no_online_device"}};
     }
-    LOG_INFO("LanSync: offered file {} ({} bytes) to {} client(s)", offered.fileName, offered.sizeBytes, sentCount);
-    return {{"ok", sentCount > 0}, {"fileName", offered.fileName}, {"count", sentCount}};
+    if (itemId == 0) {
+        return {{"ok", false}, {"error", "not_found"}};
+    }
+    auto& mgr = ClipboardManager::instance();
+    const auto item = mgr.getItem(itemId);
+    if (!item.is_object()) {
+        return {{"ok", false}, {"error", "not_found"}};
+    }
+
+    const std::string kind = item.value("kind", "text");
+    if (kind == "text" || kind == "color") {
+        const std::string text = item.value("text", "");
+        if (item.value("isPassword", false) || PasswordVault::protectedText(text)) {
+            return {{"ok", false}, {"error", "protected_password"}};
+        }
+        return sendTextToPhones(text, kind, item.value("note", ""));
+    }
+    if (kind == "image") {
+        const auto blobPath = mgr.resolveImageBlobPath(itemId);
+        std::error_code ec;
+        if (blobPath.empty() || !fs::is_regular_file(blobPath, ec)) {
+            return {{"ok", false}, {"error", "invalid_file"}};
+        }
+        std::string ext = Win::wstringToUtf8(blobPath.extension().wstring());
+        if (ext.empty()) ext = ".png";
+        const std::string displayName = "clipboard_" + std::to_string(itemId) + ext;
+        return sendFilePathToPhones(blobPath, displayName);
+    }
+    if (kind == "files") {
+        const std::string text = item.value("text", "");
+        std::istringstream iss(text);
+        std::string line;
+        int sentFiles = 0;
+        int queuedFiles = 0;
+        while (std::getline(iss, line)) {
+            const std::string trimmed = trimAscii(line);
+            if (trimmed.empty()) continue;
+            const Path filePath(Win::utf8ToWstring(trimmed));
+            std::error_code ec;
+            if (!fs::is_regular_file(filePath, ec)) continue;
+            const auto res = sendFilePathToPhones(filePath);
+            if (res.value("ok", false)) {
+                if (res.value("queued", false)) {
+                    ++queuedFiles;
+                } else {
+                    ++sentFiles;
+                }
+            }
+        }
+        if (sentFiles > 0) {
+            return {{"ok", true}, {"queued", false}, {"fileCount", sentFiles}, {"queuedCount", queuedFiles}};
+        }
+        if (queuedFiles > 0) {
+            return {{"ok", true}, {"queued", true}, {"fileCount", queuedFiles}};
+        }
+        return {{"ok", false}, {"error", "invalid_file"}};
+    }
+    return {{"ok", false}, {"error", "unsupported_kind"}};
 }
 
 void EchoIgnoreCache::mark(std::string_view contentHash, int64_t nowMs) {
@@ -1871,6 +2234,14 @@ void start(const Path& dataRoot) {
     });
     mb.registerAsyncHostHandler("clipboard.lanSendFile", [](const nlohmann::json&) {
         return tools3000::clipboard::lan_sync::sendFileToPhones();
+    });
+    mb.registerAsyncHostHandler("clipboard.lanSendPath", [](const nlohmann::json& input) {
+        const std::string path = input.value("path", "");
+        if (path.empty()) return Json{{"ok", false}, {"error", "invalid_file"}};
+        return tools3000::clipboard::lan_sync::sendFilePathToPhones(Path(Win::utf8ToWstring(path)));
+    });
+    mb.registerAsyncHostHandler("clipboard.lanSendText", [](const nlohmann::json& input) {
+        return tools3000::clipboard::lan_sync::sendTextToPhones(input.value("text", ""));
     });
 
     startServer();

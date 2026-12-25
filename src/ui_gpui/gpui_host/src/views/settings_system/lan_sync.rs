@@ -73,7 +73,12 @@ impl SettingsAppView {
                 return;
             }
             if result["ok"] == true {
-                self.toast_text = Some((label("fileOffered"), false));
+                let msg_key = if result["queued"] == true {
+                    "queuedOffline"
+                } else {
+                    "fileOffered"
+                };
+                self.toast_text = Some((label(msg_key), false));
             } else if result["error"].as_str() == Some("no_online_device") {
                 self.toast_text = Some((label("noOnlineDevice"), true));
             } else {

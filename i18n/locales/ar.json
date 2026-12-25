@@ -4423,7 +4423,8 @@
     "pwCopied": "تم النسخ. اضغط على Ctrl+V خلال 30 ثانية.",
     "pwSearch": "البحث في الأوصاف",
     "pwLocked": "مقفل",
-    "pwQueue": "أزل العنصر من قائمة انتظار اللصق وأوقف الملء التلقائي أولًا."
+    "pwQueue": "أزل العنصر من قائمة انتظار اللصق وأوقف الملء التلقائي أولًا.",
+    "actionSendToPhone": "إرسال إلى الهاتف"
   },
   "clipboardPage": {
     "overviewGroup": "سجل الحافظة الدائم",
@@ -11796,6 +11797,10 @@
     "openReceivedDir": "Open received folder",
     "fileOffered": "File sent to online phone(s)",
     "fileOfferFailed": "Failed to send file",
-    "noOnlineDevice": "No online phone connected"
+    "noOnlineDevice": "No online phone connected",
+    "sendToPhone": "إرسال إلى الهاتف",
+    "textSent": "تم إرسال النص إلى الهاتف المتصل",
+    "sendNeedEngine": "يتطلب الإرسال إلى الهاتف تشغيل المحرك الرئيسي",
+    "queuedOffline": "الهاتف غير متصل، أُضيف إلى قائمة الانتظار للإرسال تلقائيًا عند الاتصال"
   }
 }

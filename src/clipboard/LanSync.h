@@ -97,6 +97,9 @@ Json createPairSession();
 Json removeDevice(const std::string& deviceId);
 Json openReceivedDir();
 Json sendFileToPhones();
+Json sendFilePathToPhones(const Path& filePath, const std::string& displayNameOverride = {});
+Json sendTextToPhones(const std::string& text, const std::string& kind = "text", const std::string& note = {});
+Json sendClipboardItemToPhones(uint64_t itemId);
 void start(const Path& dataRoot);
 void stop();
 

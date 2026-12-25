@@ -4423,7 +4423,8 @@
     "pwCopied": "Copiado. Pulsa Ctrl+V en 30 s.",
     "pwSearch": "Buscar descripción",
     "pwLocked": "Bloqueado",
-    "pwQueue": "Quita la entrada de la cola y detén el autocompletado."
+    "pwQueue": "Quita la entrada de la cola y detén el autocompletado.",
+    "actionSendToPhone": "Enviar al teléfono"
   },
   "clipboardPage": {
     "overviewGroup": "Historial Persistente del Portapapeles",
@@ -11796,6 +11797,10 @@
     "openReceivedDir": "Open received folder",
     "fileOffered": "File sent to online phone(s)",
     "fileOfferFailed": "Failed to send file",
-    "noOnlineDevice": "No online phone connected"
+    "noOnlineDevice": "No online phone connected",
+    "sendToPhone": "Enviar al teléfono",
+    "textSent": "Texto enviado al teléfono en línea",
+    "sendNeedEngine": "Enviar al teléfono requiere el motor principal",
+    "queuedOffline": "Teléfono sin conexión, en cola para enviarse al conectarse"
   }
 }

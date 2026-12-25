@@ -771,6 +771,156 @@ bool decodePngFileToDibBytes(
     return decodePngBytesTo24bppDibImpl(outRawPng, outDib);
 }
 
+bool loadImageFileAsPngBytes(
+    const std::filesystem::path& filePath,
+    size_t maxBytes,
+    std::vector<uint8_t>& outPng,
+    uint32_t& outW,
+    uint32_t& outH) {
+    outPng.clear();
+    outW = 0;
+    outH = 0;
+    if (maxBytes == 0) return false;
+
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(filePath, ec);
+    if (ec || sz == 0 || sz > maxBytes) {
+        return false;
+    }
+
+    const std::string ext = toLowerAscii(
+        tools3000::core::WinUtils::wstringToUtf8(filePath.extension().wstring()));
+    if (ext == ".png") {
+        std::vector<uint8_t> raw;
+        if (readFileBytesFast(filePath, raw) && raw.size() <= maxBytes &&
+            probePngDimensions(raw, outW, outH)) {
+            outPng = std::move(raw);
+            return true;
+        }
+    }
+
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool comOwned = SUCCEEDED(comHr);
+    struct ComUninitGuard {
+        bool owned = false;
+        ~ComUninitGuard() { if (owned) CoUninitialize(); }
+    } comGuard{comOwned};
+
+    ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(factory.GetAddressOf())))) {
+        return false;
+    }
+
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(factory->CreateDecoderFromFilename(
+            filePath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad,
+            decoder.GetAddressOf()))) {
+        return false;
+    }
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, frame.GetAddressOf()))) {
+        return false;
+    }
+
+    WICBitmapTransformOptions transform = WICBitmapTransformRotate0;
+    ComPtr<IWICMetadataQueryReader> metaReader;
+    if (SUCCEEDED(frame->GetMetadataQueryReader(metaReader.GetAddressOf())) && metaReader) {
+        PROPVARIANT prop;
+        PropVariantInit(&prop);
+        HRESULT metaHr = metaReader->GetMetadataByName(L"/app1/ifd/{ushort=274}", &prop);
+        if (FAILED(metaHr)) {
+            PropVariantClear(&prop);
+            PropVariantInit(&prop);
+            metaHr = metaReader->GetMetadataByName(L"/ifd/{ushort=274}", &prop);
+        }
+        if (SUCCEEDED(metaHr) && prop.vt == VT_UI2) {
+            switch (prop.uiVal) {
+                case 2: transform = WICBitmapTransformFlipHorizontal; break;
+                case 3: transform = WICBitmapTransformRotate180; break;
+                case 4: transform = WICBitmapTransformFlipVertical; break;
+                case 5:
+                    transform = static_cast<WICBitmapTransformOptions>(
+                        WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal);
+                    break;
+                case 6: transform = WICBitmapTransformRotate90; break;
+                case 7:
+                    transform = static_cast<WICBitmapTransformOptions>(
+                        WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal);
+                    break;
+                case 8: transform = WICBitmapTransformRotate270; break;
+                default: break;
+            }
+        }
+        PropVariantClear(&prop);
+    }
+
+    ComPtr<IWICBitmapSource> source = frame;
+    if (transform != WICBitmapTransformRotate0) {
+        ComPtr<IWICBitmapFlipRotator> rotator;
+        if (SUCCEEDED(factory->CreateBitmapFlipRotator(rotator.GetAddressOf())) &&
+            SUCCEEDED(rotator->Initialize(frame.Get(), transform))) {
+            source = rotator;
+        }
+    }
+
+    UINT w = 0;
+    UINT h = 0;
+    if (FAILED(source->GetSize(&w, &h)) || w == 0 || h == 0) {
+        return false;
+    }
+
+    ComPtr<IStream> memOut;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, memOut.GetAddressOf()))) {
+        return false;
+    }
+
+    ComPtr<IWICBitmapEncoder> encoder;
+    if (FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.GetAddressOf()))) {
+        return false;
+    }
+    if (FAILED(encoder->Initialize(memOut.Get(), WICBitmapEncoderNoCache))) {
+        return false;
+    }
+
+    ComPtr<IWICBitmapFrameEncode> frameEnc;
+    if (FAILED(encoder->CreateNewFrame(frameEnc.GetAddressOf(), nullptr))) {
+        return false;
+    }
+    if (FAILED(frameEnc->Initialize(nullptr))) {
+        return false;
+    }
+    if (FAILED(frameEnc->WriteSource(source.Get(), nullptr))) {
+        return false;
+    }
+    if (FAILED(frameEnc->Commit())) {
+        return false;
+    }
+    if (FAILED(encoder->Commit())) {
+        return false;
+    }
+
+    HGLOBAL hMem = nullptr;
+    if (FAILED(GetHGlobalFromStream(memOut.Get(), &hMem)) || !hMem) {
+        return false;
+    }
+    const SIZE_T outSz = GlobalSize(hMem);
+    if (outSz == 0 || outSz > maxBytes) {
+        return false;
+    }
+    const void* locked = GlobalLock(hMem);
+    if (!locked) {
+        return false;
+    }
+    outPng.resize(outSz);
+    std::memcpy(outPng.data(), locked, outSz);
+    GlobalUnlock(hMem);
+
+    outW = w;
+    outH = h;
+    return !outPng.empty() && outW > 0 && outH > 0;
+}
+
 }  // namespace
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3261,10 +3411,12 @@ bool ClipboardManager::writeFilesToSystemClipboard(const std::vector<std::wstrin
     return writeOk;
 }
 
-bool ClipboardManager::writePngImageToSystemClipboard(const std::filesystem::path& pngPath) {
+bool ClipboardManager::writePngBytesToSystemClipboard(const std::vector<uint8_t>& rawPng) {
+    if (rawPng.empty()) {
+        return false;
+    }
     std::vector<uint8_t> dibBytes;
-    std::vector<uint8_t> rawPng;
-    if (!decodePngFileToDibBytes(pngPath, dibBytes, rawPng)) {
+    if (!decodePngBytesTo24bppDibImpl(rawPng, dibBytes)) {
         return false;
     }
 
@@ -3377,6 +3529,14 @@ bool ClipboardManager::writePngImageToSystemClipboard(const std::filesystem::pat
 
     bypassGuard.finishAfterClose(anyOk);
     return anyOk;
+}
+
+bool ClipboardManager::writePngImageToSystemClipboard(const std::filesystem::path& pngPath) {
+    std::vector<uint8_t> rawPng;
+    if (!readFileBytesFast(pngPath, rawPng)) {
+        return false;
+    }
+    return writePngBytesToSystemClipboard(rawPng);
 }
 
 DWORD ClipboardManager::resolvePostFocusSettleDelayMs(std::string_view targetExe, bool sameProcess) noexcept {
@@ -3668,6 +3828,169 @@ void ClipboardManager::sendCtrlVPasteAsync(HWND targetHwnd, bool recoveredFromFo
 
 void ClipboardManager::notifyDriveChanged() {
     notifyChanged({{"reason", "drive_sync"}});
+}
+
+bool ClipboardManager::isStaticImageFileExtension(std::string_view extUtf8) noexcept {
+    if (extUtf8.empty() || extUtf8.size() > 16) return false;
+    std::string lower(extUtf8);
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return lower == ".png" || lower == ".jpg" || lower == ".jpeg" ||
+           lower == ".bmp" || lower == ".webp";
+}
+
+bool ClipboardManager::copyTextToSystemClipboard(const std::string& textUtf8) {
+    if (textUtf8.empty()) return false;
+    return writeTextToSystemClipboard(tools3000::core::WinUtils::utf8ToWstring(textUtf8));
+}
+
+ClipboardManager::ExternalFileImportResult ClipboardManager::importExternalFileToClipboard(
+    const std::filesystem::path& filePath,
+    const std::string& sourceLabelUtf8,
+    bool autoCopy) {
+    ExternalFileImportResult res{};
+    std::error_code ec;
+    if (filePath.empty() || !std::filesystem::is_regular_file(filePath, ec)) {
+        return res;
+    }
+    const auto fileSize = std::filesystem::file_size(filePath, ec);
+    if (ec || fileSize == 0) {
+        return res;
+    }
+
+    if (isEnabled() && !isStoreReady()) {
+        (void)waitForStoreReady(1500u);
+    }
+    const auto snap = getSettings();
+
+    std::error_code canonEc;
+    std::filesystem::path absPath = std::filesystem::weakly_canonical(filePath, canonEc);
+    if (canonEc || absPath.empty()) {
+        absPath = filePath;
+    }
+    const std::string extUtf8 = tools3000::core::WinUtils::wstringToUtf8(absPath.extension().wstring());
+
+    const size_t maxImgBytes = snap.maxImageMb > 0
+        ? static_cast<size_t>(snap.maxImageMb) * 1024u * 1024u
+        : 0u;
+    if (isStaticImageFileExtension(extUtf8) && maxImgBytes > 0 && fileSize <= maxImgBytes) {
+        std::vector<uint8_t> pngBytes;
+        uint32_t imgW = 0;
+        uint32_t imgH = 0;
+        const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        const bool comOwned = SUCCEEDED(comHr);
+        struct ComUninitGuard {
+            bool owned = false;
+            ~ComUninitGuard() { if (owned) CoUninitialize(); }
+        } comGuard{comOwned};
+
+        if (loadImageFileAsPngBytes(absPath, maxImgBytes, pngBytes, imgW, imgH)) {
+            if (isEnabled() && snap.maxItems > 0) {
+                const std::string hashHex = fnv1a128Hex(pngBytes.data(), pngBytes.size());
+                const std::string stem = hashHex.substr(0, 20);
+                const std::string fileName = stem + ".png";
+                const std::filesystem::path blobsDir = getBlobsDir();
+                const std::filesystem::path blobPath =
+                    blobsDir / tools3000::core::WinUtils::utf8ToWstring(fileName);
+
+                std::error_code blobEc;
+                bool blobReady = std::filesystem::exists(blobPath, blobEc);
+                if (!blobReady) {
+                    std::filesystem::create_directories(blobPath.parent_path(), blobEc);
+                    const std::filesystem::path tmpPath = blobPath.wstring() + L".tmp";
+                    {
+                        std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+                        if (ofs) {
+                            ofs.write(reinterpret_cast<const char*>(pngBytes.data()),
+                                      static_cast<std::streamsize>(pngBytes.size()));
+                        }
+                    }
+                    std::filesystem::rename(tmpPath, blobPath, blobEc);
+                    if (blobEc) {
+                        std::filesystem::remove(tmpPath, blobEc);
+                        blobReady = std::filesystem::exists(blobPath, blobEc);
+                    } else {
+                        blobReady = true;
+                    }
+                }
+
+                constexpr uint32_t kThumbMaxEdgePx = 360;
+                if (blobReady && (imgW > kThumbMaxEdgePx || imgH > kThumbMaxEdgePx)) {
+                    const std::filesystem::path thumbPath =
+                        blobsDir / tools3000::core::WinUtils::utf8ToWstring(stem + "_thumb.jpg");
+                    std::error_code tec;
+                    if (!std::filesystem::exists(thumbPath, tec)) {
+                        std::vector<uint8_t> jpegBytes;
+                        if (encodePngToThumbnailJpeg(pngBytes, kThumbMaxEdgePx, jpegBytes) &&
+                            !jpegBytes.empty()) {
+                            const std::filesystem::path thumbTmp = thumbPath.wstring() + L".tmp";
+                            {
+                                std::ofstream tofs(thumbTmp, std::ios::binary | std::ios::trunc);
+                                if (tofs) {
+                                    tofs.write(reinterpret_cast<const char*>(jpegBytes.data()),
+                                               static_cast<std::streamsize>(jpegBytes.size()));
+                                }
+                            }
+                            std::filesystem::rename(thumbTmp, thumbPath, tec);
+                            if (tec) {
+                                std::filesystem::remove(thumbTmp, tec);
+                            }
+                        }
+                    }
+                }
+
+                if (blobReady) {
+                    res.historyId = t3k_clip_add_item(
+                        1,
+                        "",
+                        fileName.c_str(),
+                        imgW,
+                        imgH,
+                        hashHex.c_str(),
+                        sourceLabelUtf8.c_str(),
+                        static_cast<uint64_t>(pngBytes.size()),
+                        static_cast<uint32_t>(snap.maxItems),
+                        static_cast<uint32_t>(snap.maxDays),
+                        "",
+                        "");
+                    if (res.historyId > 0) {
+                        notifyChanged({{"id", res.historyId}, {"kind", 1}});
+                    }
+                }
+            }
+            if (autoCopy) {
+                res.copiedToClipboard = writePngBytesToSystemClipboard(pngBytes);
+            }
+            res.importedAsImage = true;
+            return res;
+        }
+    }
+
+    const std::wstring absPathW = absPath.wstring();
+    const std::string absPathUtf8 = tools3000::core::WinUtils::wstringToUtf8(absPathW);
+    if (isEnabled() && snap.maxItems > 0) {
+        res.historyId = t3k_clip_add_item(
+            2,
+            absPathUtf8.c_str(),
+            "",
+            0,
+            0,
+            "",
+            sourceLabelUtf8.c_str(),
+            static_cast<uint64_t>(fileSize),
+            static_cast<uint32_t>(snap.maxItems),
+            static_cast<uint32_t>(snap.maxDays),
+            "",
+            "");
+        if (res.historyId > 0) {
+            notifyChanged({{"id", res.historyId}, {"kind", 2}});
+        }
+    }
+    if (autoCopy) {
+        res.copiedToClipboard = writeFilesToSystemClipboard({absPathW});
+    }
+    return res;
 }
 
 bool ClipboardManager::activateItem(uint64_t id, bool plainTextOnly, bool autoPaste,

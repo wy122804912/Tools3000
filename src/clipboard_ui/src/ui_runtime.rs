@@ -2551,6 +2551,14 @@ fn wire_window_callbacks(win: &ClipboardPopupWindow) {
                         emit_host_action(json!({ "action": "pinItem", "id": id, "autoOcr": false, "autoTranslate": false }));
                     }
                 }
+                "sendToPhone" => {
+                    if let Some(id) = item_id_for_row(idx, false) {
+                        emit_host_action(json!({ "action": "sendToPhone", "id": id }));
+                    }
+                    if let Some(w) = clone_window() {
+                        restore_root_focus_if_interactive(&w);
+                    }
+                }
                 "queue" => {
                     if let Some(id) = item_id_for_row(idx, false) {
                         emit_host_action(json!({ "action": "queueEnqueueIds", "ids": [id], "append": true, "hideAfter": false }));

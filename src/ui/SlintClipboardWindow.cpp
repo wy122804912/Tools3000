@@ -7,7 +7,9 @@
 #include "ui/ClipboardPopupPolicy.h"
 #include "ui/SlintClipboardDevActions.h"
 #include "ui/PasswordDialog.h"
+#include "ui/ToastOverlay.h"
 #include "clipboard/ClipboardManager.h"
+#include "clipboard/LanSync.h"
 #include "core/stats/StatsManager.h"
 #include "clipboard/ClipboardNativeDrag.h"
 #include "core/config/ConfigManager.h"
@@ -2217,6 +2219,40 @@ void SlintClipboardWindow::handleUiActionOnMainThread(const std::string& actionJ
     }
     if (action == "pasteRedactedItem") { slint_clip_dev::dispatchPasteRedactedItem(msg, mgr, m_pinned, resolveTargetForPaste, handoffForegroundAndHideForPaste); return; }
     if (action == "diffItems") { (void)slint_clip_dev::handleDiffItemsAction(msg, mgr); return; }
+    if (action == "sendToPhone") {
+        const uint64_t id = msg.value("id", static_cast<uint64_t>(0));
+        std::thread([id]() {
+            const auto res = tools3000::clipboard::lan_sync::sendClipboardItemToPhones(id);
+            if (res.value("ok", false)) {
+                const int fileCount = res.value("fileCount", 0);
+                const bool queued = res.value("queued", false);
+                if (queued) {
+                    if (fileCount > 1) {
+                        tools3000::ui::ToastOverlay::instance().showToast(
+                            "手机离线，已将 " + std::to_string(fileCount) + " 个文件加入待发队列（上线自动推送）");
+                    } else {
+                        tools3000::ui::ToastOverlay::instance().showToast(
+                            "手机离线，已加入待发队列（上线自动推送）");
+                    }
+                } else if (fileCount > 1) {
+                    tools3000::ui::ToastOverlay::instance().showToast(
+                        "已发送 " + std::to_string(fileCount) + " 个文件到手机");
+                } else {
+                    tools3000::ui::ToastOverlay::instance().showToast("已发送到手机");
+                }
+                return;
+            }
+            const std::string err = res.value("error", "");
+            if (err == "no_online_device") {
+                tools3000::ui::ToastOverlay::instance().showToast("当前没有在线手机连接");
+            } else if (err == "protected_password") {
+                tools3000::ui::ToastOverlay::instance().showToast("受保护密码不允许发送到手机");
+            } else {
+                tools3000::ui::ToastOverlay::instance().showToast("发送到手机失败，请检查内容或文件是否有效");
+            }
+        }).detach();
+        return;
+    }
     if (action == "pasteItemsBatch") {
         auto ids = extractUint64Array(msg, "ids");
         const auto s = mgr.getSettings();

@@ -4423,7 +4423,8 @@
     "pwCopied": "Disalin. Tekan Ctrl+V dalam 30 detik.",
     "pwSearch": "Cari di deskripsi",
     "pwLocked": "Terkunci",
-    "pwQueue": "Hapus entri dari antrean tempel dan hentikan pengisian otomatis terlebih dahulu."
+    "pwQueue": "Hapus entri dari antrean tempel dan hentikan pengisian otomatis terlebih dahulu.",
+    "actionSendToPhone": "Kirim ke ponsel"
   },
   "clipboardPage": {
     "overviewGroup": "Riwayat Papan Klip Persisten",
@@ -11796,6 +11797,10 @@
     "openReceivedDir": "Open received folder",
     "fileOffered": "File sent to online phone(s)",
     "fileOfferFailed": "Failed to send file",
-    "noOnlineDevice": "No online phone connected"
+    "noOnlineDevice": "No online phone connected",
+    "sendToPhone": "Kirim ke ponsel",
+    "textSent": "Teks dikirim ke ponsel yang terhubung",
+    "sendNeedEngine": "Mengirim ke ponsel memerlukan mesin utama aktif",
+    "queuedOffline": "Ponsel offline, masuk antrean untuk dikirim saat kembali online"
   }
 }

@@ -4423,7 +4423,8 @@
     "pwCopied": "已複製，請在 30 秒內按 Ctrl+V 貼上。",
     "pwSearch": "搜尋描述",
     "pwLocked": "已鎖定",
-    "pwQueue": "請先從貼上佇列移除此記錄並停止自動填入。"
+    "pwQueue": "請先從貼上佇列移除此記錄並停止自動填入。",
+    "actionSendToPhone": "傳送到手機"
   },
   "clipboardPage": {
     "overviewGroup": "持久化剪貼簿歷史",
@@ -11796,6 +11797,10 @@
     "openReceivedDir": "開啟接收目錄",
     "fileOffered": "已推送檔案至線上手機，正在下載",
     "fileOfferFailed": "傳送檔案失敗，請確認檔案有效",
-    "noOnlineDevice": "目前沒有線上手機連線"
+    "noOnlineDevice": "目前沒有線上手機連線",
+    "sendToPhone": "傳送到手機",
+    "textSent": "已傳送文字到線上手機",
+    "sendNeedEngine": "傳送到手機需連線主引擎執行",
+    "queuedOffline": "手機離線，已加入待發佇列（上線後自動推送）"
   }
 }

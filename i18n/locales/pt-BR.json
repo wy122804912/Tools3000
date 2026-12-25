@@ -4423,7 +4423,8 @@
     "pwCopied": "Senha copiada. Pressione Ctrl+V em até 30 segundos.",
     "pwSearch": "Buscar nas descrições",
     "pwLocked": "Bloqueado",
-    "pwQueue": "Primeiro, remova a entrada da fila de colagem e interrompa o preenchimento automático."
+    "pwQueue": "Primeiro, remova a entrada da fila de colagem e interrompa o preenchimento automático.",
+    "actionSendToPhone": "Enviar para o celular"
   },
   "clipboardPage": {
     "overviewGroup": "Histórico Persistente da Área de Transferência",
@@ -11796,6 +11797,10 @@
     "openReceivedDir": "Open received folder",
     "fileOffered": "File sent to online phone(s)",
     "fileOfferFailed": "Failed to send file",
-    "noOnlineDevice": "No online phone connected"
+    "noOnlineDevice": "No online phone connected",
+    "sendToPhone": "Enviar para o celular",
+    "textSent": "Texto enviado para o celular online",
+    "sendNeedEngine": "Enviar para o celular requer o mecanismo principal",
+    "queuedOffline": "Celular offline, adicionado à fila para envio ao conectar"
   }
 }

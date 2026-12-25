@@ -4423,7 +4423,8 @@
     "pwCopied": "Password copiata. Premi Ctrl+V entro 30 secondi.",
     "pwSearch": "Cerca nelle descrizioni",
     "pwLocked": "Bloccato",
-    "pwQueue": "Prima rimuovi la voce dalla coda di incollaggio e interrompi la compilazione automatica."
+    "pwQueue": "Prima rimuovi la voce dalla coda di incollaggio e interrompi la compilazione automatica.",
+    "actionSendToPhone": "Invia al telefono"
   },
   "clipboardPage": {
     "overviewGroup": "Cronologia Appunti persistente",
@@ -11796,6 +11797,10 @@
     "openReceivedDir": "Open received folder",
     "fileOffered": "File sent to online phone(s)",
     "fileOfferFailed": "Failed to send file",
-    "noOnlineDevice": "No online phone connected"
+    "noOnlineDevice": "No online phone connected",
+    "sendToPhone": "Invia al telefono",
+    "textSent": "Testo inviato al telefono online",
+    "sendNeedEngine": "Per inviare al telefono serve il motore principale",
+    "queuedOffline": "Telefono offline, in coda per l’invio automatico alla riconnessione"
   }
 }
