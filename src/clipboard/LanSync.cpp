@@ -161,6 +161,20 @@ std::vector<std::string> enumerateLocalIpv4Hosts() {
     for (auto* a = addrs; a != nullptr; a = a->Next) {
         if (a->OperStatus != IfOperStatusUp) continue;
         if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        std::string adapterName;
+        if (a->FriendlyName) adapterName += toLowerAscii(Win::wstringToUtf8(a->FriendlyName));
+        if (a->Description) {
+            adapterName += ' ';
+            adapterName += toLowerAscii(Win::wstringToUtf8(a->Description));
+        }
+        if (adapterName.find("vethernet") != std::string::npos ||
+            adapterName.find("wsl") != std::string::npos ||
+            adapterName.find("hyper-v") != std::string::npos ||
+            adapterName.find("vmware") != std::string::npos ||
+            adapterName.find("virtualbox") != std::string::npos ||
+            adapterName.find("docker") != std::string::npos) {
+            continue;
+        }
         for (auto* u = a->FirstUnicastAddress; u != nullptr; u = u->Next) {
             if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
             auto* sin = reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr);
@@ -408,6 +422,8 @@ struct Runtime {
 
     EchoIgnoreCache echoCache{3000};
     std::string lastPushedHash;
+    uint64_t lastSeenClipId = 0;
+    int64_t lastSeenClipUpdatedAt = 0;
     DWORD lastClipSeq = 0;
     bool wsaReady = false;
 };
@@ -770,6 +786,7 @@ void handleWsSession(SOCKET sock, const HttpRequest& req) {
         std::lock_guard lock(state.clientsMutex);
         state.clients.push_back(client);
     }
+    LOG_INFO("LanSync: ws client connected (device={}, name={})", deviceId, mobileName);
     DWORD timeoutMs = 90000;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
 
@@ -800,6 +817,7 @@ void handleWsSession(SOCKET sock, const HttpRequest& req) {
         } else if (type == "clipboard.upsert") {
             const std::string msgId = msg.value("msgId", "");
             const std::string originName = msg.value("originName", client->name);
+            LOG_INFO("LanSync: received clipboard.upsert from {} (msgId={})", originName, msgId);
             if (msg.contains("payload") && msg["payload"].is_object()) {
                 applyIncomingClipboardItem(msg["payload"], originName);
             }
@@ -808,6 +826,7 @@ void handleWsSession(SOCKET sock, const HttpRequest& req) {
             }
         }
     }
+    LOG_INFO("LanSync: ws client disconnected (device={})", deviceId);
     removeClient(client);
 }
 
@@ -978,17 +997,13 @@ void pushLoop(std::stop_token token) {
     auto& state = rt();
     while (!token.stop_requested() && state.running.load()) {
         std::unique_lock lk(state.pushMutex);
-        state.pushWake.wait_for(lk, token, 250ms, [&] { return token.stop_requested() || !state.running.load(); });
+        state.pushWake.wait_for(lk, token, 300ms, [&] { return token.stop_requested() || !state.running.load(); });
         if (token.stop_requested() || !state.running.load()) break;
         lk.unlock();
 
         if (onlineClientCount() == 0) continue;
         auto& mgr = ClipboardManager::instance();
         if (!mgr.isEnabled()) continue;
-
-        const DWORD seq = GetClipboardSequenceNumber();
-        if (seq == state.lastClipSeq) continue;
-        state.lastClipSeq = seq;
 
         auto index = takeClipJson(t3k_clip_drive_index());
         if (!index.is_array() || index.empty()) continue;
@@ -1005,6 +1020,10 @@ void pushLoop(std::stop_token token) {
             }
         }
         if (latestId == 0) continue;
+        if (latestId == state.lastSeenClipId && latestTs <= state.lastSeenClipUpdatedAt) continue;
+
+        state.lastSeenClipId = latestId;
+        state.lastSeenClipUpdatedAt = latestTs;
 
         auto item = takeClipJson(t3k_clip_drive_export(latestId));
         if (!item.is_object()) continue;  // 受密码过滤保护自动返回空
@@ -1012,7 +1031,6 @@ void pushLoop(std::stop_token token) {
         if (text.empty()) continue;
         const std::string hash = Crypto::sha256Hex(text);
         if (state.echoCache.consumeOrIgnore(hash, nowMs())) continue;
-        if (hash == state.lastPushedHash) continue;
         state.lastPushedHash = hash;
 
         std::string devId;
@@ -1045,6 +1063,7 @@ void pushLoop(std::stop_token token) {
         for (const auto& client : snapshot) {
             sendEncryptedText(client, msg);
         }
+        LOG_INFO("LanSync: pushed clipboard item id={} to {} client(s)", latestId, snapshot.size());
     }
 }
 
@@ -1082,6 +1101,19 @@ void startServer() {
         port = state.port;
         state.lastClipSeq = GetClipboardSequenceNumber();
         state.lastPushedHash.clear();
+        state.lastSeenClipId = 0;
+        state.lastSeenClipUpdatedAt = 0;
+        if (auto index = takeClipJson(t3k_clip_drive_index()); index.is_array()) {
+            for (const auto& row : index) {
+                const std::string kind = row.value("kind", "");
+                if (kind != "text" && kind != "color") continue;
+                const int64_t ts = row.value("updatedAt", 0LL);
+                if (ts > state.lastSeenClipUpdatedAt) {
+                    state.lastSeenClipUpdatedAt = ts;
+                    state.lastSeenClipId = row.value("id", 0ULL);
+                }
+            }
+        }
         state.status = "starting";
     }
     state.running.store(true);
