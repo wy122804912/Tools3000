@@ -11791,6 +11791,11 @@
     "unbind": "Unbind",
     "saved": "LAN sync settings saved",
     "failed": "Failed to load or save LAN sync settings",
-    "pairFailed": "Failed to create pair QR. Enable and save first."
+    "pairFailed": "Failed to create pair QR. Enable and save first.",
+    "sendFile": "Send file to phone",
+    "openReceivedDir": "Open received folder",
+    "fileOffered": "File sent to online phone(s)",
+    "fileOfferFailed": "Failed to send file",
+    "noOnlineDevice": "No online phone connected"
   }
 }

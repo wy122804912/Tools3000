@@ -60,4 +60,11 @@ TEST(LanSyncTest, EchoIgnoreCacheRespectsTtl) {
     EXPECT_FALSE(cache.consumeOrIgnore("hash-abc", 4500));
 }
 
+TEST(LanSyncTest, SanitizeFileNamePreventsTraversal) {
+    EXPECT_EQ(sanitizeFileName("../../evil.exe"), "evil.exe");
+    EXPECT_EQ(sanitizeFileName("dir\\sub/test:name?.png"), "test_name_.png");
+    EXPECT_EQ(sanitizeFileName("..."), "file.bin");
+    EXPECT_EQ(sanitizeFileName("截图_2026.png"), "截图_2026.png");
+}
+
 }  // namespace tools3000::clipboard::lan_sync

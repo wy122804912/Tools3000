@@ -11791,6 +11791,11 @@
     "unbind": "解除綁定",
     "saved": "已儲存區域網路同步設定",
     "failed": "讀取或儲存區域網路同步設定失敗",
-    "pairFailed": "產生配對二維碼失敗，請先開啟並儲存服務"
+    "pairFailed": "產生配對二維碼失敗，請先開啟並儲存服務",
+    "sendFile": "傳送檔案到手機",
+    "openReceivedDir": "開啟接收目錄",
+    "fileOffered": "已推送檔案至線上手機，正在下載",
+    "fileOfferFailed": "傳送檔案失敗，請確認檔案有效",
+    "noOnlineDevice": "目前沒有線上手機連線"
   }
 }

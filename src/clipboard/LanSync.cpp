@@ -6,10 +6,13 @@
 #include <iphlpapi.h>
 #include <windows.h>
 #include <bcrypt.h>
+#include <commdlg.h>
+#include <shellapi.h>
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "comdlg32.lib")
 
 #include "clipboard/LanSync.h"
 
@@ -304,10 +307,11 @@ struct HttpRequest {
     std::string path;
     std::string query;
     std::unordered_map<std::string, std::string> headers;
+    uint64_t contentLength = 0;
     std::string body;
 };
 
-bool readHttpRequest(SOCKET sock, HttpRequest& req) {
+bool readHttpHeaders(SOCKET sock, HttpRequest& req, std::string& outLeftover) {
     std::string raw;
     raw.reserve(2048);
     char buf[2048];
@@ -316,11 +320,11 @@ bool readHttpRequest(SOCKET sock, HttpRequest& req) {
         const int n = recv(sock, buf, sizeof(buf), 0);
         if (n <= 0) return false;
         raw.append(buf, static_cast<size_t>(n));
-        if (raw.size() > kMaxHttpHeaderBytes + kMaxHttpBodyBytes) return false;
+        if (raw.size() > kMaxHttpHeaderBytes + 64 * 1024) return false;
         headerEnd = raw.find("\r\n\r\n");
     }
     const std::string headerPart = raw.substr(0, headerEnd);
-    std::string bodyPart = raw.substr(headerEnd + 4);
+    outLeftover = raw.substr(headerEnd + 4);
 
     std::istringstream iss(headerPart);
     std::string requestLine;
@@ -338,7 +342,7 @@ bool readHttpRequest(SOCKET sock, HttpRequest& req) {
     }
 
     std::string line;
-    size_t contentLength = 0;
+    req.contentLength = 0;
     while (std::getline(iss, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         const auto colon = line.find(':');
@@ -346,20 +350,24 @@ bool readHttpRequest(SOCKET sock, HttpRequest& req) {
         const std::string key = toLowerAscii(trimAscii(line.substr(0, colon)));
         const std::string val = trimAscii(line.substr(colon + 1));
         if (key == "content-length") {
-            const auto parsed = std::strtoull(val.c_str(), nullptr, 10);
-            if (parsed > kMaxHttpBodyBytes) return false;
-            contentLength = static_cast<size_t>(parsed);
+            req.contentLength = std::strtoull(val.c_str(), nullptr, 10);
         }
         req.headers[key] = val;
     }
+    return true;
+}
 
-    while (bodyPart.size() < contentLength) {
+bool readHttpBodyFully(SOCKET sock, HttpRequest& req, const std::string& leftover) {
+    if (req.contentLength > kMaxHttpBodyBytes) return false;
+    std::string bodyPart = leftover;
+    char buf[2048];
+    while (bodyPart.size() < req.contentLength) {
         const int n = recv(sock, buf, sizeof(buf), 0);
         if (n <= 0) return false;
         bodyPart.append(buf, static_cast<size_t>(n));
         if (bodyPart.size() > kMaxHttpBodyBytes) return false;
     }
-    req.body = bodyPart.substr(0, contentLength);
+    req.body = bodyPart.substr(0, static_cast<size_t>(req.contentLength));
     return true;
 }
 
@@ -396,6 +404,16 @@ struct WsClient {
     std::atomic_bool closed{false};
 };
 
+struct OfferedFile {
+    std::string fileId;
+    Path path;
+    std::string fileName;
+    std::string mimeType;
+    uint64_t sizeBytes = 0;
+    std::string sha256;
+    int64_t createdAtMs = 0;
+};
+
 struct Runtime {
     Path root;
     bool enabled = false;
@@ -406,6 +424,10 @@ struct Runtime {
     std::string status = "off";
     std::unordered_map<std::string, PairedDeviceRecord> devices;
     std::unique_ptr<ActivePairSession> activePair;
+
+    std::mutex filesMutex;
+    std::unordered_map<std::string, OfferedFile> offeredFiles;
+    int64_t receivedCount = 0;
 
     std::mutex mutex;
     std::mutex clientsMutex;
@@ -565,6 +587,9 @@ Json buildStatusViewLocked(const Runtime& state) {
     }
     Json hosts = Json::array();
     for (const auto& ip : enumerateLocalIpv4Hosts()) hosts.push_back(ip);
+    const std::string receivedDir = state.root.empty()
+        ? std::string{}
+        : Win::wstringToUtf8((state.root / "lan_sync" / "received").wstring());
 
     return {
         {"enabled", state.enabled},
@@ -575,6 +600,8 @@ Json buildStatusViewLocked(const Runtime& state) {
         {"deviceName", deviceName()},
         {"status", state.status},
         {"onlineCount", onlineIds.size()},
+        {"receivedDir", receivedDir},
+        {"receivedCount", state.receivedCount},
         {"hosts", std::move(hosts)},
         {"devices", std::move(devs)},
     };
@@ -830,14 +857,259 @@ void handleWsSession(SOCKET sock, const HttpRequest& req) {
     removeClient(client);
 }
 
+std::string bytesToLowerHex(const uint8_t* data, size_t len) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(len * 2);
+    for (size_t i = 0; i < len; ++i) {
+        out.push_back(kHex[(data[i] >> 4) & 0xF]);
+        out.push_back(kHex[data[i] & 0xF]);
+    }
+    return out;
+}
+
+std::string sha256FileHex(const Path& filePath, uint64_t& outSize) {
+    outSize = 0;
+    std::ifstream ifs(filePath, std::ios::binary);
+    if (!ifs) return {};
+
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0))) {
+        return {};
+    }
+    if (!BCRYPT_SUCCESS(BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0))) {
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+        return {};
+    }
+    std::vector<char> buf(64 * 1024);
+    while (ifs) {
+        ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        const auto got = ifs.gcount();
+        if (got > 0) {
+            outSize += static_cast<uint64_t>(got);
+            BCryptHashData(hHash, reinterpret_cast<PUCHAR>(buf.data()), static_cast<ULONG>(got), 0);
+        }
+    }
+    uint8_t digest[32]{};
+    const NTSTATUS st = BCryptFinishHash(hHash, digest, sizeof(digest), 0);
+    BCryptDestroyHash(hHash);
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+    return BCRYPT_SUCCESS(st) ? bytesToLowerHex(digest, sizeof(digest)) : std::string{};
+}
+
+std::string guessMimeType(const Path& filePath) {
+    const std::string ext = toLowerAscii(Win::wstringToUtf8(filePath.extension().wstring()));
+    if (ext == ".png") return "image/png";
+    if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+    if (ext == ".gif") return "image/gif";
+    if (ext == ".webp") return "image/webp";
+    if (ext == ".pdf") return "application/pdf";
+    if (ext == ".txt" || ext == ".log" || ext == ".md") return "text/plain";
+    if (ext == ".json") return "application/json";
+    if (ext == ".zip") return "application/zip";
+    if (ext == ".mp4") return "video/mp4";
+    return "application/octet-stream";
+}
+
+Path ensureUniquePath(const Path& dir, const std::string& safeNameUtf8) {
+    const Path base = Path(Win::utf8ToWstring(safeNameUtf8));
+    Path candidate = dir / base;
+    if (!fs::exists(candidate)) return candidate;
+    const auto stem = base.stem().wstring();
+    const auto ext = base.extension().wstring();
+    for (int i = 1; i < 1000; ++i) {
+        candidate = dir / (stem + L"_" + std::to_wstring(i) + ext);
+        if (!fs::exists(candidate)) return candidate;
+    }
+    return dir / (std::to_wstring(nowMs()) + L"_" + base.wstring());
+}
+
+void handleFileUpload(SOCKET sock, const HttpRequest& req, const std::string& leftover) {
+    std::string deviceId, mobileName;
+    std::vector<uint8_t> sessionKey;
+    if (!authenticateRequest(req, deviceId, mobileName, sessionKey)) {
+        sendHttpResponse(sock, 401, "Unauthorized", "application/json", R"({"ok":false,"error":"unauthorized"})");
+        return;
+    }
+    if (req.contentLength == 0 || req.contentLength > kMaxFileBytes) {
+        sendHttpResponse(sock, 413, "Payload Too Large", "application/json", R"({"ok":false,"error":"invalid_size"})");
+        return;
+    }
+    std::string rawName = "file.bin";
+    const std::string nameB64 = headerValue(req, "x-t3k-filename-b64");
+    if (!nameB64.empty()) {
+        std::vector<uint8_t> decoded;
+        if (Crypto::base64Decode(nameB64, decoded) && !decoded.empty()) {
+            rawName.assign(reinterpret_cast<const char*>(decoded.data()), decoded.size());
+        }
+    }
+    const std::string safeName = sanitizeFileName(rawName);
+    const std::string expectedSha = toLowerAscii(trimAscii(headerValue(req, "x-t3k-sha256")));
+
+    Path recvDir;
+    {
+        std::lock_guard lock(rt().mutex);
+        recvDir = rt().root / "lan_sync" / "received";
+    }
+    std::error_code ec;
+    fs::create_directories(recvDir, ec);
+    const Path finalPath = ensureUniquePath(recvDir, safeName);
+    const Path tmpPath = Path(finalPath.wstring() + L".tmp");
+
+    std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        sendHttpResponse(sock, 500, "Internal Server Error", "application/json", R"({"ok":false,"error":"open_failed"})");
+        return;
+    }
+
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    if (BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0))) {
+        if (!BCRYPT_SUCCESS(BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0))) {
+            BCryptCloseAlgorithmProvider(hAlg, 0);
+            hAlg = nullptr;
+        }
+    }
+
+    DWORD timeoutMs = 60000;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+
+    uint64_t remaining = req.contentLength;
+    bool ioOk = true;
+    auto writeChunk = [&](const char* data, size_t n) {
+        if (n == 0 || !ioOk) return;
+        ofs.write(data, static_cast<std::streamsize>(n));
+        if (!ofs) {
+            ioOk = false;
+            return;
+        }
+        if (hHash) {
+            BCryptHashData(hHash, reinterpret_cast<PUCHAR>(const_cast<char*>(data)), static_cast<ULONG>(n), 0);
+        }
+    };
+
+    if (!leftover.empty()) {
+        const size_t take = static_cast<size_t>(std::min<uint64_t>(leftover.size(), remaining));
+        writeChunk(leftover.data(), take);
+        remaining -= take;
+    }
+
+    std::vector<char> buf(64 * 1024);
+    while (ioOk && remaining > 0) {
+        const int want = static_cast<int>(std::min<uint64_t>(buf.size(), remaining));
+        const int n = recv(sock, buf.data(), want, 0);
+        if (n <= 0) {
+            ioOk = false;
+            break;
+        }
+        writeChunk(buf.data(), static_cast<size_t>(n));
+        remaining -= static_cast<uint64_t>(n);
+    }
+    ofs.close();
+
+    std::string actualSha;
+    if (hHash) {
+        uint8_t digest[32]{};
+        if (BCRYPT_SUCCESS(BCryptFinishHash(hHash, digest, sizeof(digest), 0))) {
+            actualSha = bytesToLowerHex(digest, sizeof(digest));
+        }
+        BCryptDestroyHash(hHash);
+    }
+    if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
+
+    if (!ioOk || remaining != 0) {
+        fs::remove(tmpPath, ec);
+        sendHttpResponse(sock, 400, "Bad Request", "application/json", R"({"ok":false,"error":"incomplete_upload"})");
+        return;
+    }
+    if (!expectedSha.empty() && !actualSha.empty() && !verifySignatureHex(expectedSha, actualSha)) {
+        fs::remove(tmpPath, ec);
+        sendHttpResponse(sock, 400, "Bad Request", "application/json", R"({"ok":false,"error":"sha256_mismatch"})");
+        return;
+    }
+    if (!MoveFileExW(tmpPath.wstring().c_str(), finalPath.wstring().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        fs::remove(tmpPath, ec);
+        sendHttpResponse(sock, 500, "Internal Server Error", "application/json", R"({"ok":false,"error":"rename_failed"})");
+        return;
+    }
+
+    {
+        std::lock_guard lock(rt().mutex);
+        ++rt().receivedCount;
+    }
+    const std::string savedName = Win::wstringToUtf8(finalPath.filename().wstring());
+    LOG_INFO("LanSync: received file {} ({} bytes) from {}", savedName, req.contentLength, mobileName);
+    Json resp = {
+        {"ok", true},
+        {"fileName", savedName},
+        {"savedPath", Win::wstringToUtf8(finalPath.wstring())},
+        {"sizeBytes", req.contentLength},
+        {"sha256", actualSha},
+    };
+    sendHttpResponse(sock, 200, "OK", "application/json", resp.dump());
+}
+
+void handleFileDownload(SOCKET sock, const HttpRequest& req) {
+    std::string deviceId, mobileName;
+    std::vector<uint8_t> sessionKey;
+    if (!authenticateRequest(req, deviceId, mobileName, sessionKey)) {
+        sendHttpResponse(sock, 401, "Unauthorized", "application/json", R"({"ok":false,"error":"unauthorized"})");
+        return;
+    }
+    const std::string fileId = req.path.substr(std::string_view("/api/v1/files/").size());
+    OfferedFile offered;
+    {
+        std::lock_guard lock(rt().filesMutex);
+        auto it = rt().offeredFiles.find(fileId);
+        if (it == rt().offeredFiles.end()) {
+            sendHttpResponse(sock, 404, "Not Found", "application/json", R"({"ok":false,"error":"file_not_found"})");
+            return;
+        }
+        offered = it->second;
+    }
+    std::ifstream ifs(offered.path, std::ios::binary);
+    if (!ifs) {
+        sendHttpResponse(sock, 404, "Not Found", "application/json", R"({"ok":false,"error":"file_missing"})");
+        return;
+    }
+    std::ostringstream oss;
+    oss << "HTTP/1.1 200 OK\r\n"
+        << "Content-Type: " << offered.mimeType << "\r\n"
+        << "Content-Length: " << offered.sizeBytes << "\r\n"
+        << "X-T3K-Sha256: " << offered.sha256 << "\r\n"
+        << "Connection: close\r\n\r\n";
+    if (!sendAll(sock, oss.str())) return;
+
+    std::vector<char> buf(64 * 1024);
+    while (ifs) {
+        ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        const auto got = ifs.gcount();
+        if (got > 0) {
+            if (!sendAll(sock, reinterpret_cast<const uint8_t*>(buf.data()), static_cast<size_t>(got))) {
+                break;
+            }
+        }
+    }
+    LOG_INFO("LanSync: sent file {} ({} bytes) to {}", offered.fileName, offered.sizeBytes, mobileName);
+}
+
 void handleClientSocket(SOCKET sock) {
     DWORD timeoutMs = 15000;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
 
     HttpRequest req;
-    bool keepSocket = false;
-    if (readHttpRequest(sock, req)) {
-        if (req.method == "GET" && req.path == "/api/v1/health") {
+    std::string leftover;
+    if (readHttpHeaders(sock, req, leftover)) {
+        if (req.method == "POST" && req.path == "/api/v1/files") {
+            handleFileUpload(sock, req, leftover);
+        } else if (req.method == "GET" && req.path.rfind("/api/v1/files/", 0) == 0) {
+            handleFileDownload(sock, req);
+        } else if (req.method == "GET" && req.path == "/ws/v1") {
+            handleWsSession(sock, req);
+        } else if (!readHttpBodyFully(sock, req, leftover)) {
+            sendHttpResponse(sock, 400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_body"})");
+        } else if (req.method == "GET" && req.path == "/api/v1/health") {
             auto& state = rt();
             std::string devId;
             uint16_t port = kDefaultPort;
@@ -873,17 +1145,12 @@ void handleClientSocket(SOCKET sock) {
                     sendHttpResponse(sock, 500, "Internal Server Error", "application/json", R"({"ok":false,"error":"encrypt_failed"})");
                 }
             }
-        } else if (req.method == "GET" && req.path == "/ws/v1") {
-            handleWsSession(sock, req);
-            keepSocket = false;
         } else {
             sendHttpResponse(sock, 404, "Not Found", "application/json", R"({"ok":false,"error":"not_found"})");
         }
     }
-    if (!keepSocket) {
-        shutdown(sock, SD_BOTH);
-        closesocket(sock);
-    }
+    shutdown(sock, SD_BOTH);
+    closesocket(sock);
 }
 
 void tcpServerLoop(std::stop_token token, uint16_t port) {
@@ -1315,6 +1582,107 @@ std::string computeWebSocketAccept(std::string_view clientKey) {
     return Crypto::base64Encode(digest.data(), digest.size());
 }
 
+std::string sanitizeFileName(std::string_view raw) {
+    std::string s(raw);
+    const auto slashPos = s.find_last_of("/\\");
+    if (slashPos != std::string::npos) s = s.substr(slashPos + 1);
+    std::string cleaned;
+    cleaned.reserve(s.size());
+    for (unsigned char ch : s) {
+        if (ch < 0x20 || ch == '<' || ch == '>' || ch == ':' || ch == '"' ||
+            ch == '/' || ch == '\\' || ch == '|' || ch == '?' || ch == '*') {
+            cleaned.push_back('_');
+        } else {
+            cleaned.push_back(static_cast<char>(ch));
+        }
+    }
+    while (!cleaned.empty() && (cleaned.front() == ' ' || cleaned.front() == '.')) cleaned.erase(cleaned.begin());
+    while (!cleaned.empty() && (cleaned.back() == ' ' || cleaned.back() == '.')) cleaned.pop_back();
+    if (cleaned.empty() || cleaned == "..") return "file.bin";
+    if (cleaned.size() > 180) cleaned.resize(180);
+    return cleaned;
+}
+
+Json openReceivedDir() {
+    Path dir;
+    {
+        std::lock_guard lock(rt().mutex);
+        if (rt().root.empty()) return {{"ok", false}};
+        dir = rt().root / "lan_sync" / "received";
+    }
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const auto dirW = dir.wstring();
+    ShellExecuteW(nullptr, L"open", dirW.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    return {{"ok", true}, {"path", Win::wstringToUtf8(dirW)}};
+}
+
+Json sendFileToPhones() {
+    if (onlineClientCount() == 0) {
+        return {{"ok", false}, {"error", "no_online_device"}};
+    }
+    wchar_t fileBuf[4096]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = static_cast<DWORD>(std::size(fileBuf));
+    ofn.lpstrFilter = L"All Files (*.*)\0*.*\0";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) {
+        return {{"ok", false}, {"cancelled", true}};
+    }
+    const Path filePath(fileBuf);
+    uint64_t sizeBytes = 0;
+    const std::string sha256 = sha256FileHex(filePath, sizeBytes);
+    if (sizeBytes == 0 || sizeBytes > kMaxFileBytes || sha256.empty()) {
+        return {{"ok", false}, {"error", "invalid_file"}};
+    }
+
+    OfferedFile offered;
+    offered.fileId = randomHex(16);
+    offered.path = filePath;
+    offered.fileName = sanitizeFileName(Win::wstringToUtf8(filePath.filename().wstring()));
+    offered.mimeType = guessMimeType(filePath);
+    offered.sizeBytes = sizeBytes;
+    offered.sha256 = sha256;
+    offered.createdAtMs = nowMs();
+
+    {
+        std::lock_guard lock(rt().filesMutex);
+        if (rt().offeredFiles.size() > 64) {
+            rt().offeredFiles.clear();
+        }
+        rt().offeredFiles[offered.fileId] = offered;
+    }
+
+    Json msg = {
+        {"type", "file.offer"},
+        {"msgId", newUuidLike()},
+        {"originName", deviceName()},
+        {"sentAtMs", nowMs()},
+        {"payload",
+         {
+             {"fileId", offered.fileId},
+             {"fileName", offered.fileName},
+             {"mimeType", offered.mimeType},
+             {"sizeBytes", offered.sizeBytes},
+             {"sha256", offered.sha256},
+         }},
+    };
+
+    std::vector<std::shared_ptr<WsClient>> snapshot;
+    {
+        std::lock_guard lock(rt().clientsMutex);
+        snapshot = rt().clients;
+    }
+    int sentCount = 0;
+    for (const auto& c : snapshot) {
+        if (sendEncryptedText(c, msg)) ++sentCount;
+    }
+    LOG_INFO("LanSync: offered file {} ({} bytes) to {} client(s)", offered.fileName, offered.sizeBytes, sentCount);
+    return {{"ok", sentCount > 0}, {"fileName", offered.fileName}, {"count", sentCount}};
+}
+
 void EchoIgnoreCache::mark(std::string_view contentHash, int64_t nowMs) {
     std::lock_guard lock(m_mutex);
     m_entries[std::string(contentHash)] = nowMs + m_ttlMs;
@@ -1497,6 +1865,12 @@ void start(const Path& dataRoot) {
     });
     mb.registerAsyncHostHandler("clipboard.removeLanDevice", [](const nlohmann::json& input) {
         return tools3000::clipboard::lan_sync::removeDevice(input.value("deviceId", ""));
+    });
+    mb.registerAsyncHostHandler("clipboard.lanOpenReceivedDir", [](const nlohmann::json&) {
+        return tools3000::clipboard::lan_sync::openReceivedDir();
+    });
+    mb.registerAsyncHostHandler("clipboard.lanSendFile", [](const nlohmann::json&) {
+        return tools3000::clipboard::lan_sync::sendFileToPhones();
     });
 
     startServer();

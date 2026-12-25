@@ -34,6 +34,7 @@ inline constexpr uint16_t kDiscoveryPort = 18301;
 inline constexpr int64_t kPairExpireMs = 120000;
 inline constexpr int64_t kAuthWindowMs = 60000;
 inline constexpr size_t kMaxWsFrameBytes = 2u * 1024u * 1024u;
+inline constexpr uint64_t kMaxFileBytes = 512ULL * 1024ULL * 1024ULL;
 
 /// 会话密钥派生：SHA256("tools3000-lan-v1|" + secretRawBytes)
 std::vector<uint8_t> deriveSessionKey(const std::vector<uint8_t>& secretBytes);
@@ -72,6 +73,9 @@ bool verifySignatureHex(std::string_view expectedHex, std::string_view actualHex
 /// RFC 6455 Sec-WebSocket-Accept 计算（SHA-1 + Base64）
 std::string computeWebSocketAccept(std::string_view clientKey);
 
+/// 清洗上传文件名，阻断路径穿越、控制字符与 Windows 非法字符
+std::string sanitizeFileName(std::string_view raw);
+
 /// 防回环短期忽略缓存（默认 3000ms TTL）
 class EchoIgnoreCache {
 public:
@@ -91,6 +95,8 @@ Json settings();
 Json configure(const Json& input);
 Json createPairSession();
 Json removeDevice(const std::string& deviceId);
+Json openReceivedDir();
+Json sendFileToPhones();
 void start(const Path& dataRoot);
 void stop();
 

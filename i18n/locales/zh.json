@@ -11791,6 +11791,11 @@
     "unbind": "解绑",
     "saved": "已保存局域网同步配置",
     "failed": "读取或保存局域网同步配置失败",
-    "pairFailed": "生成配对二维码失败，请先开启并保存服务"
+    "pairFailed": "生成配对二维码失败，请先开启并保存服务",
+    "sendFile": "发送文件到手机",
+    "openReceivedDir": "打开接收目录",
+    "fileOffered": "已推送文件到在线手机，正在下载",
+    "fileOfferFailed": "发送文件失败，请检查文件是否有效",
+    "noOnlineDevice": "当前没有在线手机连接"
   }
 }

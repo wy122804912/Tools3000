@@ -3458,7 +3458,7 @@ impl SettingsAppView {
                 "_drive_init" | "_drive_saved" | "_drive_status" | "_drive_pick" => {
                     self.handle_drive_sync(&k, v, window, cx);
                 }
-                "_lan_init" | "_lan_saved" | "_lan_pair" => {
+                "_lan_init" | "_lan_saved" | "_lan_pair" | "_lan_send_file" | "_lan_open_dir" => {
                     self.handle_lan_sync(&k, v, window, cx);
                 }
                 "_clip_stats" => {

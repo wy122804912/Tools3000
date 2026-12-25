@@ -68,6 +68,23 @@ impl SettingsAppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if tag == "_lan_send_file" {
+            if result["cancelled"] == true {
+                return;
+            }
+            if result["ok"] == true {
+                self.toast_text = Some((label("fileOffered"), false));
+            } else if result["error"].as_str() == Some("no_online_device") {
+                self.toast_text = Some((label("noOnlineDevice"), true));
+            } else {
+                self.toast_text = Some((label("fileOfferFailed"), true));
+            }
+            cx.notify();
+            return;
+        }
+        if tag == "_lan_open_dir" {
+            return;
+        }
         if tag == "_lan_pair" {
             if result["ok"] == true && result["qrText"].is_string() {
                 self.domains.insert(PAIR.to_string(), result);
@@ -390,6 +407,30 @@ impl SettingsAppView {
                                 this.fetch_rpc_into(
                                     "_lan_pair",
                                     "clipboard.createLanPair",
+                                    json!({}),
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        std_button("lan-send-file", label("sendFile"), BTN_H_COMPACT)
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.fetch_rpc_into(
+                                    "_lan_send_file",
+                                    "clipboard.lanSendFile",
+                                    json!({}),
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        std_button("lan-open-dir", label("openReceivedDir"), BTN_H_COMPACT)
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.fetch_rpc_into(
+                                    "_lan_open_dir",
+                                    "clipboard.lanOpenReceivedDir",
                                     json!({}),
                                     cx,
                                 );
