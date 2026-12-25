@@ -356,11 +356,11 @@ impl SettingsAppView {
                                                     .when(rec_pt, |b| b.primary())
                                                     .when(!rec_pt, |b| b.outline())
                                                     .icon(t3k_btn_icon("keyboard"))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                    .on_click(cx.listener(|this, _, window, cx| {
                                                         if this.inline_hotkey_target.as_deref() == Some("rm-pt") {
                                                             this.cancel_hotkey_recording(cx);
                                                         } else {
-                                                            this.begin_inline_hotkey_recording("rm-pt", true, cx);
+                                                            this.begin_inline_hotkey_recording("rm-pt", true, window, cx);
                                                         }
                                                     })),
                                                 ),
@@ -829,9 +829,21 @@ impl SettingsAppView {
         let domains_for_list = self.domains.clone();
 
         let presets: [(&'static str, String, String); 3] = [
-            ("arrows_ijkl", i18n::tr_zh_str("经典 IJKL 方向层"), i18n::tr_zh_str("CapsLock + I/J/K/L 上左下右，贴合右手自然落位")),
-            ("arrows_vim", i18n::tr_zh_str("Vim HJKL 方向层"), i18n::tr_zh_str("CapsLock + H/J/K/L 左下上右，专业编辑器肌肉记忆")),
-            ("arrows_esdf", i18n::tr_zh_str("人体工学 ESDF 方向层"), i18n::tr_zh_str("CapsLock + E/S/D/F 左手单手操控方向，兼容游戏手型")),
+            (
+                "arrows_ijkl",
+                i18n::tr_zh_str("经典 IJKL 方向层"),
+                i18n::t_or_str("", "CapsLock + I/J/K/L 上左下右，右手自然手型", "CapsLock + I/J/K/L arrows for natural right-hand posture"),
+            ),
+            (
+                "arrows_vim",
+                i18n::tr_zh_str("Vim HJKL 方向层"),
+                i18n::t_or_str("", "CapsLock + H/J/K/L 左下上右，Vim 经典手感", "CapsLock + H/J/K/L arrows for classic Vim muscle memory"),
+            ),
+            (
+                "arrows_esdf",
+                i18n::tr_zh_str("人体工学 ESDF 方向层"),
+                i18n::t_or_str("", "CapsLock + E/S/D/F 左手单手操控方向键", "CapsLock + E/S/D/F arrows for one-handed left control"),
+            ),
         ];
 
         let scope_header_el = self.render_rm_scope_header_bar(
@@ -1369,11 +1381,11 @@ impl SettingsAppView {
                                                             .when(rec_from, |b| b.primary())
                                                             .when(!rec_from, |b| b.outline())
                                                             .icon(t3k_btn_icon("keyboard"))
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                                 if this.inline_hotkey_target.as_deref() == Some("rm-from") {
                                                                     this.cancel_hotkey_recording(cx);
                                                                 } else {
-                                                                    this.begin_inline_hotkey_recording("rm-from", tab_now != "shortcut", cx);
+                                                                    this.begin_inline_hotkey_recording("rm-from", tab_now != "shortcut", window, cx);
                                                                 }
                                                             })),
                                                         ),
@@ -1477,11 +1489,11 @@ impl SettingsAppView {
                                                             .when(rec_to, |b| b.primary())
                                                             .when(!rec_to, |b| b.outline())
                                                             .icon(t3k_btn_icon("keyboard"))
-                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                            .on_click(cx.listener(|this, _, window, cx| {
                                                                 if this.inline_hotkey_target.as_deref() == Some("rm-to") {
                                                                     this.cancel_hotkey_recording(cx);
                                                                 } else {
-                                                                    this.begin_inline_hotkey_recording("rm-to", true, cx);
+                                                                    this.begin_inline_hotkey_recording("rm-to", true, window, cx);
                                                                 }
                                                             })),
                                                         ),
@@ -1531,11 +1543,11 @@ impl SettingsAppView {
                                                             .when(rec_to, |b| b.primary())
                                                             .when(!rec_to, |b| b.outline())
                                                             .icon(t3k_btn_icon("keyboard"))
-                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                            .on_click(cx.listener(|this, _, window, cx| {
                                                                 if this.inline_hotkey_target.as_deref() == Some("rm-to") {
                                                                     this.cancel_hotkey_recording(cx);
                                                                 } else {
-                                                                    this.begin_inline_hotkey_recording("rm-to", false, cx);
+                                                                    this.begin_inline_hotkey_recording("rm-to", false, window, cx);
                                                                 }
                                                             })),
                                                         ),

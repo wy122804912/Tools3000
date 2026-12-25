@@ -1,16 +1,20 @@
 ﻿<#
 .SYNOPSIS
-    Tools3000 世界级全自动发版流水线 (DevOps Master Release Pipeline)
+    Tools3000 本地预发试跑与云端发版总控脚本 (DevOps Release Control)
 .DESCRIPTION
-    一键完成：版本自增 +1 -> 提交 Release 说明 -> 非快进合并至 main -> 全量编译与生命周期端到端门禁 ->
-    EXE 版本强校验 -> 资产打包与 SHA256 校验 -> Git 打 Tag 与全量推送 -> GitHub Release 官方发布 ->
-    遵循 Trunk-Based 规范自动清理已合并的短期语义分支并停留于干净 main（或切入显式指定的下一专题分支）。
+    严格执行「本地试跑验证 (-StageOnly -Install) + 云端可信正式发版 (-CloudRelease)」双阶段分离架构：
+    - 本地试跑 (-StageOnly -Install)：在当前短期专题分支完成版本号预升、全量编译、本地签名、
+      Defender 扫描、实机冒烟与 E2E，并静默安装到本机供实测（全程不触碰 main / Tag / GitHub）；
+    - 云端正式发版 (-CloudRelease)：实测通过后，校验版本与静态门禁 -> 非快进合并至 main ->
+      推送 origin/main -> 清理已合并短期分支 -> 触发 GitHub Actions `.github/workflows/release.yml`
+      由官方托管云端环境透明构建并产出 Ed25519 SHA256SUMS.txt.sig + SLSA Build Provenance + 不可变 Release。
+    - 安全硬门禁：已彻底移除历史本地 `-Promote` 晋升逻辑，并代码级禁止从本机直接向 GitHub 发布 Stable 正式版
+      （本机无云端 Ed25519 私钥，直发缺失 SHA256SUMS.txt.sig 会导致存量安装版应用内更新验签熔断）。
 .EXAMPLE
-    pwsh scripts/release.ps1                      # 默认补丁版本自增 +1 并一次性正式发版
-    pwsh scripts/release.ps1 -StageOnly -Install  # Build Once：预标目标版本单次构建+签名+冒烟+E2E，并安装本机实测（不改 main/不推远端）
-    pwsh scripts/release.ps1 -Promote             # Promote Artifact：实测通过后 10 秒零重编、密码学验真直接晋升正式发布
-    pwsh scripts/release.ps1 -Bump Minor          # 次版本自增 +1 (如 1.0.0 -> 1.1.0)
-    pwsh scripts/release.ps1 -Version 1.0.1       # 显式指定目标版本
+    pwsh scripts/release.ps1 -StageOnly -Install  # 本地预发试跑：在当前分支按目标版本构建、全量门禁并装机实测
+    pwsh scripts/release.ps1 -CloudRelease        # 正式云发版：合并 main、清理分支并触发 GitHub Actions 云发版流水线
+    pwsh scripts/release.ps1 -StageOnly -Bump Minor -Install
+    pwsh scripts/release.ps1 -PreRelease          # 发布 GitHub Pre-release 尝鲜测试版（不合入 main）
 #>
 param(
     [ValidateSet("Patch", "Minor", "Major")]
@@ -19,12 +23,16 @@ param(
     [Alias("Title")]
     [string]$ReleaseTitle = "",
     [string]$NextFeatureBranch = "",
-    [switch]$StageOnly = $false,             # Build Once 暂存预发模式：在当前分支完成单次构建/签名/冒烟/E2E 并落盘密码学凭证，不触碰 main/Tag/GitHub
-    [switch]$Promote = $false,               # Promote Artifact 零重编晋升模式：校验暂存凭证后 0 编译/0 重测，10 秒直接晋升正式发布
-    [switch]$Install = $false,               # 构建或晋升完成后自动静默安装至本机供实测或本地同步
+    [switch]$StageOnly = $false,             # 本地预发试跑模式：在当前分支完成单次构建/签名/冒烟/E2E，不触碰 main/Tag/GitHub
+    [switch]$CloudRelease = $false,          # 官方云发版模式：校验门禁 -> --no-ff 合入 main -> 推送 -> 清理短分支 -> 触发 GitHub Actions release.yml
+    [ValidateSet("x64", "arm64")]
+    [string]$CloudArch = "x64",              # -CloudRelease 触发云端流水线的目标架构
+    [ValidateSet("github-attestation", "release-signing", "bridge-self-sign")]
+    [string]$CloudSigningPolicy = "github-attestation", # -CloudRelease 触发云端流水线的信任与签名策略
+    [switch]$Install = $false,               # 本地试跑构建完成后自动静默安装至本机供实测
     [switch]$KeepSourceBranch = $false,      # 保留已合并的源专题分支（默认按 Trunk-Based 规范发版后自动清理）
     [switch]$LocalOnly = $false,             # 仅本地演练发版 (不推送到远端 Git，不发布 GitHub Release)
-    [switch]$SkipGitHubPublish = $false,     # 推送 Git 标签但跳过 GitHub Release 网页发布
+    [switch]$SkipGitHubPublish = $false,     # 跳过 GitHub Release 网页发布
     [switch]$CleanBuild = $false,            # 强制清理 build/ 并清空第三方 DLL 签名缓存执行全量冷编译
     [switch]$NoTestCache = $false,           # 强制忽略 CAT-TIA 测试通过凭证，执行全量冷复验
     [switch]$PreRelease = $false,            # 发布 GitHub Pre-release 测试版（不合入 main、不更新 Scoop/Winget 与官网稳定直链、不标 latest）
@@ -40,15 +48,37 @@ $ScriptDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Defi
 if (-not $ScriptDir) { $ScriptDir = (Get-Location).Path }
 Set-Location $ScriptDir
 
-if ($StageOnly -and $Promote) {
-    throw "参数冲突：-StageOnly 与 -Promote 不可同时指定。请先运行 -StageOnly 预发构建，实测通过后再运行 -Promote 零重编晋升。"
+if ($StageOnly -and $CloudRelease) {
+    throw "参数冲突：-StageOnly 与 -CloudRelease 不可同时指定。请先运行 -StageOnly -Install 本机试跑，确认无误后再运行 -CloudRelease 触发云发版。"
 }
-if ($Promote -and $CleanBuild) {
-    throw "参数冲突：-Promote 为零重编晋升模式，不可与 -CleanBuild 联用；如需冷编请运行 -StageOnly -CleanBuild。"
+if ($CloudRelease -and ($PreRelease -or $LocalOnly -or $CleanBuild)) {
+    throw "参数冲突：-CloudRelease 专用于触发正式版 GitHub Actions 云发版，不可与 -PreRelease / -LocalOnly / -CleanBuild 联用。"
+}
+
+# 硬门禁：正式版（Stable）禁止从本机直接发布至 GitHub Release，必须统一走 GitHub Actions 云端流水线！
+$IsLocalDirectStablePublish = (-not $StageOnly) -and (-not $CloudRelease) -and (-not $LocalOnly) -and (-not $PreRelease) -and (-not $SkipGitHubPublish) -and (-not ($Version -match '-(alpha|beta|rc)\.\d+$'))
+if ($IsLocalDirectStablePublish) {
+    throw "安全拦截：Stable 正式版已禁止从本机直接发布至 GitHub Release（本机产物缺少云端 Ed25519 SHA256SUMS.txt.sig 与 SLSA 证明，会导致存量客户端应用内更新验签熔断）。请使用：1) 本地试跑 pwsh scripts/release.ps1 -StageOnly -Install；2) 正式发版 pwsh scripts/release.ps1 -CloudRelease（走 .github/workflows/release.yml 云端流水线）。"
+}
+
+# 硬门禁：所有本地公开发布路径（如 -PreRelease 公开测试版）在修改 VERSION / Git / Tag 前必须具备 Ed25519 签发能力，
+# 杜绝在 GitHub Immutable Release 转正后缺失 SHA256SUMS.txt.sig 导致应用内自动更新断链。
+$ManifestSigner = Join-Path $ScriptDir "scripts\sign-release-manifest.mjs"
+$RequiresPublishedSig = (-not $StageOnly) -and (-not $CloudRelease) -and (-not $LocalOnly) -and (-not $SkipGitHubPublish)
+if ($RequiresPublishedSig) {
+    if (-not (Test-Path -LiteralPath $ManifestSigner -PathType Leaf)) {
+        throw "安全拦截：找不到官方清单签名脚本 ($ManifestSigner)，禁止公开发布缺少 SHA256SUMS.txt.sig 的版本。"
+    }
+    if (-not (Get-Command "node" -ErrorAction SilentlyContinue)) {
+        throw "安全拦截：未检测到 Node.js，无法执行 scripts/sign-release-manifest.mjs 签发与验签 SHA256SUMS.txt.sig。"
+    }
+    if ([string]::IsNullOrWhiteSpace($env:RELEASE_ED25519_PRIVATE_KEY)) {
+        throw "安全拦截：公开发布（含 -PreRelease 测试版）必须配置环境变量 RELEASE_ED25519_PRIVATE_KEY 以签发 SHA256SUMS.txt.sig（应用内自动更新验签必需）；若仅本地预演请使用 -StageOnly 或 -LocalOnly。"
+    }
 }
 
 . (Join-Path $PSScriptRoot "ReleaseArtifacts.ps1")
-. (Join-Path $PSScriptRoot "ReleasePromotion.ps1")
+. (Join-Path $PSScriptRoot "ReleaseHelpers.ps1")
 . (Join-Path $PSScriptRoot "WorkspaceLock.ps1")
 
 $GitNetArgs = @(Get-GitNetworkExtraArgs)
@@ -57,7 +87,7 @@ $UseNoTestCache = $NoTestCache -or $CleanBuild
 try {
 
 Write-Host "=======================================================" -ForegroundColor Cyan
-$ModeLabel = if ($StageOnly) { "Build-Once 预发暂存 (-StageOnly)" } elseif ($Promote) { "Promote Artifact 零重编晋升 (-Promote)" } else { "一键全自动正式发版" }
+$ModeLabel = if ($StageOnly) { "本地预发试跑 (-StageOnly)" } elseif ($CloudRelease) { "GitHub Actions 官方云发版 (-CloudRelease)" } elseif ($PreRelease) { "Pre-release 尝鲜测试版 (-PreRelease)" } else { "本地演练构建 (-LocalOnly)" }
 Write-Host " [INFO] Tools3000 DevOps 发版总控流水线 | 模式: $ModeLabel" -ForegroundColor Cyan
 Write-Host "=======================================================" -ForegroundColor Cyan
 
@@ -77,95 +107,103 @@ if ($DirtyFiles.Count -gt 0) {
     throw "发版流水线要求干净的工作区！"
 }
 
-# ── 模式分流：-Promote 零重编密码学晋升通道 vs 标准/StageOnly 构建通道 ──────────────
+# ── 模式分流：-CloudRelease 官方云发版通道 vs 本地试跑 / Pre-release 构建通道 ─────────
 $VersionFile = Join-Path $ScriptDir "VERSION"
 if (-not (Test-Path -LiteralPath $VersionFile)) {
     throw "缺少版本单一事实源: $VersionFile"
 }
 $CurrentVersion = (Get-Content -LiteralPath $VersionFile -Raw).Trim()
 $ReleaseDir = Join-Path $ScriptDir "release_assets"
-$StageManifestPath = Join-Path $ReleaseDir "release_stage_manifest.json"
 $HashTableRows = @()
 
-if ($Promote) {
-    Write-Host "[PROMOTE] 正在执行 Build-Once 密码学防篡改核验 (0 编译 · 0 重测)..." -ForegroundColor Cyan
-    $HeadCommitNow = (git rev-parse HEAD).Trim()
-    if ($LASTEXITCODE -ne 0) { throw "无法读取当前 HEAD 提交哈希！" }
-    $TreeHashNow = (git rev-parse 'HEAD^{tree}').Trim()
-    if ($LASTEXITCODE -ne 0) { throw "无法读取当前源码树哈希！" }
-
-    $MainIsAncestor = $true
-    if ($OriginalBranch -ne "main") {
-        git merge-base --is-ancestor main HEAD 2>$null
-        $MainIsAncestor = ($LASTEXITCODE -eq 0)
+if ($CloudRelease) {
+    $TargetVersion = if (-not [string]::IsNullOrWhiteSpace($Version)) { $Version.Trim().TrimStart('v') } else { $CurrentVersion }
+    $ParsedTarget = Parse-Tools3000SemVer -VersionText $TargetVersion
+    if ($null -eq $ParsedTarget -or $ParsedTarget.IsPreRelease) {
+        throw "安全拦截：-CloudRelease 仅允许发布稳定正式版 SemVer (X.Y.Z)，当前值: $TargetVersion"
     }
-
-    $StageCheck = Test-ReleaseStageManifest `
-        -ProjectRoot $ScriptDir `
-        -ManifestPath $StageManifestPath `
-        -CurrentHeadCommit $HeadCommitNow `
-        -CurrentTreeHash $TreeHashNow `
-        -CurrentVersion $CurrentVersion `
-        -MainIsAncestorOfHead $MainIsAncestor
-    if (-not $StageCheck.Valid) {
-        throw "晋升验真被 Fail-Closed 门禁拒绝：$($StageCheck.Reason)"
+    if ($TargetVersion -ne $CurrentVersion) {
+        throw "版本不一致：VERSION 文件为 $CurrentVersion，与指定云发版本 $TargetVersion 不符；请先通过 -StageOnly 预升版本并提交。"
     }
-
-    $StagedManifest = $StageCheck.Manifest
-    $TargetVersion = [string]$StagedManifest.targetVersion
-    $TargetTag = [string]$StagedManifest.targetTag
-    $IsPreRelease = $PreRelease -or ([bool]$StagedManifest.isPreRelease) -or ($TargetVersion -match '-(alpha|beta|rc)\.\d+$')
-    if ($IsPreRelease -and $OriginalBranch -eq "main") {
-        throw "安全拦截：严禁在 main 稳定主干直接晋升 Pre-release ($TargetTag)，请切换至 next 或独立重构分支。"
-    }
+    $TargetTag = "v$TargetVersion"
     $NotesFile = Join-Path $ScriptDir "docs\RELEASE_NOTES_$TargetTag.md"
-    if (-not (Test-Path -LiteralPath $NotesFile -PathType Leaf)) {
-        throw "晋升失败：找不到对应版本的发布说明文件 ($NotesFile)"
-    }
-    $TargetSetup = Join-Path $ScriptDir ($StagedManifest.artifacts.setupExe.relativePath -replace '/', '\')
-    $TargetZip = Join-Path $ScriptDir ($StagedManifest.artifacts.portableZip.relativePath -replace '/', '\')
-    $ChecksumFile = Join-Path $ScriptDir ($StagedManifest.artifacts.checksums.relativePath -replace '/', '\')
-    $ExpectedSetupExe = $TargetSetup
-    $ExpectedPortableZip = $TargetZip
-
-    # 实时复验外层安装包与全部 deploy_dist 二进制的 Authenticode 签名及 ProductVersion（绝不盲信陈旧标记）
-    $SignedReleaseInputs = @(
-        $TargetSetup
-    ) + @(Get-ChildItem "deploy_dist" -Include "*.exe", "*.dll" -Recurse -File | Select-Object -ExpandProperty FullName)
-    & (Join-Path $ScriptDir "scripts\sign-artifacts.ps1") `
-        -Paths $SignedReleaseInputs -VerifyOnly -Required
-    if ($LASTEXITCODE -ne 0) {
-        throw "晋升前实时 Authenticode 签名校验失败！"
-    }
-    & pwsh -File (Join-Path $ScriptDir "scripts\verify-version.ps1") -Tag $TargetTag -RequireBinary
-    if ($LASTEXITCODE -ne 0) {
-        throw "晋升前版本号单一事实源与二进制强校验 (verify-version.ps1) 失败！"
+    if (-not (Test-Path -LiteralPath $NotesFile -PathType Leaf) -or [string]::IsNullOrWhiteSpace((Get-Content -LiteralPath $NotesFile -Raw))) {
+        throw "缺少非空双语发布说明文件：$NotesFile，请补齐并提交后再执行 -CloudRelease。"
     }
 
-    foreach ($slotName in @("setupExe", "portableZip")) {
-        $entry = $StagedManifest.artifacts.$slotName
-        $leafName = Split-Path -Leaf ($entry.relativePath -replace '/', '\')
-        $h = ([string]$entry.sha256).ToLowerInvariant()
-        $HashTableRows += "| ``$leafName`` | ``$h`` | [VirusTotal 查验](https://www.virustotal.com/gui/file/$h) |"
-    }
-    Write-Host "[OK] 密码学晋升验真 100% 通过：源码树 ($($TreeHashNow.Substring(0,12)))、资产 SHA-256、签名与 ProductVersion=$TargetVersion 比特级一致！" -ForegroundColor Green
+    Write-Host "[CLOUD] 正在执行云发版前置版本与静态规范门禁 ($TargetTag)..." -ForegroundColor Cyan
+    & pwsh -File (Join-Path $ScriptDir "scripts\verify-version.ps1") -Tag $TargetTag
+    if ($LASTEXITCODE -ne 0) { throw "版本号单一事实源校验 (verify-version.ps1) 失败！" }
+    & node (Join-Path $ScriptDir "scripts\gates\run-static-gates.mjs")
+    if ($LASTEXITCODE -ne 0) { throw "静态质量门禁 (run-static-gates.mjs) 失败！" }
 
-    if ($IsPreRelease) {
-        Write-Host "[PRERELEASE] Pre-release 测试版零污染晋升：停留在当前演进分支 ($OriginalBranch)，严禁合并至 main 稳定主干" -ForegroundColor Yellow
-    } elseif ($OriginalBranch -ne "main") {
-        Write-Host "[GIT] 切换至 main 分支并执行 --no-ff 显式合并（零重编晋升）..." -ForegroundColor Cyan
+    # 校验远端尚不存在已发布的不可变正式版
+    $ExistingReleaseJson = ""
+    $GhCheckExit = 1
+    try {
+        $ExistingReleaseJson = (gh api "repos/yuan278501381/Tools3000/releases/tags/$TargetTag" 2>$null | Out-String)
+        $GhCheckExit = $LASTEXITCODE
+    } catch {
+        $GhCheckExit = 1
+    }
+    $global:LASTEXITCODE = 0
+    if ($GhCheckExit -eq 0 -and -not [string]::IsNullOrWhiteSpace($ExistingReleaseJson)) {
+        $RelObj = $ExistingReleaseJson | ConvertFrom-Json
+        if ($RelObj.draft -eq $false) {
+            throw "安全拦截：不可变正式版 GitHub Release $TargetTag 已存在 (id=$($RelObj.id))，请升级 VERSION 后再触发云发版！"
+        }
+    }
+
+    if ($OriginalBranch -ne "main") {
+        Write-Host "[GIT] 切换至 main 分支并执行 --no-ff 显式合并 ($OriginalBranch -> main)..." -ForegroundColor Cyan
         git checkout main
         if ($LASTEXITCODE -ne 0) { throw "切换至 main 分支失败！" }
-        git merge --no-ff $OriginalBranch -m "merge($OriginalBranch): 合并 $OriginalBranch 分支至 main 分支，发布 $TargetTag 正式版"
+        git merge --no-ff $OriginalBranch -m "merge($OriginalBranch): 合并 $OriginalBranch 分支至 main 分支，准备云端发布 $TargetTag 正式版"
         if ($LASTEXITCODE -ne 0) { throw "合并至 main 分支失败！" }
-
-        $MergedTreeHash = (git rev-parse 'HEAD^{tree}').Trim()
-        if ($MergedTreeHash -ne $TreeHashNow) {
-            throw "安全中止：合并后 main 源码树 ($MergedTreeHash) 与已实测暂存树 ($TreeHashNow) 不一致！禁止跳过编译直接发布。"
-        }
-        Write-Host "[OK] main 分支合并完成且源码树与已实测构建比特级 100% 一致" -ForegroundColor Green
     }
-} else {
+
+    Write-Host "[GIT] 正在推送 main 至远程 GitHub（Tag 与不可变 Release 将由云端流水线自动签发）..." -ForegroundColor Cyan
+    git @GitNetArgs push origin main
+    if ($LASTEXITCODE -ne 0) { throw "推送 main 分支失败！" }
+
+    if ($OriginalBranch -ne "main" -and -not $KeepSourceBranch) {
+        $RemoteSourceBranch = @(git @GitNetArgs ls-remote --heads origin $OriginalBranch)
+        if ($LASTEXITCODE -eq 0 -and $RemoteSourceBranch.Count -gt 0) {
+            git @GitNetArgs push origin --delete $OriginalBranch
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "[WARN] 远端分支 origin/$OriginalBranch 删除失败（不影响云发版触发）" -ForegroundColor Yellow
+            }
+        }
+        git branch -d $OriginalBranch
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "[WARN] 本地分支 $OriginalBranch 未被安全删除（请手动核查）" -ForegroundColor Yellow
+        } else {
+            Write-Host "[OK] 已按 Trunk-Based 规范清理已合并短期分支: $OriginalBranch" -ForegroundColor Green
+        }
+    }
+
+    Write-Host "[CLOUD] 正在触发 GitHub Actions 官方云发版流水线 (.github/workflows/release.yml)..." -ForegroundColor Cyan
+    gh workflow run release.yml --repo yuan278501381/Tools3000 --ref main `
+        -f "version=$TargetVersion" `
+        -f "arch=$CloudArch" `
+        -f "signing_policy=$CloudSigningPolicy" `
+        -f "publish_release=true"
+    if ($LASTEXITCODE -ne 0) {
+        throw "触发 GitHub Actions 云发版流水线失败！退出码: $LASTEXITCODE"
+    }
+
+    $ReleaseStopwatch.Stop()
+    $CloudSec = [math]::Round($ReleaseStopwatch.Elapsed.TotalSeconds, 1)
+    Write-Host "=======================================================" -ForegroundColor Green
+    Write-Host " [OK] Tools3000 $TargetTag 已成功提交至 GitHub Actions 官方云发版流水线！(耗时: ${CloudSec}s)" -ForegroundColor Green
+    Write-Host " - 目标架构与策略: $CloudArch · $CloudSigningPolicy" -ForegroundColor Green
+    Write-Host " - 流水线监控页: https://github.com/yuan278501381/Tools3000/actions/workflows/release.yml" -ForegroundColor Green
+    Write-Host " - 云端将自动产出 4 件套（Setup.exe / Portable.zip / SHA256SUMS.txt / SHA256SUMS.txt.sig）+ SLSA 溯源证明 + Scoop/Winget + Tag" -ForegroundColor Green
+    Write-Host " - 当前所在分支: main" -ForegroundColor Green
+    Write-Host "=======================================================" -ForegroundColor Green
+    return
+}
+
 # 1.5 Stage A (Verify-Before-Bump): 在修改 VERSION 与污染 Git 历史之前先完成前置业务验证并签发版本无关凭证
 #     -CleanBuild 时跳过 Stage A（交由 Stage B deploy.ps1 -CleanBuild 执行一次性全量冷跑）；
 #     -NoTestCache 时先清空历史旧凭证再执行 Stage A，使 Stage B 精准复用 Stage A 刚签发的新鲜凭证，全链路每个单元严格只跑 1 次！
@@ -697,49 +735,49 @@ Get-ChildItem -Path $ReleaseDir -File | Where-Object { $_.Name -like "Tools3000-
     $HashTableRows += "| ``$($_.Name)`` | ``$Hash`` | [VirusTotal 查验](https://www.virustotal.com/gui/file/$Hash) |"
 }
 $ChecksumFile = "$ReleaseDir\SHA256SUMS.txt"
-$Checksums | Out-File -FilePath $ChecksumFile -Encoding utf8
-Write-Host "[OK] 发布资产 3 件套已就绪并生成 SHA256 校验和" -ForegroundColor Green
+$ChecksumContent = ($Checksums -join "`n") + "`n"
+[System.IO.File]::WriteAllText($ChecksumFile, $ChecksumContent, [System.Text.Encoding]::ASCII)
 
-# 签发密码学暂存凭证 release_stage_manifest.json（供 -Promote 零重编 10 秒晋升验真）
-$StagedHeadCommit = (git rev-parse HEAD).Trim()
-$StagedTreeHash = (git rev-parse 'HEAD^{tree}').Trim()
-$null = Write-ReleaseStageManifest `
-    -ProjectRoot $ScriptDir `
-    -ManifestPath $StageManifestPath `
-    -TargetVersion $TargetVersion `
-    -TargetTag $TargetTag `
-    -SourceBranch (git branch --show-current).Trim() `
-    -HeadCommit $StagedHeadCommit `
-    -CodeTreeHash $StagedTreeHash `
-    -SetupExeRelPath "release_assets/Tools3000-$TargetTag-Setup.exe" `
-    -PortableZipRelPath "release_assets/Tools3000-$TargetTag-win-x64-portable.zip" `
-    -ChecksumsRelPath "release_assets/SHA256SUMS.txt" `
-    -BinaryRelPaths @("deploy_dist/Tools3000.exe", "deploy_dist/Tools3000_GpuiHost.exe", "deploy_dist/Tools3000_Service.exe", "deploy_dist/Tools3000Core.dll", "deploy_dist/Tools3000_Picasa_Viewer.exe", "deploy_dist/Tools3000_WindowKit.exe", "deploy_dist/Tools3000_ClipboardUi.dll") `
-    -IsPreRelease $IsPreRelease
-Write-Host "[OK] 已签发密码学暂存凭证: release_assets\release_stage_manifest.json (tree=$($StagedTreeHash.Substring(0,12)))" -ForegroundColor Green
+$ChecksumSigFile = "$ReleaseDir\SHA256SUMS.txt.sig"
+if (-not [string]::IsNullOrWhiteSpace($env:RELEASE_ED25519_PRIVATE_KEY)) {
+    if (-not (Test-Path -LiteralPath $ManifestSigner -PathType Leaf)) {
+        throw "找不到官方清单签名脚本: $ManifestSigner"
+    }
+    if (-not (Get-Command "node" -ErrorAction SilentlyContinue)) {
+        throw "未检测到 Node.js，无法执行 scripts/sign-release-manifest.mjs"
+    }
+    & node $ManifestSigner sign --manifest $ChecksumFile --out $ChecksumSigFile
+    if ($LASTEXITCODE -ne 0) { throw "Ed25519 清单签名失败 (exit=$LASTEXITCODE)！" }
+    & node $ManifestSigner verify --manifest $ChecksumFile --sig $ChecksumSigFile --artifacts-dir $ReleaseDir
+    if ($LASTEXITCODE -ne 0) { throw "Ed25519 清单签名与产物哈希闭环验签失败 (exit=$LASTEXITCODE)！" }
+    Write-Host "[OK] 发布资产 4 件套已就绪并通过 Ed25519 清单签名与 SHA-256 闭环验签" -ForegroundColor Green
+} elseif ($RequiresPublishedSig) {
+    throw "安全拦截：缺少环境变量 RELEASE_ED25519_PRIVATE_KEY，无法生成 SHA256SUMS.txt.sig，拒绝公开发布！"
+} else {
+    $ChecksumSigFile = ""
+    Write-Host "[OK] 本地试跑资产 3 件套已就绪并生成纯 ASCII SHA256 校验和（未配置 RELEASE_ED25519_PRIVATE_KEY，仅限本地试跑/演练）" -ForegroundColor Green
+}
 
 if ($StageOnly) {
     if ($Install) {
         $CliInstallerScript = Join-Path $ScriptDir "packaging\installer\install.ps1"
         if (Test-Path -LiteralPath $CliInstallerScript -PathType Leaf) {
-            Write-Host "[INSTALL] 正在将已签名预发安装包静默安装至本机供实测: $TargetSetup" -ForegroundColor Cyan
+            Write-Host "[INSTALL] 正在将本地试跑安装包静默安装至本机供实测: $TargetSetup" -ForegroundColor Cyan
             & pwsh -NoProfile -ExecutionPolicy Bypass -File $CliInstallerScript
-            if ($LASTEXITCODE -ne 0) { throw "本地静默安装预发版本失败！退出码: $LASTEXITCODE" }
+            if ($LASTEXITCODE -ne 0) { throw "本地静默安装试跑版本失败！退出码: $LASTEXITCODE" }
         }
     }
     $ReleaseStopwatch.Stop()
     $StageSec = [math]::Round($ReleaseStopwatch.Elapsed.TotalSeconds, 1)
     Write-Host "=======================================================" -ForegroundColor Green
-    Write-Host " [OK] Tools3000 $TargetTag 预发暂存构建与门禁全部通过！(耗时: ${StageSec}s)" -ForegroundColor Green
+    Write-Host " [OK] Tools3000 $TargetTag 本地预发试跑构建与门禁全部通过！(耗时: ${StageSec}s)" -ForegroundColor Green
     Write-Host " - 当前分支 (未触碰 main): $OriginalBranch" -ForegroundColor Green
-    Write-Host " - 预发安装包: $TargetSetup" -ForegroundColor Green
-    Write-Host " - 预发便携包: $TargetZip" -ForegroundColor Green
-    Write-Host " - 密码学凭证: $StageManifestPath" -ForegroundColor Green
-    Write-Host " - 实测无误后执行: pwsh scripts/release.ps1 -Promote  (10 秒零重编正式晋升发布)" -ForegroundColor Cyan
+    Write-Host " - 试跑安装包: $TargetSetup" -ForegroundColor Green
+    Write-Host " - 试跑便携包: $TargetZip" -ForegroundColor Green
+    Write-Host " - 实测无误后执行: pwsh scripts/release.ps1 -CloudRelease  (合并 main 并触发 GitHub Actions 云端透明构建 + Ed25519 .sig + SLSA 正式发版)" -ForegroundColor Cyan
     Write-Host "=======================================================" -ForegroundColor Green
     return
 }
-} # 结束 if ($Promote) ... else 构建分支
 
 # 9.1 在 Release Notes 中幂等写入 SHA-256 完整性校验与 VirusTotal 直链
 if (Set-ReleaseNotesIntegritySection -NotesFile $NotesFile -TargetTag $TargetTag -HashTableRows $HashTableRows) {
@@ -822,7 +860,13 @@ if (-not $LocalOnly) {
 
 # 11. GitHub Release 官方发布 — 强制三步草稿原子流 (draft=true -> 上传逐字节验真 -> PATCH draft=false)
 if (-not $LocalOnly -and -not $SkipGitHubPublish) {
-    Write-Host "[GITHUB] 以不可变三步草稿原子流发布官方 GitHub Release ($TargetTag)..." -ForegroundColor Cyan
+    if ([string]::IsNullOrWhiteSpace($ChecksumSigFile) -or -not (Test-Path -LiteralPath $ChecksumSigFile -PathType Leaf)) {
+        throw "发布前终审失败：缺少官方 Ed25519 签名文件 ($ChecksumSigFile)，禁止发布残缺的不可变 GitHub Release！"
+    }
+    & node $ManifestSigner verify --manifest $ChecksumFile --sig $ChecksumSigFile --artifacts-dir (Split-Path -Parent $ChecksumFile)
+    if ($LASTEXITCODE -ne 0) { throw "发布前终审失败：SHA256SUMS.txt.sig 验签未通过 (exit=$LASTEXITCODE)！" }
+
+    Write-Host "[GITHUB] 以不可变三步草稿原子流发布官方 GitHub Release ($TargetTag, 4 件套含 SHA256SUMS.txt.sig)..." -ForegroundColor Cyan
     $ActualTitle = if (-not [string]::IsNullOrWhiteSpace($ReleaseTitle)) {
         $ReleaseTitle
     } else {
@@ -837,7 +881,8 @@ if (-not $LocalOnly -and -not $SkipGitHubPublish) {
             "--notes-file", $NotesFile,
             "--asset", $TargetSetup,
             "--asset", $TargetZip,
-            "--asset", $ChecksumFile
+            "--asset", $ChecksumFile,
+            "--asset", $ChecksumSigFile
         )
         if ($IsPreRelease) {
             $PublishNodeArgs += @("--prerelease", "--no-latest")
@@ -855,12 +900,12 @@ if (-not $LocalOnly -and -not $SkipGitHubPublish) {
             throw "GitHub Release $TargetTag 已存在；正式发布资产不可覆盖。"
         }
         if ($IsPreRelease) {
-            gh release create $TargetTag $TargetSetup $TargetZip $ChecksumFile --draft --prerelease --title $ActualTitle --notes-file $NotesFile
+            gh release create $TargetTag $TargetSetup $TargetZip $ChecksumFile $ChecksumSigFile --draft --prerelease --title $ActualTitle --notes-file $NotesFile
             if ($LASTEXITCODE -ne 0) { throw "创建草稿 GitHub Pre-release 失败！" }
             gh release edit $TargetTag --draft=false --prerelease
             if ($LASTEXITCODE -ne 0) { throw "将草稿 GitHub Pre-release 切换为公开测试版失败！" }
         } else {
-            gh release create $TargetTag $TargetSetup $TargetZip $ChecksumFile --draft --title $ActualTitle --notes-file $NotesFile
+            gh release create $TargetTag $TargetSetup $TargetZip $ChecksumFile $ChecksumSigFile --draft --title $ActualTitle --notes-file $NotesFile
             if ($LASTEXITCODE -ne 0) { throw "创建草稿 GitHub Release 失败！" }
             gh release edit $TargetTag --draft=false --latest
             if ($LASTEXITCODE -ne 0) { throw "将草稿 GitHub Release 切换为正式版失败！" }
@@ -877,7 +922,8 @@ if (-not $LocalOnly -and -not $SkipGitHubPublish) {
             "--tag", $TargetTag,
             "--asset", $TargetSetup,
             "--asset", $TargetZip,
-            "--asset", $ChecksumFile
+            "--asset", $ChecksumFile,
+            "--asset", $ChecksumSigFile
         )
         & node @R2UploadArgs
         if ($LASTEXITCODE -ne 0) {

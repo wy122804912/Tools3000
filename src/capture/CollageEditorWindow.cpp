@@ -467,8 +467,7 @@ void CollageEditorWindow::actionPinToDesktop() {
     cv::Mat snapshot = composeExportImage();
     if (snapshot.empty()) return;
     close();
-    const POINT pos = PinWindow::calculateSmartSpawnPosition(snapshot.cols, snapshot.rows);
-    PinWindow::create(snapshot, pos.x, pos.y);
+    (void)PinWindow::createWithAutoFit(snapshot, PinSpawnOrigin::Collage);
 }
 
 void CollageEditorWindow::actionSaveAs() {
@@ -1022,6 +1021,7 @@ LRESULT CollageEditorWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
                 opts.saveToFile = false;
                 opts.recordHistory = false;
                 opts.afterSelectionAction = "toolbar";
+                opts.showShortcutHints = core::ConfigManager::instance().get<bool>("/capture/showShortcutHints", true);
                 opts.onImageCaptured = [](const cv::Mat& img, const CaptureRegion&) {
                     cv::Mat copy = img.clone();
                     core::MainThreadDispatcher::instance().postDeferred([copy = std::move(copy)]() mutable {

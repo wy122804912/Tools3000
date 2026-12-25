@@ -60,6 +60,8 @@
 #include "core/utils/TraceId.h"
 #include "core/utils/WinCallbackGuard.h"
 #include "core/utils/SharedGpuContext.h"
+#include "core/utils/ProcessShutdownCoordinator.h"
+#include "core/utils/SystemPowerPolicy.h"
 #include "core/utils/WinUtils.h"
 #include "core/utils/QuickLookSelectionProvider.h"
 #include "core/utils/QuickLookCompatPipeServer.h"
@@ -85,19 +87,27 @@
 #include "core/stats/PerformanceMonitor.h"
 #include "core/update/UpdateChecker.h"
 #include "core/utils/ShellContextMenuService.h"
+#include "core/utils/ShellIntegrationManager.h"
 #include "core/utils/FileLocksmithEngine.h"
 #include "core/diagnostics/FeedbackDiagnosticService.h"
 #include "core/diagnostics/FeedbackHistoryRpc.h"
+#include "core/diagnostics/FeedbackMediaRpc.h"
 #include "core/utils/SessionIsolation.h"
 #include "core/ipc/AutoStartPolicy.h"
 #include "tray/TrayIcon.h"
 #include "ui/ExplorerTypeToSearchBridge.h"
 #include "ui/IClipboardPopupHost.h"
+#include "ui/ClipboardPopupPolicy.h"
 #include "ui/SlintClipboardWindow.h"
 #include "ui/FileLocksmithWindow.h"
 #include "ui/QuickLookWindow.h"
+#include "ui/ShellActionCliDispatcher.h"
+#include "ui/ConfigDomainSyncHostWiring.h"
+#include "ui/DataDirMigrationRpc.h"
 #include "core/utils/OfficeAndPdfPreview.h"
 #include "ui/QuickLookPreviewHost.h"
+#include "ui/QuickLookOfficePdfWorker.h"
+#include "ui/QuickLookVideoHost.h"
 #include "ui/QuickTranslatePopupWindow.h"
 #include "ui/QuickTranslateZhConvertHelper.h"
 #include "ui/InPlaceTextReplacer.h"
@@ -139,6 +149,7 @@ static constexpr UINT_PTR TIMER_ID_EXIT_FOR_UPDATE = 0x4554;
 static constexpr UINT_PTR TIMER_ID_QUIET_IDLE_CLEANUP = 0x4558;
 static constexpr UINT_PTR TIMER_ID_PERIODIC_UPDATE_CHECK = 0x4559;
 static constexpr UINT_PTR TIMER_ID_UPDATE_DOWNLOAD_RETRY = 0x455A;
+static constexpr UINT_PTR TIMER_ID_CONFIG_DOMAIN_SYNC = 0x455B;
 static bool g_pendingUpdateCheckFromResume = false;
 
 // ── 前向声明 ─────────────────────────────────────────────────────────────────
@@ -168,6 +179,7 @@ static UINT g_wmLaunchWorkspaceRequest = 0;
 static UINT g_wmPinImageRequest = 0;
 static UINT g_wmOpenSettingsPageRequest = 0;
 static UINT g_wmOpenTodoListRequest = 0;
+static UINT g_wmShellActionRequest = 0;
 static constexpr wchar_t kLaunchWorkspaceBroadcastName[] = L"Tools3000_LaunchWorkspace_Request";
 static constexpr wchar_t kPinImageBroadcastName[] = L"Tools3000_PinImage_Request";
 static constexpr wchar_t kOpenSettingsPageBroadcastName[] = L"Tools3000_OpenSettingsPage_Request";
@@ -843,11 +855,11 @@ MultiImagePickOutcome pickFeedbackImageFilesOutOfProcess(size_t maxCount) {
     MultiImagePickOutcome outcome{};
     const bool isZh = tools3000::core::isUiLanguageChinese();
     const std::wstring title = isZh
-        ? L"选择要附加的截图文件（最多 5 张）"
-        : L"Select Screenshot Images (Up to 5)";
+        ? L"选择图片或短录屏附件"
+        : L"Select Images or Short Video Clip";
     const std::wstring filterLabel = isZh
-        ? L"图片文件 (*.png;*.jpg;*.jpeg;*.webp)"
-        : L"Image Files (*.png;*.jpg;*.jpeg;*.webp)";
+        ? L"图片与短录屏 (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.mp4;*.webm)"
+        : L"Images & Short Clips (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.mp4;*.webm)";
 
     const std::filesystem::path exePath = tools3000::core::WinUtils::getExePath();
     const std::wstring exeNameLower = tools3000::core::WinUtils::toLower(exePath.filename().wstring());
@@ -874,7 +886,7 @@ MultiImagePickOutcome pickFeedbackImageFilesOutOfProcess(size_t maxCount) {
         const nlohmann::json jobJson = {
             {"title", tools3000::core::WinUtils::wstringToUtf8(title)},
             {"filterLabel", tools3000::core::WinUtils::wstringToUtf8(filterLabel)},
-            {"filterPattern", "*.png;*.jpg;*.jpeg;*.webp"},
+            {"filterPattern", "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.mp4;*.webm"},
             {"maxCount", maxCount},
             {"resultPath", tools3000::core::WinUtils::pathToUtf8(resPath)}
         };
@@ -926,7 +938,7 @@ MultiImagePickOutcome pickFeedbackImageFilesOutOfProcess(size_t maxCount) {
     tools3000::core::FileDialogRequest fallbackReq{};
     fallbackReq.mode = tools3000::core::FileDialogMode::OpenFile;
     fallbackReq.title = title;
-    fallbackReq.filters = {{filterLabel, L"*.png;*.jpg;*.jpeg;*.webp"}};
+    fallbackReq.filters = {{filterLabel, L"*.png;*.jpg;*.jpeg;*.webp;*.gif;*.mp4;*.webm"}};
     const auto fallbackRes = tools3000::core::OutOfProcessFileDialog::show(fallbackReq);
     outcome.accepted = fallbackRes.accepted && !fallbackRes.selectedPath.empty();
     outcome.cancelled = fallbackRes.cancelled || !outcome.accepted;
@@ -943,6 +955,9 @@ MultiImagePickOutcome pickFeedbackImageFilesOutOfProcess(size_t maxCount) {
 // ─────────────────────────────────────────────────────────────────────────────
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/,
                     LPWSTR /*lpCmdLine*/, int /*nCmdShow*/) {
+    if (const auto migRc = tools3000::ui::tryRunDataDirMigrationWorkerFromCmdLine(); migRc.has_value()) return *migRc;
+    // 最早期挂载轻量全局异常过滤器，覆盖短命 --worker / --unlock / 单实例探测与提权交接退场路径，杜绝无堆栈静默崩溃
+    tools3000::core::CrashHandler::install(tools3000::core::WinUtils::getAppDataDirectory() / L"crashdumps");
     // 独立短命重型任务 Worker 子进程模式 (--worker=file-dialog|shell-action|shell-menu|preview-host|ocr|studio-export|record-encode|media-probe)
     // 跳过单实例互斥锁、全局钩子、托盘与主日志锁，由 OS 在退场后 100% 物理+虚拟双归零。
     if (const auto workerMode = commandLineStringValue(L"--worker="); workerMode.has_value() && !workerMode->empty()) {
@@ -986,6 +1001,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/,
                 OleUninitialize();
             }
             return previewExitCode;
+        }
+        if (*workerMode == L"office-pdf") {
+            // 独立隔离短命进程：调用本机 LibreOffice / PowerPoint / WPS 静默导出缓存 PDF
+            const auto jobPath = commandLinePathValue(L"--job=");
+            return jobPath ? tools3000::ui::runQuickLookOfficePdfWorker(*jobPath) : 1;
+        }
+        if (*workerMode == L"video-player") {
+            // 独立隔离 STA 子进程：动态加载 Windows 原生 MFPlay 硬解视频并严格隔离句柄
+            const HRESULT oleHr = OleInitialize(nullptr);
+            int videoExitCode = 1;
+            if (const auto jobPath = commandLinePathValue(L"--job="); jobPath.has_value()) {
+                videoExitCode = tools3000::ui::runQuickLookVideoPlayerWorker(*jobPath);
+            }
+            if (SUCCEEDED(oleHr)) {
+                OleUninitialize();
+            }
+            return videoExitCode;
         }
         if (*workerMode == L"shell-action" || *workerMode == L"shell-worker" || *workerMode == L"shell-menu") {
             const auto jobPath = commandLinePathValue(L"--job=");
@@ -1121,6 +1153,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/,
 
     // 显式声明全局 Application User Model ID (AUMID)，确保 Windows 10/11 任务栏与快捷方式精准绑定
     SetCurrentProcessExplicitAppUserModelID(L"Yy1.Tools3000");
+    // 声明主控宿主关机层级 (0x280, SHUTDOWN_NORETRY)：晚于子 UI 进程 (0x300) 收到系统关机广播，绝不重复重试阻塞
+    tools3000::core::ProcessShutdownCoordinator::applyProcessShutdownPriority(
+        tools3000::core::ProcessShutdownCoordinator::kHostShutdownLevel);
 
     // 同步桌面与开始菜单快捷方式 AUMID 属性，消除旧版快捷方式与图标缓存断层
     tools3000::core::WinUtils::syncApplicationShortcuts();
@@ -1133,9 +1168,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/,
     // 绑定当前进程树至 Job Object (带 KILL_ON_JOB_CLOSE 死亡绑定)
     tools3000::core::WinUtils::getProcessJobObject();
 
-    // ── 3. 崩溃处理器 ───────────────────────────────────────────────────
-    auto dumpDir = tools3000::core::WinUtils::getAppDataDirectory() / L"crashdumps";
-    tools3000::core::CrashHandler::install(dumpDir);
+    // ── 3. 崩溃处理器（重新锚定异常过滤器，防止 COM/子系统初始化覆写） ──
+    tools3000::core::CrashHandler::reinstallFilter();
 
     // ── 4. 预先探测语言设置以使首行日志即刻生效 ──────────────────────────
     std::string startupLanguage = "auto";
@@ -1346,6 +1380,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/,
             tools3000::core::Logger::shutdown();
             releaseSingleInstanceMutex();
             CoUninitialize();
+            // 全部持久化资源与单实例锁已安全释放，与正常退出路径保持一致跳过 LdrShutdownProcess 静态析构竞态
+            ::TerminateProcess(::GetCurrentProcess(), 0);
             return 0;
         }
         LOG_WARN("自动提权被取消或失败，以普通权限继续运行");
@@ -1371,13 +1407,22 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/,
     const auto cliLaunchWorkspace = extractLaunchWorkspaceArg();
     const auto cliPinImage = extractCliNamedArg(L"--pin-image");
     const auto cliOcrImage = extractCliNamedArg(L"--ocr-image");
+    const auto cliShellAction = tools3000::ui::extractCliShellActionArg(extractCliNamedArg);
     const auto cliOpenSettings = extractCliNamedArg(L"--open-settings");
     const bool silentStart = hasCommandLineFlag(L"--silent") ||
                              hasCommandLineFlag(L"--autostart") ||
                              cliLaunchWorkspace.has_value() ||
                              cliPinImage.has_value() ||
-                             cliOcrImage.has_value();
+                             cliOcrImage.has_value() ||
+                             cliShellAction.has_value();
     initializeSubsystems(hwndMessage);
+    if (cliShellAction.has_value()) {
+        const std::string actionCopy = cliShellAction->first;
+        const std::wstring targetCopy = cliShellAction->second;
+        tools3000::core::MainThreadDispatcher::instance().postDeferred([actionCopy, targetCopy]() {
+            tools3000::ui::dispatchShellContextAction(actionCopy, targetCopy);
+        });
+    }
     if (cliLaunchWorkspace.has_value() && !cliLaunchWorkspace->empty()) {
         const std::string wsIdUtf8 = tools3000::core::WinUtils::wstringToUtf8(*cliLaunchWorkspace);
         tools3000::core::MainThreadDispatcher::instance().post([wsIdUtf8]() {
@@ -1627,6 +1672,25 @@ bool checkSingleInstance() {
         return false;
     }
 
+    // 若携带 --search-folder / --quicklook / --dialog-add-favorite / --picasa-open，通过受控文件信标通知已有实例
+    if (const auto cliShellForward = tools3000::ui::extractCliShellActionArg(extractCliNamedArg); cliShellForward.has_value()) {
+        const std::wstring normTarget =
+            tools3000::core::ShellIntegrationManager::normalizeShellTargetPath(cliShellForward->second);
+        if (!normTarget.empty()) {
+            (void)tools3000::core::ShellIntegrationManager::writeCliActionRequest(
+                tools3000::ui::kShellActionCliFileName, cliShellForward->first, normTarget);
+            AllowSetForegroundWindow(ASFW_ANY);
+            const UINT msgShell = RegisterWindowMessageW(tools3000::ui::kShellActionBroadcastName);
+            HWND existing = findExistingHostWindow();
+            if (existing && msgShell != 0) {
+                PostMessageW(existing, msgShell, 0, 0);
+            } else if (msgShell != 0) {
+                PostMessageW(HWND_BROADCAST, msgShell, 0, 0);
+            }
+        }
+        return false;
+    }
+
     // 若携带 --open-settings <page> 参数，通知已有实例打开设置并跳转指定页签
     if (const auto pageArg = extractCliNamedArg(L"--open-settings"); pageArg.has_value() && !pageArg->empty()) {
         const auto cfgDir = tools3000::core::WinUtils::getConfigDirectory();
@@ -1832,12 +1896,17 @@ HWND createMessageWindow(HINSTANCE hInstance) {
         if (g_wmOpenTodoListRequest != 0) {
             ChangeWindowMessageFilterEx(hwnd, g_wmOpenTodoListRequest, MSGFLT_ALLOW, nullptr);
         }
+        g_wmShellActionRequest = RegisterWindowMessageW(tools3000::ui::kShellActionBroadcastName);
+        if (g_wmShellActionRequest != 0) {
+            ChangeWindowMessageFilterEx(hwnd, g_wmShellActionRequest, MSGFLT_ALLOW, nullptr);
+        }
     }
 
     return hwnd;
 }
 
 void initializeSubsystems(HWND hwnd) {
+    tools3000::ui::startHostConfigDomainSyncBridge(hwnd, TIMER_ID_CONFIG_DOMAIN_SYNC);
     g_hostThemeSubId = tools3000::core::EventBus::instance().subscribe<tools3000::core::ThemeChangedEvent>(
         [](const tools3000::core::ThemeChangedEvent& ev) {
             tools3000::core::WinUtils::applyNativeMenuTheme(ev.theme);
@@ -2480,6 +2549,7 @@ void initializeSubsystems(HWND hwnd) {
     {
         auto& hm = tools3000::core::HotkeyManager::instance();
         const bool captureEnabledAtLaunch = pm.isEnabledAtLaunch("capture");
+        // Open Translator 打开独立翻译工作台，完全不依赖 capture 截图插件，严禁被 capture 门禁联动关闭。
         hm.setHotkeysFeatureEnabled({
             "Screenshot",
             "Repeat Last Capture",
@@ -2495,7 +2565,6 @@ void initializeSubsystems(HWND hwnd) {
             "Mute System Audio",
             "Mute Microphone",
             "Translate Selection",
-            "Open Translator",
         }, captureEnabledAtLaunch);
         hm.setHotkeyFeatureEnabled("Pause Gestures", pm.isEnabledAtLaunch("gesture"));
     }
@@ -3139,6 +3208,78 @@ void initializeSubsystems(HWND hwnd) {
             return {{"ok", true}};
         });
 
+    tools3000::core::MessageBridge::instance().registerAsyncRawHostHandler(
+        "quicklook.renderOfficePdf",
+        [](const nlohmann::json& params) -> std::string {
+            const std::string pathUtf8 = jsonStringOr(params, "path");
+            if (pathUtf8.empty()) return R"({"ok":false,"error":"missing_path"})";
+            return tools3000::ui::QuickLookWindow::convertOfficeToPdfJson(
+                tools3000::core::WinUtils::utf8ToWstring(pathUtf8));
+        });
+
+    tools3000::core::MessageBridge::instance().registerHostHandler(
+        "quicklook.syncNativeHostRect",
+        [](const nlohmann::json& params) -> nlohmann::json {
+            const uint64_t hwndU64 = (params.is_object() && params.contains("hwnd") && params["hwnd"].is_number_unsigned())
+                ? params["hwnd"].get<uint64_t>() : 0;
+            const int left = jsonIntOr(params, "left", 0);
+            const int top = jsonIntOr(params, "top", 0);
+            const int right = jsonIntOr(params, "right", 0);
+            const int bottom = jsonIntOr(params, "bottom", 0);
+            const bool visible = jsonBoolOr(params, "visible", true);
+            tools3000::core::MainThreadDispatcher::instance().post([hwndU64, left, top, right, bottom, visible]() {
+                tools3000::ui::QuickLookWindow::instance().syncNativeHostViewportScreenRect(
+                    reinterpret_cast<HWND>(static_cast<uintptr_t>(hwndU64)),
+                    left, top, right, bottom, visible);
+            });
+            return {{"ok", true}};
+        });
+
+    tools3000::core::MessageBridge::instance().registerHostHandler(
+        "quicklook.videoStart",
+        [](const nlohmann::json& params) -> nlohmann::json {
+            const uint64_t hwndU64 = (params.is_object() && params.contains("hwnd") && params["hwnd"].is_number_unsigned())
+                ? params["hwnd"].get<uint64_t>() : 0;
+            const std::string pathUtf8 = jsonStringOr(params, "path");
+            const RECT rc{
+                jsonIntOr(params, "left", 100),
+                jsonIntOr(params, "top", 100),
+                jsonIntOr(params, "right", 800),
+                jsonIntOr(params, "bottom", 500)
+            };
+            const bool autoPlay = jsonBoolOr(params, "autoPlay", true);
+            const uint32_t volumePct = static_cast<uint32_t>(std::clamp(jsonIntOr(params, "volumePct", 80), 0, 100));
+            const bool muted = jsonBoolOr(params, "muted", false);
+            tools3000::core::MainThreadDispatcher::instance().post([hwndU64, pathUtf8, rc, autoPlay, volumePct, muted]() {
+                tools3000::ui::QuickLookWindow::instance().startVideoPlaybackForHwnd(
+                    reinterpret_cast<HWND>(static_cast<uintptr_t>(hwndU64)),
+                    tools3000::core::WinUtils::utf8ToWstring(pathUtf8),
+                    rc, autoPlay, volumePct, muted);
+            });
+            return {{"ok", true}};
+        });
+
+    tools3000::core::MessageBridge::instance().registerHostHandler(
+        "quicklook.videoControl",
+        [](const nlohmann::json& params) -> nlohmann::json {
+            const std::string action = jsonStringOr(params, "action");
+            const uint64_t seekMs = (params.is_object() && params.contains("seekMs") && params["seekMs"].is_number_unsigned())
+                ? params["seekMs"].get<uint64_t>()
+                : static_cast<uint64_t>(std::max<int64_t>(0, jsonIntOr(params, "seekMs", 0)));
+            const uint32_t volumePct = static_cast<uint32_t>(std::clamp(jsonIntOr(params, "volumePct", 80), 0, 100));
+            const bool muted = jsonBoolOr(params, "muted", false);
+            tools3000::core::MainThreadDispatcher::instance().post([action, seekMs, volumePct, muted]() {
+                tools3000::ui::QuickLookWindow::instance().controlVideoPlayback(action, seekMs, volumePct, muted);
+            });
+            return {{"ok", true}};
+        });
+
+    tools3000::core::MessageBridge::instance().registerRawHostHandler(
+        "quicklook.videoState",
+        [](const nlohmann::json&) -> std::string {
+            return tools3000::ui::QuickLookWindow::instance().getVideoPlaybackStateJson();
+        });
+
     // 注册打开诊断日志目录 IPC 处理器
     tools3000::core::MessageBridge::instance().registerHostHandler("app.openLogDir", [](const nlohmann::json&) -> nlohmann::json {
         std::filesystem::path logDir = tools3000::core::WinUtils::getLogDirectory();
@@ -3167,8 +3308,7 @@ void initializeSubsystems(HWND hwnd) {
         if (!std::filesystem::exists(target, ec)) {
             std::filesystem::create_directories(target, ec);
         }
-        const HINSTANCE hInst = ShellExecuteW(nullptr, L"open", target.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        const bool ok = reinterpret_cast<INT_PTR>(hInst) > 32;
+        const bool ok = tools3000::core::WinUtils::openDirectory(target.wstring());
         return {{"success", ok}, {"path", tools3000::core::WinUtils::wstringToUtf8(target.wstring())}};
     });
 
@@ -3235,180 +3375,14 @@ void initializeSubsystems(HWND hwnd) {
         return {{"success", true}, {"path", tools3000::core::WinUtils::pathToUtf8(dlgRes.selectedPath)}};
     });
 
-    // 方案 C 双轨应用内问题反馈与 10 维隐私脱敏诊断通道（全异步执行，绝不阻塞 UI 消息泵）
-    auto populateFeedbackScreenshots = [](const nlohmann::json& params,
-                                          tools3000::core::FeedbackSubmissionInput& in) {
-        if (!params.is_object() || !params.contains("screenshots") || !params["screenshots"].is_array()) {
-            return;
-        }
-        for (const auto& item : params["screenshots"]) {
-            if (in.screenshots.size() >= tools3000::core::FeedbackDiagnosticService::kMaxScreenshotAttachments) {
-                break;
-            }
-            if (!item.is_object()) continue;
-            tools3000::core::FeedbackScreenshotAttachment att{};
-            att.name = jsonStringOr(item, "name");
-            if (att.name.empty()) att.name = jsonStringOr(item, "fileName");
-            att.dataUri = jsonStringOr(item, "dataUri");
-            if (item.contains("size") && item["size"].is_number_unsigned()) {
-                att.byteSize = item["size"].get<size_t>();
-            }
-            if (!att.dataUri.empty()) {
-                in.screenshots.push_back(std::move(att));
-            }
-        }
-    };
-
-    tools3000::core::MessageBridge::instance().markMethodAsync("feedback.preview");
-    tools3000::core::MessageBridge::instance().registerHostHandler("feedback.preview", [populateFeedbackScreenshots](const nlohmann::json& params) -> nlohmann::json {
-        tools3000::core::FeedbackSubmissionInput in;
-        in.feedbackType = jsonStringOr(params, "feedbackType", "bug");
-        in.title = jsonStringOr(params, "title");
-        in.description = jsonStringOr(params, "description");
-        in.stepsToReproduce = jsonStringOr(params, "stepsToReproduce");
-        in.contact = jsonStringOr(params, "contact");
-        in.includeLogs = params.value("includeLogs", true);
-        in.submitChannel = jsonStringOr(params, "submitChannel", "github");
-        in.screenshotPath = jsonStringOr(params, "screenshotPath");
-        in.screenshotDataUri = jsonStringOr(params, "screenshotDataUri");
-        populateFeedbackScreenshots(params, in);
-        const auto preview = tools3000::core::FeedbackDiagnosticService::buildDiagnosticPreview(
-            in, tools3000::core::FeedbackDiagnosticService::kDefaultLogLines);
-        return {
-            {"ok", true},
-            {"environment", preview.environment},
-            {"redactedMainLog", preview.redactedMainLog},
-            {"redactedServiceLog", preview.redactedServiceLog},
-            {"redactedWindowKitLog", preview.redactedWindowKitLog},
-            {"redactedLatestCrash", preview.redactedLatestCrash},
-            {"markdownReport", preview.markdownReport},
-            {"githubIssueUrl", preview.githubIssueUrl},
-            {"totalRedactions", preview.totalRedactions},
-            {"relayConfigured", preview.relayConfigured},
-            {"relayEndpoint", preview.relayEndpoint},
-            {"bundleRequired", preview.bundleRequired}
-        };
-    });
-    tools3000::core::MessageBridge::instance().markMethodAsync("feedback.readClipboardImage");
-    tools3000::core::MessageBridge::instance().registerHostHandler("feedback.readClipboardImage", [](const nlohmann::json&) -> nlohmann::json {
-        const auto att = tools3000::core::FeedbackDiagnosticService::readClipboardImageAsDataUri();
-        return {
-            {"ok", att.ok},
-            {"tooLarge", att.tooLarge},
-            {"dataUri", att.dataUri},
-            {"fileName", att.fileName},
-            {"byteSize", att.byteSize}
-        };
-    });
-    tools3000::core::MessageBridge::instance().markMethodAsync("feedback.pickImageFiles");
-    tools3000::core::MessageBridge::instance().registerHostHandler("feedback.pickImageFiles", [](const nlohmann::json& params) -> nlohmann::json {
-        const size_t maxCount = std::clamp<size_t>(
-            params.is_object() ? params.value("maxCount", tools3000::core::FeedbackDiagnosticService::kMaxScreenshotAttachments)
-                               : tools3000::core::FeedbackDiagnosticService::kMaxScreenshotAttachments,
-            1u,
-            tools3000::core::FeedbackDiagnosticService::kMaxScreenshotAttachments);
-        const auto pickRes = pickFeedbackImageFilesOutOfProcess(maxCount);
-        if (!pickRes.accepted || pickRes.paths.empty()) {
-            return {
-                {"ok", true},
-                {"cancelled", true},
-                {"files", nlohmann::json::array()},
-                {"skippedOversized", 0},
-                {"skippedUnsupported", 0}
-            };
-        }
-        size_t skippedOversized = 0;
-        size_t skippedUnsupported = 0;
-        const auto attachments = tools3000::core::FeedbackDiagnosticService::loadImageFilesAsAttachments(
-            pickRes.paths,
-            maxCount,
-            tools3000::core::FeedbackDiagnosticService::kMaxScreenshotAttachmentBytes,
-            &skippedOversized,
-            &skippedUnsupported);
-        nlohmann::json filesArr = nlohmann::json::array();
-        for (const auto& att : attachments) {
-            filesArr.push_back({
-                {"name", att.name},
-                {"size", att.byteSize},
-                {"dataUri", att.dataUri}
-            });
-        }
-        return {
-            {"ok", true},
-            {"cancelled", false},
-            {"files", std::move(filesArr)},
-            {"skippedOversized", skippedOversized},
-            {"skippedUnsupported", skippedUnsupported}
-        };
-    });
-    tools3000::core::MessageBridge::instance().markMethodAsync("feedback.submit");
-    tools3000::core::MessageBridge::instance().registerHostHandler("feedback.submit", [populateFeedbackScreenshots](const nlohmann::json& params) -> nlohmann::json {
-        if (tools3000::core::Logger::instance()) {
-            tools3000::core::Logger::instance()->flush();
-        }
-        tools3000::core::FeedbackSubmissionInput in;
-        in.feedbackType = jsonStringOr(params, "feedbackType", "bug");
-        in.title = jsonStringOr(params, "title");
-        in.description = jsonStringOr(params, "description");
-        in.stepsToReproduce = jsonStringOr(params, "stepsToReproduce");
-        in.contact = jsonStringOr(params, "contact");
-        in.includeLogs = params.value("includeLogs", true);
-        in.submitChannel = jsonStringOr(params, "submitChannel", "github");
-        in.screenshotPath = jsonStringOr(params, "screenshotPath");
-        in.screenshotDataUri = jsonStringOr(params, "screenshotDataUri");
-        populateFeedbackScreenshots(params, in);
-        const auto res = tools3000::core::FeedbackDiagnosticService::submitFeedback(in);
-        return {
-            {"ok", res.ok},
-            {"mode", res.mode},
-            {"requestedChannel", res.requestedChannel},
-            {"relayFallbackReason", res.relayFallbackReason},
-            {"bundleRequired", res.bundleRequired},
-            {"trackingId", res.trackingId},
-            {"issueNumber", res.issueNumber},
-            {"issueUrl", res.issueUrl},
-            {"exportedBundlePath", res.exportedBundlePath},
-            {"exportedScreenshotPath", res.exportedScreenshotPath},
-            {"exportedScreenshotPaths", res.exportedScreenshotPaths},
-            {"copiedToClipboard", res.copiedToClipboard},
-            {"markdownReport", res.markdownReport},
-            {"errorMessage", res.errorMessage},
-            {"totalRedactions", res.totalRedactions}
-        };
-    });
-    tools3000::core::MessageBridge::instance().registerHostHandler("feedback.revealBundle", [](const nlohmann::json& params) -> nlohmann::json {
-        const std::string pathUtf8 = jsonStringOr(params, "path");
-        if (pathUtf8.empty()) return {{"success", false}};
-        const bool ok = tools3000::core::WinUtils::openFolderAndSelectItem(
-            tools3000::core::WinUtils::utf8ToWstring(pathUtf8));
-        return {{"success", ok}};
-    });
-    tools3000::core::MessageBridge::instance().registerHostHandler("feedback.copyBundleFiles", [](const nlohmann::json& params) -> nlohmann::json {
-        const std::string bundleUtf8 = jsonStringOr(params, "bundlePath");
-        const std::string shotUtf8 = jsonStringOr(params, "screenshotPath");
-        if (bundleUtf8.empty() && shotUtf8.empty()) return {{"success", false}};
-        const bool ok = tools3000::core::FeedbackDiagnosticService::copyDiagnosticFilesToClipboard(
-            bundleUtf8.empty() ? std::filesystem::path{} : tools3000::core::WinUtils::utf8ToPath(bundleUtf8),
-            shotUtf8.empty() ? std::filesystem::path{} : tools3000::core::WinUtils::utf8ToPath(shotUtf8));
-        return {{"success", ok}};
-    });
-    tools3000::core::MessageBridge::instance().registerHostHandler("feedback.openExternalUrl", [](const nlohmann::json& params) -> nlohmann::json {
-        const std::string url = jsonStringOr(params, "url");
-        const std::string urlLower = tools3000::core::WinUtils::toLower(url);
-        if (urlLower.rfind("https://github.com/yuan278501381/tools3000/", 0) != 0) {
-            return {{"success", false}, {"error", "untrusted_url"}};
-        }
-        // 打开预填 GitHub Issue 页面前自动重刷单个 .zip 诊断包到剪贴板（截图已内置于 .zip），
-        // 避免同时粘贴图片与 .zip 触发 GitHub Markdown 吞行导致 .zip 附件失效 404
-        const std::string bundleUtf8 = jsonStringOr(params, "bundlePath");
-        if (!bundleUtf8.empty()) {
-            (void)tools3000::core::FeedbackDiagnosticService::copyDiagnosticFilesToClipboard(
-                tools3000::core::WinUtils::utf8ToPath(bundleUtf8), {});
-        }
-        tools3000::core::WinUtils::openUrl(tools3000::core::WinUtils::utf8ToWstring(url));
-        return {{"success", true}};
-    });
+    // 方案 C/4A 双轨应用内问题反馈、多媒体附件（截图 + 短录屏）与 10 维隐私脱敏诊断通道
+    tools3000::core::registerFeedbackMediaRpcHandlers(
+        [](size_t maxCount) -> tools3000::core::FeedbackMediaPickResult {
+            const auto picked = pickFeedbackImageFilesOutOfProcess(maxCount);
+            return {picked.accepted, picked.cancelled, picked.paths};
+        });
     tools3000::core::registerFeedbackHistoryRpcHandlers();
+    tools3000::ui::registerDataDirMigrationRpcHandlers(hwnd, TIMER_ID_EXIT_FOR_UPDATE);
 
     // 注册导出诊断日志 IPC 处理器（模态保存框 + 磁盘合并解压必须在异步池执行，严禁阻塞 UI 消息泵）
     tools3000::core::MessageBridge::instance().markMethodAsync("app.exportLogs");
@@ -4380,6 +4354,7 @@ void initializeSubsystems(HWND hwnd) {
                 {"hidePinnedInOtherCategories", s.hidePinnedInOtherCategories},
                 {"hideOnBlur", s.hideOnBlur},
                 {"hideOnPaste", s.hideOnPaste},
+                {"hideOnPin", s.hideOnPin},
                 {"dedupEnabled", s.dedupEnabled},
                 {"promoteOnPaste", s.promoteOnPaste},
                 {"keepOpenAfterDrag", s.keepOpenAfterDrag},
@@ -4436,6 +4411,7 @@ void initializeSubsystems(HWND hwnd) {
             if (params.contains("hideOnPaste") && params["hideOnPaste"].is_boolean()) {
                 s.hideOnPaste = params["hideOnPaste"].get<bool>();
             }
+            if (params.contains("hideOnPin") && params["hideOnPin"].is_boolean()) s.hideOnPin = params["hideOnPin"].get<bool>();
             if (params.contains("dedupEnabled") && params["dedupEnabled"].is_boolean()) s.dedupEnabled = params["dedupEnabled"].get<bool>();
             if (params.contains("promoteOnPaste") && params["promoteOnPaste"].is_boolean()) s.promoteOnPaste = params["promoteOnPaste"].get<bool>();
             if (params.contains("keepOpenAfterDrag") && params["keepOpenAfterDrag"].is_boolean()) {
@@ -4445,62 +4421,12 @@ void initializeSubsystems(HWND hwnd) {
             if (params.contains("autoFocusSearchOnShow") && params["autoFocusSearchOnShow"].is_boolean()) s.autoFocusSearchOnShow = params["autoFocusSearchOnShow"].get<bool>();
             if (params.contains("clearQueryOnShow") && params["clearQueryOnShow"].is_boolean()) s.clearQueryOnShow = params["clearQueryOnShow"].get<bool>();
             (void)tools3000::clipboard::ClipboardManager::applyDensitySettingsPatch(s, params); // handles "listDensity", "rememberDensityPerCategory", "listDensityByCategory", "resetListDensityByCategory"
-            bool placementChanged = false;
-            if (params.contains("showPreviewPane") && params["showPreviewPane"].is_boolean()) {
-                s.showPreviewPane = params["showPreviewPane"].get<bool>();
-                placementChanged = true;
-            }
-            if (params.contains("minimalMode") && params["minimalMode"].is_boolean()) {
-                s.minimalMode = params["minimalMode"].get<bool>();
-                placementChanged = true;
-            }
             if (params.contains("hoverPreviewMode") && params["hoverPreviewMode"].is_string()) {
                 s.hoverPreviewMode = tools3000::clipboard::ClipboardManager::normalizeHoverPreviewMode(
                     params["hoverPreviewMode"].get<std::string>());
             }
-            if (params.contains("windowPositionMode") && params["windowPositionMode"].is_string()) {
-                s.windowPositionMode = params["windowPositionMode"].get<std::string>();
-                placementChanged = true;
-            }
-            if (params.contains("windowWidthDip") && params["windowWidthDip"].is_number_integer()) {
-                s.windowWidthDip = params["windowWidthDip"].get<int>();
-                if (!s.showPreviewPane || s.minimalMode) {
-                    s.singlePaneWidthDip = s.windowWidthDip;
-                } else {
-                    s.splitPaneWidthDip = s.windowWidthDip;
-                }
-                placementChanged = true;
-            }
-            if (params.contains("singlePaneWidthDip") && params["singlePaneWidthDip"].is_number_integer()) {
-                s.singlePaneWidthDip = params["singlePaneWidthDip"].get<int>();
-                placementChanged = true;
-            }
-            if (params.contains("splitPaneWidthDip") && params["splitPaneWidthDip"].is_number_integer()) {
-                s.splitPaneWidthDip = params["splitPaneWidthDip"].get<int>();
-                placementChanged = true;
-            }
-            if (params.contains("windowHeightDip") && params["windowHeightDip"].is_number_integer()) {
-                s.windowHeightDip = params["windowHeightDip"].get<int>();
-                placementChanged = true;
-            }
-            if (params.contains("fixedX") && params["fixedX"].is_number_integer()) {
-                s.fixedX = params["fixedX"].get<int>();
-                s.hasFixedAnchor = true;
-                placementChanged = true;
-            }
-            if (params.contains("fixedY") && params["fixedY"].is_number_integer()) {
-                s.fixedY = params["fixedY"].get<int>();
-                s.hasFixedAnchor = true;
-                placementChanged = true;
-            }
-            if (params.contains("fixedMonitorDevice") && params["fixedMonitorDevice"].is_string()) {
-                s.fixedMonitorDevice = params["fixedMonitorDevice"].get<std::string>();
-                placementChanged = true;
-            }
-            if (params.contains("lockWindowBounds") && params["lockWindowBounds"].is_boolean()) {
-                s.lockWindowBounds = params["lockWindowBounds"].get<bool>();
-                placementChanged = true;
-            }
+            // handles "showPreviewPane", "minimalMode", "windowPositionMode", "windowWidthDip", "singlePaneWidthDip", "splitPaneWidthDip", "windowHeightDip", "hasFixedAnchor", "fixedX", "fixedY", "fixedMonitorDevice", "lockWindowBounds"
+            const bool placementChanged = tools3000::ui::ClipboardPopupPolicy::applyPlacementSettingsPatch(s, params);
             if (params.contains("excludedApps") && params["excludedApps"].is_string()) s.excludedApps = params["excludedApps"].get<std::string>();
             bool pasteQueueConfigChanged = false;
             if (params.contains("pasteQueueHijackCtrlV") && params["pasteQueueHijackCtrlV"].is_boolean()) {
@@ -5160,6 +5086,16 @@ void initializeSubsystems(HWND hwnd) {
     // 6. 初始化本次启动获准加载的插件
     pm.initializePlugins();
 
+    // 独立翻译窗口打开命令归属主程序常驻（不依赖 capture 截图插件是否启用/卸载）
+    tools3000::core::MessageBridge::instance().registerHostHandler(
+        "translate.openWindow", [](const nlohmann::json& params) -> nlohmann::json {
+            const std::string text = params.is_object() ? params.value("text", std::string{}) : std::string{};
+            const bool autoTr = params.is_object() ? params.value("autoTranslate", !text.empty()) : false;
+            tools3000::core::EventBus::instance().publish(
+                tools3000::core::ActionOpenTranslatorEvent{text, autoTr});
+            return {{"success", true}};
+        });
+
     // 6.5. 启动前台窗口全屏/游戏感知守护（精准订阅 FOREGROUND 与 MOVESIZEEND..MINIMIZEEND，
     // 彻底避开 SCROLLINGSTART / CAPTURESTART / MENUSTART 等高频系统噪声污染 UI 主线程消息队列）
     g_fullscreenWinEventHook = SetWinEventHook(
@@ -5183,6 +5119,7 @@ void initializeSubsystems(HWND hwnd) {
 
     // 7. UI Overlay 初始化
     tools3000::ui::ToastOverlay::instance().initialize(GetModuleHandleW(nullptr));
+    tools3000::ui::notifyDataDirMigrationOrFallbackOnStartup();
     tools3000::ui::PasteQueueOverlay::instance().initialize(GetModuleHandleW(nullptr));
     {
         auto& pqOverlay = tools3000::ui::PasteQueueOverlay::instance();
@@ -5430,73 +5367,10 @@ void initializeSubsystems(HWND hwnd) {
     tools3000::core::WinUtils::scheduleQuietIdleTrim(5500);
 }
 
-/// 仅当用户显式开启 /search/stopServiceOnExit 时，在主程序退出收尾阶段平滑停止正在运行的
-/// Tools3000_SearchService Windows 服务（有限短超时防卡死退出；未开启或服务未运行时严格 0 唤醒、0 触碰）。
-void stopSearchServiceOnExitIfConfigured() {
-    if (!tools3000::core::ConfigManager::instance().get<bool>("/search/stopServiceOnExit", false)) {
-        return;
-    }
-
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) {
-        return;
-    }
-    struct ScmCloser {
-        SC_HANDLE h = nullptr;
-        ~ScmCloser() {
-            if (h) CloseServiceHandle(h);
-        }
-    } scmGuard{scm};
-
-    SC_HANDLE svc = OpenServiceW(scm, L"Tools3000_SearchService", SERVICE_QUERY_STATUS | SERVICE_STOP);
-    if (!svc) {
-        return;
-    }
-    ScmCloser svcGuard{svc};
-
-    SERVICE_STATUS_PROCESS ssp{};
-    DWORD bytesNeeded = 0;
-    if (!QueryServiceStatusEx(
-            svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &bytesNeeded)) {
-        return;
-    }
-    if (ssp.dwCurrentState != SERVICE_RUNNING && ssp.dwCurrentState != SERVICE_START_PENDING) {
-        return;
-    }
-
-    SERVICE_STATUS stopStatus{};
-    if (!ControlService(svc, SERVICE_CONTROL_STOP, &stopStatus)) {
-        const DWORD err = GetLastError();
-        if (err != ERROR_SERVICE_NOT_ACTIVE) {
-            LOG_WARN("Main: failed to request stop for Tools3000_SearchService on exit (err={})", err);
-        }
-        return;
-    }
-
-    constexpr DWORD kMaxWaitMs = 1500;
-    constexpr DWORD kPollStepMs = 75;
-    bool stopped = (stopStatus.dwCurrentState == SERVICE_STOPPED);
-    for (DWORD waited = 0; !stopped && waited < kMaxWaitMs; waited += kPollStepMs) {
-        Sleep(kPollStepMs);
-        SERVICE_STATUS_PROCESS pollSsp{};
-        DWORD pollBytes = 0;
-        if (!QueryServiceStatusEx(
-                svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&pollSsp), sizeof(pollSsp), &pollBytes)) {
-            break;
-        }
-        if (pollSsp.dwCurrentState == SERVICE_STOPPED) {
-            stopped = true;
-            break;
-        }
-    }
-    if (stopped) {
-        LOG_INFO("Main: Tools3000_SearchService stopped gracefully on app exit");
-    } else {
-        LOG_WARN("Main: timed out waiting for Tools3000_SearchService to stop on exit, proceeding with shutdown");
-    }
-}
-
 void shutdownSubsystems() {
+    const bool osShutdown =
+        tools3000::core::ProcessShutdownCoordinator::instance().isOsShutdownInProgress();
+    tools3000::core::ConfigDomainSyncBridge::instance().stop();
     tools3000::core::WinUtils::setQuietIdleTrimTrigger(nullptr);
     if (g_hostThemeSubId != 0) {
         tools3000::core::EventBus::instance().unsubscribeAndWait(g_hostThemeSubId);
@@ -5547,7 +5421,7 @@ void shutdownSubsystems() {
     tools3000::ui::CinemaZoomEngine::instance().shutdown();
     tools3000::core::LuaEngine::instance().shutdown();
     tools3000::core::PluginManager::instance().shutdownPlugins();
-    stopSearchServiceOnExitIfConfigured();
+    tools3000::core::ProcessShutdownCoordinator::stopSearchServiceOnExitIfConfigured(osShutdown);
     tools3000::core::HotkeyManager::instance().shutdown();
     tools3000::core::BuiltinCommandBus::instance().clearHandlers();
     tools3000::core::MonitorBrightnessController::instance().shutdown();
@@ -5565,7 +5439,9 @@ void shutdownSubsystems() {
     tools3000::core::RemoteMasterEngine::instance().shutdown();
     tools3000::core::WinUtils::emergencyFlushInputState();
     tools3000::core::StatsManager::instance().shutdown();
-    tools3000::core::backup::ConfigBackupService::instance().runAutoBackupOnExitIfEnabled();
+    if (!tools3000::core::ProcessShutdownCoordinator::shouldSkipCloudBackupOnExit(osShutdown)) {
+        tools3000::core::backup::ConfigBackupService::instance().runAutoBackupOnExitIfEnabled();
+    }
     tools3000::core::PerformanceMonitor::instance().stop();
     tools3000::core::MainThreadDispatcher::instance().shutdown();
     tools3000::core::ConfigManager::instance().shutdown();
@@ -5675,27 +5551,10 @@ static bool isAnyHostSurfaceActive() noexcept {
 }
 
 static void cleanupQuietIdleWorkingSet(HWND hwnd) {
-    // 若用户当前正在使用设置页、搜索窗、剪贴板或 QuickLook 等任一可见界面，
+    // 若用户当前正在使用设置页、搜索窗、剪贴板、QuickLook、截图/录屏浮层或正按住鼠标键，
     // 直接跳过本次工作集修剪，待全部界面真正隐藏后由 60s 水位守卫自然完成低内存回收。
+    (void)hwnd;
     if (isAnyHostSurfaceActive()) {
-        return;
-    }
-    // 活跃交互守卫：若截图/录屏选区遮罩可见、聚光灯活跃或鼠标键按下，顺延至静默期再回收。
-    const bool mousePressed =
-        ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
-        ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
-        ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0) ||
-        ((GetAsyncKeyState(VK_XBUTTON1) & 0x8000) != 0) ||
-        ((GetAsyncKeyState(VK_XBUTTON2) & 0x8000) != 0);
-    const bool overlayBusy =
-        tools3000::core::KeyboardHook::instance().isAnyCaptureOverlayVisible() ||
-        tools3000::core::KeyboardHook::instance().isRecordingMode() ||
-        tools3000::ui::SpotlightOverlay::instance().isActive() ||
-        tools3000::ui::ScreenAnnotatorOverlay::instance().isActive();
-    if (mousePressed || overlayBusy) {
-        if (hwnd && IsWindow(hwnd)) {
-            SetTimer(hwnd, TIMER_ID_QUIET_IDLE_CLEANUP, 3000, nullptr);
-        }
         return;
     }
 
@@ -5785,6 +5644,16 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     }
 
     if (msg == WM_TIMER) {
+        if (tools3000::core::ProcessShutdownCoordinator::instance().isOsShutdownInProgress() &&
+            (wParam == tools3000::tray::TrayIcon::TIMER_ID_TRAY_RETRY ||
+             wParam == tools3000::core::HotkeyManager::TIMER_ID_RECONCILE_RETRY ||
+             wParam == TIMER_ID_PERIODIC_UPDATE_CHECK ||
+             wParam == TIMER_ID_UPDATE_DOWNLOAD_RETRY ||
+             wParam == TIMER_ID_FULLSCREEN_GUARD ||
+             wParam == TIMER_ID_QUIET_IDLE_CLEANUP)) {
+            KillTimer(hwnd, wParam);
+            return 0;
+        }
         if (wParam == TIMER_ID_PERFORMANCE_BASELINE) {
             KillTimer(hwnd, TIMER_ID_PERFORMANCE_BASELINE);
             if (auto& gpui = tools3000::ui::NativeUiHostClient::gpuiInstance(); gpui.isConnected()) {
@@ -5827,6 +5696,11 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             cleanupQuietIdleWorkingSet(hwnd);
             return 0;
         }
+        if (wParam == TIMER_ID_CONFIG_DOMAIN_SYNC) {
+            KillTimer(hwnd, TIMER_ID_CONFIG_DOMAIN_SYNC);
+            tools3000::core::ConfigDomainSyncBridge::instance().flushPending();
+            return 0;
+        }
         if (wParam == TIMER_ID_PERIODIC_UPDATE_CHECK) {
             // 无论是休眠唤醒 20s 延迟触发还是 30 分钟常规心跳，触发后均恢复 30 分钟稳态周期
             const bool isResume = std::exchange(g_pendingUpdateCheckFromResume, false);
@@ -5847,6 +5721,16 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         }
         if (wParam == tools3000::tray::TrayIcon::TIMER_ID_TRAY_RETRY) {
             tools3000::tray::TrayIcon::instance().ensureCreated(hwnd);
+            return 0;
+        }
+        if (wParam == tools3000::core::HotkeyManager::TIMER_ID_RECONCILE_RETRY) {
+            const auto summary = tools3000::core::HotkeyManager::instance().handleReconcileTimer();
+            if (summary.recovered > 0) {
+                tools3000::core::MessageBridge::instance().pushEvent("hotkeys:changed", {
+                    {"source", "reconcile_timer"},
+                    {"recovered", summary.recovered},
+                });
+            }
             return 0;
         }
     }
@@ -5985,6 +5869,14 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     }
 
     if (tools3000::ui::dev_toolbox_host::handleSettingsRequest(msg, wParam, lParam, showSettingsWindow)) return 0;
+
+    if (g_wmShellActionRequest != 0 && msg == g_wmShellActionRequest) {
+        if (const auto req = tools3000::core::ShellIntegrationManager::consumeCliActionRequest(tools3000::ui::kShellActionCliFileName);
+            req.has_value()) {
+            tools3000::ui::dispatchShellContextAction(req->first, req->second);
+        }
+        return 0;
+    }
     if (g_wmOpenSettingsPageRequest != 0 && msg == g_wmOpenSettingsPageRequest) {
         const auto reqPath = tools3000::core::WinUtils::getConfigDirectory() / L"cli_open_settings.json";
         std::ifstream ifs(reqPath, std::ios::binary);
@@ -6052,10 +5944,15 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     }
 
     if (msg == WM_WTSSESSION_CHANGE) {
-        tools3000::clipboard::ClipboardManager::instance().lockPasswords();
-        tools3000::core::EventBus::instance().publish(tools3000::core::CancelTransientUiEvent{});
-        tools3000::core::EventBus::instance().publish(tools3000::core::SystemSessionChangedEvent{static_cast<uint32_t>(wParam)});
-        if (wParam == WTS_SESSION_LOCK || wParam == WTS_SESSION_LOGOFF) {
+        const auto sessionEvent = static_cast<uint32_t>(wParam);
+        if (tools3000::core::SystemPowerPolicy::shouldBroadcastSessionInterruption(sessionEvent)) {
+            tools3000::clipboard::ClipboardManager::instance().lockPasswords();
+            tools3000::core::EventBus::instance().publish(tools3000::core::SystemSessionChangedEvent{sessionEvent});
+        }
+        if (tools3000::core::SystemPowerPolicy::shouldCancelTransientUiOnSessionChange(sessionEvent)) {
+            tools3000::core::EventBus::instance().publish(tools3000::core::CancelTransientUiEvent{});
+        }
+        if (tools3000::core::SystemPowerPolicy::isSessionDepartureEvent(sessionEvent)) {
             LOG_INFO("检测到 Windows 系统会话锁屏或注销 (0x{:X})，主动挂起渲染并释放物理内存", wParam);
             tools3000::keyboard_remapper::KeyboardRemapper::instance().resetRuntimeState();
             tools3000::keyboard_remapper::MouseRemapper::instance().resetRuntimeState();
@@ -6082,13 +5979,19 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                     tools3000::ui::CinemaZoomEngine::instance().handleSystemInterruption("display_off");
                     tools3000::ui::SpotlightOverlay::instance().dismiss();
                     tools3000::ui::ScreenAnnotatorOverlay::instance().exitAndClear();
+                } else if (setting->Data[0] == 1) {
+                    LOG_INFO("Display power on detected (GUID_CONSOLE_DISPLAY_STATE=1)");
                 }
             }
             return TRUE;
         }
+        const auto powerEvent = static_cast<uint32_t>(wParam);
+        if (!tools3000::core::SystemPowerPolicy::shouldBroadcastPowerInterruption(powerEvent)) {
+            return TRUE;
+        }
+        tools3000::core::EventBus::instance().publish(tools3000::core::SystemPowerChangedEvent{powerEvent});
         tools3000::core::EventBus::instance().publish(tools3000::core::CancelTransientUiEvent{});
-        tools3000::core::EventBus::instance().publish(tools3000::core::SystemPowerChangedEvent{static_cast<uint32_t>(wParam)});
-        if (wParam == PBT_APMSUSPEND) {
+        if (tools3000::core::SystemPowerPolicy::isPowerSuspendEvent(powerEvent)) {
             tools3000::clipboard::ClipboardManager::instance().lockPasswords();
             LOG_INFO("检测到系统进入休眠或睡眠 (0x{:X})，主动挂起渲染并释放物理内存", wParam);
             tools3000::keyboard_remapper::KeyboardRemapper::instance().resetRuntimeState();
@@ -6097,7 +6000,7 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             tools3000::ui::SpotlightOverlay::instance().dismiss();
             tools3000::ui::ScreenAnnotatorOverlay::instance().exitAndClear();
             tools3000::core::WinUtils::trimWorkingSet();
-        } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+        } else if (tools3000::core::SystemPowerPolicy::isPowerResumeEvent(powerEvent)) {
             LOG_INFO("检测到系统从休眠或睡眠中唤醒 (0x{:X})，防御性重置输入拦截状态", wParam);
             // 延迟 20 秒等待 Wi-Fi / DHCP 网络恢复就绪后再静默检查更新与补拉失败下载
             g_pendingUpdateCheckFromResume = true;
@@ -6107,11 +6010,58 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         return TRUE;
     }
 
+    if (msg == WM_QUERYENDSESSION) {
+        tools3000::core::ProcessShutdownCoordinator::instance().onQueryEndSession();
+        tools3000::ui::NativeUiHostClient::gpuiInstance().setAutoRestartEnabled(false);
+        LOG_INFO("收到系统关机询问 (WM_QUERYENDSESSION, lParam=0x{:X})，放行并暂停子进程自动重启", static_cast<uint64_t>(lParam));
+        return TRUE;
+    }
+
+    if (msg == WM_ENDSESSION) {
+        const bool ending = (wParam != FALSE);
+        const DWORD flags = static_cast<DWORD>(lParam);
+        auto& coord = tools3000::core::ProcessShutdownCoordinator::instance();
+        coord.onEndSession(ending, flags);
+        if (!ending) {
+            tools3000::ui::NativeUiHostClient::gpuiInstance().setAutoRestartEnabled(true);
+            LOG_INFO("系统关机已取消 (WM_ENDSESSION=FALSE)，恢复子进程守护");
+            return 0;
+        }
+        LOG_INFO("收到系统确认关机 (WM_ENDSESSION=TRUE, flags=0x{:X})，启动极速关机快车道", flags);
+        tools3000::core::FastShutdownCallbacks cbs;
+        cbs.detachHooksAndShell = [hwnd]() {
+            EndMenu();
+            tools3000::core::KeyboardHook::instance().fastDetachForOsShutdown();
+            tools3000::core::MouseHook::instance().fastDetachForOsShutdown();
+            if (g_fullscreenWinEventHook) { UnhookWinEvent(g_fullscreenWinEventHook); g_fullscreenWinEventHook = nullptr; }
+            if (g_fullscreenMoveSizeHook) { UnhookWinEvent(g_fullscreenMoveSizeHook); g_fullscreenMoveSizeHook = nullptr; }
+            tools3000::core::HotkeyManager::instance().shutdown();
+            tools3000::tray::TrayIcon::instance().fastDestroyForOsShutdown();
+            KillTimer(hwnd, TIMER_ID_FULLSCREEN_GUARD);
+            KillTimer(hwnd, TIMER_ID_PERIODIC_UPDATE_CHECK);
+            KillTimer(hwnd, TIMER_ID_UPDATE_DOWNLOAD_RETRY);
+            KillTimer(hwnd, tools3000::tray::TrayIcon::TIMER_ID_TRAY_RETRY);
+            KillTimer(hwnd, tools3000::core::HotkeyManager::TIMER_ID_RECONCILE_RETRY);
+        };
+        cbs.flushLocalState = []() {
+            (void)tools3000::core::ConfigManager::instance().flush();
+            tools3000::core::StatsManager::instance().flushForShutdown();
+        };
+        cbs.finalizeCleanMarkerAndLogs = []() {
+            tools3000::core::CrashSessionTracker::markCleanShutdownIfArmed();
+            tools3000::core::Logger::flush();
+        };
+        coord.executeFastShutdown(cbs);
+        return 0;
+    }
+
     if (msg == WM_CLOSE || msg == WM_DESTROY) {
         EndMenu();
         KillTimer(hwnd, TIMER_ID_FULLSCREEN_GUARD);
         KillTimer(hwnd, TIMER_ID_PERIODIC_UPDATE_CHECK);
         KillTimer(hwnd, TIMER_ID_UPDATE_DOWNLOAD_RETRY);
+        KillTimer(hwnd, TIMER_ID_CONFIG_DOMAIN_SYNC);
+        KillTimer(hwnd, tools3000::core::HotkeyManager::TIMER_ID_RECONCILE_RETRY);
         if (g_fullscreenWinEventHook) {
             UnhookWinEvent(g_fullscreenWinEventHook);
             g_fullscreenWinEventHook = nullptr;

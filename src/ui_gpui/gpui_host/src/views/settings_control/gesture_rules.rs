@@ -4,6 +4,19 @@
 
 use super::*;
 
+/// 精简规则列表中的冗长描述文本，避免与左侧手势轨迹/动作名称重复导致行行 `...` 截断
+fn condense_gesture_rule_desc(raw_desc: &str, action_name: &str) -> String {
+    let t = raw_desc.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case(action_name.trim()) { return String::new(); }
+    let prefixes = [
+        i18n::t_or_str("", "按住右键向上滚动滚轮", "Hold right button and scroll up to "),
+        i18n::t_or_str("", "按住右键向下滚动滚轮", "Hold right button and scroll down to "),
+        i18n::t_or_str("", "按住右键", "Hold right button to "),
+    ];
+    let s = prefixes.iter().find_map(|p| t.strip_prefix(p.as_str())).unwrap_or(t).trim();
+    if s.is_empty() || s.eq_ignore_ascii_case(action_name.trim()) { String::new() } else { s.to_string() }
+}
+
 impl SettingsAppView {
     /// 鼠标手势 Tab 1「手势规则」世界级 Master-Detail 工作台：
     /// 左侧作用目标树（全局 / 免打扰禁用 / 指定应用 / 特殊区域）+ 右侧一体化目标头栏、紧凑触发药丸条与列对齐手势表
@@ -289,9 +302,9 @@ impl SettingsAppView {
         let cat_specs: [(&'static str, String); 9] = [
             ("all", i18n::tr_zh_str("全部")),
             ("right", i18n::tr_zh_str("右键")),
-            ("shape", i18n::tr_zh_str("自由形状")),
+            ("shape", i18n::t_or_str("", "形状", "Shapes")),
             ("rocker", i18n::t_or_str("gesture.category.rocker", "摇杆", "Rocker")),
-            ("suffix", i18n::t_or_str("gesture.category.suffix", "末端组合", "Suffix Combo")),
+            ("suffix", i18n::t_or_str("", "组合", "Combos")),
             ("middle", i18n::tr_zh_str("中键")),
             ("xbutton", i18n::tr_zh_str("侧键")),
             ("edge", i18n::tr_zh_str("边缘")),
@@ -2089,11 +2102,11 @@ impl SettingsAppView {
                 let use_wide_5col = table_mode == GestureTableLayoutMode::WideFiveCol;
                 let use_medium_2row = table_mode == GestureTableLayoutMode::MediumStackedContent;
                 let use_narrow_card = table_mode == GestureTableLayoutMode::NarrowCard;
-                let col_track_w = crate::typography::spx(if use_wide_5col { 158.0 } else { 146.0 });
-                let col_exec_w = crate::typography::spx(186.0);
-                let col_sw_w = crate::typography::spx(56.0);
-                let col_ops_w = crate::typography::spx(104.0);
-                let col_right_combined_w = crate::typography::spx(152.0);
+                let col_track_w = crate::typography::spx(if use_wide_5col { 138.0 } else { 130.0 });
+                let col_exec_w = crate::typography::spx(150.0);
+                let col_sw_w = crate::typography::spx(48.0);
+                let col_ops_w = crate::typography::spx(94.0);
+                let col_right_combined_w = crate::typography::spx(142.0);
 
                 let app_inherit_toolbar_el =
                     self.render_app_inheritance_toolbar(&active_profile_name, inherit_summary, pal, cx);
@@ -2108,6 +2121,8 @@ impl SettingsAppView {
                 );
                 let has_inherited_rows = inherited_section_el.is_some();
 
+                let gst_facet_ui = self.build_gesture_category_facet_bar(&mappings, &cat_specs, pal, cx);
+
                 let rules_table_card = elevated_card(pal)
                     .min_w_0()
                     .overflow_hidden()
@@ -2115,74 +2130,59 @@ impl SettingsAppView {
                     .gap(px(10.0))
                     // 应用专属规则的分层继承概览与来源筛选栏
                     .children(app_inherit_toolbar_el)
-                    // 工具栏：分类筛选 + 搜索框 + （应用规则模式下的录制按钮）
+                    // 工具栏：搜索框 + 极简「筛选」Portal 下拉（9 分类自动裁剪 0 值）+ 导入/导出 + 录制按钮
                     .child(
-                        div()
-                            .flex()
-                            .when(is_narrow, |d| d.flex_col())
-                            .when(!is_narrow, |d| d.flex_row_dir().items_center().justify_between())
-                            .gap(px(8.0))
+                        h_dir()
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
                             .child(
-                                segmented_track(pal).flex_wrap().children(cat_specs.iter().map(|(cid, lbl)| {
-                                    let active = self.gesture_filter_cat == *cid;
-                                    let next_cat = *cid;
-                                    segmented_item(
-                                        SharedString::from(format!("gst-cat-{cid}")),
-                                        lbl.clone(),
-                                        active,
-                                        24.0,
-                                        pal,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.gesture_filter_cat = next_cat;
-                                        cx.notify();
-                                    }))
+                                div()
+                                    .flex_1()
+                                    .min_w(px(160.0))
+                                    .child(t3k_input(&gst_search_inp, BTN_H_COMPACT).cleanable(true)),
+                            )
+                            .when_some(gst_facet_ui.trigger, |bar, el| bar.child(el))
+                            .child(
+                                std_button(
+                                    "gst-tbl-import",
+                                    i18n::t_or_str("", "导入", "Import"),
+                                    BTN_H_COMPACT,
+                                )
+                                .outline()
+                                .icon(t3k_btn_icon("download"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_gesture_import_profile(cx);
                                 })),
                             )
-                            .child(
-                                h_dir()
-                                    .flex_1()
-                                    .min_w(px(150.0))
-                                    .gap(px(6.0))
-                                    .items_center()
-                                    .child(div().flex_1().min_w_0().child(t3k_input(&gst_search_inp, BTN_H_COMPACT).cleanable(true)))
-                                    .child(
-                                        std_button(
-                                            "gst-tbl-import",
-                                            i18n::t_or_str("", "导入", "Import"),
-                                            BTN_H_COMPACT,
-                                        )
-                                        .outline()
-                                        .icon(t3k_btn_icon("download"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.trigger_gesture_import_profile(cx);
+                            .child({
+                                let prof_exp = active_profile_name.clone();
+                                std_button(
+                                    "gst-tbl-export",
+                                    i18n::t_or_str("", "导出", "Export"),
+                                    BTN_H_COMPACT,
+                                )
+                                .outline()
+                                .icon(t3k_btn_icon("upload"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.trigger_gesture_export_profile(prof_exp.clone(), cx);
+                                }))
+                            })
+                            .when(selected_rule_pair.is_some(), |r| {
+                                r.child(
+                                    std_button("gst-toggle-editor-app", i18n::tr_zh_str("录制新手势"), BTN_H_COMPACT)
+                                        .primary()
+                                        .icon(t3k_btn_icon("plus"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_new_gesture_editor(window, cx);
                                         })),
-                                    )
-                                    .child({
-                                        let prof_exp = active_profile_name.clone();
-                                        std_button(
-                                            "gst-tbl-export",
-                                            i18n::t_or_str("", "导出", "Export"),
-                                            BTN_H_COMPACT,
-                                        )
-                                        .outline()
-                                        .icon(t3k_btn_icon("upload"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.trigger_gesture_export_profile(prof_exp.clone(), cx);
-                                        }))
-                                    })
-                                    .when(selected_rule_pair.is_some(), |r| {
-                                        r.child(
-                                            std_button("gst-toggle-editor-app", i18n::tr_zh_str("录制新手势"), BTN_H_COMPACT)
-                                                .primary()
-                                                .icon(t3k_btn_icon("plus"))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.open_new_gesture_editor(window, cx);
-                                                })),
-                                        )
-                                    }),
-                            ),
+                                )
+                            }),
                     )
+                    // 按需浮现当前激活的触发方式可关闭筛选 Chip（常态 0 行噪音）
+                    .when_some(gst_facet_ui.signal_strip, |card, el| card.child(el))
                     // 仅在「摇杆」分类视图下展开：经典鼠标摇杆方案一键套用卡片区（其他分类零噪点）
                     .when(self.gesture_filter_cat == "rocker", |card| {
                         let prof_dis = active_profile_name.clone();
@@ -2651,12 +2651,13 @@ impl SettingsAppView {
                                 let action_val = m.get("action").cloned().unwrap_or_else(|| json!({}));
                                 let atype = action_val.get("type").and_then(Value::as_i64).unwrap_or(-1);
                                 let (aname, abdg, adet) = format_gesture_action_summary(&action_val, &self.domains);
-                                let adesc = localize_gesture_preset_text(
+                                let adesc_raw = localize_gesture_preset_text(
                                     action_val
                                         .get("description")
                                         .and_then(Value::as_str)
                                         .unwrap_or(""),
                                 );
+                                let adesc = condense_gesture_rule_desc(&adesc_raw, &aname);
                                 let (pfx, pretty_track) = self.format_gesture_code_pretty_with_shapes(&code);
                                 let track_badge = compact_gesture_badge(&pfx, &pretty_track);
                                 let row_is_rocker = is_rocker_gesture_code(&code);
@@ -2693,7 +2694,7 @@ impl SettingsAppView {
                                 let show_detail_text = !adet.is_empty() && adet != aname;
                                 let exec_content_el: AnyElement =
                                     if atype == 0 && !adet.is_empty() && adet != i18n::tr_zh_str("未配置按键") {
-                                        kbd_combo_compact(&adet, pal).into_any_element()
+                                        kbd_combo(&adet, pal).into_any_element()
                                     } else {
                                         h_dir()
                                             .min_w_0()
@@ -3023,27 +3024,20 @@ impl SettingsAppView {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .overflow_hidden()
-                                                    .gap(px(4.0))
+                                                    .gap(px(2.0))
                                                     .child(title_badges_row)
                                                     .child(
                                                         h_dir()
                                                             .w_full()
                                                             .min_w_0()
                                                             .overflow_hidden()
+                                                            .py(px(3.5))
                                                             .gap(px(8.0))
                                                             .items_center()
                                                             .child(exec_content_el)
-                                                            .when(!adesc.is_empty(), |r| {
-                                                                r.child(
-                                                                    div()
-                                                                        .flex_1()
-                                                                        .min_w_0()
-                                                                        .truncate()
-                                                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
-                                                                        .text_color(pal.text_muted)
-                                                                        .child(adesc),
-                                                                )
-                                                            }),
+                                                    .when(!adesc.is_empty(), |r| {
+                                                        r.child(truncated_text_with_tooltip(SharedString::from(format!("gst-desc-m-{orig_idx}")), adesc.clone(), crate::typography::TYPE_CAPTION, FontWeight::MEDIUM, pal.text_muted).flex_1())
+                                                    }),
                                                     ),
                                             )
                                             .child(
@@ -3065,21 +3059,14 @@ impl SettingsAppView {
                                                     .gap(px(2.0))
                                                     .child(title_badges_row)
                                                     .when(!adesc.is_empty(), |col| {
-                                                        col.child(
-                                                            div()
-                                                                .w_full()
-                                                                .min_w_0()
-                                                                .truncate()
-                                                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
-                                                                .text_color(pal.text_muted)
-                                                                .child(adesc),
-                                                        )
+                                                        col.child(truncated_text_with_tooltip(SharedString::from(format!("gst-desc-w-{orig_idx}")), adesc.clone(), crate::typography::TYPE_CAPTION, FontWeight::MEDIUM, pal.text_muted).w_full())
                                                     }),
                                             )
                                             .child(
                                                 h_dir()
                                                     .when(use_wide_5col, |d| d.w(col_exec_w).flex_shrink_0().overflow_hidden())
                                                     .min_w_0()
+                                                    .py(px(3.5))
                                                     .gap(px(6.0))
                                                     .items_center()
                                                     .child(exec_content_el),

@@ -20,6 +20,15 @@ import worker, {
   MODULE_CATALOG,
   FEEDBACK_ASSET_CHUNK_CHARS,
   FEEDBACK_MAX_ISSUE_BODY_CHARS,
+  FEEDBACK_MAX_BODY_BYTES,
+  FEEDBACK_MAX_SINGLE_IMAGE_BYTES,
+  FEEDBACK_MAX_TOTAL_MEDIA_BYTES,
+  FEEDBACK_MAX_CLIPS,
+  isAnimatedWebpBytes,
+  matchesMediaMagicBytes,
+  parseSingleByteRange,
+  renderFeedbackWatchHtml,
+  buildFeedbackIssueMarkdown,
   getUtcCalendarBuckets,
   extractStatMutations,
   extractStatIncrements,
@@ -42,6 +51,7 @@ import worker, {
   redactFeedbackTextServerFallback,
   FEEDBACK_STATUS_MAX_IDS,
   FEEDBACK_STATUS_CACHE_TTL_SEC,
+  FEEDBACK_STATUS_FRESH_CACHE_TTL_SEC,
   parseFeedbackStatusIds,
   summarizeFeedbackReplyBody,
   pickLatestHumanReply,
@@ -933,6 +943,8 @@ function createFeedbackMockD1() {
   const rateBuckets = new Map();  // bucket_key -> { count, updated_at }
   const assets = new Map();       // asset_id -> { asset_id, mime_type, byte_size, chunk_count, created_at, expires_at }
   const assetChunks = new Map();  // asset_id -> Map<seq, data_b64>
+  const blockedHashes = new Map(); // sha256 -> { sha256, reason, created_at }
+  const issueAssets = new Map();   // `${issue_number}:${asset_id}` -> { issue_number, asset_id, sha256, created_at }
 
   function execStmt(sql, params) {
     const normalized = sql.replace(/\s+/g, ' ').trim();
@@ -1050,11 +1062,83 @@ function createFeedbackMockD1() {
       return { meta: { changes: existed ? 1 : 0 } };
     }
 
+    if (normalized.startsWith('SELECT sha256 FROM feedback_blocked_hashes WHERE sha256 = ?1')) {
+      const row = blockedHashes.get(String(params[0]).toLowerCase());
+      return row ? { sha256: row.sha256 } : null;
+    }
+
+    if (normalized.startsWith('INSERT OR REPLACE INTO feedback_blocked_hashes')) {
+      const [sha256, reason, created_at] = params;
+      const key = String(sha256).toLowerCase();
+      blockedHashes.set(key, { sha256: key, reason: String(reason), created_at: Number(created_at) });
+      return { meta: { changes: 1 } };
+    }
+
+    if (normalized.startsWith('INSERT OR IGNORE INTO feedback_issue_assets')) {
+      const [issue_number, asset_id, sha256, created_at] = params;
+      const key = `${Number(issue_number)}:${String(asset_id)}`;
+      if (!issueAssets.has(key)) {
+        issueAssets.set(key, {
+          issue_number: Number(issue_number),
+          asset_id: String(asset_id),
+          sha256: String(sha256 || '').toLowerCase(),
+          created_at: Number(created_at),
+        });
+        return { meta: { changes: 1 } };
+      }
+      return { meta: { changes: 0 } };
+    }
+
+    if (normalized.startsWith('SELECT asset_id, sha256 FROM feedback_issue_assets WHERE issue_number = ?1')) {
+      const num = Number(params[0]);
+      const results = [];
+      for (const row of issueAssets.values()) {
+        if (row.issue_number === num) {
+          results.push({ asset_id: row.asset_id, sha256: row.sha256 });
+        }
+      }
+      return { results };
+    }
+
+    if (normalized.startsWith('SELECT sha256 FROM feedback_issue_assets WHERE asset_id = ?1')) {
+      const id = String(params[0]);
+      for (const row of issueAssets.values()) {
+        if (row.asset_id === id) {
+          return { sha256: row.sha256 };
+        }
+      }
+      return null;
+    }
+
+    if (normalized.startsWith('DELETE FROM feedback_issue_assets WHERE issue_number = ?1')) {
+      const num = Number(params[0]);
+      let removed = 0;
+      for (const [k, row] of issueAssets.entries()) {
+        if (row.issue_number === num) {
+          issueAssets.delete(k);
+          removed++;
+        }
+      }
+      return { meta: { changes: removed } };
+    }
+
+    if (normalized.startsWith('DELETE FROM feedback_issue_assets WHERE asset_id = ?1')) {
+      const id = String(params[0]);
+      let removed = 0;
+      for (const [k, row] of issueAssets.entries()) {
+        if (row.asset_id === id) {
+          issueAssets.delete(k);
+          removed++;
+        }
+      }
+      return { meta: { changes: removed } };
+    }
+
     throw new Error(`Unhandled mock D1 SQL: ${normalized}`);
   }
 
   return {
-    tables: { nonces, rateBuckets, assets, assetChunks },
+    tables: { nonces, rateBuckets, assets, assetChunks, blockedHashes, issueAssets },
     prepare(sql) {
       return {
         bind(...params) {
@@ -1276,12 +1360,23 @@ test('POST /v1/feedback validates image magic bytes, rejects forged payloads, an
   assert.equal(forgedResp.status, 400);
   assert.deepEqual(await forgedResp.json(), { ok: false, error: 'invalid_screenshot_magic' });
 
-  // 4. Full multi-screenshot submission including a large (> 512 KiB base64) PNG split across 2 D1 chunks + GitHub #265
-  const bigPngBytes = new Uint8Array(450 * 1024); // ~600 KiB base64 -> splits into 2 chunks at 512 KiB boundary
-  bigPngBytes.set([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A], 0);
-  for (let i = 8; i < bigPngBytes.length; i++) {
-    bigPngBytes[i] = (i * 31) & 0xFF;
+  // 4. Full multi-screenshot submission including a large (> 512 KiB base64) structurally valid PNG split across 2 D1 chunks + GitHub #265
+  const baseValidPng = Buffer.from(VALID_1X1_PNG_DATA_URI.split(',')[1], 'base64');
+  const idatPayloadLen = 450 * 1024;
+  const bigPngBytes = new Uint8Array(33 + 12 + idatPayloadLen + 12);
+  bigPngBytes.set(baseValidPng.subarray(0, 33), 0); // 8B PNG sig + 25B valid 1x1 IHDR
+  // Valid IDAT chunk carrying 450 KiB payload so base64 exceeds 512 KiB chunk threshold
+  const idatOff = 33;
+  bigPngBytes[idatOff] = (idatPayloadLen >>> 24) & 0xFF;
+  bigPngBytes[idatOff + 1] = (idatPayloadLen >>> 16) & 0xFF;
+  bigPngBytes[idatOff + 2] = (idatPayloadLen >>> 8) & 0xFF;
+  bigPngBytes[idatOff + 3] = idatPayloadLen & 0xFF;
+  bigPngBytes.set([0x49, 0x44, 0x41, 0x54], idatOff + 4); // "IDAT"
+  for (let i = 0; i < idatPayloadLen; i++) {
+    bigPngBytes[idatOff + 8 + i] = (i * 31) & 0xFF;
   }
+  bigPngBytes.set([0x00, 0x00, 0x00, 0x00], idatOff + 8 + idatPayloadLen); // CRC32 slot
+  bigPngBytes.set(baseValidPng.subarray(baseValidPng.length - 12), idatOff + 12 + idatPayloadLen); // 12B IEND
   const bigPngB64 = Buffer.from(bigPngBytes).toString('base64');
   assert.ok(bigPngB64.length > FEEDBACK_ASSET_CHUNK_CHARS);
 
@@ -2024,6 +2119,175 @@ test('GET /v1/feedback/status aggregates public issue states, skips PRs/404, fet
     { waitUntil() {} }
   );
   assert.equal(postResp.status, 405);
+});
+
+test('GET /v1/feedback/status supports ?fresh=1 and Cache-Control: no-cache to bypass 300s cache with 10s anti-abuse micro-cache and refreshes main cache', async () => {
+  let nowSec = 1_766_583_554;
+  let upstreamCalls = 0;
+  let phase = 'initial';
+
+  const fakeFetch = async (url) => {
+    upstreamCalls += 1;
+    if (url.endsWith('/issues/497')) {
+      if (phase === 'initial') {
+        return new Response(JSON.stringify({
+          number: 497,
+          state: 'open',
+          state_reason: null,
+          title: '[Feature] Issue 497',
+          html_url: 'https://github.com/yuan278501381/Tools3000/issues/497',
+          labels: [{ name: 'via-in-app' }],
+          comments: 0,
+          updated_at: '2026-12-24T13:30:00Z',
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (phase === 'closed_not_planned') {
+        return new Response(JSON.stringify({
+          number: 497,
+          state: 'closed',
+          state_reason: 'not_planned',
+          title: '[Feature] Issue 497',
+          html_url: 'https://github.com/yuan278501381/Tools3000/issues/497',
+          labels: [{ name: 'via-in-app' }],
+          comments: 1,
+          updated_at: '2026-12-24T13:35:00Z',
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({
+        number: 497,
+        state: 'open',
+        state_reason: 'reopened',
+        title: '[Feature] Issue 497',
+        html_url: 'https://github.com/yuan278501381/Tools3000/issues/497',
+        labels: [{ name: 'via-in-app' }],
+        comments: 2,
+        updated_at: '2026-12-24T13:36:00Z',
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (url.includes('/issues/497/comments?per_page=30&page=1')) {
+      return new Response(JSON.stringify([
+        {
+          user: { login: 'yuan278501381', type: 'User' },
+          author_association: 'OWNER',
+          body: phase === 'closed_not_planned' ? '暂不计划实现该特性' : '已重新开启评估',
+          created_at: '2026-12-24T13:34:50Z',
+        },
+      ]), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('Unexpected', { status: 500 });
+  };
+
+  const cacheStore = new Map();
+  const pendingWaitUntils = [];
+  const flushWaitUntils = async () => {
+    while (pendingWaitUntils.length > 0) {
+      await Promise.all(pendingWaitUntils.splice(0));
+    }
+  };
+  const ctx = {
+    waitUntil(p) {
+      pendingWaitUntils.push(Promise.resolve(p));
+    },
+  };
+
+  const origCaches = globalThis.caches;
+  globalThis.caches = {
+    default: {
+      async match(req) {
+        const entry = cacheStore.get(req.url);
+        if (!entry) return undefined;
+        if (nowSec >= entry.expiresAt) {
+          cacheStore.delete(req.url);
+          return undefined;
+        }
+        return entry.response.clone();
+      },
+      async put(req, resp) {
+        const cc = resp.headers.get('cache-control') || '';
+        const m = /max-age=(\d+)/i.exec(cc);
+        const maxAge = m ? Number.parseInt(m[1], 10) : 0;
+        cacheStore.set(req.url, {
+          response: resp.clone(),
+          maxAge,
+          expiresAt: nowSec + maxAge,
+        });
+      },
+    },
+  };
+
+  try {
+    const mainKey = 'https://api.tools3000.org/__internal/feedback-status-v1?ids=497';
+    const freshKey = 'https://api.tools3000.org/__internal/feedback-status-fresh-v1?ids=497';
+
+    // 1. 首次普通请求：命中 GitHub (open/0 评论)，仅写主 300s 缓存键，不污染 fresh 键
+    const req1 = new Request('https://api.tools3000.org/v1/feedback/status?ids=497');
+    const resp1 = await handleFeedbackStatusGet(req1, new URL(req1.url), {}, ctx, fakeFetch);
+    await flushWaitUntils();
+    assert.equal(resp1.status, 200);
+    assert.equal(resp1.headers.get('cache-control'), `public, max-age=${FEEDBACK_STATUS_CACHE_TTL_SEC}`);
+    const body1 = await resp1.json();
+    assert.equal(body1.items['497'].state, 'open');
+    assert.equal(upstreamCalls, 1);
+    assert.equal(cacheStore.get(mainKey)?.maxAge, FEEDBACK_STATUS_CACHE_TTL_SEC);
+    assert.equal(cacheStore.has(freshKey), false);
+
+    // 2. GitHub 上维护者回复并关闭为 not_planned；此时普通请求仍命中 300s 主缓存
+    phase = 'closed_not_planned';
+    nowSec += 5;
+    const req2 = new Request('https://api.tools3000.org/v1/feedback/status?ids=497');
+    const resp2 = await handleFeedbackStatusGet(req2, new URL(req2.url), {}, ctx, fakeFetch);
+    const body2 = await resp2.json();
+    assert.equal(body2.items['497'].state, 'open');
+    assert.equal(upstreamCalls, 1);
+
+    // 3. 手动点击「刷新进度」携带 ?fresh=1：绕过 300s 主缓存实时拉取 GitHub，并同步回写主 300s 缓存与 10s 防刷键
+    const reqFresh1 = new Request('https://api.tools3000.org/v1/feedback/status?ids=497&fresh=1');
+    const respFresh1 = await handleFeedbackStatusGet(reqFresh1, new URL(reqFresh1.url), {}, ctx, fakeFetch);
+    await flushWaitUntils();
+    assert.equal(respFresh1.status, 200);
+    assert.equal(respFresh1.headers.get('cache-control'), `public, max-age=${FEEDBACK_STATUS_FRESH_CACHE_TTL_SEC}`);
+    const bodyFresh1 = await respFresh1.json();
+    assert.equal(bodyFresh1.cacheTtlSeconds, FEEDBACK_STATUS_FRESH_CACHE_TTL_SEC);
+    assert.equal(bodyFresh1.items['497'].state, 'closed');
+    assert.equal(bodyFresh1.items['497'].stateReason, 'not_planned');
+    assert.equal(bodyFresh1.items['497'].latestReplyAuthor, 'yuan278501381');
+    assert.ok(bodyFresh1.items['497'].latestReplyBody.includes('暂不计划'));
+    assert.equal(upstreamCalls, 3); // issue + comments
+    assert.equal(cacheStore.get(freshKey)?.maxAge, FEEDBACK_STATUS_FRESH_CACHE_TTL_SEC);
+    assert.equal(cacheStore.get(mainKey)?.maxAge, FEEDBACK_STATUS_CACHE_TTL_SEC);
+
+    // 4. 10 秒防刷窗口内连续 ?fresh=1 命中防刷微缓存，不消耗 GitHub Token
+    nowSec += 4;
+    const reqFresh2 = new Request('https://api.tools3000.org/v1/feedback/status?ids=497&fresh=1');
+    const respFresh2 = await handleFeedbackStatusGet(reqFresh2, new URL(reqFresh2.url), {}, ctx, fakeFetch);
+    const bodyFresh2 = await respFresh2.json();
+    assert.equal(bodyFresh2.items['497'].stateReason, 'not_planned');
+    assert.equal(upstreamCalls, 3);
+
+    // 5. 普通请求现已命中被最新响应覆盖的主 300s 缓存，直接看到 not_planned
+    const req3 = new Request('https://api.tools3000.org/v1/feedback/status?ids=497');
+    const resp3 = await handleFeedbackStatusGet(req3, new URL(req3.url), {}, ctx, fakeFetch);
+    const body3 = await resp3.json();
+    assert.equal(body3.items['497'].state, 'closed');
+    assert.equal(body3.items['497'].stateReason, 'not_planned');
+    assert.equal(upstreamCalls, 3);
+
+    // 6. 超过 10s 防刷窗口后，仅凭 Cache-Control: no-cache 同样绕过主 300s 缓存实时拉取最新状态
+    phase = 'reopened';
+    nowSec += FEEDBACK_STATUS_FRESH_CACHE_TTL_SEC + 1;
+    const reqNoCache = new Request('https://api.tools3000.org/v1/feedback/status?ids=497', {
+      headers: { 'Cache-Control': 'no-cache' },
+    });
+    const respNoCache = await handleFeedbackStatusGet(reqNoCache, new URL(reqNoCache.url), {}, ctx, fakeFetch);
+    await flushWaitUntils();
+    const bodyNoCache = await respNoCache.json();
+    assert.equal(bodyNoCache.items['497'].state, 'open');
+    assert.equal(bodyNoCache.items['497'].stateReason, 'reopened');
+    assert.ok(bodyNoCache.items['497'].latestReplyBody.includes('重新开启'));
+    assert.equal(upstreamCalls, 5);
+  } finally {
+    globalThis.caches = origCaches;
+  }
 });
 
 test('MODULE_CATALOG v5 adds 9 granular feature-usage codes (c>=5), expands MAX_MODULES_PER_REQUEST, supports cu=1 delta, and isolates denominators', () => {
@@ -2936,4 +3200,318 @@ test('aggregateStatsRows exposes 12-week ISO weeklySeries, dauDayBeforeYesterday
   assert.ok(html.includes('前日: 125'));
   assert.ok(html.includes('上上周: 410'));
   assert.equal(/\p{Extended_Pictographic}/u.test(html), false);
+});
+
+test('short clip media magic bytes, animated WebP detection, and RFC 9110 Range parser enforce strict security contracts', () => {
+  assert.equal(FEEDBACK_MAX_BODY_BYTES, 12 * 1024 * 1024);
+  assert.equal(FEEDBACK_MAX_SINGLE_IMAGE_BYTES, 5 * 1024 * 1024);
+  assert.equal(FEEDBACK_MAX_TOTAL_MEDIA_BYTES, 8 * 1024 * 1024);
+  assert.equal(FEEDBACK_MAX_CLIPS, 1);
+
+  // GIF87a & GIF89a
+  assert.equal(matchesMediaMagicBytes('image/gif', new TextEncoder().encode('GIF89a\x01\x00\x01\x00')), true);
+  assert.equal(matchesMediaMagicBytes('image/gif', new TextEncoder().encode('GIF87a\x01\x00\x01\x00')), true);
+  assert.equal(matchesMediaMagicBytes('image/gif', new TextEncoder().encode('GIF99a\x01\x00\x01\x00')), false);
+
+  // MP4 ISO BMFF ftyp box
+  const validMp4 = new Uint8Array([
+    0x00, 0x00, 0x00, 0x14, // box size = 20
+    0x66, 0x74, 0x79, 0x70, // "ftyp"
+    0x69, 0x73, 0x6F, 0x6D, // "isom"
+    0x00, 0x00, 0x02, 0x00,
+    0x69, 0x73, 0x6F, 0x6D,
+  ]);
+  assert.equal(matchesMediaMagicBytes('video/mp4', validMp4), true);
+  assert.equal(matchesMediaMagicBytes('video/mp4', new TextEncoder().encode('<html>not mp4</html>')), false);
+  // Box size claiming larger than buffer must fail
+  const forgedMp4 = new Uint8Array(validMp4);
+  forgedMp4[3] = 0xFF;
+  assert.equal(matchesMediaMagicBytes('video/mp4', forgedMp4), false);
+
+  // WebM EBML header
+  assert.equal(matchesMediaMagicBytes('video/webm', new Uint8Array([0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x00])), true);
+  assert.equal(matchesMediaMagicBytes('video/webm', new Uint8Array([0x00, 0x45, 0xDF, 0xA3, 0x01, 0x00])), false);
+
+  // Animated WebP (VP8X animation bit 0x02)
+  const animWebp = new Uint8Array(32);
+  animWebp.set([0x52, 0x49, 0x46, 0x46, 0x18, 0, 0, 0, 0x57, 0x45, 0x42, 0x50], 0);
+  animWebp.set([0x56, 0x50, 0x38, 0x58, 0x0A, 0, 0, 0, 0x02], 12);
+  assert.equal(isAnimatedWebpBytes(animWebp), true);
+  const staticWebp = new Uint8Array(animWebp);
+  staticWebp[20] = 0x00;
+  assert.equal(isAnimatedWebpBytes(staticWebp), false);
+
+  // Single byte Range parsing
+  assert.deepEqual(parseSingleByteRange('', 100), { mode: 'none' });
+  assert.deepEqual(parseSingleByteRange('bytes=0-9', 100), { mode: 'partial', start: 0, end: 9 });
+  assert.deepEqual(parseSingleByteRange('bytes=90-', 100), { mode: 'partial', start: 90, end: 99 });
+  assert.deepEqual(parseSingleByteRange('bytes=-16', 100), { mode: 'partial', start: 84, end: 99 });
+  assert.deepEqual(parseSingleByteRange('bytes=0-9999', 100), { mode: 'partial', start: 0, end: 99 });
+  assert.deepEqual(parseSingleByteRange('bytes=100-120', 100), { mode: 'unsatisfiable' });
+  assert.deepEqual(parseSingleByteRange('bytes=20-10', 100), { mode: 'unsatisfiable' });
+  assert.deepEqual(parseSingleByteRange('bytes=0-1,4-5', 100), { mode: 'ignore' });
+});
+
+test('POST /v1/feedback supports 5 static images + 1 GIF/MP4 clip, inline GIF Markdown, MP4 watch page, and HTTP Range 206/416', async () => {
+  const db = createFeedbackMockD1();
+  const pending = [];
+  const ctx = { waitUntil(p) { pending.push(p); } };
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const gifBytes = new Uint8Array([
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+    0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3B,
+  ]);
+  const gifDataUri = `data:image/gif;base64,${Buffer.from(gifBytes).toString('base64')}`;
+
+  // Valid 256-byte ISO BMFF MP4 container: ftyp (24B) + moov (32B) + mdat (200B)
+  const mp4Bytes = new Uint8Array(256);
+  mp4Bytes.set([
+    0x00, 0x00, 0x00, 0x18,
+    0x66, 0x74, 0x79, 0x70, // "ftyp" (24B)
+    0x69, 0x73, 0x6F, 0x6D,
+    0x00, 0x00, 0x02, 0x00,
+    0x69, 0x73, 0x6F, 0x6D,
+    0x61, 0x76, 0x63, 0x31,
+  ], 0);
+  mp4Bytes.set([
+    0x00, 0x00, 0x00, 0x20,
+    0x6D, 0x6F, 0x6F, 0x76, // "moov" (32B)
+  ], 24);
+  for (let i = 32; i < 56; i++) {
+    mp4Bytes[i] = i & 0x7F;
+  }
+  mp4Bytes.set([
+    0x00, 0x00, 0x00, 0xC8,
+    0x6D, 0x64, 0x61, 0x74, // "mdat" (200B)
+  ], 56);
+  for (let i = 64; i < mp4Bytes.length; i++) {
+    mp4Bytes[i] = i & 0xFF;
+  }
+  const mp4DataUri = `data:video/mp4;base64,${Buffer.from(mp4Bytes).toString('base64')}`;
+
+  // 1. Reject 2 clips in one submission -> 400 too_many_clips
+  const chTwo = `t3k-${nowSec - 5}`;
+  const ncTwo = await solvePow(chTwo, 4);
+  const twoClipResp = await worker.fetch(
+    new Request('https://api.tools3000.org/v1/feedback', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-tools3000-pow-challenge': chTwo,
+        'x-tools3000-pow-nonce': ncTwo,
+      },
+      body: JSON.stringify({
+        type: 'bug',
+        title: 'Two clips rejected',
+        attachments: [
+          { name: 'a.gif', kind: 'clip', dataUri: gifDataUri },
+          { name: 'b.mp4', kind: 'clip', dataUri: mp4DataUri },
+        ],
+      }),
+    }),
+    { STATS_DB: db, FEEDBACK_GITHUB_TOKEN: 'ghp_real_test_token' },
+    ctx
+  );
+  assert.equal(twoClipResp.status, 400);
+  assert.deepEqual(await twoClipResp.json(), { ok: false, error: 'too_many_clips' });
+
+  // 2. Submit 5 static PNGs + 1 GIF clip via attachments[] -> GitHub Issue embeds GIF inline with ![clip](...)
+  const capturedBodies = [];
+  const origFetch = globalThis.fetch;
+  try {
+    let issueSeq = 500;
+    globalThis.fetch = async (_url, init) => {
+      capturedBodies.push(JSON.parse(String(init?.body || '{}')).body || '');
+      issueSeq += 1;
+      return new Response(JSON.stringify({
+        number: issueSeq,
+        html_url: `https://github.com/yuan278501381/Tools3000/issues/${issueSeq}`,
+      }), { status: 201, headers: { 'content-type': 'application/json' } });
+    };
+
+    const chGif = `t3k-${nowSec - 3}`;
+    const ncGif = await solvePow(chGif, 4);
+    const gifResp = await worker.fetch(
+      new Request('https://api.tools3000.org/v1/feedback', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-tools3000-pow-challenge': chGif,
+          'x-tools3000-pow-nonce': ncGif,
+        },
+        body: JSON.stringify({
+          type: 'bug',
+          title: '5 screenshots plus 1 GIF repro clip',
+          attachments: [
+            { name: 's1.png', kind: 'image', dataUri: VALID_1X1_PNG_DATA_URI },
+            { name: 's2.png', kind: 'image', dataUri: VALID_1X1_PNG_DATA_URI },
+            { name: 's3.png', kind: 'image', dataUri: VALID_1X1_PNG_DATA_URI },
+            { name: 's4.png', kind: 'image', dataUri: VALID_1X1_PNG_DATA_URI },
+            { name: 's5.png', kind: 'image', dataUri: VALID_1X1_PNG_DATA_URI },
+            { name: 'repro.gif', kind: 'clip', durationSec: 7.5, dataUri: gifDataUri },
+          ],
+        }),
+      }),
+      { STATS_DB: db, FEEDBACK_GITHUB_TOKEN: 'ghp_real_test_token' },
+      ctx
+    );
+    assert.equal(gifResp.status, 201);
+    const gifJson = await gifResp.json();
+    assert.equal(gifJson.attachedScreenshots, 5);
+    assert.equal(gifJson.attachedClips, 1);
+
+    const gifIssueMd = capturedBodies[0];
+    assert.ok(gifIssueMd.includes('### Screenshots (5)'));
+    assert.ok(gifIssueMd.includes('### Screen Recording / 复现短录屏'));
+    assert.match(gifIssueMd, /!\[clip\]\(https:\/\/api\.tools3000\.org\/v1\/feedback\/asset\/[a-f0-9]{32}\)/);
+    assert.ok(gifIssueMd.includes('7.5s'));
+    assert.equal(/\p{Extended_Pictographic}/u.test(gifIssueMd), false);
+
+    // 3. Submit MP4 clip via screenshots[] (backward-compatible carrier) -> Markdown links to /v1/feedback/watch/:id
+    const chMp4 = `t3k-${nowSec - 1}`;
+    const ncMp4 = await solvePow(chMp4, 4);
+    const mp4Resp = await worker.fetch(
+      new Request('https://api.tools3000.org/v1/feedback', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-tools3000-pow-challenge': chMp4,
+          'x-tools3000-pow-nonce': ncMp4,
+        },
+        body: JSON.stringify({
+          type: 'performance',
+          title: 'Stutter repro video',
+          screenshots: [
+            { name: 'stutter_demo.mp4', kind: 'clip', durationSec: 11.2, dataUri: mp4DataUri },
+          ],
+        }),
+      }),
+      { STATS_DB: db, FEEDBACK_GITHUB_TOKEN: 'ghp_real_test_token' },
+      ctx
+    );
+    assert.equal(mp4Resp.status, 201);
+    const mp4Json = await mp4Resp.json();
+    assert.equal(mp4Json.attachedScreenshots, 0);
+    assert.equal(mp4Json.attachedClips, 1);
+
+    const mp4IssueMd = capturedBodies[1];
+    assert.ok(mp4IssueMd.includes('### Screen Recording / 复现短录屏'));
+    const watchMatch = mp4IssueMd.match(/https:\/\/api\.tools3000\.org\/v1\/feedback\/watch\/([a-f0-9]{32})/);
+    assert.ok(watchMatch, 'MP4 clip must link to /v1/feedback/watch/:id');
+    const mp4AssetId = watchMatch[1];
+    assert.ok(mp4IssueMd.includes(`https://api.tools3000.org/v1/feedback/asset/${mp4AssetId}?download=1`));
+    assert.equal(/\p{Extended_Pictographic}/u.test(mp4IssueMd), false);
+
+    // 4. Verify HTTP Range 206 Partial Content, suffix range, HEAD range, and 416 Range Not Satisfiable on /v1/feedback/asset/:id
+    const fullMp4Resp = await worker.fetch(
+      new Request(`https://api.tools3000.org/v1/feedback/asset/${mp4AssetId}`),
+      { STATS_DB: db },
+      ctx
+    );
+    assert.equal(fullMp4Resp.status, 200);
+    assert.equal(fullMp4Resp.headers.get('accept-ranges'), 'bytes');
+    assert.equal(fullMp4Resp.headers.get('content-type'), 'video/mp4');
+    assert.equal(fullMp4Resp.headers.get('content-length'), '256');
+
+    const rangeResp = await worker.fetch(
+      new Request(`https://api.tools3000.org/v1/feedback/asset/${mp4AssetId}`, {
+        headers: { Range: 'bytes=16-47' },
+      }),
+      { STATS_DB: db },
+      ctx
+    );
+    assert.equal(rangeResp.status, 206);
+    assert.equal(rangeResp.headers.get('accept-ranges'), 'bytes');
+    assert.equal(rangeResp.headers.get('content-range'), 'bytes 16-47/256');
+    assert.equal(rangeResp.headers.get('content-length'), '32');
+    const rangeBuf = new Uint8Array(await rangeResp.arrayBuffer());
+    assert.deepEqual(rangeBuf, mp4Bytes.subarray(16, 48));
+
+    const suffixRangeResp = await worker.fetch(
+      new Request(`https://api.tools3000.org/v1/feedback/asset/${mp4AssetId}`, {
+        headers: { Range: 'bytes=-16' },
+      }),
+      { STATS_DB: db },
+      ctx
+    );
+    assert.equal(suffixRangeResp.status, 206);
+    assert.equal(suffixRangeResp.headers.get('content-range'), 'bytes 240-255/256');
+    assert.deepEqual(new Uint8Array(await suffixRangeResp.arrayBuffer()), mp4Bytes.subarray(240, 256));
+
+    const headRangeResp = await worker.fetch(
+      new Request(`https://api.tools3000.org/v1/feedback/asset/${mp4AssetId}`, {
+        method: 'HEAD',
+        headers: { Range: 'bytes=0-31' },
+      }),
+      { STATS_DB: db },
+      ctx
+    );
+    assert.equal(headRangeResp.status, 206);
+    assert.equal(headRangeResp.headers.get('content-length'), '32');
+    assert.equal((await headRangeResp.arrayBuffer()).byteLength, 0);
+
+    const oobRangeResp = await worker.fetch(
+      new Request(`https://api.tools3000.org/v1/feedback/asset/${mp4AssetId}`, {
+        headers: { Range: 'bytes=500-600' },
+      }),
+      { STATS_DB: db },
+      ctx
+    );
+    assert.equal(oobRangeResp.status, 416);
+    assert.equal(oobRangeResp.headers.get('content-range'), 'bytes */256');
+
+    const dlMp4Resp = await worker.fetch(
+      new Request(`https://api.tools3000.org/v1/feedback/asset/${mp4AssetId}?download=1`),
+      { STATS_DB: db },
+      ctx
+    );
+    assert.equal(dlMp4Resp.status, 200);
+    assert.match(dlMp4Resp.headers.get('content-disposition') || '', /^attachment; filename="tools3000_feedback_[a-f0-9]{12}\.mp4"$/);
+
+    // 5. Verify zero-tracking isolated HTML5 watch page (/v1/feedback/watch/:id)
+    const watchResp = await worker.fetch(
+      new Request(`https://api.tools3000.org/v1/feedback/watch/${mp4AssetId}`),
+      { STATS_DB: db },
+      ctx
+    );
+    assert.equal(watchResp.status, 200);
+    assert.equal(watchResp.headers.get('content-type'), 'text/html; charset=utf-8');
+    assert.equal(watchResp.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(watchResp.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(watchResp.headers.get('x-tools3000-zero-pii'), 'true');
+    assert.ok((watchResp.headers.get('content-security-policy') || '').includes("media-src 'self'"));
+    const watchHtml = await watchResp.text();
+    assert.ok(watchHtml.includes(`<video controls playsinline preload="metadata" src="/v1/feedback/asset/${mp4AssetId}"></video>`));
+    assert.ok(watchHtml.includes(`href="/v1/feedback/asset/${mp4AssetId}?download=1"`));
+    assert.ok(watchHtml.includes('referrerpolicy="no-referrer"'));
+    assert.ok(watchHtml.includes('prefers-color-scheme: dark'));
+    assert.equal(/\p{Extended_Pictographic}/u.test(watchHtml), false);
+
+    // Non-GET/HEAD -> 405; invalid id -> 404; expired asset -> 404
+    const postWatch = await worker.fetch(
+      new Request(`https://api.tools3000.org/v1/feedback/watch/${mp4AssetId}`, { method: 'POST' }),
+      { STATS_DB: db },
+      ctx
+    );
+    assert.equal(postWatch.status, 405);
+    const badWatch = await worker.fetch(
+      new Request('https://api.tools3000.org/v1/feedback/watch/invalid-id'),
+      { STATS_DB: db },
+      ctx
+    );
+    assert.equal(badWatch.status, 404);
+    db.tables.assets.get(mp4AssetId).expires_at = nowSec - 10;
+    const expiredWatch = await worker.fetch(
+      new Request(`https://api.tools3000.org/v1/feedback/watch/${mp4AssetId}`),
+      { STATS_DB: db },
+      ctx
+    );
+    assert.equal(expiredWatch.status, 404);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  await Promise.all(pending);
 });

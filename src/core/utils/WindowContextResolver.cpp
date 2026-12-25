@@ -7,6 +7,8 @@
 #include "common/PrivateClipboard.h"
 #include "core/utils/ArkeIntegrationClient.h"
 #include "core/utils/DirectoryOpusHelper.h"
+#include "core/utils/FileManagerAdapterRegistry.h"
+#include "core/utils/XyplorerIntegrationClient.h"
 #include "core/utils/WinUtils.h"
 
 #include <windows.h>
@@ -738,6 +740,19 @@ WindowContextInfo resolveWindowContext(HWND targetHwnd) {
                    _stricmp(info.processName.c_str(), "OneCommanderV3.exe") == 0) {
             info.isFileManager = true;
             resolvedDirW = queryOneCommanderCurrentPathW(root);
+        } else if (FileManagerAdapterRegistry::identifyFileManager(info.processName, cls) ==
+                   FileManagerKind::Xyplorer) {
+            info.isFileManager = true;
+            if (auto xyDir = XyplorerIntegrationClient::queryActiveFolder(root, 120);
+                xyDir.has_value() && isDirectoryExistingFast(*xyDir)) {
+                resolvedDirW = *xyDir;
+            }
+            if (resolvedDirW.empty()) {
+                resolvedDirW = extractExistingDirectoryFromText(readWindowTextSafe(root, 512));
+            }
+            if (resolvedDirW.empty()) {
+                resolvedDirW = queryChildControlsFolderW(root, {L"ThunderRT6TextBox", L"Edit"});
+            }
         } else if (cls == L"#32770") {
             resolvedDirW = queryChildControlsFolderW(root, {L"ToolbarWindow32", L"Edit"});
         } else {
@@ -764,20 +779,19 @@ WindowContextInfo resolveWindowContext(HWND targetHwnd) {
 
 std::string readClipboardPlainTextSnapshot(size_t maxChars) {
     if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return {};
-    if (!OpenClipboard(nullptr)) return {};
-    if (tools3000::common::isPasswordClipboard()) {
-        CloseClipboard();
-        return {};
-    }
     std::wstring outW;
-    if (HANDLE hData = GetClipboardData(CF_UNICODETEXT)) {
-        if (const auto* raw = static_cast<const wchar_t*>(GlobalLock(hData))) {
-            const size_t len = wcsnlen(raw, maxChars);
-            outW.assign(raw, len);
-            GlobalUnlock(hData);
+    {
+        ScopedClipboardSession clipSession;
+        if (!clipSession.open(nullptr, 4, 5)) return {};
+        if (tools3000::common::isPasswordClipboard()) return {};
+        if (HANDLE hData = GetClipboardData(CF_UNICODETEXT)) {
+            if (const auto* raw = static_cast<const wchar_t*>(GlobalLock(hData))) {
+                const size_t len = wcsnlen(raw, maxChars);
+                outW.assign(raw, len);
+                GlobalUnlock(hData);
+            }
         }
     }
-    CloseClipboard();
     return WinUtils::wstringToUtf8(outW);
 }
 

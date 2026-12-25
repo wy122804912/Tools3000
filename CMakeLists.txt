@@ -110,7 +110,7 @@ if(MSVC)
         $<$<NOT:$<CONFIG:Debug>>:/OPT:REF>
         $<$<NOT:$<CONFIG:Debug>>:/OPT:ICF>
         $<$<NOT:$<CONFIG:Debug>>:/GUARD:CF>
-        $<$<NOT:$<CONFIG:Debug>>:/PDBALTPATH:%_PDB%>
+        $<$<AND:$<NOT:$<CONFIG:Debug>>,$<OR:$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>,$<STREQUAL:$<TARGET_PROPERTY:TYPE>,SHARED_LIBRARY>,$<STREQUAL:$<TARGET_PROPERTY:TYPE>,MODULE_LIBRARY>>>:/PDBALTPATH:$<IF:$<BOOL:$<TARGET_PROPERTY:OUTPUT_NAME>>,$<TARGET_PROPERTY:OUTPUT_NAME>,$<TARGET_PROPERTY:NAME>>.pdb>
     )
     if(NOT ("${CMAKE_GENERATOR_PLATFORM}" STREQUAL "ARM64" OR "${VCPKG_TARGET_TRIPLET}" MATCHES "^arm64" OR "${CMAKE_SYSTEM_PROCESSOR}" MATCHES "^(ARM64|aarch64|arm64)$"))
         add_link_options($<$<NOT:$<CONFIG:Debug>>:/CETCOMPAT>)
@@ -267,12 +267,13 @@ target_link_libraries(capture_objects PUBLIC Tools3000Core
     shlwapi shell32 user32 gdi32 ole32 oleaut32 advapi32 comctl32 windowscodecs winhttp windowsapp Shcore imm32 ws2_32
 )
 
-# 2. gesture_objects (12 个源文件)
+# 2. gesture_objects (13 个源文件)
 set(GESTURE_OBJECT_SOURCES
     src/gesture/GestureRecognizer.cpp
     src/gesture/ScopeRule.cpp
     src/gesture/GestureAction.cpp
     src/gesture/GestureProfile.cpp
+    src/gesture/EmptySpaceDoubleClick.cpp
     src/gesture/BuiltinCommands.cpp
     src/gesture/HotCornerEngine.cpp
     src/gesture/HotZoneIndicatorOverlay.cpp
@@ -455,6 +456,8 @@ set(UI_OBJECT_SOURCES
     src/ui/ScreenAnnotatorTextRenderer.cpp
     src/ui/ScreenAnnotatorZoomBridge.cpp
     src/ui/QuickLookPreviewHost.cpp
+    src/ui/QuickLookOfficePdfWorker.cpp
+    src/ui/QuickLookVideoHost.cpp
     src/ui/TodoReminderService.cpp
     src/ui/ExplorerTypeToSearchBridge.cpp
     src/tray/TrayIcon.cpp
@@ -901,7 +904,7 @@ if(BUILD_TESTING)
             ole32 oleaut32 wbemuuid shcore advapi32 shlwapi d2d1 dwrite winmm winhttp
             windowsapp dbghelp version propsys uiautomationcore ${TOOLS3000_RUST_STD_WIN_LIBS}
         OWNED_DIRS src/core src/common src/clipboard src/keyboard_remapper src/text_expander
-        TEST_SOURCES tests/unit/test_core.inc tests/unit/test_backup_v2.inc tests/unit/test_dev_toolbox.cpp tests/unit/test_password_vault.cpp tests/unit/test_drive_toolbox.cpp tests/unit/test_drive_sync.cpp tests/unit/test_lan_sync.cpp tests/unit/test_industry_preview.inc
+        TEST_SOURCES tests/unit/test_core.inc tests/unit/test_backup_v2.inc tests/unit/test_config_domain_sync.inc tests/unit/test_dev_toolbox.cpp tests/unit/test_password_vault.cpp tests/unit/test_drive_toolbox.cpp tests/unit/test_drive_sync.cpp tests/unit/test_lan_sync.cpp tests/unit/test_industry_preview.inc tests/unit/test_shell_integration_manager.inc tests/unit/test_quicklook_file_dialog.inc tests/unit/test_data_dir_migration.inc tests/unit/test_process_shutdown.inc
         FALLBACK_DIRS src/core src/common src/ui src/clipboard src/keyboard_remapper src/gesture src/service
     )
 
@@ -1011,7 +1014,7 @@ if(BUILD_TESTING)
             ${AVCODEC_LIBRARY} ${AVFORMAT_LIBRARY} ${AVUTIL_LIBRARY}
             ${SWSCALE_LIBRARY} ${SWRESAMPLE_LIBRARY} ${WEBP_LIBRARY} ${WEBPMUX_LIBRARY} ${OpenCV_LIBS} ZXing::ZXing
         OWNED_DIRS src/capture
-        TEST_SOURCES tests/unit/test_capture.inc tests/unit/test_studio_recorder.inc tests/unit/test_capture_feedback_sound.inc tests/unit/test_hud_avoidance_h1.inc tests/unit/test_scroll_capture_v2.inc tests/unit/test_beauty_shell_443.inc tests/unit/test_pin_fold_drag.inc tests/unit/test_capture_multi_monitor.inc tests/unit/test_capture_window_frame_snap.inc
+        TEST_SOURCES tests/unit/test_capture.inc tests/unit/test_studio_recorder.inc tests/unit/test_capture_feedback_sound.inc tests/unit/test_hud_avoidance_h1.inc tests/unit/test_scroll_capture_v2.inc tests/unit/test_beauty_shell_443.inc tests/unit/test_pin_fold_drag.inc tests/unit/test_capture_multi_monitor.inc tests/unit/test_capture_window_frame_snap.inc tests/unit/test_pin_auto_fit.inc
         FALLBACK_DIRS src/capture src/ocr
     )
 

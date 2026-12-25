@@ -61,6 +61,8 @@ size_t resolveBridgeMessageSizeLimit(std::string_view messageJson) noexcept {
                 if (endQuote != std::string_view::npos) {
                     const std::string_view method = head.substr(pos, endQuote - pos);
                     if (method == "feedback.submit" || method == "feedback.preview" ||
+                        method == "feedback.pickImageFiles" || method == "feedback.pickMediaFiles" ||
+                        method == "feedback.readClipboardImage" ||
                         method == "i18n.exportLanguagePack" || method == "i18n.importLanguagePack") {
                         return MaxFeedbackBridgeMessageBytes;
                     }
@@ -584,6 +586,9 @@ std::chrono::steady_clock::duration asyncJobTimeoutForMethod(std::string_view me
         method == "search.browseExcludeDirectory" ||
         method == "search.browseLocalLaunchTarget" ||
         method == "system.browseFileLocksmithTarget" ||
+        method == "feedback.pickImageFiles" ||
+        method == "feedback.pickMediaFiles" ||
+        method == "feedback.submit" ||
         method == "app.exportLogs" ||
         method == "capture.saveHistoryItemAs" ||
         method == "system.pickForegroundWindow" ||
@@ -1733,6 +1738,7 @@ void MessageBridge::registerBuiltinHandlers() {
             if (MessageBridge::instance().hasHandler("keycast.updateSettings")) {
                 MessageBridge::instance().invokeHandler("keycast.updateSettings", {{"enabled", enabled}});
             }
+            HotkeyManager::instance().setHotkeyFeatureEnabled("Toggle Keycast", enabled);
 
             bool restartRequired = false;
             std::string error;
@@ -1740,6 +1746,7 @@ void MessageBridge::registerBuiltinHandlers() {
                 id, enabled, restartRequired, error);
             if (success) {
                 MessageBridge::instance().pushEvent("keycast:configChanged", {{"enabled", enabled}});
+                MessageBridge::instance().pushEvent("hotkeys:changed", {{"source", "keycast"}, {"enabled", enabled}});
                 MessageBridge::instance().pushEvent("plugins:changed", {{"id", "keycast"}, {"enabled", enabled}});
                 releasePluginResourcesAndTrim();
             }
@@ -1755,7 +1762,10 @@ void MessageBridge::registerBuiltinHandlers() {
             ConfigManager::instance().set<bool>("/gesture/paused", false);
             ConfigManager::instance().set<bool>("/plugins/gesture/enabled", enabled);
             if (MessageBridge::instance().hasHandler("gesture.updateSettings")) {
-                MessageBridge::instance().invokeHandler("gesture.updateSettings", {{"enabled", enabled}});
+                MessageBridge::instance().invokeHandler("gesture.updateSettings", {
+                    {"enabled", enabled},
+                    {"moduleToggle", true}
+                });
             }
             // 主功能开关关闭时同步物理卸下并从快捷键一览表隐藏「暂停鼠标手势」；
             // 仅绑定主开关，绝不与「临时暂停手势」挂钩，防止用户按暂停热键后无法再按一次恢复。
@@ -1806,12 +1816,21 @@ void MessageBridge::registerBuiltinHandlers() {
             static const std::vector<std::string> kCaptureFeatureHotkeys = {
                 "Screenshot",
                 "Repeat Last Capture",
+                "Delayed Capture",
+                "Quick Fullscreen Capture",
+                "Quick Window Capture",
+                "Quick Pin Capture",
+                "Quick Copy Capture",
+                "Quick OCR Capture",
+                "Quick Translate Capture",
                 "Record",
+                "Quick Fullscreen Record",
                 "Record Pause",
                 "Record Snapshot",
                 "OCR",
                 "Pin Toggle",
                 "Pin Paste",
+                "Pin Undo Close",
                 "Pin Hide All",
                 "Pin Arrange",
                 "Mute System Audio",

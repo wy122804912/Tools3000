@@ -79,6 +79,69 @@ pub(super) fn parse_clipboard_excluded_apps(val: Option<&Value>) -> Vec<String> 
 }
 
 
+/// 乐观同步剪贴板定位与尺寸关联字段（确保编辑 fixedX/fixedY、单双栏或弹窗宽度后同页状态即时一致）
+pub(in crate::views::settings_view) fn sync_clipboard_optimistic_fields(
+    dom: &mut Value,
+    def: &'static SettingDef,
+    normalized: &Value,
+) {
+    if def.domain != "clipboard" {
+        return;
+    }
+    match def.id {
+        "clip-fixed-x" | "clip-fixed-y" => {
+            write_dotted_value(dom, "hasFixedAnchor", json!(true));
+            write_dotted_value(dom, "fixedMonitorDevice", json!(""));
+        }
+        "clip-win-w" => {
+            if let Some(w) = normalized.as_i64() {
+                let show_preview = dom
+                    .get("showPreviewPane")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let minimal = dom
+                    .get("minimalMode")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !show_preview || minimal {
+                    write_dotted_value(dom, "singlePaneWidthDip", json!(w.clamp(380, 1200)));
+                } else {
+                    write_dotted_value(dom, "splitPaneWidthDip", json!(w.clamp(560, 2400)));
+                }
+            }
+        }
+        "clip-preview-pane" | "clip-minimal" => {
+            let locked = dom
+                .get("lockWindowBounds")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !locked {
+                let show_preview = dom
+                    .get("showPreviewPane")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let minimal = dom
+                    .get("minimalMode")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let next_w = if !show_preview || minimal {
+                    dom.get("singlePaneWidthDip")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(420)
+                        .clamp(380, 1200)
+                } else {
+                    dom.get("splitPaneWidthDip")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(760)
+                        .clamp(560, 2400)
+                };
+                write_dotted_value(dom, "windowWidthDip", json!(next_w));
+            }
+        }
+        _ => {}
+    }
+}
+
 impl SettingsAppView {
     // ═══════════════════════════════════════════════════════════════════════════
     // 5. 历史剪贴板工作台 (clipboard) — 双页签高定重构 (behavior / privacy)
@@ -472,218 +535,174 @@ impl SettingsAppView {
                                                 cx,
                                             );
                                         })),
-                                    )
-                                    .child(
-                                        h_dir()
-                                            .id("clip-queue-help-toggle")
-                                            .h(crate::typography::spx(BTN_H_COMPACT))
-                                            .px(crate::typography::spx(8.0))
-                                            .gap(px(4.0))
-                                            .items_center()
-                                            .flex_shrink_0()
-                                            .rounded(px(R_CONTROL))
-                                            .cursor_pointer()
-                                            .border_1()
-                                            .border_color(if queue_help_open {
-                                                hex_alpha(pal.accent_hex, 0x4D)
-                                            } else {
-                                                pal.border_hairline
-                                            })
-                                            .when(queue_help_open, |d| {
-                                                d.bg(hex_alpha(
-                                                    pal.accent_hex,
-                                                    if pal.dark { 0x29 } else { 0x14 },
-                                                ))
-                                            })
-                                            .hover(move |s| s.bg(pal.wash))
-                                            .text_color(if queue_help_open {
-                                                pal.accent_text
-                                            } else {
-                                                pal.text_secondary
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.ui_flags.insert(
-                                                    "clip_queue_help_open".into(),
-                                                    !queue_help_open,
-                                                );
-                                                cx.notify();
-                                            }))
-                                            .child(lucide_svg("info", 12.0).text_color(
-                                                if queue_help_open {
-                                                    pal.accent_text
-                                                } else {
-                                                    pal.text_muted
-                                                },
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .whitespace_nowrap()
-                                                    .child(i18n::t_or(
-                                                        "",
-                                                        "粘贴队列用法",
-                                                        "Paste Queue Guide",
-                                                    )),
-                                            )
-                                            .child(
-                                                lucide_svg(
-                                                    if queue_help_open {
-                                                        "chevron-up"
-                                                    } else {
-                                                        "chevron-down"
-                                                    },
-                                                    12.0,
-                                                )
-                                                .text_color(if queue_help_open {
-                                                    pal.accent_text
-                                                } else {
-                                                    pal.text_muted
-                                                }),
-                                            ),
                                     ),
                             ),
-                    )
-                    .when(queue_help_open, |card| {
-                        card.child(flat_divider(pal)).child(
-                            v_flex()
+                    ),
+            )
+            // 低频「粘贴队列（顺序接力粘贴）」使用 `collapsible_section_card` 默认折叠，保持首屏清爽直达呼出热键与日常行为
+            .child({
+                let queue_sub = fmt_bilingual(
+                    "录制 {{rec}} · 顺序粘贴 {{next}}（批量摘录与顺序填表）",
+                    "Record {{rec}} · Paste Next {{next}} (sequential copy & form fill)",
+                    &[
+                        ("rec", hk_q_record.as_str()),
+                        ("next", hk_q_next.as_str()),
+                    ],
+                );
+                let queue_body = queue_help_open.then(|| {
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .bg(pal.surface_elevated)
+                        .items_start_dir()
+                        .gap(px(8.0))
+                        .child(
+                            h_dir()
                                 .w_full()
                                 .min_w_0()
-                                .px(px(14.0))
-                                .py(px(10.0))
-                                .bg(pal.surface_elevated)
-                                .items_start_dir()
-                                .gap(px(7.0))
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(step_badge("1"))
                                 .child(
-                                    h_dir()
-                                        .w_full()
-                                        .min_w_0()
-                                        .items_center()
-                                        .flex_wrap()
-                                        .gap(px(6.0))
-                                        .child(step_badge("1"))
-                                        .child(
-                                            div()
-                                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
-                                                .line_height(crate::typography::spx(crate::typography::LH_CAPTION))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(pal.text_secondary)
-                                                .child(i18n::t_or(
-                                                    "",
-                                                    "开启连续录制：按",
-                                                    "Start queue recording: press",
-                                                )),
-                                        )
-                                        .child(kbd_combo_compact(&hk_q_record, pal))
-                                        .child(
-                                            div()
-                                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
-                                                .line_height(crate::typography::spx(crate::typography::LH_CAPTION))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(pal.text_secondary)
-                                                .child(i18n::t_or("", "并依次", "then press")),
-                                        )
-                                        .child(kbd_combo_compact("Ctrl+C", pal))
-                                        .child(
-                                            div()
-                                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
-                                                .line_height(crate::typography::spx(crate::typography::LH_CAPTION))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(pal.text_secondary)
-                                                .child(i18n::t_or(
-                                                    "",
-                                                    "收集多项入队",
-                                                    "repeatedly to collect items",
-                                                )),
-                                        ),
+                                    div()
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                        .line_height(crate::typography::spx(crate::typography::LH_CAPTION))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.text_secondary)
+                                        .child(i18n::t_or(
+                                            "",
+                                            "开启连续录制：按",
+                                            "Start queue recording: press",
+                                        )),
                                 )
+                                .child(kbd_combo_compact(&hk_q_record, pal))
                                 .child(
-                                    h_dir()
-                                        .w_full()
-                                        .min_w_0()
-                                        .items_center()
-                                        .flex_wrap()
-                                        .gap(px(6.0))
-                                        .child(step_badge("2"))
-                                        .child(
-                                            div()
-                                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
-                                                .line_height(crate::typography::spx(crate::typography::LH_CAPTION))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(pal.text_secondary)
-                                                .child(i18n::t_or(
-                                                    "",
-                                                    "顺序粘贴下一项：按",
-                                                    "Paste next item: press",
-                                                )),
-                                        )
-                                        .child(kbd_combo_compact(&hk_q_next, pal))
-                                        .child(
-                                            div()
-                                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
-                                                .line_height(crate::typography::spx(crate::typography::LH_CAPTION))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(pal.text_secondary)
-                                                .child(i18n::t_or(
-                                                    "",
-                                                    "逐条粘贴（不影响正常 Ctrl+V）",
-                                                    "one by one (without affecting normal Ctrl+V)",
-                                                )),
-                                        ),
+                                    div()
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                        .line_height(crate::typography::spx(crate::typography::LH_CAPTION))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.text_secondary)
+                                        .child(i18n::t_or("", "并依次", "then press")),
                                 )
+                                .child(kbd_combo_compact("Ctrl+C", pal))
                                 .child(
-                                    h_dir()
-                                        .w_full()
-                                        .min_w_0()
-                                        .items_center()
-                                        .flex_wrap()
-                                        .gap(px(6.0))
-                                        .child(step_badge("3"))
-                                        .when(!hk_q_autofill.is_empty(), |row| {
-                                            row.child(
-                                                div()
-                                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
-                                                    .line_height(crate::typography::spx(crate::typography::LH_CAPTION))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(pal.text_secondary)
-                                                    .child(i18n::t_or(
-                                                        "",
-                                                        "一键 Tab 自动填表：按",
-                                                        "Auto-fill with Tab: press",
-                                                    )),
-                                            )
-                                            .child(kbd_combo_compact(&hk_q_autofill, pal))
-                                            .child(
-                                                div()
-                                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
-                                                    .line_height(crate::typography::spx(crate::typography::LH_CAPTION))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(pal.text_secondary)
-                                                    .child(i18n::t_or(
-                                                        "",
-                                                        "或点击悬浮胶囊连续填表",
-                                                        "or click the floating capsule",
-                                                    )),
-                                            )
-                                        })
-                                        .when(hk_q_autofill.is_empty(), |row| {
-                                            row.child(
-                                                div()
-                                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
-                                                    .line_height(crate::typography::spx(crate::typography::LH_CAPTION))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(pal.text_secondary)
-                                                    .child(i18n::t_or(
-                                                        "",
-                                                        "一键 Tab 自动填表：点击悬浮胶囊或在下方绑定快捷键连续填表",
-                                                        "Auto-fill with Tab: click the floating capsule or bind a shortcut below",
-                                                    )),
-                                            )
-                                        }),
+                                    div()
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                        .line_height(crate::typography::spx(crate::typography::LH_CAPTION))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.text_secondary)
+                                        .child(i18n::t_or(
+                                            "",
+                                            "收集多项入队",
+                                            "repeatedly to collect items",
+                                        )),
                                 ),
                         )
+                        .child(
+                            h_dir()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(step_badge("2"))
+                                .child(
+                                    div()
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                        .line_height(crate::typography::spx(crate::typography::LH_CAPTION))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.text_secondary)
+                                        .child(i18n::t_or(
+                                            "",
+                                            "顺序粘贴下一项：按",
+                                            "Paste next item: press",
+                                        )),
+                                )
+                                .child(kbd_combo_compact(&hk_q_next, pal))
+                                .child(
+                                    div()
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                        .line_height(crate::typography::spx(crate::typography::LH_CAPTION))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.text_secondary)
+                                        .child(i18n::t_or(
+                                            "",
+                                            "逐条粘贴（不影响正常 Ctrl+V）",
+                                            "one by one (without affecting normal Ctrl+V)",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            h_dir()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(step_badge("3"))
+                                .when(!hk_q_autofill.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                            .line_height(crate::typography::spx(crate::typography::LH_CAPTION))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.text_secondary)
+                                            .child(i18n::t_or(
+                                                "",
+                                                "一键 Tab 自动填表：按",
+                                                "Auto-fill with Tab: press",
+                                            )),
+                                    )
+                                    .child(kbd_combo_compact(&hk_q_autofill, pal))
+                                    .child(
+                                        div()
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                            .line_height(crate::typography::spx(crate::typography::LH_CAPTION))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.text_secondary)
+                                            .child(i18n::t_or(
+                                                "",
+                                                "或点击悬浮胶囊连续填表",
+                                                "or click the floating capsule",
+                                            )),
+                                    )
+                                })
+                                .when(hk_q_autofill.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                            .line_height(crate::typography::spx(crate::typography::LH_CAPTION))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.text_secondary)
+                                            .child(i18n::t_or(
+                                                "",
+                                                "一键 Tab 自动填表：点击悬浮胶囊或在下方绑定快捷键连续填表",
+                                                "Auto-fill with Tab: click the floating capsule or bind a shortcut below",
+                                            )),
+                                    )
+                                }),
+                        )
+                        .into_any_element()
+                });
+                collapsible_section_card(
+                    "clip-queue-help-toggle",
+                    "list",
+                    i18n::t_or("", "粘贴队列（顺序接力粘贴）", "Paste Queue (Sequential Paste)"),
+                    Some(SharedString::from(queue_sub)),
+                    Some(i18n::t_or("", "用法指引", "Guide")),
+                    queue_help_open,
+                    pal,
+                    cx.listener(move |this, _, _, cx| {
+                        this.ui_flags
+                            .insert("clip_queue_help_open".into(), !queue_help_open);
+                        cx.notify();
                     }),
-            )
+                    queue_body,
+                )
+            })
             // 当开启「按分类独立记忆列表密度」且存在分类覆写时，提供精炼的一键重置入口
             .when(remember_density_per_cat && density_override_count > 0, |col| {
                 let cnt_str = density_override_count.to_string();

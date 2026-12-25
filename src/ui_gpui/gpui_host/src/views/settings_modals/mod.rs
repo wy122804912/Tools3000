@@ -3,8 +3,10 @@
 //
 // 职责切分：
 //   - whats_new.rs        : 双语结构化更新日志弹窗与行内 Markdown AST 渲染
-//   - feedback_helpers.rs : 反馈弹窗协议常量、步骤条与多图附件编解码缓存
-//   - feedback.rs         : 4 态反馈弹窗、多图画廊、脱敏核验与双轨提交
+//   - feedback_helpers.rs : 反馈弹窗协议常量、步骤流与多媒体附件编解码缓存
+//   - feedback_media.rs   : 反馈多媒体拖放/选文件/剪贴板消费与附件托盘 UI
+//   - feedback_result.rs  : 脱敏核验子视图与双轨提交结果视图
+//   - feedback.rs         : 极简高呼吸感反馈弹窗总控（表单 + 顶底栏）
 //   - onboarding.rs       : 5 步全景向导弹窗
 //   - window_picker.rs    : 原生屏幕准星抓窗、运行中窗口与预设软件拾取器
 //   - hotkey_exclusion.rs : 单条全局热键按应用自动避让管理器
@@ -65,15 +67,22 @@ pub(in self) use crate::ui_primitives::{
     R_CONTROL, R_OVERLAY,
 };
 
+mod data_dir_migration;
 mod feedback;
 mod feedback_helpers;
 mod feedback_history;
+mod feedback_media;
+mod feedback_result;
 mod hotkey_exclusion;
 mod onboarding;
 mod whats_new;
 mod window_picker;
 
 pub(in self) use feedback_helpers::*;
+pub(in crate::views) use data_dir_migration::DataDirMigrationModalState;
+pub(in crate::views::settings_view) use data_dir_migration::{
+    DataDirDisplayInfo, FLAG_DATA_DIR_MIGRATING,
+};
 pub(in crate::views::settings_view) use feedback_history::{
     FB_HISTORY_AUTO_REFRESHED_KEY, FB_HISTORY_DOMAIN_KEY, FB_HISTORY_REFRESHING_KEY,
 };
@@ -119,10 +128,10 @@ fn app_icon_for_process(proc_name: &str) -> &'static str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::views::settings_view) enum ModalSizeTier {
     Compact,
+    Dialog,
     Standard,
     Rich,
     Onboarding,
-    GestureEditor,
 }
 
 /// 根据视口尺寸与全幅展开态计算弹窗宽高：
@@ -135,7 +144,12 @@ pub(in crate::views::settings_view) fn resolve_modal_bounds(
 ) -> (f32, f32) {
     let safe_w = (vp_w - 32.0).max(360.0);
     let safe_h = (vp_h - 32.0).max(320.0);
-    if expanded && !matches!(tier, ModalSizeTier::Compact | ModalSizeTier::Onboarding) {
+    if expanded
+        && !matches!(
+            tier,
+            ModalSizeTier::Compact | ModalSizeTier::Dialog | ModalSizeTier::Onboarding
+        )
+    {
         return (
             ((vp_w - 32.0).min(vp_w * 0.94)).clamp(480.0, safe_w),
             ((vp_h - 32.0).min(vp_h * 0.92)).clamp(360.0, safe_h),
@@ -143,6 +157,10 @@ pub(in crate::views::settings_view) fn resolve_modal_bounds(
     }
     let (target_w, target_h) = match tier {
         ModalSizeTier::Compact => ((vp_w * 0.38).clamp(420.0, 520.0), 420.0),
+        ModalSizeTier::Dialog => (
+            (vp_w * 0.48).clamp(520.0, 620.0),
+            (vp_h * 0.84).clamp(480.0, 720.0),
+        ),
         ModalSizeTier::Standard => (
             (vp_w * 0.62).clamp(620.0, 920.0),
             (vp_h * 0.78).clamp(500.0, 840.0),
@@ -154,10 +172,6 @@ pub(in crate::views::settings_view) fn resolve_modal_bounds(
         ModalSizeTier::Onboarding => (
             (vp_w * 0.68).clamp(740.0, 960.0),
             (vp_h * 0.78).clamp(540.0, 720.0),
-        ),
-        ModalSizeTier::GestureEditor => (
-            (vp_w * 0.76).clamp(760.0, 1140.0),
-            (vp_h * 0.86).clamp(560.0, 920.0),
         ),
     };
     (target_w.min(safe_w), target_h.min(safe_h))
@@ -226,12 +240,14 @@ impl SettingsAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        self.consume_data_dir_rpc_results(cx);
         let modal = self.active_modal.clone()?;
         let is_whats_new = matches!(modal, ActiveModal::WhatsNew);
         let is_feedback = matches!(modal, ActiveModal::Feedback);
         let is_onboarding = matches!(modal, ActiveModal::Onboarding { .. });
         let is_hk_excl = matches!(modal, ActiveModal::HotkeyExclusion { .. });
         let is_wp = matches!(modal, ActiveModal::WindowPicker { .. });
+        let is_data_dir_migration = matches!(modal, ActiveModal::DataDirMigration(_));
         let modal_expanded = *self.ui_flags.get("modal_expanded").unwrap_or(&false);
         let vp = window.viewport_size();
         let vp_w = f32::from(vp.width);
@@ -361,6 +377,11 @@ impl SettingsAppView {
                 self.render_hotkey_exclusion_modal(hotkey_name, pal, window, cx)
                     .into_any_element(),
             ),
+            ActiveModal::DataDirMigration(state) => (
+                ModalSizeTier::Dialog,
+                self.render_data_dir_migration_modal(state, pal, cx)
+                    .into_any_element(),
+            ),
         };
 
         let (max_w_px, effective_max_h) = resolve_modal_bounds(tier, vp_w, vp_h, modal_expanded);
@@ -378,6 +399,15 @@ impl SettingsAppView {
                 .justify_center()
                 .p(px(20.0))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    if is_data_dir_migration
+                        && this
+                            .ui_flags
+                            .get(FLAG_DATA_DIR_MIGRATING)
+                            .copied()
+                            .unwrap_or(false)
+                    {
+                        return;
+                    }
                     if is_whats_new && is_ipc_connected() {
                         call_rpc_fire_and_forget("settings", "app.markChangelogSeen", json!({}));
                     }
@@ -631,16 +661,16 @@ mod tests {
 
     #[test]
     fn feedback_channel_defaults_and_flow_stepper_plan_cover_all_routes() {
-        // 默认通道必须是 GitHub Issue（双向沟通），异常/空白值均安全归一到 github
-        assert_eq!(normalize_feedback_channel(None), FeedbackSubmitChannel::Github);
-        assert_eq!(normalize_feedback_channel(Some("")), FeedbackSubmitChannel::Github);
-        assert_eq!(normalize_feedback_channel(Some("GITHUB")), FeedbackSubmitChannel::Github);
-        assert_eq!(normalize_feedback_channel(Some("unknown")), FeedbackSubmitChannel::Github);
+        // 方案 4A：默认通道为免登录一键直提（Relay），显式传 github 才切换至 GitHub Issue
+        assert_eq!(normalize_feedback_channel(None), FeedbackSubmitChannel::Relay);
+        assert_eq!(normalize_feedback_channel(Some("")), FeedbackSubmitChannel::Relay);
+        assert_eq!(normalize_feedback_channel(Some("unknown")), FeedbackSubmitChannel::Relay);
         assert_eq!(normalize_feedback_channel(Some(" relay ")), FeedbackSubmitChannel::Relay);
+        assert_eq!(normalize_feedback_channel(Some("GITHUB")), FeedbackSubmitChannel::Github);
         assert_eq!(FeedbackSubmitChannel::Github.as_str(), "github");
         assert_eq!(FeedbackSubmitChannel::Relay.as_str(), "relay");
 
-        // GitHub + 无日志无截图 => 单步直达（1 步）
+        // GitHub + 无日志无附件 => 单步直达（1 步）
         let gh_direct = resolve_feedback_flow_plan(FeedbackSubmitChannel::Github, false, 0);
         assert_eq!(gh_direct, FeedbackFlowPlan::GithubSingleDirect);
         assert_eq!(gh_direct.total_steps(), 1);
@@ -653,7 +683,7 @@ mod tests {
             FeedbackStepperMode::SingleDirect { completed: true }
         );
 
-        // GitHub + 有日志或有截图 => 2 步（打包复制 -> 打开 GitHub 粘贴提交）
+        // GitHub + 有日志或有媒体附件 => 2 步（打包复制 -> 打开 GitHub 粘贴提交）
         let gh_logs = resolve_feedback_flow_plan(FeedbackSubmitChannel::Github, true, 0);
         let gh_shots = resolve_feedback_flow_plan(FeedbackSubmitChannel::Github, false, 2);
         assert_eq!(gh_logs, FeedbackFlowPlan::GithubTwoStep);
@@ -668,8 +698,8 @@ mod tests {
             FeedbackStepperMode::TwoStep { step1_done: true }
         );
 
-        // Relay 免登录一键直提 => 无论有无日志/截图均 1 步直提；若离线降级到本地包则切入第 2 步待发布态
-        for (logs, shots) in [(false, 0), (true, 0), (false, 3), (true, 5)] {
+        // Relay 免登录一键直提 => 无论有无日志/附件均 1 步直提；若离线降级到本地包则切入第 2 步待发布态
+        for (logs, shots) in [(false, 0), (true, 0), (false, 3), (true, 6)] {
             let relay_plan = resolve_feedback_flow_plan(FeedbackSubmitChannel::Relay, logs, shots);
             assert_eq!(relay_plan, FeedbackFlowPlan::RelaySingleStep);
             assert_eq!(relay_plan.total_steps(), 1);
@@ -692,6 +722,70 @@ mod tests {
                 FeedbackStepperMode::TwoStep { step1_done: true }
             );
         }
+    }
+
+    #[test]
+    fn feedback_clip_storage_payload_and_magic_validation_work_end_to_end() {
+        let mut store = HashMap::new();
+        assert!(load_feedback_clip(&store).is_none());
+
+        let mp4_clip = FeedbackClipItem {
+            name: "repro.mp4".into(),
+            size: 1_500_000,
+            data_uri: "data:video/mp4;base64,AAAAFGZ0eXBpc29tAAACAGlzb20=".into(),
+            mime_type: "video/mp4".into(),
+            duration_sec: 8.5,
+        };
+        assert_eq!(mp4_clip.format_badge(), "MP4");
+        assert!(!mp4_clip.is_previewable_image());
+
+        let gif_clip = FeedbackClipItem {
+            name: "repro.gif".into(),
+            size: 400_000,
+            data_uri: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7".into(),
+            mime_type: "image/gif".into(),
+            duration_sec: 4.0,
+        };
+        assert_eq!(gif_clip.format_badge(), "GIF");
+        assert!(gif_clip.is_previewable_image());
+
+        save_feedback_clip(&mut store, Some(&mp4_clip));
+        let loaded = load_feedback_clip(&store).expect("saved clip loads back");
+        assert_eq!(loaded.name, "repro.mp4");
+        assert_eq!(loaded.size, 1_500_000);
+
+        let shots = vec![FeedbackScreenshotItem {
+            name: "shot1.png".into(),
+            size: 200_000,
+            data_uri: "data:image/png;base64,AAAA".into(),
+        }];
+        assert_eq!(total_feedback_media_bytes(&shots, Some(&loaded)), 1_700_000);
+
+        let (media_arr, first_uri) = build_feedback_media_payload(&shots, Some(&loaded));
+        assert_eq!(media_arr.len(), 2);
+        assert_eq!(media_arr[0]["kind"], "image");
+        assert_eq!(media_arr[1]["kind"], "clip");
+        assert_eq!(media_arr[1]["mimeType"], "video/mp4");
+        assert_eq!(first_uri, "data:image/png;base64,AAAA");
+
+        // Magic bytes validation across GIF, MP4, WebM, animated WebP
+        assert!(matches_feedback_media_magic("image/gif", b"GIF89a\x01\x00"));
+        assert!(matches_feedback_media_magic("video/webm", &[0x1A, 0x45, 0xDF, 0xA3, 0x01]));
+        let valid_mp4 = [0x00, 0x00, 0x00, 0x10, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0, 0, 0, 0];
+        assert!(matches_feedback_media_magic("video/mp4", &valid_mp4));
+        assert!(!matches_feedback_media_magic("video/mp4", b"<html>evil</html>"));
+
+        let mut anim_webp = vec![0u8; 32];
+        anim_webp[0..4].copy_from_slice(b"RIFF");
+        anim_webp[8..12].copy_from_slice(b"WEBP");
+        anim_webp[12..16].copy_from_slice(b"VP8X");
+        anim_webp[20] = 0x02;
+        assert!(is_animated_webp_bytes(&anim_webp));
+        anim_webp[20] = 0x00;
+        assert!(!is_animated_webp_bytes(&anim_webp));
+
+        save_feedback_clip(&mut store, None);
+        assert!(load_feedback_clip(&store).is_none());
     }
 
     #[test]
@@ -725,13 +819,163 @@ mod tests {
         // 3456×2160 高分屏不再缩成 740px 小豆腐块
         let (rw, rh) = resolve_modal_bounds(ModalSizeTier::Rich, 2304.0, 1440.0, false);
         assert_eq!((rw, rh), (1180.0, 900.0));
-        let (gw, gh) = resolve_modal_bounds(ModalSizeTier::GestureEditor, 2304.0, 1440.0, false);
-        assert!(gw >= 960.0 && gh >= 800.0);
         // 一键展开全幅铺满 94%×92%（安全留边 32px）
         let (ew, eh) = resolve_modal_bounds(ModalSizeTier::Rich, 1920.0, 1080.0, true);
         assert!((ew - 1804.8).abs() < 1.0 && (eh - 993.6).abs() < 1.0);
         // 紧凑确认框保持克制不随全幅态膨胀
         let (cw, _) = resolve_modal_bounds(ModalSizeTier::Compact, 2304.0, 1440.0, true);
         assert_eq!(cw, 520.0);
+    }
+
+    #[test]
+    fn feedback_media_structure_guard_accepts_valid_containers_and_blocks_polyglots_and_pixel_bombs() {
+        fn make_png(w: u32, h: u32) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            // IHDR (13B)
+            out.extend_from_slice(&13u32.to_be_bytes());
+            out.extend_from_slice(b"IHDR");
+            out.extend_from_slice(&w.to_be_bytes());
+            out.extend_from_slice(&h.to_be_bytes());
+            out.extend_from_slice(&[8, 2, 0, 0, 0]);
+            out.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder
+            // IDAT (4B)
+            out.extend_from_slice(&4u32.to_be_bytes());
+            out.extend_from_slice(b"IDAT");
+            out.extend_from_slice(&[0x78, 0x9C, 0x03, 0x00]);
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            // IEND (0B)
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(b"IEND");
+            out.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+            out
+        }
+
+        fn make_jpeg(w: u16, h: u16) -> Vec<u8> {
+            let mut out = vec![0xFF, 0xD8];
+            // APP0 JFIF
+            out.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]);
+            out.extend_from_slice(b"JFIF\0\x01\x01\x00\x00\x01\x00\x01\x00\x00");
+            // SOF0
+            out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08]);
+            out.extend_from_slice(&h.to_be_bytes());
+            out.extend_from_slice(&w.to_be_bytes());
+            out.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+            // SOS + entropy with FF 00 stuffing & RST0 + EOI
+            out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+            out.extend_from_slice(&[0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD0, 0x56]);
+            out.extend_from_slice(&[0xFF, 0xD9]);
+            out
+        }
+
+        fn make_webp_vp8l(w: u32, h: u32) -> Vec<u8> {
+            let bits = ((w - 1) & 0x3FFF) | (((h - 1) & 0x3FFF) << 14);
+            let mut chunk = Vec::new();
+            chunk.extend_from_slice(b"VP8L");
+            chunk.extend_from_slice(&8u32.to_le_bytes());
+            chunk.push(0x2F);
+            chunk.extend_from_slice(&bits.to_le_bytes());
+            chunk.extend_from_slice(&[0, 0, 0]);
+            let riff_sz = (4 + chunk.len()) as u32;
+            let mut out = Vec::new();
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&riff_sz.to_le_bytes());
+            out.extend_from_slice(b"WEBP");
+            out.extend_from_slice(&chunk);
+            out
+        }
+
+        fn make_gif(w: u16, h: u16) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"GIF89a");
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&[0x80, 0x00, 0x00, 0, 0, 0, 255, 255, 255]);
+            out.push(0x2C);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&w.min(2).to_le_bytes());
+            out.extend_from_slice(&h.min(2).to_le_bytes());
+            out.extend_from_slice(&[0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3B]);
+            out
+        }
+
+        fn make_mp4() -> Vec<u8> {
+            let mut out = Vec::new();
+            // ftyp (16B)
+            out.extend_from_slice(&16u32.to_be_bytes());
+            out.extend_from_slice(b"ftypisom\x00\x00\x02\x00");
+            // moov (16B)
+            out.extend_from_slice(&16u32.to_be_bytes());
+            out.extend_from_slice(b"moov");
+            out.extend_from_slice(&[0x11; 8]);
+            // mdat (16B)
+            out.extend_from_slice(&16u32.to_be_bytes());
+            out.extend_from_slice(b"mdat");
+            out.extend_from_slice(&[0x22; 8]);
+            out
+        }
+
+        fn make_webm(doc_type: &[u8]) -> Vec<u8> {
+            let mut dt = vec![0x42, 0x82, 0x80 | (doc_type.len() as u8)];
+            dt.extend_from_slice(doc_type);
+            let mut out = vec![0x1A, 0x45, 0xDF, 0xA3, 0x80 | (dt.len() as u8)];
+            out.extend_from_slice(&dt);
+            let cluster = [0x1F, 0x43, 0xB6, 0x75, 0x83, 0xE7, 0x81, 0x00];
+            out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x80 | (cluster.len() as u8)]);
+            out.extend_from_slice(&cluster);
+            out
+        }
+
+        // 1. All 6 valid containers pass cleanly
+        let valid_png = make_png(64, 64);
+        let valid_jpg = make_jpeg(128, 96);
+        let valid_webp = make_webp_vp8l(32, 32);
+        let valid_gif = make_gif(32, 32);
+        let valid_mp4 = make_mp4();
+        let valid_webm = make_webm(b"webm");
+
+        assert!(validate_feedback_media_structure("image/png", &valid_png).is_ok());
+        assert!(validate_feedback_media_structure("image/jpeg", &valid_jpg).is_ok());
+        assert!(validate_feedback_media_structure("image/webp", &valid_webp).is_ok());
+        assert!(validate_feedback_media_structure("image/gif", &valid_gif).is_ok());
+        assert!(validate_feedback_media_structure("video/mp4", &valid_mp4).is_ok());
+        assert!(validate_feedback_media_structure("video/webm", &valid_webm).is_ok());
+
+        // 2. Trailing polyglots (PNG+RAR, JPG+RAR, WebP+RAR, GIF+RAR, MP4+RAR, WebM+RAR) must all be rejected
+        let mut png_rar = valid_png.clone();
+        png_rar.extend_from_slice(b"Rar!\x1A\x07\x00hidden");
+        assert!(validate_feedback_media_structure("image/png", &png_rar).is_err());
+
+        let mut jpg_rar = valid_jpg.clone();
+        jpg_rar.extend_from_slice(b"Rar!\x1A\x07\x00hidden");
+        assert!(validate_feedback_media_structure("image/jpeg", &jpg_rar).is_err());
+
+        let mut webp_rar = valid_webp.clone();
+        webp_rar.extend_from_slice(b"PK\x03\x04zip");
+        assert!(validate_feedback_media_structure("image/webp", &webp_rar).is_err());
+
+        let mut gif_rar = valid_gif.clone();
+        gif_rar.extend_from_slice(b"Rar!\x1A\x07\x00");
+        assert!(validate_feedback_media_structure("image/gif", &gif_rar).is_err());
+
+        let mut mp4_rar = valid_mp4.clone();
+        mp4_rar.extend_from_slice(b"Rar!\x1A\x07\x00video_polyglot");
+        assert!(validate_feedback_media_structure("video/mp4", &mp4_rar).is_err());
+
+        let mut webm_rar = valid_webm.clone();
+        webm_rar.extend_from_slice(b"Rar!\x1A\x07\x00");
+        assert!(validate_feedback_media_structure("video/webm", &webm_rar).is_err());
+        assert!(validate_feedback_media_structure("video/webm", &make_webm(b"matroska")).is_err());
+
+        // 3. 65535x65535 PNG pixel bomb is rejected BOTH by validator and before thumbnail decode!
+        let bomb_png = make_png(65535, 65535);
+        assert!(validate_feedback_media_structure("image/png", &bomb_png).is_err());
+        let bomb_uri = format!("data:image/png;base64,{}", encode_base64_standard(&bomb_png));
+        assert!(decode_feedback_data_uri_image(&bomb_uri).is_none());
+
+        // Oversized GIF (> 4096 animated dim cap) is also rejected
+        let bomb_gif = make_gif(4097, 32);
+        assert!(validate_feedback_media_structure("image/gif", &bomb_gif).is_err());
     }
 }

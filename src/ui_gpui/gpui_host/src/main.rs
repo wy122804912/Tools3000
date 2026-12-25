@@ -16,6 +16,8 @@
 
 mod assets_icons;
 mod color_management;
+mod filter_bar;
+mod floating_dropdown;
 mod host_router;
 mod i18n;
 mod ipc_errors;
@@ -701,13 +703,13 @@ fn open_or_focus_settings(
         wins.borrow_mut().settings_hidden_since = None;
         let was_visible = is_own_window_visible(TITLE_SETTINGS);
         let ok = handle
-            .update(cx, |_, window, cx| {
+            .update(cx, |_, _window, cx| {
                 if let Some(p) = page.clone() {
                     view.update(cx, |v, cx| v.navigate(&p, sub_tab.clone(), cx));
                 } else if !was_visible {
                     view.update(cx, |v, cx| v.refresh_current_page_on_reopen(cx));
                 }
-                window.activate_window();
+                // 严禁调用 window.activate_window()：规避 GPUI 异步消费陈旧 initial_placement 覆写窗口尺寸并注入假 Alt
             })
             .is_ok();
         if ok {
@@ -1078,9 +1080,7 @@ fn open_or_focus_quicklook(
         if handle
             .update(cx, |_, window, cx| {
                 view.update(cx, |v, cx| v.show_file(p_clone, already_visible || preview_only, window, cx));
-                if !preview_only {
-                    window.activate_window();
-                }
+                // 显窗与聚焦统一交由 reveal_and_focus_own_window，严禁调用 window.activate_window()
             })
             .is_ok()
         {
@@ -1195,7 +1195,7 @@ fn open_or_focus_translator(
                 view.update(cx, |v, cx| {
                     v.on_reshown(text_clone, auto_translate, window, cx);
                 });
-                window.activate_window();
+                // 显窗与聚焦统一交由 reveal_and_focus_own_window[_with_maximize]，严禁调用 window.activate_window()
             })
             .is_ok();
         if ok {
@@ -1314,7 +1314,7 @@ fn open_or_focus_todo(
         if handle
             .update(cx, |_, window, cx| {
                 view.update(cx, |v, cx| v.switch_view(target_view, target_task, window, cx));
-                window.activate_window();
+                // 显窗与聚焦统一交由 reveal_and_focus_own_window，严禁调用 window.activate_window()
             })
             .is_ok()
         {
@@ -1856,10 +1856,25 @@ fn execute_quick_add_todo_json(payload: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// 对齐 Issue #498 关机次序：在进程启动最早期注册关机优先级 `0x300 | SHUTDOWN_NORETRY`，
+/// 让 `Tools3000_GpuiHost.exe` 确定性先于主进程 `Tools3000.exe (0x280)` 干净退场。
+fn register_shutdown_priority() {
+    const GPUI_HOST_SHUTDOWN_LEVEL: u32 = 0x300;
+    const SHUTDOWN_NORETRY_FLAG: u32 = 0x0000_0001;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetProcessShutdownParameters(dwlevel: u32, dwflags: u32) -> i32;
+    }
+    unsafe {
+        let _ = SetProcessShutdownParameters(GPUI_HOST_SHUTDOWN_LEVEL, SHUTDOWN_NORETRY_FLAG);
+    }
+}
+
 fn main() {
     if let Some(code) = views::dev_toolbox::hosts_save_helper() {
         std::process::exit(code);
     }
+    register_shutdown_priority();
     // 5ms 无头零 GPU 快捷入待办模式（当 GPUI 宿主已退场归 0 MB 时供动作流/超级面板瞬时写库不拉起界面）
     if let Some(raw_json) = parse_flag_value("--quick-add-json") {
         let ok = serde_json::from_str::<Value>(&raw_json)
@@ -1947,8 +1962,11 @@ fn main() {
         .with_assets(Tools3000Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            // 依赖倒置：注入全窗口 DWM 材质同步回调，保持 color_management <- theme_bridge <- window_shell 单向 DAG
+            // 依赖倒置：注入全窗口 DWM 材质同步回调与外部写入缓存校准回调，保持 color_management <- theme_bridge <- window_shell 单向 DAG
             theme_bridge::register_backdrop_sync_hook(window_shell::sync_all_app_windows_backdrop);
+            theme_bridge::register_external_backdrop_mode_hook(
+                window_shell::record_main_windows_external_dwm_backdrop_mode,
+            );
             if ipc_ok {
                 // 托管宿主模式必须显式退出，严禁在用户关闭最后一个 GPUI 窗口时误杀常驻宿主进程
                 cx.set_quit_mode(QuitMode::Explicit);

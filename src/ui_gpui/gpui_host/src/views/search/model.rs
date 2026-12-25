@@ -620,6 +620,7 @@ pub struct SearchUserSettings {
     pub index_exclude_drives: Vec<String>,
     pub exclude_hidden: bool,
     pub exclude_system: bool,
+    pub exclude_system_metadata: bool,
     pub exclude_git_and_modules: bool,
     pub custom_excluded_paths: Vec<String>,
     pub custom_excluded_file_patterns: Vec<String>,
@@ -635,6 +636,9 @@ pub struct SearchUserSettings {
     pub pinned_sort_mode: String, // "manual" | "frequency"
     pub home_section_order: Vec<String>,
     pub category_order: Vec<String>,
+    pub hidden_categories: Vec<String>,
+    pub style_preset_chosen: bool,
+    pub empty_query_mode: String, // "quick_launch" | "all_files" | "recent"
     pub density: &'static str, // "compact" | "standard" | "comfortable"
     pub sort_field: String, // "relevance" | "name" | "path" | ... | 任意扩展属性列 ID
     pub sort_direction: &'static str, // "asc" | "desc"
@@ -674,6 +678,7 @@ impl Default for SearchUserSettings {
             index_exclude_drives: Vec::new(),
             exclude_hidden: false,
             exclude_system: false,
+            exclude_system_metadata: true,
             exclude_git_and_modules: true,
             custom_excluded_paths: Vec::new(),
             custom_excluded_file_patterns: Vec::new(),
@@ -692,10 +697,13 @@ impl Default for SearchUserSettings {
                 .map(|s| (*s).to_string())
                 .collect(),
             category_order: SEARCH_CATEGORIES.iter().map(|c| c.id.to_string()).collect(),
+            hidden_categories: Vec::new(),
+            style_preset_chosen: false,
+            empty_query_mode: "quick_launch".into(),
             density: "standard",
             sort_field: "relevance".into(),
             sort_direction: "desc",
-            empty_query_show_all: true,
+            empty_query_show_all: false,
             show_inline_snippets: true,
             show_pinned_items_on_empty: true,
             show_pinned_on_empty: false,
@@ -717,7 +725,11 @@ pub(super) struct RemoteSearchSyncSnapshot {
     index_exclude_drives: Vec<String>,
     exclude_hidden: bool,
     exclude_system: bool,
+    exclude_system_metadata: bool,
     exclude_git_and_modules: bool,
+    hidden_categories: Vec<String>,
+    style_preset_chosen: bool,
+    empty_query_mode: String,
     custom_excluded_paths: Vec<String>,
     custom_excluded_file_patterns: Vec<String>,
     max_results: u64,
@@ -759,7 +771,11 @@ impl RemoteSearchSyncSnapshot {
             index_exclude_drives: s.index_exclude_drives.clone(),
             exclude_hidden: s.exclude_hidden,
             exclude_system: s.exclude_system,
+            exclude_system_metadata: s.exclude_system_metadata,
             exclude_git_and_modules: s.exclude_git_and_modules,
+            hidden_categories: s.hidden_categories.clone(),
+            style_preset_chosen: s.style_preset_chosen,
+            empty_query_mode: s.empty_query_mode.clone(),
             custom_excluded_paths: s.custom_excluded_paths.clone(),
             custom_excluded_file_patterns: s.custom_excluded_file_patterns.clone(),
             max_results: s.max_results,
@@ -796,6 +812,7 @@ impl RemoteSearchSyncSnapshot {
             || self.index_exclude_drives != next.index_exclude_drives
             || self.exclude_hidden != next.exclude_hidden
             || self.exclude_system != next.exclude_system
+            || self.exclude_system_metadata != next.exclude_system_metadata
             || self.exclude_git_and_modules != next.exclude_git_and_modules
             || self.custom_excluded_paths != next.custom_excluded_paths
             || self.custom_excluded_file_patterns != next.custom_excluded_file_patterns
@@ -821,6 +838,9 @@ impl RemoteSearchSyncSnapshot {
             || self.pinned_items != next.pinned_items
             || self.explorer_type_to_search != next.explorer_type_to_search
             || self.prefs_hint_seen != next.prefs_hint_seen
+            || self.hidden_categories != next.hidden_categories
+            || self.style_preset_chosen != next.style_preset_chosen
+            || self.empty_query_mode != next.empty_query_mode
             || self.web_search != next.web_search
     }
 }
@@ -921,6 +941,9 @@ pub(super) fn apply_remote_settings_to_struct(s: &mut SearchUserSettings, val: &
     }
     if let Some(v) = val.get("excludeSystem").and_then(Value::as_bool) {
         s.exclude_system = v;
+    }
+    if let Some(v) = val.get("excludeSystemMetadata").and_then(Value::as_bool) {
+        s.exclude_system_metadata = v;
     }
     if let Some(dr_str) = val.get("enabledDrives").and_then(Value::as_str) {
         s.enabled_drives = dr_str
@@ -1024,8 +1047,28 @@ pub(super) fn apply_remote_settings_to_struct(s: &mut SearchUserSettings, val: &
                 s.max_results = lim.min(DEFAULT_UNLIMITED_QUERY_LIMIT);
             }
         }
+        if let Some(v) = prefs.get("excludeSystemMetadata").and_then(Value::as_bool) {
+            if val.get("excludeSystemMetadata").is_none() {
+                s.exclude_system_metadata = v;
+            }
+        }
         if let Some(v) = prefs.get("excludeGitAndModules").and_then(Value::as_bool) {
             s.exclude_git_and_modules = v;
+        }
+        if let Some(arr) = prefs.get("hiddenCategories").and_then(Value::as_array) {
+            let mut next_hidden = Vec::new();
+            for item in arr {
+                if let Some(raw) = item.as_str() {
+                    let cid = raw.trim().to_ascii_lowercase();
+                    if !cid.is_empty() && cid != "all" && !next_hidden.contains(&cid) {
+                        next_hidden.push(cid);
+                    }
+                }
+            }
+            s.hidden_categories = next_hidden;
+        }
+        if let Some(v) = prefs.get("stylePresetChosen").and_then(Value::as_bool) {
+            s.style_preset_chosen = v;
         }
         if let Some(d) = prefs.get("density").and_then(Value::as_str) {
             s.density = match d {
@@ -1040,8 +1083,29 @@ pub(super) fn apply_remote_settings_to_struct(s: &mut SearchUserSettings, val: &
         if let Some(sd) = prefs.get("sortDirection").and_then(Value::as_str) {
             s.sort_direction = if sd == "asc" { "asc" } else { "desc" };
         }
-        if let Some(v) = prefs.get("emptyQueryShowAll").and_then(Value::as_bool) {
+        if let Some(mode) = prefs.get("emptyQueryMode").and_then(Value::as_str) {
+            match mode {
+                "all_files" => {
+                    s.empty_query_mode = "all_files".into();
+                    s.empty_query_show_all = true;
+                }
+                "recent" => {
+                    s.empty_query_mode = "recent".into();
+                    s.empty_query_show_all = false;
+                }
+                "quick_launch" => {
+                    s.empty_query_mode = "quick_launch".into();
+                    s.empty_query_show_all = false;
+                }
+                _ => {}
+            }
+        } else if let Some(v) = prefs
+            .get("emptyQueryShowAll")
+            .or_else(|| prefs.get("showAllOnEmpty"))
+            .and_then(Value::as_bool)
+        {
             s.empty_query_show_all = v;
+            s.empty_query_mode = if v { "all_files" } else { "quick_launch" }.into();
         }
         if let Some(v) = prefs.get("showInlineSnippets").and_then(Value::as_bool) {
             s.show_inline_snippets = v;
@@ -1212,6 +1276,7 @@ pub(super) fn compose_viewport_open_payload_with_sort(
         "caseSensitive": settings.case_sensitive,
         "excludeHidden": settings.exclude_hidden,
         "excludeSystem": settings.exclude_system,
+        "excludeSystemMetadata": settings.exclude_system_metadata,
         "rankingProfile": settings.ranking_profile,
         "resultTypeOrder": settings.result_type_order,
         "disabledResultTypes": settings.disabled_result_types,
@@ -1314,8 +1379,11 @@ pub(super) struct CategorySpec {
     pub label: &'static str,
     pub icon: &'static str,
     pub prefix: &'static str,
-    pub placeholder_hint: &'static str,
+    pub placeholder_hint: (&'static str, &'static str),
 }
+
+/// 顶栏默认常驻显示的分类标签数量上限（全部 + 6 个高频常驻分类，其余自动收入末尾「更多」下拉）
+pub(super) const PRIMARY_CATEGORY_VISIBLE_LIMIT: usize = 7;
 
 pub(super) const SEARCH_CATEGORIES: &[CategorySpec] = &[
     CategorySpec {
@@ -1323,98 +1391,141 @@ pub(super) const SEARCH_CATEGORIES: &[CategorySpec] = &[
         label: "全部",
         icon: "sparkles",
         prefix: "",
-        placeholder_hint: "输入文件名、拼音、路径或算式（如 项目\\设计稿 · 255 to hex · 回车执行）",
+        placeholder_hint: ("搜索文件、应用、书签或网页…", "Search files, apps, bookmarks, or the web..."),
     },
     CategorySpec {
         id: "wechat",
         label: "微信",
         icon: "message-square-text",
         prefix: "",
-        placeholder_hint: "",
+        placeholder_hint: ("", ""),
     },
     CategorySpec {
         id: "app",
         label: "应用",
         icon: "app-window",
         prefix: "app:",
-        placeholder_hint: "离线秒搜已安装应用、便携软件与系统命令（退格键清除范围）",
+        placeholder_hint: (
+            "离线秒搜已安装应用、便携软件与系统命令（退格键清除范围）",
+            "Instantly search installed apps, portable tools & commands (Backspace to clear)",
+        ),
     },
     CategorySpec {
-        id: "bookmark",
-        label: "书签",
-        icon: "bookmark",
-        prefix: "b:",
-        placeholder_hint: "离线秒搜 Edge / Chrome / Brave 浏览器书签（退格键清除范围）",
-    },
-    CategorySpec {
-        id: "system",
-        label: "系统",
-        icon: "settings",
-        prefix: "cmd:",
-        placeholder_hint: "离线秒搜 Windows 系统设置与管理工具（如 env 环境变量、服务、设备管理器、hosts…）",
-    },
-    CategorySpec {
-        id: "shortcut",
-        label: "快捷方式",
-        icon: "external-link",
-        prefix: "lnk:",
-        placeholder_hint: "检索桌面与全盘 .lnk / .url 快捷方式（退格键清除范围）",
-    },
-    CategorySpec {
-        id: "content",
-        label: "全文",
-        icon: "file-text",
-        prefix: "content:",
-        placeholder_hint: "穿透文档、代码、PDF、Office 与配置文件搜索正文内容…",
+        id: "file",
+        label: "文件",
+        icon: "file",
+        prefix: "file:",
+        placeholder_hint: ("仅匹配文件（不含文件夹，退格键清除范围）", "Match files only (excluding folders; Backspace to clear)"),
     },
     CategorySpec {
         id: "folder",
         label: "文件夹",
         icon: "folder",
         prefix: "folder:",
-        placeholder_hint: "仅匹配文件夹与目录（退格键清除范围）",
+        placeholder_hint: (
+            "仅匹配文件夹与目录（退格键清除范围）",
+            "Match folders and directories only (Backspace to clear)",
+        ),
+    },
+    CategorySpec {
+        id: "bookmark",
+        label: "书签",
+        icon: "bookmark",
+        prefix: "b:",
+        placeholder_hint: (
+            "离线秒搜 Edge / Chrome / Brave 浏览器书签（退格键清除范围）",
+            "Instantly search Edge / Chrome / Brave bookmarks (Backspace to clear)",
+        ),
+    },
+    CategorySpec {
+        id: "system",
+        label: "系统",
+        icon: "settings",
+        prefix: "cmd:",
+        placeholder_hint: (
+            "离线秒搜 Windows 系统设置与管理工具（如 env 环境变量、服务、设备管理器、hosts…）",
+            "Instantly search Windows settings & system tools (e.g. env, services, hosts...)",
+        ),
+    },
+    CategorySpec {
+        id: "content",
+        label: "文档内容",
+        icon: "file-text",
+        prefix: "content:",
+        placeholder_hint: (
+            "穿透文档、代码、PDF、Office 与配置文件搜索正文内容…",
+            "Search inside documents, code, PDF, Office and config files...",
+        ),
     },
     CategorySpec {
         id: "doc",
         label: "文档",
         icon: "file-text",
         prefix: "doc:",
-        placeholder_hint: "在 50+ 文档格式中搜索（Office / WPS / PDF / OFD / Markdown / TXT）",
+        placeholder_hint: (
+            "在 50+ 文档格式中搜索（Office / WPS / PDF / OFD / Markdown / TXT）",
+            "Search across 50+ document formats (Office / WPS / PDF / OFD / Markdown / TXT)",
+        ),
     },
     CategorySpec {
         id: "image",
         label: "图片",
         icon: "image",
         prefix: "pic:",
-        placeholder_hint: "在 35+ 图片与设计格式中搜索（PNG / JPG / WebP / SVG / PSD）",
-    },
-    CategorySpec {
-        id: "code",
-        label: "代码",
-        icon: "code",
-        prefix: "code:",
-        placeholder_hint: "在 85+ 代码与配置格式中搜索（C++/TS/Rust/Python/Vue/Lua/SQL）",
+        placeholder_hint: (
+            "在 35+ 图片与设计格式中搜索（PNG / JPG / WebP / SVG / PSD）",
+            "Search across 35+ image & design formats (PNG / JPG / WebP / SVG / PSD)",
+        ),
     },
     CategorySpec {
         id: "video",
         label: "视频",
         icon: "film",
         prefix: "video:",
-        placeholder_hint: "在视频文件中搜索（MP4 / MKV / MOV / AVI / WebM）",
+        placeholder_hint: (
+            "在视频文件中搜索（MP4 / MKV / MOV / AVI / WebM）",
+            "Search video files (MP4 / MKV / MOV / AVI / WebM)",
+        ),
     },
     CategorySpec {
         id: "audio",
         label: "音频",
         icon: "music",
         prefix: "audio:",
-        placeholder_hint: "在音频文件中搜索（MP3 / FLAC / WAV / AAC / OGG）",
+        placeholder_hint: (
+            "在音频文件中搜索（MP3 / FLAC / WAV / AAC / OGG）",
+            "Search audio files (MP3 / FLAC / WAV / AAC / OGG)",
+        ),
+    },
+    CategorySpec {
+        id: "code",
+        label: "代码",
+        icon: "code",
+        prefix: "code:",
+        placeholder_hint: (
+            "在 85+ 代码与配置格式中搜索（C++/TS/Rust/Python/Vue/Lua/SQL）",
+            "Search across 85+ code & config formats (C++/TS/Rust/Python/Vue/Lua/SQL)",
+        ),
     },
     CategorySpec {
         id: "archive",
         label: "压缩包",
         icon: "archive",
         prefix: "archive:",
-        placeholder_hint: "在压缩包与镜像文件中搜索（ZIP / RAR / 7Z / TAR / ISO）",
+        placeholder_hint: (
+            "在压缩包与镜像文件中搜索（ZIP / RAR / 7Z / TAR / ISO）",
+            "Search archives and disk images (ZIP / RAR / 7Z / TAR / ISO)",
+        ),
+    },
+    CategorySpec {
+        id: "shortcut",
+        label: "快捷方式",
+        icon: "external-link",
+        prefix: "lnk:",
+        placeholder_hint: (
+            "检索桌面与全盘 .lnk / .url 快捷方式（退格键清除范围）",
+            "Search desktop & system .lnk / .url shortcuts (Backspace to clear)",
+        ),
     },
 ];
 
@@ -1480,7 +1591,9 @@ pub(super) const SYNTAX_GUIDE_ITEMS: &[SyntaxGuideItem] = &[
     SyntaxGuideItem { tab: "logic", group: "大小写", example: "case:Tools3000", desc: "强制区分大小写精确匹配", highlight: false },
     SyntaxGuideItem { tab: "logic", group: "拼音", example: "pinyin:wd", desc: "显式按拼音首字母或全拼检索中文文件名", highlight: false },
     SyntaxGuideItem { tab: "logic", group: "禁拼音", example: "nopy:wd", desc: "关闭本词拼音展开，仅按英文字面匹配", highlight: false },
-    // 大小时间、直达通道与计算器 (12)
+    // 大小时间、直达通道与计算器 (14)
+    SyntaxGuideItem { tab: "meta_calc", group: "同大小重复", example: "sizedupe: size:>1mb", desc: "跨全盘查找体积相同的重复文件（支持同大小:、按体积降序成组对比）", highlight: true },
+    SyntaxGuideItem { tab: "meta_calc", group: "同名重复", example: "dupe: *.pdf", desc: "跨全盘查找同名重复文件（支持重复:、同名紧挨排列方便对比）", highlight: false },
     SyntaxGuideItem { tab: "meta_calc", group: "文件体积", example: "size:>10mb", desc: "按体积筛选（支持 kb/mb/gb、区间 1mb..50mb 与 > < >= <=）", highlight: true },
     SyntaxGuideItem { tab: "meta_calc", group: "体积档位", example: "size:gigantic", desc: "Everything 档位词（empty/tiny/small/medium/large/huge/gigantic）", highlight: false },
     SyntaxGuideItem { tab: "meta_calc", group: "修改时间", example: "dm:today", desc: "按修改日期筛选（today/yesterday/thisweek/2026-12）", highlight: true },

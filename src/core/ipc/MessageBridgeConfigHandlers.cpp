@@ -12,6 +12,7 @@
 #include "core/config/TrayClickPolicy.h"
 #include "core/hotkey/HotkeyManager.h"
 #include "core/hotkey/KeyboardHook.h"
+#include "core/hotkey/MouseHook.h"
 #include "core/utils/ThemeUtils.h"
 #include "core/utils/SystemResourceProfile.h"
 #include "core/utils/DpiUtils.h"
@@ -19,6 +20,7 @@
 #include "core/utils/FileManagerLauncher.h"
 #include "core/utils/OutOfProcessFileDialog.h"
 #include "core/utils/QuickLookSelectionProvider.h"
+#include "core/utils/ShellIntegrationManager.h"
 #include "core/stats/StatsManager.h"
 #include "core/stats/PerformanceMonitor.h"
 #include "core/update/UpdateChecker.h"
@@ -223,6 +225,22 @@ void syncRuntimeSettingsFromConfig(const char* source) {
 
     tools3000::core::KeyboardHook::instance().syncConfigCache();
 
+    // 同步按键统计采集总开关与长按连发策略至运行期原子状态
+    {
+        const bool statsEnabled = config.get<bool>(
+            tools3000::core::StatsManager::kConfigKeyEnabled,
+            tools3000::core::StatsManager::kDefaultCollectionEnabled);
+        const bool statsCountKeyRepeat = config.get<bool>(
+            tools3000::core::StatsManager::kConfigKeyCountKeyRepeat,
+            tools3000::core::StatsManager::kDefaultCountKeyRepeat);
+        auto& statsMgr = tools3000::core::StatsManager::instance();
+        statsMgr.setCollectionEnabled(statsEnabled);
+        statsMgr.setCountKeyRepeat(statsCountKeyRepeat);
+        if (!statsEnabled) {
+            tools3000::core::KeyboardHook::instance().resetStatsRepeatFilter();
+        }
+    }
+
     auto& hotkeyMgr = tools3000::core::HotkeyManager::instance();
     // 禁用模块不会出现在 getAllHotkeys 中，导入或重置时单独同步其保留键位。
     namespace toolbox = tools3000::core::dev_toolbox;
@@ -337,6 +355,77 @@ void registerConfigHandlers(MessageBridge& bridge) {
     bridge.registerHandler("stats.clearToday", [](const json&) -> json {
         StatsManager::instance().clearToday();
         return {{"success", true}};
+    });
+    bridge.registerHandler("stats.clearAll", [](const json&) -> json {
+        StatsManager::instance().clearAll();
+        LOG_INFO("All keyboard and mouse statistics cleared");
+        return {{"success", true}};
+    });
+    bridge.registerHandler("stats.getSettings", [](const json&) -> json {
+        const auto& cfg = ConfigManager::instance();
+        return {
+            {"enabled", cfg.get<bool>(
+                StatsManager::kConfigKeyEnabled, StatsManager::kDefaultCollectionEnabled)},
+            {"countKeyRepeat", cfg.get<bool>(
+                StatsManager::kConfigKeyCountKeyRepeat, StatsManager::kDefaultCountKeyRepeat)}
+        };
+    });
+    bridge.registerHandler("stats.updateSettings", [](const json& params) -> json {
+        if (!params.is_object()) {
+            return {{"success", false}, {"error", "invalid stats settings"}};
+        }
+        auto& cfg = ConfigManager::instance();
+        auto& stats = StatsManager::instance();
+        bool enabled = cfg.get<bool>(
+            StatsManager::kConfigKeyEnabled, StatsManager::kDefaultCollectionEnabled);
+        bool countKeyRepeat = cfg.get<bool>(
+            StatsManager::kConfigKeyCountKeyRepeat, StatsManager::kDefaultCountKeyRepeat);
+
+        bool hasEnabled = false;
+        bool hasCountKeyRepeat = false;
+        if (params.contains("enabled")) {
+            if (!params["enabled"].is_boolean()) {
+                return {{"success", false}, {"error", "enabled must be boolean"}};
+            }
+            enabled = params["enabled"].get<bool>();
+            hasEnabled = true;
+        }
+        if (params.contains("countKeyRepeat")) {
+            if (!params["countKeyRepeat"].is_boolean()) {
+                return {{"success", false}, {"error", "countKeyRepeat must be boolean"}};
+            }
+            countKeyRepeat = params["countKeyRepeat"].get<bool>();
+            hasCountKeyRepeat = true;
+        }
+
+        if (hasEnabled) {
+            if (!cfg.set<bool>(StatsManager::kConfigKeyEnabled, enabled)) {
+                return {{"success", false}, {"error", "failed to persist stats enabled"}};
+            }
+            stats.setCollectionEnabled(enabled);
+            if (!enabled) {
+                KeyboardHook::instance().resetStatsRepeatFilter();
+            }
+        }
+        if (hasCountKeyRepeat) {
+            if (!cfg.set<bool>(StatsManager::kConfigKeyCountKeyRepeat, countKeyRepeat)) {
+                return {{"success", false}, {"error", "failed to persist stats countKeyRepeat"}};
+            }
+            stats.setCountKeyRepeat(countKeyRepeat);
+        }
+
+        if (hasEnabled || hasCountKeyRepeat) {
+            (void)cfg.flush();
+            MessageBridge::instance().pushEvent("settings:domainsInvalidated", {
+                {"domains", json::array({"stats"})}
+            });
+            LOG_INFO("Stats settings updated: enabled={}, countKeyRepeat={}", enabled, countKeyRepeat);
+        }
+        return {
+            {"success", true},
+            {"enabled", enabled},
+            {"countKeyRepeat", countKeyRepeat}
+        };
     });
     bridge.registerHandler("stats.getKeyboardLockStates", [](const json&) -> json {
 #if defined(_WIN32)
@@ -626,7 +715,7 @@ void registerConfigHandlers(MessageBridge& bridge) {
     });
 
     // ── 快捷键管理 ───────────────────────────────────────────────────────
-    bridge.registerHandler("hotkey.getAll", [](const json&) -> json {
+    auto buildHotkeysOverviewJson = []() -> json {
         json hotkeys = json::array();
         for (const auto& entry : HotkeyManager::instance().getAllHotkeys()) {
             // 独立开关控制的 Win+S 接管热键仅在已绑定非空时展示，避免默认关闭态污染快捷键一览表
@@ -696,6 +785,30 @@ void registerConfigHandlers(MessageBridge& bridge) {
             if (ra != rb) return ra < rb;
             return na < nb;
         });
+        return hotkeys;
+    };
+    bridge.registerHandler("hotkey.getAll", [buildHotkeysOverviewJson](const json&) -> json {
+        return buildHotkeysOverviewJson();
+    });
+    bridge.registerHandler("hotkey.reconcile", [buildHotkeysOverviewJson](const json& params) -> json {
+        const auto summary = HotkeyManager::instance().reconcileHotkeys(
+            "manual_recheck", /*scheduleRetryOnFailure=*/false);
+        if (summary.recovered > 0) {
+            MessageBridge::instance().pushEvent("hotkeys:changed", {
+                {"source", "manual_recheck"},
+                {"recovered", summary.recovered},
+            });
+        }
+        json hotkeys = buildHotkeysOverviewJson();
+        if (params.is_object() && params.value("includeSummary", false)) {
+            return {
+                {"hotkeys", std::move(hotkeys)},
+                {"attempted", summary.attempted},
+                {"recovered", summary.recovered},
+                {"failed", summary.failed},
+                {"retryScheduled", summary.retryScheduled},
+            };
+        }
         return hotkeys;
     });
     bridge.registerHandler("hotkey.rebind", [](const json& params) -> json {
@@ -947,13 +1060,17 @@ void registerConfigHandlers(MessageBridge& bridge) {
         const bool paused = params.value("paused", false);
         const bool nativeCapture = paused && params.value("nativeCapture", false);
         const bool allowSystemCombos = nativeCapture && params.value("allowSystemCombos", false);
+        const bool pauseMouseHooks = params.value("pauseMouseHooks", paused);
         HotkeyManager::instance().setPaused(paused);
         KeyboardHook::instance().setNativeCaptureActive(nativeCapture, allowSystemCombos);
+        MouseHook::instance().setPaused(pauseMouseHooks);
+        WindowKitController::instance().setRecordingMuted(pauseMouseHooks);
         return {
             {"success", true},
             {"paused", paused},
             {"nativeCapture", nativeCapture},
-            {"allowSystemCombos", allowSystemCombos}
+            {"allowSystemCombos", allowSystemCombos},
+            {"pauseMouseHooks", pauseMouseHooks}
         };
     });
     bridge.registerHandler("hotkey.getExclusions", [](const json&) -> json {
@@ -1102,7 +1219,17 @@ void registerConfigHandlers(MessageBridge& bridge) {
             {"keycastEnabled", config.get<bool>("/general/keycastEnabled", true)},
             {"showOnboarding", config.get<bool>("/general/showOnboarding", false)},
             {"isPortableMode", WinUtils::isPortableMode()},
-            {"dataDirectory", WinUtils::wstringToUtf8(WinUtils::getAppDataDirectory().wstring())},
+            {"dataDirectory", WinUtils::pathToUtf8(WinUtils::getAppDataDirectory())},
+            {"defaultDataDirectory", WinUtils::pathToUtf8(WinUtils::getDefaultStandardDataDirectory())},
+            {"isCustomDataDir", WinUtils::isUsingCustomDataDirectory()},
+            {"customDataDirFallbackActive", WinUtils::isCustomDataDirectoryFallbackActive()},
+            {"configuredCustomDataDirectory", []() -> std::string {
+                if (WinUtils::isPortableMode()) {
+                    return {};
+                }
+                const auto configured = WinUtils::readConfiguredCustomDataDirectory();
+                return configured.has_value() ? WinUtils::pathToUtf8(*configured) : std::string{};
+            }()},
             {"language", config.get<std::string>("/general/language", "auto")},
             {"systemLanguage", UiI18n::getSystemLanguageTag()},
             {"rawSystemLanguage", UiI18n::getRawSystemLocaleTag()},
@@ -1190,7 +1317,9 @@ void registerConfigHandlers(MessageBridge& bridge) {
             "smart", "strict_all", "gesture_only", "off"
         };
         static const std::unordered_set<std::string> readOnlyKeys = {
-            "elevated", "isPortableMode", "dataDirectory", "activeCustomPackId", "isRtl",
+            "elevated", "isPortableMode", "dataDirectory", "defaultDataDirectory",
+            "isCustomDataDir", "customDataDirFallbackActive", "configuredCustomDataDirectory",
+            "activeCustomPackId", "isRtl",
             "systemLanguage", "rawSystemLanguage", "resolvedLanguage", "automaticRegion", "resolvedRegion"
         };
         static const std::unordered_set<std::string> accents = {
@@ -1322,6 +1451,12 @@ void registerConfigHandlers(MessageBridge& bridge) {
             const std::string newLang = sanitizedPatch["language"].get<std::string>();
             UiI18n::setConfiguredLanguage(newLang);
             Logger::setLanguage(newLang);
+            const auto shellCfg = ShellIntegrationManager::readConfigState();
+            if (shellCfg.searchFolder || shellCfg.pinImage || shellCfg.ocrImage ||
+                shellCfg.fileLocksmith || shellCfg.picasaViewer ||
+                shellCfg.quickLookPreview || shellCfg.dialogAddFavorite) {
+                (void)ShellIntegrationManager::syncAllForConfig(shellCfg);
+            }
         }
         if (sanitizedPatch.contains("logLevel")) applyLogLevel(sanitizedPatch["logLevel"].get<std::string>());
         if (sanitizedPatch.contains("logRetentionDays")) {
@@ -1357,24 +1492,31 @@ void registerConfigHandlers(MessageBridge& bridge) {
         return {{"success", true}};
     });
 
-    // ── 空格快速预览第三方文件管理器 / 桌面整理适配配置 (OCP 策略开关) ────
+    // ── 空格快速预览第三方文件管理器 / 桌面整理 / 对话框与右键适配配置 (OCP 策略开关) ────
     bridge.registerHandler("quicklook.getSettings", [](const json&) -> json {
         auto& cfg = ConfigManager::instance();
+        const bool fileDialog = cfg.get<bool>("/quickLook/adapters/fileDialog", true);
         const bool tc = cfg.get<bool>("/quickLook/adapters/totalCommander", true);
         const bool coodesker = cfg.get<bool>("/quickLook/adapters/coodesker", true);
         const bool oneCommander = cfg.get<bool>("/quickLook/adapters/oneCommander", true);
         const bool arke = cfg.get<bool>("/quickLook/adapters/arke", true);
         const bool directoryOpus = cfg.get<bool>("/quickLook/adapters/directoryOpus", true);
+        const bool xyplorer = cfg.get<bool>("/quickLook/adapters/xyplorer", true);
         const bool desktop360 = cfg.get<bool>("/quickLook/adapters/desktop360", true);
+        const bool contextMenuPreview = ShellIntegrationManager::isActionRegisteredInRegistry(
+            ShellContextAction::QuickLookPreview);
         return {
             {"success", true},
             {"adapters", {
+                {"fileDialog", fileDialog},
                 {"totalCommander", tc},
                 {"coodesker", coodesker},
                 {"oneCommander", oneCommander},
                 {"arke", arke},
                 {"directoryOpus", directoryOpus},
+                {"xyplorer", xyplorer},
                 {"desktop360", desktop360},
+                {"contextMenuPreview", contextMenuPreview},
             }}
         };
     });
@@ -1387,6 +1529,13 @@ void registerConfigHandlers(MessageBridge& bridge) {
             ? params["adapters"]
             : params;
         QuickLookAdapterSettings next = QuickLookSelectionRegistry::instance().getAdapterSettings();
+        if (src.contains("fileDialog")) {
+            if (!src["fileDialog"].is_boolean()) {
+                return {{"success", false}, {"error", "fileDialog must be boolean"}};
+            }
+            next.fileDialog = src["fileDialog"].get<bool>();
+            cfg.set<bool>("/quickLook/adapters/fileDialog", next.fileDialog);
+        }
         if (src.contains("totalCommander")) {
             if (!src["totalCommander"].is_boolean()) {
                 return {{"success", false}, {"error", "totalCommander must be boolean"}};
@@ -1422,6 +1571,13 @@ void registerConfigHandlers(MessageBridge& bridge) {
             next.directoryOpus = src["directoryOpus"].get<bool>();
             cfg.set<bool>("/quickLook/adapters/directoryOpus", next.directoryOpus);
         }
+        if (src.contains("xyplorer")) {
+            if (!src["xyplorer"].is_boolean()) {
+                return {{"success", false}, {"error", "xyplorer must be boolean"}};
+            }
+            next.xyplorer = src["xyplorer"].get<bool>();
+            cfg.set<bool>("/quickLook/adapters/xyplorer", next.xyplorer);
+        }
         if (src.contains("desktop360")) {
             if (!src["desktop360"].is_boolean()) {
                 return {{"success", false}, {"error", "desktop360 must be boolean"}};
@@ -1429,16 +1585,31 @@ void registerConfigHandlers(MessageBridge& bridge) {
             next.desktop360 = src["desktop360"].get<bool>();
             cfg.set<bool>("/quickLook/adapters/desktop360", next.desktop360);
         }
+        bool contextMenuPreview = ShellIntegrationManager::isActionRegisteredInRegistry(
+            ShellContextAction::QuickLookPreview);
+        if (src.contains("contextMenuPreview")) {
+            if (!src["contextMenuPreview"].is_boolean()) {
+                return {{"success", false}, {"error", "contextMenuPreview must be boolean"}};
+            }
+            const bool wantMenu = src["contextMenuPreview"].get<bool>();
+            if (!ShellIntegrationManager::setActionEnabled(ShellContextAction::QuickLookPreview, wantMenu)) {
+                return {{"success", false}, {"error", "failed to sync quicklook explorer context menu"}};
+            }
+            contextMenuPreview = wantMenu;
+        }
         QuickLookSelectionRegistry::instance().setAdapterSettings(next);
         return {
             {"success", true},
             {"adapters", {
+                {"fileDialog", next.fileDialog},
                 {"totalCommander", next.totalCommander},
                 {"coodesker", next.coodesker},
                 {"oneCommander", next.oneCommander},
                 {"arke", next.arke},
                 {"directoryOpus", next.directoryOpus},
+                {"xyplorer", next.xyplorer},
                 {"desktop360", next.desktop360},
+                {"contextMenuPreview", contextMenuPreview},
             }}
         };
     });

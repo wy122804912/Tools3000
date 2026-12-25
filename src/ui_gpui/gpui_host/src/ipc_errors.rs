@@ -112,11 +112,14 @@ pub fn friendly_backend_error(raw: &str) -> String {
             "End-to-end encryption is enabled. Please enter an encryption passphrase first.",
         );
     }
+    if lower.contains("empty_scope_apps") {
+        return i18n::tr_zh_str(
+            "请至少添加一个目标应用进程（如 wechat.exe），或切回「全部应用」",
+        );
+    }
     if lower.contains("duplicate_trigger") {
-        return i18n::t_or_str(
-            "",
-            "已存在相同的快捷短语触发词，请更换一个缩写",
-            "This Text Expander trigger already exists. Please use a different abbreviation.",
+        return i18n::tr_zh_str(
+            "同一生效应用范围下已存在相同触发词；若需按应用区分不同展开内容，请切换为「仅指定应用」并选择不同软件",
         );
     }
     if lower.contains("workflow_disabled") {
@@ -145,6 +148,27 @@ pub fn friendly_backend_error(raw: &str) -> String {
             "",
             "离线 OCR 识字需要框选截屏、图片文件或剪贴板图片作为输入",
             "Offline OCR requires a screen capture region, image file, or clipboard image.",
+        );
+    }
+    if lower.contains("too_many_clips") {
+        return i18n::t_or_str(
+            "",
+            "单次反馈最多附带 1 段短录屏，请先移除已有短片",
+            "Only 1 short clip can be attached per feedback. Remove the existing clip first.",
+        );
+    }
+    if lower.contains("screenshots_total_too_large") {
+        return i18n::t_or_str(
+            "",
+            "多媒体附件总体积超过 8 MB 上限，请移除部分截图或压短录屏后再提交",
+            "Total media attachments exceed the 8 MB limit. Remove a screenshot or shorten the clip.",
+        );
+    }
+    if lower.contains("screenshot_too_large") {
+        return i18n::t_or_str(
+            "",
+            "单个附件超过 5 MB 上限，短录屏建议压短至 10~15 秒或转为 GIF / WebP 后再粘贴",
+            "Attachment exceeds the 5 MB limit; trim videos to 10-15s or convert to GIF/WebP first.",
         );
     }
     if lower.contains("timeout") {
@@ -178,12 +202,15 @@ mod tests {
         );
         assert!(friendly_backend_error("search service initializing").contains("索引服务"));
         assert!(friendly_backend_error("invalid_webdav_url").contains("WebDAV"));
+        assert!(friendly_backend_error("empty_scope_apps").contains("wechat.exe"));
         assert!(friendly_backend_error("duplicate_trigger").contains("触发词"));
         assert!(friendly_backend_error("").contains("请稍后重试"));
 
         // 切至英文时返回对应英文友好错误提示
         crate::i18n::set_locale_state("en", None, None, Some(""), Some(std::collections::HashMap::new()));
         assert!(friendly_backend_error("window kit is not running").contains("Window Manager engine"));
+        assert!(friendly_backend_error("empty_scope_apps").contains("target app"));
+        assert!(friendly_backend_error("duplicate_trigger").contains("same app scope"));
         assert!(friendly_backend_error("").contains("try again"));
         crate::i18n::set_locale_state("zh-CN", None, None, Some(""), Some(std::collections::HashMap::new()));
     }

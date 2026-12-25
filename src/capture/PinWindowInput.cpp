@@ -926,7 +926,7 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 }
             }
 
-            const bool spaceHeld = (GetKeyState(VK_SPACE) & 0x8000) != 0;
+            const bool spaceHeld = !isAutomatedTestProcessMode() && ((GetKeyState(VK_SPACE) & 0x8000) != 0);
             PinLiveTextState pressState;
             pressState.isFolded = self->m_folded;
             pressState.altHeld = alt && (liveEnabled || self->m_textSelectionMode || ocrReady);
@@ -948,7 +948,7 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
 
             // Ctrl + 鼠标左键拖拽贴图画布：超过 6px 阈值时触发原生 OLE 文件拖出（不移动窗口）
-            const bool ctrlHeld = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool ctrlHeld = (wParam & MK_CONTROL) != 0;
             if (!self->m_folded && ctrlHeld && !alt && hitBtn == kPinBtnNone) {
                 self->m_pendingCtrlDragOut = true;
                 SetCapture(hwnd);
@@ -1488,11 +1488,15 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                         transientPopupOpen = true;
                     }
                 }
+                const HWND curFg = GetForegroundWindow();
+                const bool isForegroundSameThread =
+                    curFg && (GetWindowThreadProcessId(curFg, nullptr) == GetCurrentThreadId());
                 if (PinInputController::shouldAutoFocusOnHover(
                         isActuallyFocused, self->m_clickThrough,
                         CaptureOverlay::instance().isOverlayVisible(),
-                        transientPopupOpen)) {
-                    // #240: 悬停仅同步键盘焦点以响应快捷键，严禁改写贴图 Z-Order 导致并排/叠放贴图层级错乱
+                        transientPopupOpen,
+                        isForegroundSameThread)) {
+                    // #240 + #393: 仅在同线程多贴图间悬停无扰切换焦点保序，严禁悬停强抢外部应用前景焦点
                     self->focusWindowPreserveZOrder();
                 }
             }
@@ -2613,7 +2617,8 @@ LRESULT CALLBACK PinWindow::pinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 if (effectiveMid == PinWindow::MiddleClickAction::Close) {
                     self->close();
                 } else if (effectiveMid == PinWindow::MiddleClickAction::Fold) {
-                    self->toggleFold();
+                    const POINT midClientPt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    self->toggleFold(self->m_folded ? nullptr : &midClientPt);
                 } else {
                     self->focusWindow();
                     self->resetScale();

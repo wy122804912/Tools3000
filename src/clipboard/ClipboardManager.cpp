@@ -1508,6 +1508,7 @@ ClipboardSettings ClipboardManager::loadSettings() const {
     loaded.hidePinnedInOtherCategories = cfg.get<bool>("/clipboard/hidePinnedInOtherCategories", false);
     loaded.hideOnBlur = cfg.get<bool>("/clipboard/hideOnBlur", true);
     loaded.hideOnPaste = cfg.get<bool>("/clipboard/hideOnPaste", true);
+    loaded.hideOnPin = cfg.get<bool>("/clipboard/hideOnPin", true);
     loaded.keepOpenAfterDrag = cfg.get<bool>("/clipboard/keepOpenAfterDrag", true);
     loaded.singleClickPaste = cfg.get<bool>("/clipboard/singleClickPaste", false);
     loaded.autoFocusSearchOnShow = cfg.get<bool>("/clipboard/autoFocusSearchOnShow", false);
@@ -1519,10 +1520,7 @@ ClipboardSettings ClipboardManager::loadSettings() const {
     loaded.showPreviewPane = cfg.get<bool>("/clipboard/showPreviewPane", true);
     loaded.minimalMode = cfg.get<bool>("/clipboard/minimalMode", false);
     loaded.hoverPreviewMode = normalizeHoverPreviewMode(cfg.get<std::string>("/clipboard/hoverPreviewMode", "single_only"));
-    loaded.windowPositionMode = cfg.get<std::string>("/clipboard/windowPositionMode", "follow_mouse");
-    if (loaded.windowPositionMode != "follow_mouse" && loaded.windowPositionMode != "remember_last" && loaded.windowPositionMode != "fixed") {
-        loaded.windowPositionMode = "follow_mouse";
-    }
+    loaded.windowPositionMode = normalizeWindowPositionMode(cfg.get<std::string>("/clipboard/windowPositionMode", "follow_mouse"));
     loaded.windowWidthDip = std::clamp(cfg.get<int>("/clipboard/windowWidthDip", 760), 380, 2400);
     loaded.singlePaneWidthDip = std::clamp(cfg.get<int>("/clipboard/singlePaneWidthDip", 420), 380, 1200);
     loaded.splitPaneWidthDip = std::clamp(cfg.has("/clipboard/splitPaneWidthDip") ? cfg.get<int>("/clipboard/splitPaneWidthDip", 760) : loaded.windowWidthDip, 560, 2400);
@@ -1570,11 +1568,7 @@ bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
     if (clamped.rememberDensityPerCategory) clamped.densityScopeHintDismissed = true;
     clamped.listDensityByCategory = normalizeListDensityByCategory(clamped.listDensityByCategory);
     clamped.hoverPreviewMode = normalizeHoverPreviewMode(clamped.hoverPreviewMode);
-    if (clamped.windowPositionMode != "follow_mouse" &&
-        clamped.windowPositionMode != "remember_last" &&
-        clamped.windowPositionMode != "fixed") {
-        clamped.windowPositionMode = "follow_mouse";
-    }
+    clamped.windowPositionMode = normalizeWindowPositionMode(clamped.windowPositionMode);
     clamped.windowWidthDip = std::clamp(clamped.windowWidthDip, 380, 2400);
     clamped.singlePaneWidthDip = std::clamp(clamped.singlePaneWidthDip, 380, 1200);
     clamped.splitPaneWidthDip = std::clamp(clamped.splitPaneWidthDip, 560, 2400);
@@ -1602,7 +1596,7 @@ bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
             {"captureImages", clamped.captureImages}, {"captureFiles", clamped.captureFiles},
             {"dedupEnabled", clamped.dedupEnabled}, {"promoteOnPaste", clamped.promoteOnPaste},
             {"hidePinnedInOtherCategories", clamped.hidePinnedInOtherCategories},
-            {"hideOnBlur", clamped.hideOnBlur}, {"hideOnPaste", clamped.hideOnPaste},
+            {"hideOnBlur", clamped.hideOnBlur}, {"hideOnPaste", clamped.hideOnPaste}, {"hideOnPin", clamped.hideOnPin},
             {"keepOpenAfterDrag", clamped.keepOpenAfterDrag}, {"singleClickPaste", clamped.singleClickPaste},
             {"autoFocusSearchOnShow", clamped.autoFocusSearchOnShow},
             {"clearQueryOnShow", clamped.clearQueryOnShow},
@@ -1645,6 +1639,7 @@ bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
             {"hidePinnedInOtherCategories", clamped.hidePinnedInOtherCategories},
             {"hideOnBlur", clamped.hideOnBlur},
             {"hideOnPaste", clamped.hideOnPaste},
+            {"hideOnPin", clamped.hideOnPin},
             {"keepOpenAfterDrag", clamped.keepOpenAfterDrag},
             {"singleClickPaste", clamped.singleClickPaste},
             {"autoFocusSearchOnShow", clamped.autoFocusSearchOnShow},
@@ -2053,9 +2048,10 @@ void ClipboardManager::handleClipboardUpdateDebounced() {
         return;
     }
 
-    // 2. 纯非阻塞单次尝试打开系统剪贴板（严禁在 UI 主线程 Sleep 阻塞消息泵）；
-    //    若源软件（微信/浏览器/Office/cbdhsvc）正在持锁，立即交由非阻塞定时器错峰重试，0ms 阻塞。
-    if (!OpenClipboard(m_listenerHwnd)) {
+    // 2. 纯非阻塞单次尝试打开系统剪贴板（含同进程剪贴板互斥非阻塞试探，严禁在 UI 主线程 Sleep 阻塞消息泵）；
+    //    若源软件或本进程其他线程（如 F3 贴图读取）正在持锁，立即交由非阻塞定时器错峰重试，0ms 阻塞。
+    tools3000::core::ScopedClipboardSession clipSession;
+    if (!clipSession.open(m_listenerHwnd, 1, 0, /*processLockTimeoutMs=*/0)) {
         if (m_listenerHwnd && IsWindow(m_listenerHwnd) && m_openRetryCount < kMaxOpenRetries) {
             static constexpr UINT kRetryDelaysMs[kMaxOpenRetries] = {45, 90, 160, 260, 420};
             const UINT delayMs = kRetryDelaysMs[m_openRetryCount];
@@ -2071,10 +2067,6 @@ void ClipboardManager::handleClipboardUpdateDebounced() {
 
     m_lastProcessedSeq = seq;
     m_openRetryCount = 0;
-
-    struct ClipboardGuard {
-        ~ClipboardGuard() { CloseClipboard(); }
-    } clipGuard;
 
     const DWORD openedSeq = GetClipboardSequenceNumber();
     if (common::isPasswordClipboard() ||
@@ -2354,11 +2346,10 @@ bool ClipboardManager::fetchDeferredExternalImage(PendingCaptureTask& task, std:
     if (!isStillTargetSeq()) return false;
 
     static constexpr int kRetryDelaysMs[4] = {45, 90, 150, 220};
-    bool opened = false;
+    tools3000::core::ScopedClipboardSession clipSession;
     for (int attempt = 0; attempt <= 4 && !st.stop_requested(); ++attempt) {
         if (!isStillTargetSeq()) return false;
-        if (OpenClipboard(nullptr)) {
-            opened = true;
+        if (clipSession.open(nullptr, 1, 0, /*processLockTimeoutMs=*/0)) {
             break;
         }
         if (attempt < 4) {
@@ -2368,15 +2359,11 @@ bool ClipboardManager::fetchDeferredExternalImage(PendingCaptureTask& task, std:
                 [&]() { return st.stop_requested() || GetClipboardSequenceNumber() != task.expectedSeq; });
         }
     }
-    if (!opened) {
+    if (!clipSession.isOpen()) {
         LOG_DEBUG("ClipboardManager: deferred external image skipped because clipboard remained busy (seq={})",
                   task.expectedSeq);
         return false;
     }
-
-    struct ClipboardGuard {
-        ~ClipboardGuard() { CloseClipboard(); }
-    } clipGuard;
 
     if (!isStillTargetSeq()) return false;
 
@@ -3238,20 +3225,6 @@ std::filesystem::path ClipboardManager::getBlobsDir() const {
     return m_blobsDir;
 }
 
-namespace {
-
-bool openClipboardWithRetry(HWND ownerHwnd, int maxAttempts = 8, DWORD sleepMs = 10) noexcept {
-    for (int attempt = 0; attempt < maxAttempts; ++attempt) {
-        if (OpenClipboard(ownerHwnd)) {
-            return true;
-        }
-        Sleep(sleepMs);
-    }
-    return false;
-}
-
-}  // namespace
-
 bool ClipboardManager::writeTextToSystemClipboard(
     const std::wstring& wtext,
     const std::vector<uint8_t>& htmlBytes,
@@ -3321,11 +3294,11 @@ bool ClipboardManager::writeTextToSystemClipboard(
 
     bool writeOk = false;
     {
-        if (!openClipboardWithRetry(m_listenerHwnd)) {
-            LOG_WARN("ClipboardManager: OpenClipboard failed when writing text (err={})", GetLastError());
+        tools3000::core::ScopedClipboardSession clipSession;
+        if (!clipSession.open(m_listenerHwnd, 8, 10)) {
+            LOG_WARN("ClipboardManager: OpenClipboard failed when writing text (err={})", clipSession.lastError());
             return false;
         }
-        struct Guard { ~Guard() { CloseClipboard(); } } guard;
         EmptyClipboard();
 
         if (!SetClipboardData(CF_UNICODETEXT, textMem.h)) {
@@ -3393,12 +3366,12 @@ bool ClipboardManager::writeFilesToSystemClipboard(const std::vector<std::wstrin
 
     bool writeOk = false;
     {
-        if (!openClipboardWithRetry(m_listenerHwnd)) {
-            LOG_WARN("ClipboardManager: OpenClipboard failed when writing files (err={})", GetLastError());
+        tools3000::core::ScopedClipboardSession clipSession;
+        if (!clipSession.open(m_listenerHwnd, 8, 10)) {
+            LOG_WARN("ClipboardManager: OpenClipboard failed when writing files (err={})", clipSession.lastError());
             GlobalFree(hDrop);
             return false;
         }
-        struct Guard { ~Guard() { CloseClipboard(); } } guard;
         EmptyClipboard();
         if (!SetClipboardData(CF_HDROP, hDrop)) {
             GlobalFree(hDrop);
@@ -3500,11 +3473,11 @@ bool ClipboardManager::writePngBytesToSystemClipboard(const std::vector<uint8_t>
 
     bool anyOk = false;
     {
-        if (!openClipboardWithRetry(m_listenerHwnd)) {
-            LOG_WARN("ClipboardManager: OpenClipboard failed when writing image (err={})", GetLastError());
+        tools3000::core::ScopedClipboardSession clipSession;
+        if (!clipSession.open(m_listenerHwnd, 8, 10)) {
+            LOG_WARN("ClipboardManager: OpenClipboard failed when writing image (err={})", clipSession.lastError());
             return false;
         }
-        struct Guard { ~Guard() { CloseClipboard(); } } guard;
         EmptyClipboard();
 
         if (prePng.h && m_fmtPng != 0) {

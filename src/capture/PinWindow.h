@@ -13,6 +13,7 @@
 #ifndef TOOLS3000_CAPTURE_PINWINDOW_H
 #define TOOLS3000_CAPTURE_PINWINDOW_H
 
+#include "capture/PinAutoFitPolicy.h"
 #include "capture/PinContextMenuModel.h"
 #include "capture/PinFoldThumbnailPolicy.h"
 #include "capture/PinGridLayout.h"
@@ -21,6 +22,7 @@
 #include "capture/PinMemoryGovernor.h"
 #include "capture/PinOcrTypes.h"
 #include "capture/PinSessionStore.h"
+#include "capture/PinSnapPolicy.h"
 #include "capture/PinZoomPolicy.h"
 #include "capture/PinBorderChromeWindow.h"
 #include "capture/MarkupEngine.h"
@@ -64,7 +66,8 @@ public:
                                              std::vector<MarkupElement> markupElements = {},
                                              bool autoStartLiveOcr = true,
                                              std::vector<PinOcrBlock> precomputedTextBlocks = {},
-                                             float initialScale = 1.0f);
+                                             float initialScale = 1.0f,
+                                             bool activateOnShow = true);
 
     /// 将剪贴板内容（图像 / 文本 / #颜色 / 动画 GIF）智能贴成浮空贴图
     static std::shared_ptr<PinWindow> createFromClipboard();
@@ -91,7 +94,10 @@ public:
     static cv::Mat renderTextToImage(const std::wstring& text);
 
     /// 直接从纯文本或色值字符串创建高清悬浮贴图（零剪贴板污染，自动识别色卡与可划选文字卡片）
-    static std::shared_ptr<PinWindow> createFromText(const std::wstring& text);
+    static std::shared_ptr<PinWindow> createFromText(const std::wstring& text,
+                                                     const RECT* avoidRect = nullptr,
+                                                     int cascadeIndex = -1,
+                                                     bool activateOnShow = true);
 
     /// 根据图像大小与来源上下文，智能计算世界级最佳贴图生成坐标
     /// 若剪贴板图像与最近一次截图匹配，则精确贴在原截图坐标；
@@ -156,6 +162,16 @@ public:
     static PinFoldThumbnailMode configuredFoldThumbnailMode() noexcept;
     static bool isFoldHoverPeekEnabled() noexcept;
 
+    static constexpr PinZoomAnchorMode parseZoomAnchorMode(std::string_view value) noexcept {
+        return PinZoomPolicy::parsePinZoomAnchorMode(value);
+    }
+
+    static constexpr const char* zoomAnchorModeToString(PinZoomAnchorMode mode) noexcept {
+        return PinZoomPolicy::pinZoomAnchorModeToString(mode);
+    }
+
+    static PinZoomAnchorMode configuredZoomAnchorMode() noexcept;
+
     /// 决策双击空白处后的实际行为（处于折叠态时优先展开，原位改字编辑中绝不误关或折叠）
     static constexpr DoubleClickAction resolveEffectiveDoubleClickAction(
         DoubleClickAction configured,
@@ -181,8 +197,8 @@ public:
     /// 设置透明度 (0.0~1.0；fineMode=true 时 HUD 展示精细微调标识)
     void setOpacity(float opacity, bool fineMode = false);
 
-    /// 设置缩放比例 (fineMode=true 时 HUD 展示精细微调标识)
-    void setScale(float scale, bool fineMode = false);
+    /// 设置缩放比例 (fineMode=true 时 HUD 展示精细微调标识；preserveOrigin=true 时锁定原左上角坐标用于历史/会话精确恢复)
+    void setScale(float scale, bool fineMode = false, bool preserveOrigin = false);
 
     /// 旋转贴图（90, 180, 270 度）
     void rotate(int angleDeg);
@@ -198,8 +214,28 @@ public:
     void toggleGrayscale();
     bool isGrayscale() const { return m_grayscale; }
 
+    /// 计算当前光标/参考点所在显示器工作区的超大贴图自动适配参数（#493）
+    static bool isPinAutoFitOversizedEnabled() noexcept;
+    static PinAutoFitResult resolveAutoFitForMonitor(
+        int imgW, int imgH, const POINT* refPt, PinSpawnOrigin origin);
+
+    /// 按来源策略自动适配超大贴图并智能计算生成坐标后创建贴图（100% 保持原图无损）
+    static std::shared_ptr<PinWindow> createWithAutoFit(
+        const cv::Mat& image,
+        PinSpawnOrigin origin,
+        const POINT* refPt = nullptr,
+        const CaptureRegion* preferredRegion = nullptr,
+        int padX = 0,
+        int padY = 0,
+        const RECT* avoidRect = nullptr,
+        int cascadeIndex = -1,
+        bool activateOnShow = true);
+
     /// 恢复 1:1 原始物理缩放比例 (快捷键 0 / 鼠标中键)
     void resetScale();
+
+    /// 一键等比缩放并居中适配至当前显示器 85% 工作区（不放大超出原图 1:1，#493）
+    void fitToCurrentMonitor();
 
     /// 折叠 / 展开贴图 (微晶迷你胶囊, 快捷键 M)
     void toggleFold(const POINT* triggerClientPt = nullptr);
@@ -479,6 +515,8 @@ public:
     static bool defaultShowBorderForNewPin() noexcept;
     void setShowBorder(bool show);
     bool showBorder() const noexcept { return m_showBorder; }
+    PinBorderStyle effectiveBorderStyle() const noexcept;
+    bool hasForceBorderOverride() const noexcept { return m_forceBorderOverride; }
     bool isBorderlessPureMode() const noexcept;
     bool toggleBorderlessPureMode(bool showFeedback = true);
     void toggleSingleBorderWithFeedback();
@@ -510,7 +548,7 @@ public:
     /// 退出全部贴图的鼠标穿透状态，确保可靠恢复交互能力
     static void cancelAllClickThrough();
 
-    /// 计算磁性吸附对齐坐标（吸附到屏幕边缘或相邻贴图边缘）
+    /// 计算磁性吸附对齐坐标（默认 6 DIP 上限 10 物理像素，支持 /capture/pinEdgeSnapPx，拖拽中按住 Alt 临时禁用吸附）
     static POINT calculateMagneticSnap(HWND currentHwnd, POINT targetPos, int curW, int curH);
 
     /// 是否存活
@@ -706,6 +744,7 @@ private:
     double m_zoomAnchorY = 0.0;
     double m_zoomAnchorRelX = 0.5;
     double m_zoomAnchorRelY = 0.5;
+    PinZoomAnchorMode m_zoomAnchorMode = PinZoomAnchorMode::Cursor;
     int64_t m_zoomLastQpc = 0;
     uint64_t m_displayImageGeneration = 0;
     std::unique_ptr<PinZoomStage> m_zoomStage;
@@ -759,6 +798,7 @@ private:
     bool m_alwaysOnTop = true;
     bool m_showShadow = true;
     bool m_showBorder = true;
+    bool m_forceBorderOverride = false;
     bool m_suppressZOrderRaise = false;
     bool m_focused = false;  // 选中态（键盘焦点）：显示高亮边框，可按 Esc 隐藏
     int m_historyBrowseIndex = 0;  // 获焦状态下时光机翻页游标 (0=最新, 1=上一张...)
@@ -902,6 +942,7 @@ private:
     std::deque<std::vector<MarkupElement>> m_pinRedoStack;
 
     void showTransientHudBadge(std::wstring text, uint32_t durationMs = 800, bool triggerInvalidate = true);
+    void showAutoFitHudBadge();
     void setOcrStageText(std::wstring text);
     void setTranslateStageText(std::wstring text);
     void syncBusySpinnerTimer();
@@ -1192,6 +1233,9 @@ inline size_t PinWindow::applyRestoredSessionFromStore(StoreT& store, PinSession
         pin->m_showShadow = item.shadowEnabled;
         if (item.borderEnabled.has_value()) {
             pin->m_showBorder = *item.borderEnabled;
+            if (pin->m_showBorder && pinBorderStyle() == PinBorderStyle::None) {
+                pin->m_forceBorderOverride = true;
+            }
         }
         pin->m_opacity = std::clamp(item.opacity, 0.1f, 1.0f);
         if (!item.ocrScriptMode.empty()) {

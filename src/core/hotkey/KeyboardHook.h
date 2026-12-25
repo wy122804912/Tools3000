@@ -5,6 +5,7 @@
 #include "core/hotkey/KeyTranslator.h"
 #include "core/hotkey/HotkeyManager.h"
 #include "core/hotkey/ModifierDoubleTapDetector.h"
+#include "core/stats/KeyPressRepeatFilter.h"
 
 #include <windows.h>
 #include <atomic>
@@ -27,6 +28,8 @@ public:
 
     bool install();
     void uninstall();
+    /// OS 关机快车道专用：零锁、零 3000ms 线程 join 阻塞，原子脱钩并投递 WM_QUIT
+    void fastDetachForOsShutdown() noexcept;
     bool isInstalled() const;
 
     /// WH_KEYBOARD_LL 自愈判定结果（强证据 vs 结构健康分治 SSOT）
@@ -283,6 +286,9 @@ public:
     void setScreenAnnotatorDrawing(bool drawing) noexcept;
     bool isScreenAnnotatorDrawing() const noexcept;
 
+    /// 重置按键统计去连发位图（用于关闭键鼠统计、锁屏/休眠或紧急状态复位，防卡键丢计数）
+    void resetStatsRepeatFilter() noexcept;
+
     /// 受控自动化测试按键注入入口（严格仅在 TOOLS3000_ALLOW_INJECTED_KEYBOARD=1 时生效，供无活动输入桌面的后台 CI 会话驱动完整回显管线）
     bool injectTestKeyEvent(DWORD vkCode, UINT scanCode, bool isKeyUp, DWORD flags = LLKHF_INJECTED);
 
@@ -448,6 +454,7 @@ private:
     std::unordered_set<DWORD> m_pressedHookVks;
     std::unordered_map<DWORD, uint64_t> m_pressedHookVkTickMs;
     mutable std::mutex m_hookHotkeyMutex;
+    KeyPressRepeatFilter m_statsRepeatFilter;
 };
 
 } // namespace tools3000::core

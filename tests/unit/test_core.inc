@@ -12,8 +12,11 @@
 #include "core/utils/LnkBinaryParser.h"
 #include "core/utils/OutOfProcessShellWorker.h"
 #include "core/utils/ReapableThreadSlot.h"
+#include "text_expander/TextExpanderClipboardPolicy.h"
 #include "ui/NativeUiHostClient.h"
 #include "ui/SelectionTranslateTrigger.h"
+
+#include <limits>
 
 TEST(WinUtilsTest, SpecialAndSystemWindows) {
     using tools3000::core::WinUtils;
@@ -2404,6 +2407,276 @@ TEST(StatsManagerTest, RecordingAndHistory) {
     EXPECT_TRUE(total.contains("totalKeystrokes"));
 }
 
+TEST(KeyPressRepeatFilterTest, DeduplicatesAutoRepeatAndIsolatesMainVsNumpadEnter) {
+    using tools3000::core::KeyPressRepeatFilter;
+    using tools3000::core::StatsManager;
+
+    static_assert(KeyPressRepeatFilter::kMaxTrackedSlots == StatsManager::kTrackedKeySlotCount);
+
+    KeyPressRepeatFilter filter;
+
+    // 1. 默认 countKeyRepeat=false：长按连发 100 次仅第 1 次计入
+    int acceptedNoRepeat = 0;
+    for (int i = 0; i < 100; ++i) {
+        if (filter.onKeyDown('A', /*countKeyRepeat=*/false)) {
+            ++acceptedNoRepeat;
+        }
+    }
+    EXPECT_EQ(acceptedNoRepeat, 1);
+    EXPECT_TRUE(filter.isKeyPressed('A'));
+
+    // 2. 松开后再按一次，应精确计为第 2 次
+    filter.onKeyUp('A');
+    EXPECT_FALSE(filter.isKeyPressed('A'));
+    EXPECT_TRUE(filter.onKeyDown('A', /*countKeyRepeat=*/false));
+    EXPECT_FALSE(filter.onKeyDown('A', /*countKeyRepeat=*/false));
+
+    // 3. 开启 countKeyRepeat=true：首次按下 + 99 次系统自动连发应全部计入（共 100 次）
+    int acceptedWithRepeat = 0;
+    for (int i = 0; i < 100; ++i) {
+        if (filter.onKeyDown('B', /*countKeyRepeat=*/true)) {
+            ++acceptedWithRepeat;
+        }
+    }
+    EXPECT_EQ(acceptedWithRepeat, 100);
+    EXPECT_TRUE(filter.isKeyPressed('B'));
+
+    // 4. 主回车 VK_RETURN (0x0D) 与小键盘回车 0x10D 槽位完全隔离、互不串扰
+    EXPECT_TRUE(filter.onKeyDown(VK_RETURN, false));
+    EXPECT_FALSE(filter.onKeyDown(VK_RETURN, false));
+    EXPECT_TRUE(filter.onKeyDown(0x10D, false));
+    EXPECT_FALSE(filter.onKeyDown(0x10D, false));
+    filter.onKeyUp(VK_RETURN);
+    EXPECT_FALSE(filter.isKeyPressed(VK_RETURN));
+    EXPECT_TRUE(filter.isKeyPressed(0x10D));
+    EXPECT_TRUE(filter.onKeyDown(VK_RETURN, false));
+    EXPECT_FALSE(filter.onKeyDown(0x10D, false));
+
+    // 5. resetAll() 复位后所有按键恢复未按压态，防锁屏/休眠丢 KeyUp 导致永久丢计数
+    filter.resetAll();
+    EXPECT_FALSE(filter.isKeyPressed('A'));
+    EXPECT_FALSE(filter.isKeyPressed('B'));
+    EXPECT_FALSE(filter.isKeyPressed(VK_RETURN));
+    EXPECT_FALSE(filter.isKeyPressed(0x10D));
+    EXPECT_TRUE(filter.onKeyDown('A', false));
+    EXPECT_TRUE(filter.onKeyDown(0x10D, false));
+
+    // 6. 合法边界槽位 (0, 511) 与非法越界槽位 (-1, -99, 512, 1024) 安全防护
+    EXPECT_TRUE(filter.onKeyDown(0, false));
+    EXPECT_FALSE(filter.onKeyDown(0, false));
+    EXPECT_TRUE(filter.onKeyDown(511, false));
+    EXPECT_FALSE(filter.onKeyDown(511, false));
+
+    EXPECT_FALSE(filter.onKeyDown(-1, false));
+    EXPECT_FALSE(filter.onKeyDown(-1, true));
+    EXPECT_FALSE(filter.onKeyDown(-99, true));
+    EXPECT_FALSE(filter.onKeyDown(512, false));
+    EXPECT_FALSE(filter.onKeyDown(512, true));
+    EXPECT_FALSE(filter.onKeyDown(1024, true));
+    filter.onKeyUp(-1);
+    filter.onKeyUp(512);
+    EXPECT_FALSE(filter.isKeyPressed(-1));
+    EXPECT_FALSE(filter.isKeyPressed(512));
+}
+
+TEST(StatsManagerTest, CollectionToggleShortCircuitsAndClearAllWipesHistoryAndToday) {
+    StatsDataRootSandbox sandbox;
+    auto& stats = tools3000::core::StatsManager::instance();
+    struct StatsPolicyRestoreGuard {
+        tools3000::core::StatsManager& mgr;
+        ~StatsPolicyRestoreGuard() {
+            mgr.setCollectionEnabled(tools3000::core::StatsManager::kDefaultCollectionEnabled);
+            mgr.setCountKeyRepeat(tools3000::core::StatsManager::kDefaultCountKeyRepeat);
+        }
+    } policyGuard{stats};
+
+    stats.clearAll();
+    stats.setCollectionEnabled(true);
+
+    // 1. 先记录一组基线键鼠数据与月活白名单记录
+    stats.recordKey('A');
+    stats.recordLeftClick();
+    stats.recordRightClick();
+    stats.recordScroll();
+    stats.recordMouseDistance(50.0);
+    stats.recordFeatureUsage("use_cap");
+
+    const auto baseline = stats.getTodayStats();
+    ASSERT_EQ(baseline.totalKeys, 1u);
+    ASSERT_EQ(baseline.leftClicks, 1u);
+    ASSERT_EQ(baseline.rightClicks, 1u);
+    ASSERT_EQ(baseline.scrolls, 1u);
+    ASSERT_DOUBLE_EQ(baseline.mouseDistance, 50.0);
+
+    // 2. 关闭采集总开关后：全部键鼠记录接口首行无锁短路，增量严格归零
+    stats.setCollectionEnabled(false);
+    EXPECT_FALSE(stats.isCollectionEnabled());
+    stats.recordKey('A');
+    stats.recordKey('Z');
+    stats.recordKey(0x10D);
+    stats.recordLeftClick();
+    stats.recordRightClick();
+    stats.recordScroll();
+    stats.recordMouseDistance(999.5);
+
+    const auto whileDisabled = stats.getTodayStats();
+    EXPECT_EQ(whileDisabled.totalKeys, baseline.totalKeys);
+    EXPECT_EQ(whileDisabled.leftClicks, baseline.leftClicks);
+    EXPECT_EQ(whileDisabled.rightClicks, baseline.rightClicks);
+    EXPECT_EQ(whileDisabled.scrolls, baseline.scrolls);
+    EXPECT_DOUBLE_EQ(whileDisabled.mouseDistance, baseline.mouseDistance);
+    EXPECT_FALSE(whileDisabled.keyMap.contains('Z'));
+    EXPECT_FALSE(whileDisabled.keyMap.contains(0x10D));
+
+    // 白名单功能月活绝不受键鼠统计开关关闭影响
+    stats.recordFeatureUsage("use_ocr");
+    const auto usedFeatures = stats.getMonthlyUsedFeatures();
+    EXPECT_NE(std::find(usedFeatures.begin(), usedFeatures.end(), "use_ocr"), usedFeatures.end());
+
+    // 3. 重新开启后恢复正常累计
+    stats.setCollectionEnabled(true);
+    EXPECT_TRUE(stats.isCollectionEnabled());
+    stats.recordKey('Z');
+    stats.recordLeftClick();
+    stats.recordRightClick();
+    stats.recordScroll();
+    stats.recordMouseDistance(25.5);
+
+    const auto afterReenable = stats.getTodayStats();
+    EXPECT_EQ(afterReenable.totalKeys, 2u);
+    EXPECT_EQ(afterReenable.leftClicks, 2u);
+    EXPECT_EQ(afterReenable.rightClicks, 2u);
+    EXPECT_EQ(afterReenable.scrolls, 2u);
+    EXPECT_DOUBLE_EQ(afterReenable.mouseDistance, 75.5);
+    ASSERT_TRUE(afterReenable.keyMap.contains('Z'));
+    EXPECT_EQ(afterReenable.keyMap.at('Z'), 1u);
+
+    // 4. 构造含历史日期的 stats.json 并重载，验证 clearAll() 彻底清空今日与全部历史并持久化
+    const auto statsFile = tools3000::core::WinUtils::getAppDataDirectory() / L"stats" / L"stats.json";
+    stats.shutdown();
+    {
+        nlohmann::json seeded = {
+            {"2025-01-01", {{"totalKeys", 1234}, {"leftClicks", 56}, {"rightClicks", 12}, {"mouseDistance", 420.0}, {"scrolls", 9}, {"keyMap", {{"65", 1234}}}}},
+            {"2025-01-02", {{"totalKeys", 567}, {"leftClicks", 10}, {"rightClicks", 5}, {"mouseDistance", 100.0}, {"scrolls", 3}, {"keyMap", {{"66", 567}}}}}
+        };
+        std::ofstream ofs(statsFile, std::ios::binary | std::ios::trunc);
+        ofs << seeded.dump(2);
+    }
+    stats.initialize();
+    stats.recordKey('Q');
+    EXPECT_GE(stats.getTotalStats().value("totalKeystrokes", 0ULL), 1802ULL);
+
+    stats.clearAll();
+    const auto afterClearToday = stats.getTodayStats();
+    EXPECT_EQ(afterClearToday.totalKeys, 0u);
+    EXPECT_EQ(afterClearToday.leftClicks, 0u);
+    EXPECT_EQ(afterClearToday.rightClicks, 0u);
+    EXPECT_EQ(afterClearToday.scrolls, 0u);
+    EXPECT_DOUBLE_EQ(afterClearToday.mouseDistance, 0.0);
+    EXPECT_TRUE(afterClearToday.keyMap.empty());
+    EXPECT_EQ(stats.getTotalStats().value("totalKeystrokes", 999ULL), 0ULL);
+
+    // 重启重新加载 stats.json，确认历史与今日均已持久化清空
+    stats.shutdown();
+    stats.initialize();
+    EXPECT_EQ(stats.getTotalStats().value("totalKeystrokes", 999ULL), 0ULL);
+    EXPECT_EQ(stats.getTodayStats().totalKeys, 0u);
+}
+
+TEST(StatsManagerTest, KeyboardHookRepeatFilterAndSettingsIpcEndToEnd) {
+    StatsDataRootSandbox sandbox;
+
+    const auto tempCfgDir = std::filesystem::temp_directory_path() /
+        (L"t3k_stats_ipc_cfg_" + std::to_wstring(GetCurrentProcessId()) +
+         L"_" + std::to_wstring(GetTickCount64()));
+    std::error_code ec;
+    std::filesystem::remove_all(tempCfgDir, ec);
+    std::filesystem::create_directories(tempCfgDir, ec);
+
+    auto& cfg = tools3000::core::ConfigManager::instance();
+    cfg.shutdown();
+    ASSERT_TRUE(cfg.initialize(tempCfgDir, "config.json"));
+
+    auto& stats = tools3000::core::StatsManager::instance();
+    auto& kh = tools3000::core::KeyboardHook::instance();
+    auto& bridge = tools3000::core::MessageBridge::instance();
+    if (!bridge.hasHandler("stats.getSettings")) {
+        bridge.registerBuiltinHandlers();
+    }
+
+    struct E2eCleanupGuard {
+        tools3000::core::StatsManager& stats;
+        tools3000::core::KeyboardHook& kh;
+        tools3000::core::ConfigManager& cfg;
+        std::filesystem::path dir;
+        ~E2eCleanupGuard() {
+            kh.setCaptureOverlayVisible(false);
+            kh.resetStatsRepeatFilter();
+            stats.setCollectionEnabled(tools3000::core::StatsManager::kDefaultCollectionEnabled);
+            stats.setCountKeyRepeat(tools3000::core::StatsManager::kDefaultCountKeyRepeat);
+            cfg.set(tools3000::core::StatsManager::kConfigKeyEnabled,
+                    tools3000::core::StatsManager::kDefaultCollectionEnabled);
+            cfg.set(tools3000::core::StatsManager::kConfigKeyCountKeyRepeat,
+                    tools3000::core::StatsManager::kDefaultCountKeyRepeat);
+            cfg.shutdown();
+            std::error_code rmEc;
+            std::filesystem::remove_all(dir, rmEc);
+        }
+    } cleanup{stats, kh, cfg, tempCfgDir};
+
+    stats.shutdown();
+    stats.initialize();
+    stats.clearAll();
+    kh.setCaptureOverlayVisible(false);
+    kh.resetStatsRepeatFilter();
+
+    // 1. 默认设置：enabled=true, countKeyRepeat=false
+    const auto defSettings = bridge.invokeHandler("stats.getSettings", {});
+    EXPECT_TRUE(defSettings.value("enabled", false));
+    EXPECT_FALSE(defSettings.value("countKeyRepeat", true));
+
+    // 2. 模拟物理长按 'K' 触发 50 次 KeyDown 连发（flags=0 非注入），默认应只计 1 次
+    for (int i = 0; i < 50; ++i) {
+        (void)kh.dispatchRawKeyEventForTesting('K', 0x25, /*isKeyUp=*/false, /*flags=*/0, /*extraInfo=*/0);
+    }
+    EXPECT_EQ(stats.getTodayStats().totalKeys, 1u);
+
+    // 3. 覆盖层 KeyUp 不变量：按住 'K' 期间进入截图覆盖层再松手，随后退出覆盖层再次按下必须计为第 2 次
+    kh.setCaptureOverlayVisible(true);
+    (void)kh.dispatchRawKeyEventForTesting('K', 0x25, /*isKeyUp=*/true, /*flags=*/0, /*extraInfo=*/0);
+    kh.setCaptureOverlayVisible(false);
+    (void)kh.dispatchRawKeyEventForTesting('K', 0x25, /*isKeyUp=*/false, /*flags=*/0, /*extraInfo=*/0);
+    (void)kh.dispatchRawKeyEventForTesting('K', 0x25, /*isKeyUp=*/true, /*flags=*/0, /*extraInfo=*/0);
+    EXPECT_EQ(stats.getTodayStats().totalKeys, 2u);
+
+    // 4. 通过 IPC 开启 countKeyRepeat=true 后，连发 5 次 'M' 全部累计
+    const auto repResp = bridge.invokeHandler("stats.updateSettings", {{"countKeyRepeat", true}});
+    ASSERT_TRUE(repResp.value("success", false));
+    EXPECT_TRUE(repResp.value("countKeyRepeat", false));
+    for (int i = 0; i < 5; ++i) {
+        (void)kh.dispatchRawKeyEventForTesting('M', 0x32, /*isKeyUp=*/false, /*flags=*/0, /*extraInfo=*/0);
+    }
+    (void)kh.dispatchRawKeyEventForTesting('M', 0x32, /*isKeyUp=*/true, /*flags=*/0, /*extraInfo=*/0);
+    EXPECT_EQ(stats.getTodayStats().totalKeys, 7u);
+
+    // 5. 通过 IPC 关闭 enabled=false 后，后续物理按键增量归零，且配置已持久化落盘
+    const auto offResp = bridge.invokeHandler("stats.updateSettings", {{"enabled", false}});
+    ASSERT_TRUE(offResp.value("success", false));
+    EXPECT_FALSE(offResp.value("enabled", true));
+    EXPECT_FALSE(cfg.get<bool>(tools3000::core::StatsManager::kConfigKeyEnabled, true));
+    for (int i = 0; i < 10; ++i) {
+        (void)kh.dispatchRawKeyEventForTesting('N', 0x31, /*isKeyUp=*/false, /*flags=*/0, /*extraInfo=*/0);
+        (void)kh.dispatchRawKeyEventForTesting('N', 0x31, /*isKeyUp=*/true, /*flags=*/0, /*extraInfo=*/0);
+    }
+    EXPECT_EQ(stats.getTodayStats().totalKeys, 7u);
+
+    // 6. 通过 IPC 调用 stats.clearAll 彻底清空统计
+    const auto clearResp = bridge.invokeHandler("stats.clearAll", {});
+    ASSERT_TRUE(clearResp.value("success", false));
+    EXPECT_EQ(stats.getTodayStats().totalKeys, 0u);
+    EXPECT_EQ(stats.getTotalStats().value("totalKeystrokes", 999ULL), 0ULL);
+}
+
 // -----------------------------------------------------------------------------
 // 34. 运行历史 (Run History) 与 Frecency 权重计算测试套件
 // -----------------------------------------------------------------------------
@@ -2829,6 +3102,77 @@ TEST(Tools3000CoreWinUtilsCoverageTest, StringAndMemoryConversion) {
 
     // 验证物理内存修剪与冷路径安全调用
     WinUtils::trimWorkingSet();
+}
+
+TEST(Tools3000CoreWinUtilsCoverageTest, ProcessClipboardGuardAndSessionSerializeThreads) {
+    using namespace tools3000::core;
+
+    // 1. 同线程可重入 + 跨线程非阻塞 try_lock(0) 严格互斥
+    {
+        ProcessClipboardGuard outer;
+        ASSERT_TRUE(outer.ownsLock());
+
+        ProcessClipboardGuard nested(0);
+        EXPECT_TRUE(nested.ownsLock());
+
+        std::atomic<bool> workerAcquired{true};
+        std::thread t([&]() {
+            ProcessClipboardGuard probe(0);
+            workerAcquired.store(probe.ownsLock(), std::memory_order_release);
+        });
+        t.join();
+        EXPECT_FALSE(workerAcquired.load(std::memory_order_acquire));
+    }
+
+    // 2. 释放后跨线程可立即获取
+    {
+        std::atomic<bool> workerAcquired{false};
+        std::thread t([&]() {
+            ProcessClipboardGuard probe(0);
+            workerAcquired.store(probe.ownsLock(), std::memory_order_release);
+        });
+        t.join();
+        EXPECT_TRUE(workerAcquired.load(std::memory_order_acquire));
+    }
+
+    // 3. 多线程并发 ScopedClipboardSession 严密串行化：任何时刻至多 1 个线程进入系统剪贴板临界区
+    constexpr int kWorkers = 4;
+    constexpr int kIterations = 25;
+    std::atomic<int> inCritical{0};
+    std::atomic<int> maxConcurrent{0};
+    std::atomic<int> successOpens{0};
+    std::atomic<bool> startGate{false};
+
+    std::vector<std::thread> threads;
+    threads.reserve(kWorkers);
+    for (int i = 0; i < kWorkers; ++i) {
+        threads.emplace_back([&]() {
+            while (!startGate.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (int iter = 0; iter < kIterations; ++iter) {
+                ScopedClipboardSession session;
+                if (session.open(nullptr, 6, 4)) {
+                    const int cur = inCritical.fetch_add(1, std::memory_order_acq_rel) + 1;
+                    int prevMax = maxConcurrent.load(std::memory_order_relaxed);
+                    while (cur > prevMax &&
+                           !maxConcurrent.compare_exchange_weak(prevMax, cur, std::memory_order_relaxed)) {
+                    }
+                    (void)EnumClipboardFormats(0);
+                    std::this_thread::yield();
+                    inCritical.fetch_sub(1, std::memory_order_acq_rel);
+                    successOpens.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    startGate.store(true, std::memory_order_release);
+    for (auto& t : threads) {
+        if (t.joinable()) t.join();
+    }
+
+    EXPECT_GT(successOpens.load(), 0);
+    EXPECT_LE(maxConcurrent.load(), 1);
 }
 
 TEST(Tools3000CorePipelineAndEventTest, KeyboardFilterAndEventBus) {
@@ -7954,6 +8298,7 @@ TEST(FeedbackAndArchiveTest, TenRulePrivacyRedactionAndZipRoundTrip) {
         "Email=tester.alice@example.org\n"
         "Url=https://admin:MyPass123@intranet.local/api\n"
         "PublicIP=198.51.100.42 LocalIP=127.0.0.1\n"
+        "WerLine=Process=Tools3000_Service.exe (1.7.4.0) FaultModule=Tools3000Core.dll (1.7.20.0) version=1.7.20.0 v1.7.20.0\n"
         "Phone=13812345678\n"
         "IdCard=110101199003071234\n"
         "SID=S-1-5-21-3623811015-3361044348-30300820-1013\n";
@@ -7968,6 +8313,9 @@ TEST(FeedbackAndArchiveTest, TenRulePrivacyRedactionAndZipRoundTrip) {
     EXPECT_EQ(report.redactedText.find("MyPass123"), std::string::npos);
     EXPECT_EQ(report.redactedText.find("198.51.100.42"), std::string::npos);
     EXPECT_NE(report.redactedText.find("127.0.0.1"), std::string::npos);  // 保留回环地址便于本地排障
+    EXPECT_NE(report.redactedText.find("Tools3000_Service.exe (1.7.4.0)"), std::string::npos);
+    EXPECT_NE(report.redactedText.find("Tools3000Core.dll (1.7.20.0)"), std::string::npos);
+    EXPECT_NE(report.redactedText.find("version=1.7.20.0 v1.7.20.0"), std::string::npos);
     EXPECT_EQ(report.redactedText.find("13812345678"), std::string::npos);
     EXPECT_EQ(report.redactedText.find("110101199003071234"), std::string::npos);
     EXPECT_EQ(report.redactedText.find("3623811015-3361044348"), std::string::npos);
@@ -11410,6 +11758,320 @@ TEST(TextExpanderClipboardRestoreTest, LosslessMultiRoundMultiFormatEmptySensiti
     }
 }
 
+TEST(TextExpanderClipboardPolicyTest, AdaptiveDelaysDeadlinesAndScheduleStateMachine) {
+    using namespace tools3000::text_expander;
+
+    // 1. 退格落地自适应延时（含 0、边界钳制与防算术溢出）
+    EXPECT_EQ(computePostBackspaceDelayMs(0u), 0u);
+    EXPECT_EQ(computePostBackspaceDelayMs(1u), 28u);
+    EXPECT_EQ(computePostBackspaceDelayMs(2u), 32u);
+    EXPECT_EQ(computePostBackspaceDelayMs(6u), 48u);
+    EXPECT_EQ(computePostBackspaceDelayMs(11u), 68u);
+    EXPECT_EQ(computePostBackspaceDelayMs(12u), 72u);
+    EXPECT_EQ(computePostBackspaceDelayMs(13u), 72u);
+    EXPECT_EQ(computePostBackspaceDelayMs(128u), 72u);
+    EXPECT_EQ(computePostBackspaceDelayMs((std::numeric_limits<size_t>::max)()), 72u);
+
+    // 2. 消费回执与还原截止时间（未消费兜底 / 450ms 地板防监控抢跑 / 220ms 消费后宽限 / 硬封顶 / 逆序时钟防御）
+    constexpr uint64_t kT0 = 10000u;
+    EXPECT_EQ(computeTargetRestoreDeadlineMs(kT0, false, 0u), kT0 + kUnconsumedFallbackRestoreMs);
+    EXPECT_EQ(computeTargetRestoreDeadlineMs(kT0, false, kT0 + 50u), kT0 + kUnconsumedFallbackRestoreMs);
+    // 粘贴后 5ms 即被第三方监控提前触发 WM_RENDERFORMAT：受 450ms 地板保护绝不抢跑还原
+    EXPECT_EQ(computeTargetRestoreDeadlineMs(kT0, true, kT0 + 5u), kT0 + kMinRestoreFloorAfterPasteMs);
+    EXPECT_EQ(computeTargetRestoreDeadlineMs(kT0, true, kT0 + 229u), kT0 + kMinRestoreFloorAfterPasteMs);
+    EXPECT_EQ(computeTargetRestoreDeadlineMs(kT0, true, kT0 + 230u), kT0 + kMinRestoreFloorAfterPasteMs);
+    // 慢速应用在 300ms 消费：在消费后再留足 220ms 宽限 -> kT0 + 520ms
+    EXPECT_EQ(computeTargetRestoreDeadlineMs(kT0, true, kT0 + 300u), kT0 + 300u + kPostConsumeGraceMs);
+    // 极慢应用在 1150ms 消费：kT0 + 1370ms（低于 1420ms 硬封顶）
+    EXPECT_EQ(computeTargetRestoreDeadlineMs(kT0, true, kT0 + 1150u), kT0 + 1150u + kPostConsumeGraceMs);
+    // 超出兜底窗口的异常晚回执：被硬封顶 kUnconsumedFallbackRestoreMs + kPostConsumeGraceMs 截断
+    EXPECT_EQ(computeTargetRestoreDeadlineMs(kT0, true, kT0 + 1500u),
+              kT0 + kUnconsumedFallbackRestoreMs + kPostConsumeGraceMs);
+    // 异常早于粘贴时刻的回执时间戳：安全钳制至粘贴时刻并走 450ms 地板
+    EXPECT_EQ(computeTargetRestoreDeadlineMs(kT0, true, kT0 - 50u), kT0 + kMinRestoreFloorAfterPasteMs);
+
+    EXPECT_EQ(computeRemainingWaitMs(kT0, kT0 + 100u), 100u);
+    EXPECT_EQ(computeRemainingWaitMs(kT0 + 100u, kT0 + 100u), 0u);
+    EXPECT_EQ(computeRemainingWaitMs(kT0 + 200u, kT0 + 100u), 0u);
+
+    // 3. 挂起还原状态机：连发继承 S0 判定、首次消费推进幂等性、外部覆盖即时撤销
+    EXPECT_TRUE(PendingRestoreSchedule::shouldInheritOriginalSnapshot(true, true));
+    EXPECT_FALSE(PendingRestoreSchedule::shouldInheritOriginalSnapshot(true, false));
+    EXPECT_FALSE(PendingRestoreSchedule::shouldInheritOriginalSnapshot(false, true));
+    EXPECT_FALSE(PendingRestoreSchedule::shouldInheritOriginalSnapshot(false, false));
+
+    PendingRestoreSchedule sched;
+    EXPECT_FALSE(sched.active);
+    EXPECT_FALSE(sched.isReadyToRestore(kT0));
+    EXPECT_EQ(sched.remainingWaitMs(kT0), 0u);
+    EXPECT_FALSE(sched.markConsumed(kT0 + 10u));
+    EXPECT_FALSE(sched.cancelByExternalOverwrite());
+
+    sched.arm("rule_cn_1", 7001u, kT0, false, 0u, false);
+    EXPECT_TRUE(sched.active);
+    EXPECT_EQ(sched.targetRestoreDeadlineMs, kT0 + kUnconsumedFallbackRestoreMs);
+    EXPECT_FALSE(sched.isReadyToRestore(kT0 + 450u));
+    EXPECT_FALSE(sched.isReadyToRestore(kT0 + 1199u));
+    EXPECT_TRUE(sched.isReadyToRestore(kT0 + 1200u));
+    EXPECT_EQ(sched.remainingWaitMs(kT0 + 200u), 1000u);
+
+    // 300ms 收到目标应用 WM_RENDERFORMAT 消费回执 -> deadline 精准收敛到 kT0 + 520ms
+    EXPECT_TRUE(sched.markConsumed(kT0 + 300u));
+    EXPECT_TRUE(sched.consumedByTarget);
+    EXPECT_EQ(sched.consumeLatencyMs(), 300u);
+    EXPECT_EQ(sched.targetRestoreDeadlineMs, kT0 + 520u);
+    EXPECT_FALSE(sched.isReadyToRestore(kT0 + 519u));
+    EXPECT_TRUE(sched.isReadyToRestore(kT0 + 520u));
+    // 重复消费通知保持幂等，不漂移首次消费时刻
+    EXPECT_FALSE(sched.markConsumed(kT0 + 400u));
+    EXPECT_EQ(sched.consumedAtMs, kT0 + 300u);
+    EXPECT_EQ(sched.targetRestoreDeadlineMs, kT0 + 520u);
+
+    // 连发第 2 条短语刷新调度并标记继承原始快照 S0
+    sched.arm("rule_cn_2", 7002u, kT0 + 350u, false, 0u, true);
+    EXPECT_TRUE(sched.active);
+    EXPECT_TRUE(sched.hasInheritedOriginalSnapshot);
+    EXPECT_FALSE(sched.consumedByTarget);
+    EXPECT_EQ(sched.nonce, 7002u);
+    EXPECT_EQ(sched.targetRestoreDeadlineMs, kT0 + 350u + kUnconsumedFallbackRestoreMs);
+
+    // 用户按 Ctrl+C 触发 WM_DESTROYCLIPBOARD -> 立即撤销挂起还原
+    EXPECT_TRUE(sched.cancelByExternalOverwrite());
+    EXPECT_FALSE(sched.active);
+    EXPECT_EQ(sched.nonce, 0u);
+    EXPECT_FALSE(sched.cancelByExternalOverwrite());
+
+    EXPECT_STREQ(restoreCancelReasonName(RestoreCancelReason::ExternalClipboardOverwrite), "external_overwrite");
+    EXPECT_STREQ(restoreCancelReasonName(RestoreCancelReason::NonceMismatchAtRestore), "nonce_mismatch");
+    EXPECT_STREQ(restoreCancelReasonName(RestoreCancelReason::WorkerStopping), "worker_stopping");
+}
+
+TEST(TextExpanderClipboardHandshakeTest, RealWin32DelayedRenderReceiptExternalOverrideAndRapidChainRestore) {
+    using namespace tools3000::text_expander;
+    using tools3000::core::ScopedClipboardSession;
+
+    const UINT fmtExclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+    const UINT fmtHistory = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+    const UINT fmtViewerIgnore = RegisterClipboardFormatW(L"Clipboard Viewer Ignore");
+    const UINT fmtNonce = RegisterClipboardFormatW(L"Tools3000_TextExpander_Nonce");
+
+    // 保存宿主机原剪贴板，测试结束用真实临时 HWND_MESSAGE 所有者无损恢复
+    const auto hostBackup = TextExpanderManager::captureClipboardSnapshot();
+    struct SafeHostClipboardRestorer {
+        const TextExpanderManager::ClipboardSnapshot& backup;
+        ~SafeHostClipboardRestorer() {
+            if (!backup.captured) return;
+            tools3000::text_expander::detail::TemporaryClipboardOwner tempOwner;
+            if (!tempOwner) return;
+            ScopedClipboardSession clip;
+            if (clip.open(tempOwner.hwnd(), 25, 10)) {
+                if (EmptyClipboard() != FALSE) {
+                    (void)tools3000::text_expander::detail::writeSnapshotContentsLocked(backup);
+                }
+            }
+        }
+    } hostRestorer{hostBackup};
+
+    auto putUserUnicodeWithRealOwner = [](const std::wstring& text) -> bool {
+        tools3000::text_expander::detail::TemporaryClipboardOwner tempOwner;
+        if (!tempOwner) return false;
+        ScopedClipboardSession clip;
+        if (!clip.open(tempOwner.hwnd(), 25, 10)) return false;
+        if (EmptyClipboard() == FALSE) return false;
+        HGLOBAL hMem = tools3000::text_expander::detail::allocateUnicodeClipboardMemory(text);
+        if (!hMem || !SetClipboardData(CF_UNICODETEXT, hMem)) {
+            if (hMem) GlobalFree(hMem);
+            return false;
+        }
+        return true;
+    };
+
+    auto readClipboardUnicodeSafe = []() -> std::wstring {
+        ScopedClipboardSession clip;
+        if (!clip.open(nullptr, 40, 10)) return {};
+        std::wstring result;
+        if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+            if (const auto* raw = static_cast<const wchar_t*>(GlobalLock(h))) {
+                result.assign(raw);
+                GlobalUnlock(h);
+            }
+        }
+        return result;
+    };
+
+    const std::wstring originalS0 = L"用户原本复制的上一条内容_Issue522_S0";
+    ASSERT_TRUE(putUserUnicodeWithRealOwner(originalS0));
+    const auto snapS0 = TextExpanderManager::captureClipboardSnapshot();
+    ASSERT_TRUE(snapS0.captured);
+    ASSERT_EQ(snapS0.plainText, originalS0);
+
+    DeferredClipboardOwner owner;
+    ASSERT_TRUE(owner.create());
+    ASSERT_TRUE(owner.isValid());
+
+    // 场景 1：真实 Win32 HWND_MESSAGE 延迟渲染 + 后台慢速消费线程触发 WM_RENDERFORMAT 回执 + 无损还原 S0
+    {
+        const std::wstring phrase1 = L"这是展开后的中文快捷短语_Issue522_第一条";
+        constexpr uint64_t kNonce1 = 980001u;
+        DWORD clipSeq = 0;
+        ASSERT_TRUE(owner.writeUnicodeWithNonce(phrase1, kNonce1, /*useDelayedRendering=*/true, &clipSeq));
+        EXPECT_NE(clipSeq, 0u);
+        EXPECT_EQ(GetClipboardOwner(), owner.hwnd());
+        EXPECT_TRUE(owner.hasDeferredPayload());
+        EXPECT_FALSE(owner.isConsumedAfterPaste());
+        EXPECT_FALSE(owner.isExternalOverwriteDetected());
+        EXPECT_TRUE(IsClipboardFormatAvailable(CF_UNICODETEXT) != FALSE);
+        EXPECT_TRUE(IsClipboardFormatAvailable(fmtExclude) != FALSE);
+        EXPECT_TRUE(IsClipboardFormatAvailable(fmtHistory) != FALSE);
+        EXPECT_TRUE(IsClipboardFormatAvailable(fmtViewerIgnore) != FALSE);
+        EXPECT_TRUE(IsClipboardFormatAvailable(fmtNonce) != FALSE);
+
+        const uint64_t pasteMs = GetTickCount64();
+        owner.markPasteDispatched(pasteMs);
+
+        std::atomic<bool> readerDone{false};
+        std::wstring observedByTarget;
+        std::thread targetAppReader([&]() {
+            Sleep(50);
+            observedByTarget = readClipboardUnicodeSafe();
+            readerDone.store(true, std::memory_order_release);
+        });
+
+        owner.pumpMessagesFor(1500u, [&]() { return readerDone.load(std::memory_order_acquire); });
+        targetAppReader.join();
+        owner.pumpPendingMessagesNow();
+
+        EXPECT_EQ(observedByTarget, phrase1);
+        EXPECT_TRUE(owner.isConsumedAfterPaste());
+        EXPECT_FALSE(owner.wasRenderedBeforePaste());
+        EXPECT_FALSE(owner.hasDeferredPayload());
+        EXPECT_EQ(owner.renderFormatCount(), 1u);
+        EXPECT_GE(owner.consumedAtTickMs(), pasteMs);
+
+        PendingRestoreSchedule sched;
+        sched.arm("rule_issue522_1", kNonce1, pasteMs, false, 0u, false);
+        EXPECT_TRUE(sched.markConsumed(owner.consumedAtTickMs()));
+        EXPECT_GE(sched.targetRestoreDeadlineMs, pasteMs + kMinRestoreFloorAfterPasteMs);
+
+        DWORD restoredSeq = 0;
+        ASSERT_TRUE(owner.restoreSnapshotIfNonceMatches(
+            snapS0, kNonce1, /*postponeOnFreshConsume=*/false, restoredSeq));
+        EXPECT_NE(restoredSeq, 0u);
+        EXPECT_EQ(readClipboardUnicodeSafe(), originalS0);
+        EXPECT_FALSE(IsClipboardFormatAvailable(fmtExclude));
+        EXPECT_FALSE(IsClipboardFormatAvailable(fmtNonce));
+    }
+
+    // 场景 2：粘贴热键发出前即被第三方监控读取 -> 物化数据正常返回，但绝不误判为目标消费回执
+    {
+        const std::wstring phrasePre = L"粘贴前第三方监控预读测试文本";
+        constexpr uint64_t kNoncePre = 980002u;
+        ASSERT_TRUE(owner.writeUnicodeWithNonce(phrasePre, kNoncePre, /*useDelayedRendering=*/true));
+
+        std::atomic<bool> monitorDone{false};
+        std::wstring monitorRead;
+        std::thread thirdPartyMonitor([&]() {
+            Sleep(15);
+            monitorRead = readClipboardUnicodeSafe();
+            monitorDone.store(true, std::memory_order_release);
+        });
+
+        owner.pumpMessagesFor(1500u, [&]() { return monitorDone.load(std::memory_order_acquire); });
+        thirdPartyMonitor.join();
+        owner.pumpPendingMessagesNow();
+
+        EXPECT_EQ(monitorRead, phrasePre);
+        EXPECT_TRUE(owner.wasRenderedBeforePaste());
+        EXPECT_FALSE(owner.isConsumedAfterPaste());
+        EXPECT_EQ(owner.renderFormatCount(), 1u);
+
+        DWORD restoredSeq = 0;
+        ASSERT_TRUE(owner.restoreSnapshotIfNonceMatches(snapS0, kNoncePre, false, restoredSeq));
+        EXPECT_EQ(readClipboardUnicodeSafe(), originalS0);
+    }
+
+    // 场景 3：连发第 2 条短语时自身 EmptyClipboard 绝不误报外部覆盖，且继承原始快照 S0 而非第 1 条短语
+    {
+        const std::wstring phraseA = L"连续展开第一条短语_P1";
+        const std::wstring phraseB = L"连续展开第二条短语_P2";
+        constexpr uint64_t kNonceA = 980003u;
+        constexpr uint64_t kNonceB = 980004u;
+
+        ASSERT_TRUE(owner.writeUnicodeWithNonce(phraseA, kNonceA, /*useDelayedRendering=*/true));
+        EXPECT_TRUE(owner.probeNonceMatches(kNonceA));
+        EXPECT_TRUE(PendingRestoreSchedule::shouldInheritOriginalSnapshot(true, owner.probeNonceMatches(kNonceA)));
+
+        ASSERT_TRUE(owner.writeUnicodeWithNonce(phraseB, kNonceB, /*useDelayedRendering=*/true));
+        owner.pumpPendingMessagesNow();
+        EXPECT_FALSE(owner.isExternalOverwriteDetected());
+        EXPECT_TRUE(owner.hasDeferredPayload());
+
+        owner.markPasteDispatched(GetTickCount64());
+        std::atomic<bool> readerDone{false};
+        std::wstring observedB;
+        std::thread reader([&]() {
+            Sleep(25);
+            observedB = readClipboardUnicodeSafe();
+            readerDone.store(true, std::memory_order_release);
+        });
+        owner.pumpMessagesFor(1500u, [&]() { return readerDone.load(std::memory_order_acquire); });
+        reader.join();
+        owner.pumpPendingMessagesNow();
+
+        EXPECT_EQ(observedB, phraseB);
+        EXPECT_TRUE(owner.isConsumedAfterPaste());
+
+        DWORD restoredSeq = 0;
+        ASSERT_TRUE(owner.restoreSnapshotIfNonceMatches(snapS0, kNonceB, false, restoredSeq));
+        EXPECT_EQ(readClipboardUnicodeSafe(), originalS0);
+    }
+
+    // 场景 4：粘贴守护期内用户主动 Ctrl+C 触发真实 WM_DESTROYCLIPBOARD -> 立即撤销还原，100% 保护用户新剪贴板
+    {
+        constexpr uint64_t kNonceExt = 980005u;
+        ASSERT_TRUE(owner.writeUnicodeWithNonce(L"即将被用户新复制覆盖的短语", kNonceExt, /*useDelayedRendering=*/true));
+        owner.markPasteDispatched(GetTickCount64());
+
+        const std::wstring userFreshCopy = L"用户刚刚按Ctrl+C复制的新文本_Protected";
+        std::atomic<bool> writerDone{false};
+        std::atomic<bool> writerOk{false};
+        std::thread externalUserCopy([&]() {
+            Sleep(20);
+            writerOk.store(putUserUnicodeWithRealOwner(userFreshCopy), std::memory_order_release);
+            writerDone.store(true, std::memory_order_release);
+        });
+
+        owner.pumpMessagesFor(1500u, [&]() {
+            return writerDone.load(std::memory_order_acquire) && owner.isExternalOverwriteDetected();
+        });
+        externalUserCopy.join();
+        owner.pumpPendingMessagesNow();
+
+        ASSERT_TRUE(writerOk.load(std::memory_order_acquire));
+        EXPECT_TRUE(owner.isExternalOverwriteDetected());
+        EXPECT_FALSE(owner.hasDeferredPayload());
+
+        DWORD restoredSeq = 0;
+        bool externalOverwriteFlag = false;
+        EXPECT_FALSE(owner.restoreSnapshotIfNonceMatches(
+            snapS0, kNonceExt, false, restoredSeq, nullptr, nullptr, &externalOverwriteFlag));
+        EXPECT_TRUE(externalOverwriteFlag);
+        EXPECT_EQ(readClipboardUnicodeSafe(), userFreshCopy);
+    }
+
+    // 场景 5：destroy() 退场前自动兜底实体化未消费延迟载荷，绝不留空剪贴板
+    {
+        const std::wstring exitPhrase = L"工作线程退出前自动实体化的短语";
+        constexpr uint64_t kNonceExit = 980006u;
+        ASSERT_TRUE(owner.writeUnicodeWithNonce(exitPhrase, kNonceExit, /*useDelayedRendering=*/true));
+        ASSERT_TRUE(owner.hasDeferredPayload());
+        owner.destroy();
+        EXPECT_EQ(owner.hwnd(), nullptr);
+        EXPECT_FALSE(owner.isValid());
+        EXPECT_EQ(readClipboardUnicodeSafe(), exitPhrase);
+    }
+}
+
 // -----------------------------------------------------------------------------
 // 40. 主功能开关与全局快捷键一览表 SSOT 实时联动回归测试
 // -----------------------------------------------------------------------------
@@ -11961,11 +12623,12 @@ TEST(BuiltinCommandBusAndRemapperTest, KeyboardRemapperBuiltinCommandRuleNormali
     EXPECT_EQ(KeyboardRemapper::parseBuiltinCommandValue("59"), BuiltinCommand::CaptureRegionOcrSilentCopy);
     EXPECT_EQ(KeyboardRemapper::parseBuiltinCommandValue("60"), BuiltinCommand::TakeScreenshotFromGestureBounds);
     EXPECT_EQ(KeyboardRemapper::parseBuiltinCommandValue("61"), BuiltinCommand::CaptureRegionOcrSilentCopyFromGestureBounds);
+    EXPECT_EQ(KeyboardRemapper::parseBuiltinCommandValue("62"), BuiltinCommand::ToggleDesktopIcons);
     EXPECT_EQ(KeyboardRemapper::parseBuiltinCommandValue("convert_chinese_script"), BuiltinCommand::ConvertChineseScript);
     EXPECT_FALSE(KeyboardRemapper::parseBuiltinCommandValue("").has_value());
     EXPECT_FALSE(KeyboardRemapper::parseBuiltinCommandValue("03").has_value());
     EXPECT_FALSE(KeyboardRemapper::parseBuiltinCommandValue("-1").has_value());
-    EXPECT_FALSE(KeyboardRemapper::parseBuiltinCommandValue("62").has_value());
+    EXPECT_FALSE(KeyboardRemapper::parseBuiltinCommandValue("63").has_value());
     EXPECT_FALSE(KeyboardRemapper::parseBuiltinCommandValue("abc").has_value());
 
     // 2. 规则持久化归一化（builtin 与 command 别名兼容 + commandParam 保留）
@@ -13379,6 +14042,327 @@ TEST(ArkeIntegrationClientTest, ParsesStateAndExchangesLiveCopyDataLoopback) {
     }
 }
 
+// #505 防回退：XYplorer 原生适配器（窗口/焦点热路径门控、WM_COPYDATA 编码与解码、路径清洗、实时回环与开关持久化）
+TEST(QuickLookXyplorerAdapterTest, RegistrationFastPathDetectionAndGuardMatrix) {
+    using tools3000::core::FileManagerAdapterRegistry;
+    using tools3000::core::FileManagerKind;
+    using tools3000::core::QuickLookSelectionRegistry;
+    using tools3000::core::XyplorerIntegrationClient;
+
+    // 1. 统一文件管理器注册表识别与强进程绑定（ThunderRT6FormDC 为 VB6 通用类名，严禁误伤其它 VB6 程序）
+    EXPECT_EQ(FileManagerAdapterRegistry::identifyFileManager(L"xyplorer.exe", L"ThunderRT6FormDC"),
+              FileManagerKind::Xyplorer);
+    EXPECT_EQ(FileManagerAdapterRegistry::identifyFileManager(L"C:\\Tools\\XYplorer\\XYplorer.exe", L"ThunderRT6FormDC"),
+              FileManagerKind::Xyplorer);
+    EXPECT_EQ(FileManagerAdapterRegistry::identifyFileManager(L"xyplorer.exe", L"#32770"),
+              FileManagerKind::None);
+
+    EXPECT_TRUE(XyplorerIntegrationClient::isXyplorerWindow(L"ThunderRT6FormDC", L"xyplorer.exe"));
+    EXPECT_TRUE(XyplorerIntegrationClient::isXyplorerWindow(L"THUNDERRT6FORMDC", L"C:\\Apps\\XYplorer.EXE"));
+    EXPECT_TRUE(XyplorerIntegrationClient::isXyplorerWindow(L"ThunderRT6Main", L"xyplorer.exe"));
+    EXPECT_TRUE(QuickLookSelectionRegistry::isXyplorerWindow(L"ThunderRT6FormDC", L"xyplorer.exe"));
+
+    // 非 xyplorer.exe 进程、系统对话框或空类名必须严拦
+    EXPECT_FALSE(XyplorerIntegrationClient::isXyplorerWindow(L"ThunderRT6FormDC", L"legacy_vb6_app.exe"));
+    EXPECT_FALSE(XyplorerIntegrationClient::isXyplorerWindow(L"ThunderRT6FormDC", L""));
+    EXPECT_FALSE(XyplorerIntegrationClient::isXyplorerWindow(L"#32770", L"xyplorer.exe"));
+    EXPECT_FALSE(XyplorerIntegrationClient::isXyplorerWindow(L"#32768", L"xyplorer.exe"));
+    EXPECT_FALSE(XyplorerIntegrationClient::isXyplorerWindow(L"tooltips_class32", L"xyplorer.exe"));
+    EXPECT_FALSE(XyplorerIntegrationClient::isXyplorerWindow(L"", L"xyplorer.exe"));
+    EXPECT_FALSE(XyplorerIntegrationClient::isXyplorerWindow(L"CabinetWClass", L"explorer.exe"));
+
+    // 2. 热路径文件列表放行与地址栏/搜索框/目录树/按钮/输入法/Caret/菜单态严拦
+    for (const wchar_t* allowedFocus : {
+             L"SysListView32",
+             L"ThunderRT6ListView",
+             L"ListView20WndClass",
+             L"ThunderRT6PictureBoxDC",
+             L"ThunderRT6UserControlDC",
+             L"ThunderRT6FormDC",
+             L"ThunderRT6Main",
+         }) {
+        EXPECT_TRUE(QuickLookSelectionRegistry::isXyplorerFileListClass(allowedFocus));
+        EXPECT_TRUE(QuickLookSelectionRegistry::evaluateXyplorerFastPath(
+            L"ThunderRT6FormDC", L"xyplorer.exe", allowedFocus, /*hasCaret=*/false, /*inMenuMode=*/false));
+        EXPECT_FALSE(QuickLookSelectionRegistry::evaluateXyplorerFastPath(
+            L"ThunderRT6FormDC", L"xyplorer.exe", allowedFocus, /*hasCaret=*/true, /*inMenuMode=*/false));
+        EXPECT_FALSE(QuickLookSelectionRegistry::evaluateXyplorerFastPath(
+            L"ThunderRT6FormDC", L"xyplorer.exe", allowedFocus, /*hasCaret=*/false, /*inMenuMode=*/true));
+    }
+
+    for (const wchar_t* blockedFocus : {
+             L"",
+             L"Edit",
+             L"ThunderRT6TextBox",
+             L"ThunderRT6ComboBox",
+             L"ThunderRT6RTB",
+             L"RichEdit20W",
+             L"ComboBox",
+             L"SearchBox",
+             L"SysTreeView32",
+             L"ThunderRT6TreeView",
+             L"Button",
+             L"ThunderRT6CommandButton",
+             L"ThunderRT6CheckBox",
+             L"ThunderRT6OptionButton",
+             L"MSCTFIME UI",
+             L"SoPY_Comp",
+         }) {
+        EXPECT_FALSE(QuickLookSelectionRegistry::isXyplorerFileListClass(blockedFocus));
+        EXPECT_FALSE(QuickLookSelectionRegistry::evaluateXyplorerFastPath(
+            L"ThunderRT6FormDC", L"xyplorer.exe", blockedFocus, false, false));
+    }
+}
+
+TEST(QuickLookXyplorerAdapterTest, CopyDataPayloadEncodingReplyParsingAndLiveLoopback) {
+    using tools3000::core::XyplorerIntegrationClient;
+    namespace fs = std::filesystem;
+
+    // 1. WM_COPYDATA 脚本生成与 UTF-16LE 载荷编码验证
+    EXPECT_TRUE(XyplorerIntegrationClient::buildSelectedItemsQueryScript(nullptr).empty());
+    EXPECT_TRUE(XyplorerIntegrationClient::buildActivePathQueryScript(nullptr).empty());
+    EXPECT_EQ(XyplorerIntegrationClient::kRemoteScriptDwData, 4194305u);
+    EXPECT_EQ(XyplorerIntegrationClient::kRemoteScriptDwData, 0x00400001u);
+
+    const HWND fakeReply = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(0x12345));
+    const std::wstring selScript = XyplorerIntegrationClient::buildSelectedItemsQueryScript(fakeReply);
+    EXPECT_NE(selScript.find(L"::"), std::wstring::npos);
+    EXPECT_NE(selScript.find(L"SelectedItemsPathNames"), std::wstring::npos);
+    EXPECT_NE(selScript.find(L"<curitem>"), std::wstring::npos);
+    EXPECT_NE(selScript.find(L"copydata 74565, \"$r\", 2;"), std::wstring::npos);
+
+    const auto payload = XyplorerIntegrationClient::encodeScriptCopyDataPayload(selScript);
+    EXPECT_EQ(payload.dwData, XyplorerIntegrationClient::kRemoteScriptDwData);
+    EXPECT_EQ(payload.scriptW, selScript);
+    EXPECT_EQ(payload.cbData, static_cast<DWORD>(selScript.size() * sizeof(wchar_t)));
+
+    // 自动补全缺失 "::" 前缀
+    const auto autoPrefixed = XyplorerIntegrationClient::encodeScriptCopyDataPayload(L"copydata 1, \"x\", 2;");
+    EXPECT_EQ(autoPrefixed.dwData, 4194305u);
+    EXPECT_EQ(autoPrefixed.scriptW, L"::copydata 1, \"x\", 2;");
+    EXPECT_EQ(autoPrefixed.cbData, static_cast<DWORD>(autoPrefixed.scriptW.size() * sizeof(wchar_t)));
+
+    // 2. 回包字节解码（UTF-16LE 含中文路径、带尾部 NUL、窄字符兜底、空载荷）
+    const std::wstring utf16Sample = L"D:\\文档\\演示, 最终版.pdf|E:\\Photos\\cat.png";
+    std::vector<wchar_t> utf16WithNul(utf16Sample.begin(), utf16Sample.end());
+    utf16WithNul.push_back(L'\0');
+    EXPECT_EQ(
+        XyplorerIntegrationClient::decodeCopyDataReplyBytes(
+            utf16WithNul.data(), static_cast<DWORD>(utf16WithNul.size() * sizeof(wchar_t))),
+        utf16Sample);
+    EXPECT_TRUE(XyplorerIntegrationClient::decodeCopyDataReplyBytes(nullptr, 10).empty());
+    EXPECT_TRUE(XyplorerIntegrationClient::decodeCopyDataReplyBytes(utf16WithNul.data(), 0).empty());
+
+    const std::string narrowSample = "C:\\Work\\readme.md";
+    EXPECT_EQ(
+        XyplorerIntegrationClient::decodeCopyDataReplyBytes(
+            narrowSample.data(), static_cast<DWORD>(narrowSample.size())),
+        L"C:\\Work\\readme.md");
+
+    // 3. 管道/多行/引号/虚拟路径/去重/空选区解析
+    const std::wstring mixedReply =
+        L"  \"C:/Work/Report, 2026.pdf\" | "
+        L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D} |\r\n"
+        L"shell:Desktop\n"
+        L"paper:MyPaperFolder|ftp://example.com/a.txt|<curitem>|relative\\bad.txt|\n"
+        L"\x202A" L"D:\\Media\\clip.mp4\\\r\n"
+        L"c:\\work\\report, 2026.pdf|"
+        L"\\\\fileserver\\shared\\spec.docx";
+    const auto parsed = XyplorerIntegrationClient::parseSelectedItemsReply(
+        mixedReply, /*requireExistingOnDisk=*/false);
+    ASSERT_EQ(parsed.size(), 3u);
+    EXPECT_EQ(parsed[0], L"C:\\Work\\Report, 2026.pdf");
+    EXPECT_EQ(parsed[1], L"D:\\Media\\clip.mp4");
+    EXPECT_EQ(parsed[2], L"\\\\fileserver\\shared\\spec.docx");
+
+    EXPECT_TRUE(XyplorerIntegrationClient::parseSelectedItemsReply(L"", false).empty());
+    EXPECT_TRUE(XyplorerIntegrationClient::parseSelectedItemsReply(L"  | \r\n | <curitem> ", false).empty());
+    EXPECT_EQ(XyplorerIntegrationClient::parseActivePathReply(L"\"E:/Work/Proj/\"\r\nignored", false),
+              L"E:\\Work\\Proj");
+    EXPECT_TRUE(XyplorerIntegrationClient::parseActivePathReply(L"paper:VirtualList", false).empty());
+
+    // 4. 磁盘存在性过滤（保留真实存在文件与目录，剔除不存在路径）
+    std::error_code ec;
+    const fs::path tmpDir = fs::temp_directory_path(ec) /
+                            (L"t3k_ql_xyplorer_test_" + std::to_wstring(GetCurrentProcessId()));
+    fs::remove_all(tmpDir, ec);
+    ASSERT_TRUE(fs::create_directories(tmpDir, ec));
+    struct TmpCleanGuard {
+        fs::path dir;
+        ~TmpCleanGuard() {
+            std::error_code cleanEc;
+            fs::remove_all(dir, cleanEc);
+        }
+    } tmpGuard{tmpDir};
+
+    const fs::path realFile = tmpDir / L"preview, target.txt";
+    const fs::path missingFile = tmpDir / L"ghost_missing.txt";
+    {
+        std::ofstream(realFile) << "xyplorer quicklook";
+    }
+    const std::wstring diskReply =
+        L"\"" + missingFile.wstring() + L"\"|\"" + realFile.wstring() + L"\"";
+    const auto existingOnly = XyplorerIntegrationClient::parseSelectedItemsReply(
+        diskReply, /*requireExistingOnDisk=*/true);
+    ASSERT_EQ(existingOnly.size(), 1u);
+    EXPECT_EQ(fs::path(existingOnly[0]), realFile);
+
+    // 5. 真实 Win32 WM_COPYDATA 双向同步回环交换测试（零剪贴板触碰）
+    struct MockXyState {
+        ULONG_PTR receivedDwData = 0;
+        std::wstring receivedScript;
+        std::wstring replyToSend;
+    } mockState{};
+    mockState.replyToSend = missingFile.wstring() + L"|" + realFile.wstring();
+
+    const wchar_t* kMockCls = L"T3K_MockXyplorerLoopbackWnd";
+    WNDCLASSEXW mockWc{};
+    mockWc.cbSize = sizeof(mockWc);
+    mockWc.hInstance = GetModuleHandleW(nullptr);
+    mockWc.lpszClassName = kMockCls;
+    mockWc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+        if (msg == WM_COPYDATA) {
+            auto* st = reinterpret_cast<MockXyState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lParam);
+            HWND replyTarget = reinterpret_cast<HWND>(wParam);
+            if (st && cds && cds->lpData && cds->cbData > 0 && replyTarget) {
+                st->receivedDwData = cds->dwData;
+                st->receivedScript = XyplorerIntegrationClient::decodeCopyDataReplyBytes(
+                    cds->lpData, cds->cbData);
+                COPYDATASTRUCT back{};
+                back.dwData = XyplorerIntegrationClient::kResolveAndReturnDwData;
+                back.cbData = static_cast<DWORD>(st->replyToSend.size() * sizeof(wchar_t));
+                back.lpData = const_cast<wchar_t*>(st->replyToSend.data());
+                SendMessageW(replyTarget, WM_COPYDATA, reinterpret_cast<WPARAM>(hwnd),
+                             reinterpret_cast<LPARAM>(&back));
+                return TRUE;
+            }
+            return FALSE;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    };
+    const bool registeredFresh = (RegisterClassExW(&mockWc) != 0);
+    HWND mockHwnd = CreateWindowExW(
+        0, kMockCls, L"Mock XYplorer", WS_POPUP,
+        0, 0, 10, 10, HWND_MESSAGE, nullptr, mockWc.hInstance, nullptr);
+    ASSERT_NE(mockHwnd, nullptr);
+    SetWindowLongPtrW(mockHwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&mockState));
+
+    const auto loopbackReply = XyplorerIntegrationClient::exchangeSelectedItemsWithTestWindow(
+        mockHwnd, 250, /*requireExistingOnDisk=*/true);
+    EXPECT_TRUE(loopbackReply.ipcSucceeded);
+    EXPECT_EQ(mockState.receivedDwData, XyplorerIntegrationClient::kRemoteScriptDwData);
+    EXPECT_NE(mockState.receivedScript.find(L"SelectedItemsPathNames"), std::wstring::npos);
+    ASSERT_EQ(loopbackReply.selectedPaths.size(), 1u);
+    EXPECT_EQ(fs::path(loopbackReply.selectedPaths[0]), realFile);
+
+    // 模拟空选区回包：ipcSucceeded 为 true 且 selectedPaths 为空
+    mockState.replyToSend.clear();
+    const auto emptyLoopback = XyplorerIntegrationClient::exchangeSelectedItemsWithTestWindow(
+        mockHwnd, 250, /*requireExistingOnDisk=*/true);
+    EXPECT_TRUE(emptyLoopback.ipcSucceeded);
+    EXPECT_TRUE(emptyLoopback.selectedPaths.empty());
+
+    DestroyWindow(mockHwnd);
+    if (registeredFresh) {
+        UnregisterClassW(kMockCls, mockWc.hInstance);
+    }
+}
+
+TEST(QuickLookXyplorerAdapterTest, AdapterToggleBitmaskConfigAndIpcRoundTrip) {
+    using tools3000::core::ConfigManager;
+    using tools3000::core::MessageBridge;
+    using tools3000::core::QuickLookAdapterMask;
+    using tools3000::core::QuickLookAdapterSettings;
+    using tools3000::core::QuickLookSelectionRegistry;
+    namespace fs = std::filesystem;
+
+    // 1. 位掩码与默认值契约
+    EXPECT_EQ(QuickLookAdapterMask::kXyplorer, 1u << 7);
+    EXPECT_NE(QuickLookAdapterMask::kDefaultAll & QuickLookAdapterMask::kXyplorer, 0u);
+    QuickLookAdapterSettings defaults{};
+    EXPECT_TRUE(defaults.xyplorer);
+
+    auto& reg = QuickLookSelectionRegistry::instance();
+    const auto prevAdapters = reg.getAdapterSettings();
+
+    std::error_code ec;
+    const fs::path cfgDir = fs::temp_directory_path(ec) /
+                            (L"t3k_ql_xy_cfg_" + std::to_wstring(GetCurrentProcessId()));
+    fs::remove_all(cfgDir, ec);
+    ASSERT_TRUE(fs::create_directories(cfgDir, ec));
+
+    auto& cfg = ConfigManager::instance();
+    const auto prevCfgPath = cfg.configFilePath();
+    ASSERT_TRUE(cfg.initialize(cfgDir));
+    struct RestoreGuard {
+        fs::path tempDir;
+        fs::path prevPath;
+        QuickLookAdapterSettings orig;
+        ~RestoreGuard() {
+            QuickLookSelectionRegistry::instance().setAdapterSettings(orig);
+            if (!prevPath.empty()) {
+                (void)ConfigManager::instance().initialize(prevPath.parent_path());
+            } else {
+                ConfigManager::instance().shutdown();
+            }
+            std::error_code rmEc;
+            fs::remove_all(tempDir, rmEc);
+        }
+    } restoreGuard{cfgDir, prevCfgPath, prevAdapters};
+
+    // 2. 单独开关 xyplorer 位掩码验证
+    reg.setAdapterSettings(QuickLookAdapterSettings{false, false, false, false, false, false, false, true});
+    EXPECT_EQ(reg.adapterMask(), QuickLookAdapterMask::kXyplorer);
+    EXPECT_TRUE(reg.getAdapterSettings().xyplorer);
+    EXPECT_FALSE(reg.getAdapterSettings().totalCommander);
+
+    reg.setAdapterSettings(QuickLookAdapterSettings{false, false, false, false, false, false, false, false});
+    EXPECT_EQ(reg.adapterMask(), 0u);
+    EXPECT_FALSE(reg.getAdapterSettings().xyplorer);
+
+    // 3. ConfigManager 默认值与持久化热重载
+    reg.reloadFromConfig();
+    EXPECT_TRUE(reg.getAdapterSettings().xyplorer);
+    EXPECT_NE(reg.adapterMask() & QuickLookAdapterMask::kXyplorer, 0u);
+
+    cfg.set<bool>("/quickLook/adapters/xyplorer", false);
+    reg.reloadFromConfig();
+    EXPECT_FALSE(reg.getAdapterSettings().xyplorer);
+    EXPECT_EQ(reg.adapterMask() & QuickLookAdapterMask::kXyplorer, 0u);
+
+    // 4. MessageBridge quicklook.getSettings / quicklook.updateSettings IPC 端到端往返
+    auto& bridge = MessageBridge::instance();
+    bridge.registerBuiltinHandlers();
+    ASSERT_TRUE(bridge.hasHandler("quicklook.getSettings"));
+    ASSERT_TRUE(bridge.hasHandler("quicklook.updateSettings"));
+
+    const auto badResp = bridge.invokeHandler(
+        "quicklook.updateSettings",
+        nlohmann::json{{"adapters", {{"xyplorer", "invalid"}}}});
+    EXPECT_FALSE(badResp.value("success", true));
+
+    const auto enableResp = bridge.invokeHandler(
+        "quicklook.updateSettings",
+        nlohmann::json{{"adapters", {{"xyplorer", true}}}});
+    ASSERT_TRUE(enableResp.value("success", false));
+    ASSERT_TRUE(enableResp.contains("adapters"));
+    EXPECT_TRUE(enableResp["adapters"].value("xyplorer", false));
+    EXPECT_TRUE(reg.getAdapterSettings().xyplorer);
+
+    const auto disableResp = bridge.invokeHandler(
+        "quicklook.updateSettings",
+        nlohmann::json{{"adapters", {{"xyplorer", false}}}});
+    ASSERT_TRUE(disableResp.value("success", false));
+    EXPECT_FALSE(disableResp["adapters"].value("xyplorer", true));
+    EXPECT_FALSE(reg.getAdapterSettings().xyplorer);
+
+    const auto getResp = bridge.invokeHandler("quicklook.getSettings", nlohmann::json::object());
+    ASSERT_TRUE(getResp.value("success", false));
+    ASSERT_TRUE(getResp.contains("adapters"));
+    EXPECT_FALSE(getResp["adapters"].value("xyplorer", true));
+}
+
 TEST(WinUtilsTest, ProcessNameFallbackAndNtDevicePathExtraction) {
     using tools3000::core::WinUtils;
 
@@ -13675,6 +14659,22 @@ TEST(KeyboardRemapperIssue136Test, StrippedModifierTrackerPhysicalBitResolutionA
     EXPECT_EQ(
         KeyboardRemapper::resolvePhysicalModBitsToRestore(
             KeyboardHook::kPhysBitLCtrl, KeyboardHook::kPhysBitLCtrl, true, KeyboardHook::kPhysBitLCtrl),
+        0u);
+
+    // 3b. 补回 DOWN 后的 TOCTOU 竞态解卡策略：若补回期间部分物理键已松开（如 Shift 在宏结束毫秒间抬起），
+    //     必须精准识别出差集位图供立即补发 KEY_UP，未松开的键保持不误弹起
+    const uint8_t restoredTriad = static_cast<uint8_t>(
+        KeyboardHook::kPhysBitLCtrl | KeyboardHook::kPhysBitLAlt | KeyboardHook::kPhysBitLShift);
+    const uint8_t postWithoutShift = static_cast<uint8_t>(
+        KeyboardHook::kPhysBitLCtrl | KeyboardHook::kPhysBitLAlt);
+    EXPECT_EQ(
+        KeyboardRemapper::computeStuckRestoreBitsAfterSend(restoredTriad, postWithoutShift, true),
+        KeyboardHook::kPhysBitLShift);
+    EXPECT_EQ(
+        KeyboardRemapper::computeStuckRestoreBitsAfterSend(restoredTriad, restoredTriad, true),
+        0u);
+    EXPECT_EQ(
+        KeyboardRemapper::computeStuckRestoreBitsAfterSend(restoredTriad, 0u, false),
         0u);
 
     // 4. 内置按键合成命令白名单完整性校验（覆盖关闭窗口/标签页/虚拟桌面/媒体音量/删除退格/快捷翻译/首尾滚动）
@@ -17527,6 +18527,101 @@ TEST(FeedbackHistoryStoreTest, PersistenceCooldownUnreadTrackingAndRpcContract) 
     EXPECT_EQ(rpcClearAll["unreadCount"].get<int>(), 0);
 }
 
+TEST(FeedbackHistoryStoreTest, ForcedRefreshFreshQueryAndStaleCheckedAtGuard) {
+    using namespace tools3000::core;
+
+    // 1. URL 构造：非 force 不带 fresh，force=true 追加 &fresh=1
+    EXPECT_EQ(
+        FeedbackHistoryStore::buildGatewayStatusUrl(
+            FeedbackHistoryStore::kDefaultStatusEndpoint, {497, 498}, false),
+        "https://api.tools3000.org/v1/feedback/status?ids=497,498");
+    EXPECT_EQ(
+        FeedbackHistoryStore::buildGatewayStatusUrl(
+            FeedbackHistoryStore::kDefaultStatusEndpoint, {497}, true),
+        "https://api.tools3000.org/v1/feedback/status?ids=497&fresh=1");
+    EXPECT_TRUE(FeedbackHistoryStore::buildGatewayStatusUrl("", {497}, true).empty());
+    EXPECT_TRUE(FeedbackHistoryStore::buildGatewayStatusUrl(
+        FeedbackHistoryStore::kDefaultStatusEndpoint, {}, true).empty());
+
+    // 2. ISO-8601 UTC 时间解析（支持毫秒与时区偏移，拒绝非法日期）
+    int64_t baseEpoch = 0;
+    ASSERT_TRUE(FeedbackHistoryStore::parseUtcIso8601EpochSeconds("2026-12-24T13:39:14Z", baseEpoch));
+    int64_t millisEpoch = 0;
+    ASSERT_TRUE(FeedbackHistoryStore::parseUtcIso8601EpochSeconds("2026-12-24T13:39:14.876Z", millisEpoch));
+    EXPECT_EQ(millisEpoch, baseEpoch);
+    int64_t offsetEpoch = 0;
+    ASSERT_TRUE(FeedbackHistoryStore::parseUtcIso8601EpochSeconds("2026-12-24T21:39:14+08:00", offsetEpoch));
+    EXPECT_EQ(offsetEpoch, baseEpoch);
+    int64_t invalidEpoch = 0;
+    EXPECT_FALSE(FeedbackHistoryStore::parseUtcIso8601EpochSeconds("", invalidEpoch));
+    EXPECT_FALSE(FeedbackHistoryStore::parseUtcIso8601EpochSeconds("2026-02-31T00:00:00Z", invalidEpoch));
+    EXPECT_FALSE(FeedbackHistoryStore::parseUtcIso8601EpochSeconds("not-a-timestamp", invalidEpoch));
+
+    // 3. 15 秒过旧边界判定（Issue #497 防回退）
+    const int64_t nowEpoch = baseEpoch + 120;  // 距 checkedAt 已过去 120 秒
+    EXPECT_TRUE(FeedbackHistoryStore::isGatewaySnapshotStaleForForcedRefresh(
+        "2026-12-24T13:39:14.123Z", nowEpoch));
+    EXPECT_TRUE(FeedbackHistoryStore::isGatewaySnapshotStaleForForcedRefresh(
+        "2026-12-24T13:39:14Z", baseEpoch + 16));
+    EXPECT_FALSE(FeedbackHistoryStore::isGatewaySnapshotStaleForForcedRefresh(
+        "2026-12-24T13:39:14Z", baseEpoch + 15));
+    EXPECT_FALSE(FeedbackHistoryStore::isGatewaySnapshotStaleForForcedRefresh(
+        "2026-12-24T13:39:14Z", baseEpoch - 2));  // 客户端时钟略慢时不误判
+    EXPECT_TRUE(FeedbackHistoryStore::isGatewaySnapshotStaleForForcedRefresh("", nowEpoch));
+    EXPECT_TRUE(FeedbackHistoryStore::isGatewaySnapshotStaleForForcedRefresh("bad", nowEpoch));
+
+    // 4. 网关响应解析契约：force=false 允许 120s 边缘缓存；force=true 拒绝 >15s 旧缓存以触发 GitHub 直连降级
+    const std::string staleBody = R"({
+        "ok": true,
+        "checkedAt": "2026-12-24T13:39:14.000Z",
+        "items": {
+            "497": {
+                "issueNumber": 497,
+                "state": "open",
+                "stateReason": "",
+                "title": "Issue 497",
+                "commentsCount": 0
+            }
+        }
+    })";
+    const auto passiveParsed = FeedbackHistoryStore::parseGatewayResponsePayload(staleBody, false, nowEpoch);
+    EXPECT_TRUE(passiveParsed.ok);
+    ASSERT_EQ(passiveParsed.updates.count(497), 1u);
+    EXPECT_EQ(passiveParsed.updates.at(497).state, "open");
+
+    const auto forcedStale = FeedbackHistoryStore::parseGatewayResponsePayload(staleBody, true, nowEpoch);
+    EXPECT_FALSE(forcedStale.ok);
+    EXPECT_EQ(forcedStale.errorMessage, "gateway_stale_cache");
+
+    // 5. force=true 下新鲜快照（<=15s）正常放行，正确同步 not_planned 与维护者回复
+    const std::string freshBody = R"({
+        "ok": true,
+        "checkedAt": "2026-12-24T13:41:10.500Z",
+        "items": {
+            "497": {
+                "issueNumber": 497,
+                "state": "closed",
+                "stateReason": "not_planned",
+                "title": "Issue 497",
+                "commentsCount": 1,
+                "updatedAt": "2026-12-24T13:40:50Z",
+                "latestReplyAuthor": "yuan278501381",
+                "latestReplyIsMaintainer": true,
+                "latestReplyBody": "该需求暂不纳入当前版本计划",
+                "latestReplyAt": "2026-12-24T13:40:45Z"
+            }
+        }
+    })";
+    const auto forcedFresh = FeedbackHistoryStore::parseGatewayResponsePayload(freshBody, true, nowEpoch);
+    EXPECT_TRUE(forcedFresh.ok);
+    ASSERT_EQ(forcedFresh.updates.count(497), 1u);
+    EXPECT_EQ(forcedFresh.updates.at(497).state, "closed");
+    EXPECT_EQ(forcedFresh.updates.at(497).stateReason, "not_planned");
+    EXPECT_EQ(forcedFresh.updates.at(497).commentsCount, 1);
+    EXPECT_TRUE(forcedFresh.updates.at(497).latestReplyIsMaintainer);
+    EXPECT_NE(forcedFresh.updates.at(497).latestReplyBody.find("暂不纳入"), std::string::npos);
+}
+
 TEST(TranslationProfileStoreTest, Issue382SingleEnabledProfileNeverRevivesDisabledEdgeOrGoogle) {
     using namespace tools3000::core;
     using namespace tools3000::core::translate;
@@ -21224,3 +22319,1063 @@ TEST(HotkeyReservedVkAndMaskGuardTest, NativeCaptureFilters0xE8MaskCapturesWinVA
     pumpMsgs();
     EXPECT_EQ(winVHits.load(), 1);
 }
+
+TEST(SilentMouseRecordingGuardTest, HotkeySetPausedSyncsMouseHookAndWindowKitRecordingMute) {
+    using tools3000::core::HotkeyManager;
+    using tools3000::core::KeyboardHook;
+    using tools3000::core::MessageBridge;
+    using tools3000::core::MouseHook;
+    using tools3000::core::WindowKitController;
+
+    auto& bridge = MessageBridge::instance();
+    auto& hm = HotkeyManager::instance();
+    auto& kh = KeyboardHook::instance();
+    auto& mh = MouseHook::instance();
+    auto& wk = WindowKitController::instance();
+
+    const bool prevHkPaused = hm.isPaused();
+    const bool prevMousePaused = mh.isPaused();
+    const uint32_t prevWkFlags = wk.getMutedFlags();
+
+    struct RestoreGuard {
+        HotkeyManager& hm;
+        KeyboardHook& kh;
+        MouseHook& mh;
+        WindowKitController& wk;
+        bool prevHkPaused;
+        bool prevMousePaused;
+        uint32_t prevWkFlags;
+        ~RestoreGuard() {
+            mh.setRegionDragInterceptor(nullptr);
+            mh.setMouseRemapInterceptor(nullptr);
+            mh.setInterceptor(nullptr);
+            mh.setPaused(prevMousePaused);
+            kh.setNativeCaptureActive(false);
+            hm.setPaused(prevHkPaused);
+            wk.syncMutedFlags((prevWkFlags & 0x01u) != 0, (prevWkFlags & 0x02u) != 0);
+            wk.setRecordingMuted((prevWkFlags & 0x04u) != 0);
+        }
+    } guard{hm, kh, mh, wk, prevHkPaused, prevMousePaused, prevWkFlags};
+
+    bridge.registerBuiltinHandlers();
+    wk.syncMutedFlags(false, false);
+    wk.setRecordingMuted(false);
+
+    std::atomic<int> regionDragHits{0};
+    std::atomic<int> mouseRemapHits{0};
+    std::atomic<int> gestureHits{0};
+    mh.setRegionDragInterceptor([&](int, WPARAM, const MSLLHOOKSTRUCT&) -> bool {
+        regionDragHits.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    });
+    mh.setMouseRemapInterceptor([&](int, WPARAM, const MSLLHOOKSTRUCT&) -> bool {
+        mouseRemapHits.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    });
+    mh.setInterceptor([&](int, WPARAM, const MSLLHOOKSTRUCT&) -> bool {
+        gestureHits.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    });
+
+    MSLLHOOKSTRUCT rightDown{};
+    rightDown.pt = {320, 240};
+
+    // 1. 显式开启 pauseMouseHooks=true（拖框/热键静默录制态）：MouseHook 放行、WindowKit bit 2 置位
+    const auto respPause = nlohmann::json::parse(bridge.handleMessage(
+        R"({"id":901,"method":"hotkey.setPaused","params":{"paused":true,"nativeCapture":false,"pauseMouseHooks":true}})"));
+    EXPECT_TRUE(respPause["result"].value("success", false));
+    EXPECT_TRUE(respPause["result"].value("paused", false));
+    EXPECT_FALSE(respPause["result"].value("nativeCapture", true));
+    EXPECT_TRUE(respPause["result"].value("pauseMouseHooks", false));
+    EXPECT_TRUE(hm.isPaused());
+    EXPECT_TRUE(mh.isPaused());
+    EXPECT_EQ(wk.getMutedFlags() & 0x04u, 0x04u);
+
+    // 静默态下鼠标按下事件 100% 纯放行（不吞事件、不触发拖框/鼠标映射/手势拦截器）
+    EXPECT_FALSE(mh.injectRawEventForTesting(HC_ACTION, WM_RBUTTONDOWN, rightDown));
+    EXPECT_EQ(regionDragHits.load(), 0);
+    EXPECT_EQ(mouseRemapHits.load(), 0);
+    EXPECT_EQ(gestureHits.load(), 0);
+
+    // 2. WindowKit 录制静音位 (bit 2) 与全屏 (bit 0) / 远控 (bit 1) 完全正交互不踩踏
+    wk.syncMutedFlags(true, false);
+    EXPECT_EQ(wk.getMutedFlags(), 0x05u);
+    wk.setRemoteMuted(true);
+    EXPECT_EQ(wk.getMutedFlags(), 0x07u);
+    wk.syncMutedFlags(false, false);
+    EXPECT_EQ(wk.getMutedFlags(), 0x04u);
+
+    // 3. 显式 pauseMouseHooks=false 时仅暂停键盘热键、保持鼠标拦截活跃
+    const auto respKbdOnly = nlohmann::json::parse(bridge.handleMessage(
+        R"({"id":902,"method":"hotkey.setPaused","params":{"paused":true,"nativeCapture":true,"pauseMouseHooks":false}})"));
+    EXPECT_TRUE(respKbdOnly["result"].value("paused", false));
+    EXPECT_FALSE(respKbdOnly["result"].value("pauseMouseHooks", true));
+    EXPECT_FALSE(mh.isPaused());
+    EXPECT_EQ(wk.getMutedFlags() & 0x04u, 0u);
+    EXPECT_TRUE(mh.injectRawEventForTesting(HC_ACTION, WM_RBUTTONDOWN, rightDown));
+    EXPECT_EQ(regionDragHits.load(), 1);
+
+    // 4. 缺省 pauseMouseHooks 时自动跟随 paused（老调用方兼容 + 退出时自动恢复零锁死）
+    const auto respDefaultOn = nlohmann::json::parse(bridge.handleMessage(
+        R"({"id":903,"method":"hotkey.setPaused","params":{"paused":true,"nativeCapture":true}})"));
+    EXPECT_TRUE(respDefaultOn["result"].value("pauseMouseHooks", false));
+    EXPECT_TRUE(mh.isPaused());
+    EXPECT_EQ(wk.getMutedFlags() & 0x04u, 0x04u);
+
+    const auto respResume = nlohmann::json::parse(bridge.handleMessage(
+        R"({"id":904,"method":"hotkey.setPaused","params":{"paused":false,"nativeCapture":false}})"));
+    EXPECT_FALSE(respResume["result"].value("paused", true));
+    EXPECT_FALSE(respResume["result"].value("pauseMouseHooks", true));
+    EXPECT_FALSE(hm.isPaused());
+    EXPECT_FALSE(mh.isPaused());
+    EXPECT_EQ(wk.getMutedFlags() & 0x04u, 0u);
+}
+
+TEST(HotkeyPolicyTest, DesiredStateAndBoundedBackoffContract) {
+    using tools3000::core::HotkeyDesiredBindInput;
+    using tools3000::core::hotkeyIsAnySuspended;
+    using tools3000::core::hotkeyShouldBeBound;
+    using tools3000::core::kHotkeyReconcileBackoffMs;
+    using tools3000::core::nextHotkeyReconcileBackoffMs;
+
+    // 1. 仅当功能开启、会话已武装、非空键、无内部冲突且 5 路均未挂起时才应绑定 OS 热键
+    HotkeyDesiredBindInput base{};
+    base.featureEnabled = true;
+    base.armed = true;
+    base.hasKey = true;
+    EXPECT_FALSE(hotkeyIsAnySuspended(base));
+    EXPECT_TRUE(hotkeyShouldBeBound(base));
+
+    auto disabled = base;
+    disabled.featureEnabled = false;
+    EXPECT_FALSE(hotkeyShouldBeBound(disabled));
+
+    auto unarmed = base;
+    unarmed.armed = false;
+    EXPECT_FALSE(hotkeyShouldBeBound(unarmed));
+
+    auto emptyKey = base;
+    emptyKey.hasKey = false;
+    EXPECT_FALSE(hotkeyShouldBeBound(emptyKey));
+
+    auto internalConflict = base;
+    internalConflict.hasInternalConflict = true;
+    EXPECT_FALSE(hotkeyShouldBeBound(internalConflict));
+
+    for (int i = 0; i < 5; ++i) {
+        auto suspended = base;
+        if (i == 0) suspended.suspendedByPause = true;
+        if (i == 1) suspended.suspendedByRemote = true;
+        if (i == 2) suspended.suspendedByFullscreen = true;
+        if (i == 3) suspended.suspendedByCaptureModal = true;
+        if (i == 4) suspended.suspendedByApp = true;
+        EXPECT_TRUE(hotkeyIsAnySuspended(suspended));
+        EXPECT_FALSE(hotkeyShouldBeBound(suspended));
+    }
+
+    // 2. 有界退避阶梯精确 3 轮：300ms -> 1200ms -> 3000ms -> 0（稳态 0 轮询）
+    ASSERT_EQ(kHotkeyReconcileBackoffMs.size(), 3u);
+    EXPECT_EQ(nextHotkeyReconcileBackoffMs(0), 300u);
+    EXPECT_EQ(nextHotkeyReconcileBackoffMs(1), 1200u);
+    EXPECT_EQ(nextHotkeyReconcileBackoffMs(2), 3000u);
+    EXPECT_EQ(nextHotkeyReconcileBackoffMs(3), 0u);
+    EXPECT_EQ(nextHotkeyReconcileBackoffMs(99), 0u);
+}
+
+TEST(HotkeyManagerTest, RemoteRestoreTransientConflictAutoHealsViaBoundedTimerAndManualReconcile) {
+    using tools3000::core::HotkeyDef;
+    using tools3000::core::HotkeyManager;
+    using tools3000::core::ModKey;
+
+    WNDCLASSEXW wcex{sizeof(WNDCLASSEXW)};
+    wcex.lpfnWndProc = DefWindowProcW;
+    wcex.hInstance = GetModuleHandleW(nullptr);
+    wcex.lpszClassName = L"Tools3000_HotkeyReconcileTestWnd";
+    RegisterClassExW(&wcex);
+    HWND hostHwnd = CreateWindowExW(
+        0, wcex.lpszClassName, L"Host", WS_POPUP,
+        0, 0, 10, 10, nullptr, nullptr, wcex.hInstance, nullptr);
+    HWND rivalHwnd = CreateWindowExW(
+        0, wcex.lpszClassName, L"Rival", WS_POPUP,
+        0, 0, 10, 10, nullptr, nullptr, wcex.hInstance, nullptr);
+    ASSERT_NE(hostHwnd, nullptr);
+    ASSERT_NE(rivalHwnd, nullptr);
+
+    auto& hm = HotkeyManager::instance();
+    hm.shutdown();
+    hm.initialize(hostHwnd);
+    hm.setFullscreenSuspended(false);
+    hm.setRemoteSuspended(false);
+    hm.setPaused(false);
+    hm.setCaptureModalSuspended(false);
+    hm.setGlobalExcludedApps({});
+
+    const HotkeyDef defA{ModKey::Ctrl | ModKey::Alt | ModKey::Shift, VK_F9};
+    const HotkeyDef defB{ModKey::Ctrl | ModKey::Alt | ModKey::Shift, VK_F10};
+    const UINT modsA = static_cast<UINT>(defA.modifiers) | MOD_NOREPEAT;
+    const UINT modsB = static_cast<UINT>(defB.modifiers) | MOD_NOREPEAT;
+
+    ASSERT_TRUE(hm.registerHotkey("ReconcileA", defA, []() {}));
+    ASSERT_TRUE(hm.registerHotkey("ReconcileB", defB, []() {}));
+
+    // 1. 进入远控：必须真正调用 UnregisterHotKey 让位（保障远控透传绝不回归）
+    hm.setRemoteSuspended(true);
+    ASSERT_TRUE(RegisterHotKey(rivalHwnd, 0x7901, modsA, defA.virtualKey));
+    ASSERT_TRUE(RegisterHotKey(rivalHwnd, 0x7902, modsB, defB.virtualKey));
+
+    // 2. 离开远控瞬间遇到外部竞争进程占位（1:1 复现 VMware + 外部瞬时占坑）
+    hm.setRemoteSuspended(false);
+    {
+        size_t extConflicts = 0;
+        for (const auto& entry : hm.getAllHotkeys()) {
+            if (entry.name == "ReconcileA" || entry.name == "ReconcileB") {
+                EXPECT_FALSE(entry.registered);
+                EXPECT_TRUE(entry.conflict);
+                EXPECT_EQ(entry.conflictType, "external");
+                ++extConflicts;
+            }
+        }
+        EXPECT_EQ(extConflicts, 2u);
+    }
+
+    // 3. 外部进程释放 ReconcileA（仍占用 ReconcileB），退避定时器第 1 轮自动夺回 ReconcileA 并继续排第 2 轮
+    UnregisterHotKey(rivalHwnd, 0x7901);
+    const auto tick1 = hm.handleReconcileTimer();
+    EXPECT_EQ(tick1.attempted, 2u);
+    EXPECT_EQ(tick1.recovered, 1u);
+    EXPECT_EQ(tick1.failed, 1u);
+    EXPECT_TRUE(tick1.retryScheduled);
+
+    // 验证 ReconcileA 已被主宿主重新占据 OS 槽位
+    const BOOL rivalReclaimA = RegisterHotKey(rivalHwnd, 0x7903, modsA, defA.virtualKey);
+    EXPECT_FALSE(rivalReclaimA);
+    if (rivalReclaimA) UnregisterHotKey(rivalHwnd, 0x7903);
+
+    // 4. ReconcileB 持续被外部常驻占用：第 2 轮继续排第 3 轮，第 3 轮后达到 3 轮上限并熔断停止（稳态 0 唤醒）
+    const auto tick2 = hm.handleReconcileTimer();
+    EXPECT_EQ(tick2.attempted, 1u);
+    EXPECT_EQ(tick2.recovered, 0u);
+    EXPECT_EQ(tick2.failed, 1u);
+    EXPECT_TRUE(tick2.retryScheduled);
+
+    const auto tick3 = hm.handleReconcileTimer();
+    EXPECT_EQ(tick3.attempted, 1u);
+    EXPECT_EQ(tick3.recovered, 0u);
+    EXPECT_EQ(tick3.failed, 1u);
+    EXPECT_FALSE(tick3.retryScheduled);
+
+    // 超出上限后多余定时器回调必须空转零开销
+    const auto tickExtra = hm.handleReconcileTimer();
+    EXPECT_EQ(tickExtra.attempted, 0u);
+    EXPECT_FALSE(tickExtra.retryScheduled);
+
+    // 5. 后续外部软件关闭释放 ReconcileB：手动「重新检测冲突」一键夺回，无需重启 Tools3000
+    UnregisterHotKey(rivalHwnd, 0x7902);
+    const auto manual = hm.reconcileHotkeys("manual_recheck", false);
+    EXPECT_EQ(manual.attempted, 1u);
+    EXPECT_EQ(manual.recovered, 1u);
+    EXPECT_EQ(manual.failed, 0u);
+    EXPECT_FALSE(manual.retryScheduled);
+
+    const BOOL rivalReclaimB = RegisterHotKey(rivalHwnd, 0x7904, modsB, defB.virtualKey);
+    EXPECT_FALSE(rivalReclaimB);
+    if (rivalReclaimB) UnregisterHotKey(rivalHwnd, 0x7904);
+
+    for (const auto& entry : hm.getAllHotkeys()) {
+        if (entry.name == "ReconcileA" || entry.name == "ReconcileB") {
+            EXPECT_TRUE(entry.registered);
+            EXPECT_FALSE(entry.conflict);
+            EXPECT_EQ(entry.conflictType, "none");
+        }
+    }
+
+    hm.shutdown();
+    DestroyWindow(rivalHwnd);
+    DestroyWindow(hostHwnd);
+}
+
+TEST(HotkeyManagerTest, ReenteringRemoteSuspendCancelsRetryTimerAndRecoversOnNextLeave) {
+    using tools3000::core::HotkeyDef;
+    using tools3000::core::HotkeyManager;
+    using tools3000::core::ModKey;
+
+    WNDCLASSEXW wcex{sizeof(WNDCLASSEXW)};
+    wcex.lpfnWndProc = DefWindowProcW;
+    wcex.hInstance = GetModuleHandleW(nullptr);
+    wcex.lpszClassName = L"Tools3000_HotkeyRemoteReenterWnd";
+    RegisterClassExW(&wcex);
+    HWND hostHwnd = CreateWindowExW(
+        0, wcex.lpszClassName, L"Host", WS_POPUP,
+        0, 0, 10, 10, nullptr, nullptr, wcex.hInstance, nullptr);
+    HWND rivalHwnd = CreateWindowExW(
+        0, wcex.lpszClassName, L"Rival", WS_POPUP,
+        0, 0, 10, 10, nullptr, nullptr, wcex.hInstance, nullptr);
+    ASSERT_NE(hostHwnd, nullptr);
+    ASSERT_NE(rivalHwnd, nullptr);
+
+    auto& hm = HotkeyManager::instance();
+    hm.shutdown();
+    hm.initialize(hostHwnd);
+    hm.setFullscreenSuspended(false);
+    hm.setRemoteSuspended(false);
+    hm.setPaused(false);
+
+    const HotkeyDef def{ModKey::Ctrl | ModKey::Alt | ModKey::Shift, VK_F9};
+    const UINT mods = static_cast<UINT>(def.modifiers) | MOD_NOREPEAT;
+    ASSERT_TRUE(hm.registerHotkey("ReenterRemoteKey", def, []() {}));
+
+    // 进远控 -> 外部占坑 -> 离开远控恢复失败进入退避窗口
+    hm.setRemoteSuspended(true);
+    ASSERT_TRUE(RegisterHotKey(rivalHwnd, 0x7911, mods, def.virtualKey));
+    hm.setRemoteSuspended(false);
+
+    // 立刻再次进入远控，随后外部释放槽位：退避定时器必须已被取消，绝不允许在远控期间偷偷重绑
+    hm.setRemoteSuspended(true);
+    UnregisterHotKey(rivalHwnd, 0x7911);
+    const auto staleTick = hm.handleReconcileTimer();
+    EXPECT_EQ(staleTick.attempted, 0u);
+    EXPECT_EQ(staleTick.recovered, 0u);
+
+    const BOOL stillYieldedDuringRemote = RegisterHotKey(rivalHwnd, 0x7912, mods, def.virtualKey);
+    EXPECT_TRUE(stillYieldedDuringRemote);
+    if (stillYieldedDuringRemote) UnregisterHotKey(rivalHwnd, 0x7912);
+
+    // 再次离开远控：自动无感恢复成功
+    hm.setRemoteSuspended(false);
+    const BOOL claimedAfterSecondLeave = RegisterHotKey(rivalHwnd, 0x7913, mods, def.virtualKey);
+    EXPECT_FALSE(claimedAfterSecondLeave);
+    if (claimedAfterSecondLeave) UnregisterHotKey(rivalHwnd, 0x7913);
+
+    for (const auto& entry : hm.getAllHotkeys()) {
+        if (entry.name == "ReenterRemoteKey") {
+            EXPECT_TRUE(entry.registered);
+            EXPECT_FALSE(entry.conflict);
+        }
+    }
+
+    hm.shutdown();
+    DestroyWindow(rivalHwnd);
+    DestroyWindow(hostHwnd);
+}
+
+TEST(HotkeyManagerTest, ReconcilePreservesDisabledUnarmedSuspendedAndInternalConflictInvariants) {
+    using tools3000::core::HotkeyDef;
+    using tools3000::core::HotkeyManager;
+    using tools3000::core::ModKey;
+
+    WNDCLASSEXW wcex{sizeof(WNDCLASSEXW)};
+    wcex.lpfnWndProc = DefWindowProcW;
+    wcex.hInstance = GetModuleHandleW(nullptr);
+    wcex.lpszClassName = L"Tools3000_HotkeyInvariantsWnd";
+    RegisterClassExW(&wcex);
+    HWND hostHwnd = CreateWindowExW(
+        0, wcex.lpszClassName, L"Host", WS_POPUP,
+        0, 0, 10, 10, nullptr, nullptr, wcex.hInstance, nullptr);
+    HWND probeHwnd = CreateWindowExW(
+        0, wcex.lpszClassName, L"Probe", WS_POPUP,
+        0, 0, 10, 10, nullptr, nullptr, wcex.hInstance, nullptr);
+    ASSERT_NE(hostHwnd, nullptr);
+    ASSERT_NE(probeHwnd, nullptr);
+
+    auto& hm = HotkeyManager::instance();
+    hm.shutdown();
+    hm.initialize(hostHwnd);
+    hm.setFullscreenSuspended(false);
+    hm.setRemoteSuspended(false);
+    hm.setPaused(false);
+    hm.setCaptureModalSuspended(false);
+    hm.setGlobalExcludedApps({});
+
+    const HotkeyDef disabledDef{ModKey::Ctrl | ModKey::Alt | ModKey::Shift, VK_F7};
+    const HotkeyDef unarmedDef{ModKey::Ctrl | ModKey::Alt | ModKey::Shift, VK_F8};
+    const HotkeyDef excludedDef{ModKey::Ctrl | ModKey::Alt | ModKey::Shift, VK_F9};
+    const HotkeyDef dupDef{ModKey::Ctrl | ModKey::Alt | ModKey::Shift, VK_F10};
+
+    ASSERT_TRUE(hm.registerHotkey("InvDisabled", disabledDef, []() {}));
+    ASSERT_TRUE(hm.setHotkeyFeatureEnabled("InvDisabled", false));
+
+    ASSERT_TRUE(hm.registerHotkey("InvUnarmed", unarmedDef, []() {}));
+    ASSERT_TRUE(hm.setHotkeyArmed("InvUnarmed", false));
+
+    ASSERT_TRUE(hm.registerHotkey("InvAppExcluded", excludedDef, []() {}));
+    hm.setHotkeyExcludedApps("InvAppExcluded", {"ssms.exe"});
+    hm.updateForegroundProcess("ssms.exe");
+
+    ASSERT_TRUE(hm.registerHotkey("InvDup1", dupDef, []() {}));
+    EXPECT_FALSE(hm.registerHotkey("InvDup2", dupDef, []() {}));
+
+    // 执行显式对账：上述 4 类不变量均绝不能被越权绑定，也不得对内部冲突条目重复尝试失败
+    const auto summary = hm.reconcileHotkeys("manual_recheck", false);
+    EXPECT_EQ(summary.attempted, 0u);
+    EXPECT_EQ(summary.recovered, 0u);
+    EXPECT_EQ(summary.failed, 0u);
+    EXPECT_FALSE(summary.retryScheduled);
+
+    // 验证关闭模块、会话未武装、应用排除的 3 条热键均未占用 OS 槽位
+    auto expectFreeInOs = [&](int probeId, const HotkeyDef& d) {
+        const UINT mods = static_cast<UINT>(d.modifiers) | MOD_NOREPEAT;
+        const BOOL ok = RegisterHotKey(probeHwnd, probeId, mods, d.virtualKey);
+        EXPECT_TRUE(ok);
+        if (ok) UnregisterHotKey(probeHwnd, probeId);
+    };
+    expectFreeInOs(0x7921, disabledDef);
+    expectFreeInOs(0x7922, unarmedDef);
+    expectFreeInOs(0x7923, excludedDef);
+
+    // 验证 getAllHotkeys 严格隐藏关闭模块、不误报未武装与排除态外部冲突，且如实标出内部冲突
+    bool sawDisabled = false;
+    bool sawUnarmed = false;
+    bool sawExcluded = false;
+    int internalConflictCount = 0;
+    for (const auto& entry : hm.getAllHotkeys()) {
+        if (entry.name == "InvDisabled") sawDisabled = true;
+        if (entry.name == "InvUnarmed") {
+            sawUnarmed = true;
+            EXPECT_FALSE(entry.armed);
+            EXPECT_FALSE(entry.conflict);
+            EXPECT_EQ(entry.conflictType, "none");
+        }
+        if (entry.name == "InvAppExcluded") {
+            sawExcluded = true;
+            EXPECT_TRUE(entry.suspendedByApp);
+            EXPECT_FALSE(entry.conflict);
+        }
+        if (entry.name == "InvDup1" || entry.name == "InvDup2") {
+            EXPECT_TRUE(entry.conflict);
+            EXPECT_EQ(entry.conflictType, "internal");
+            ++internalConflictCount;
+        }
+    }
+    EXPECT_FALSE(sawDisabled);
+    EXPECT_TRUE(sawUnarmed);
+    EXPECT_TRUE(sawExcluded);
+    EXPECT_EQ(internalConflictCount, 2);
+
+    // 录制静默暂停态下调用对账也绝不偷偷绑定
+    hm.setPaused(true);
+    const auto pausedSummary = hm.reconcileHotkeys("manual_recheck", false);
+    EXPECT_EQ(pausedSummary.attempted, 0u);
+    expectFreeInOs(0x7924, dupDef);
+    hm.setPaused(false);
+
+    hm.setHotkeyExcludedApps("InvAppExcluded", {});
+    hm.updateForegroundProcess("chrome.exe");
+    hm.shutdown();
+    DestroyWindow(probeHwnd);
+    DestroyWindow(hostHwnd);
+}
+
+TEST(HotkeyManagerTest, IpcHotkeyReconcileRebindsAndReturnsFreshOverview) {
+    using tools3000::core::HotkeyDef;
+    using tools3000::core::HotkeyManager;
+    using tools3000::core::MessageBridge;
+    using tools3000::core::ModKey;
+
+    WNDCLASSEXW wcex{sizeof(WNDCLASSEXW)};
+    wcex.lpfnWndProc = DefWindowProcW;
+    wcex.hInstance = GetModuleHandleW(nullptr);
+    wcex.lpszClassName = L"Tools3000_HotkeyIpcReconcileWnd";
+    RegisterClassExW(&wcex);
+    HWND hostHwnd = CreateWindowExW(
+        0, wcex.lpszClassName, L"Host", WS_POPUP,
+        0, 0, 10, 10, nullptr, nullptr, wcex.hInstance, nullptr);
+    HWND rivalHwnd = CreateWindowExW(
+        0, wcex.lpszClassName, L"Rival", WS_POPUP,
+        0, 0, 10, 10, nullptr, nullptr, wcex.hInstance, nullptr);
+    ASSERT_NE(hostHwnd, nullptr);
+    ASSERT_NE(rivalHwnd, nullptr);
+
+    auto& bridge = MessageBridge::instance();
+    bridge.registerBuiltinHandlers();
+
+    auto& hm = HotkeyManager::instance();
+    hm.shutdown();
+    hm.initialize(hostHwnd);
+    hm.setFullscreenSuspended(false);
+    hm.setRemoteSuspended(false);
+    hm.setPaused(false);
+    hm.setCaptureModalSuspended(false);
+    hm.setGlobalExcludedApps({});
+
+    const HotkeyDef def{ModKey::Ctrl | ModKey::Alt | ModKey::Shift, VK_F9};
+    const UINT mods = static_cast<UINT>(def.modifiers) | MOD_NOREPEAT;
+
+    // 外部进程先占位，再注册 -> 处于外部冲突状态
+    ASSERT_TRUE(RegisterHotKey(rivalHwnd, 0x7931, mods, def.virtualKey));
+    EXPECT_FALSE(hm.registerHotkey("IpcReconcileKey", def, []() {}));
+
+    // 外部进程退出释放槽位
+    UnregisterHotKey(rivalHwnd, 0x7931);
+
+    // 1. hotkey.getAll 保持 100% 纯只读语义（不产生隐式副作用）
+    const auto getAllResp = nlohmann::json::parse(bridge.handleMessage(
+        R"({"id":950,"method":"hotkey.getAll","params":{}})"));
+    ASSERT_TRUE(getAllResp["result"].is_array());
+    bool sawExternalInGetAll = false;
+    for (const auto& row : getAllResp["result"]) {
+        if (row.value("name", "") == "IpcReconcileKey") {
+            sawExternalInGetAll = true;
+            EXPECT_FALSE(row.value("registered", true));
+            EXPECT_EQ(row.value("conflictType", ""), "external");
+        }
+    }
+    EXPECT_TRUE(sawExternalInGetAll);
+
+    // 2. hotkey.reconcile (includeSummary=true) 真正补绑并返回最新清零结果
+    const auto reconcileResp = nlohmann::json::parse(bridge.handleMessage(
+        R"({"id":951,"method":"hotkey.reconcile","params":{"includeSummary":true}})"));
+    ASSERT_TRUE(reconcileResp["result"].is_object());
+    EXPECT_EQ(reconcileResp["result"].value("attempted", 0u), 1u);
+    EXPECT_EQ(reconcileResp["result"].value("recovered", 0u), 1u);
+    EXPECT_EQ(reconcileResp["result"].value("failed", 1u), 0u);
+    ASSERT_TRUE(reconcileResp["result"]["hotkeys"].is_array());
+    bool sawRecovered = false;
+    for (const auto& row : reconcileResp["result"]["hotkeys"]) {
+        if (row.value("name", "") == "IpcReconcileKey") {
+            sawRecovered = true;
+            EXPECT_TRUE(row.value("registered", false));
+            EXPECT_FALSE(row.value("conflict", true));
+            EXPECT_EQ(row.value("conflictType", ""), "none");
+        }
+    }
+    EXPECT_TRUE(sawRecovered);
+
+    // 3. 默认无参数调用 hotkey.reconcile 返回与 hotkey.getAll 100% 同构的热键数组
+    const auto reconcileArrResp = nlohmann::json::parse(bridge.handleMessage(
+        R"({"id":952,"method":"hotkey.reconcile","params":{}})"));
+    ASSERT_TRUE(reconcileArrResp["result"].is_array());
+
+    hm.shutdown();
+    DestroyWindow(rivalHwnd);
+    DestroyWindow(hostHwnd);
+}
+
+TEST(HotkeyManagerTest, RealWin32TimerMessageAutoHealsAndStopsIdleWakeups) {
+    using tools3000::core::HotkeyDef;
+    using tools3000::core::HotkeyManager;
+    using tools3000::core::ModKey;
+
+    struct TimerProbeState {
+        int timerHits = 0;
+        size_t totalRecovered = 0;
+    } probeState{};
+
+    auto timerWndProc = [](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+        if (msg == WM_NCCREATE) {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+        if (msg == WM_TIMER && wParam == HotkeyManager::TIMER_ID_RECONCILE_RETRY) {
+            if (auto* st = reinterpret_cast<TimerProbeState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA))) {
+                ++st->timerHits;
+                const auto summary = HotkeyManager::instance().handleReconcileTimer();
+                st->totalRecovered += summary.recovered;
+            }
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    };
+
+    WNDCLASSEXW wcex{sizeof(WNDCLASSEXW)};
+    wcex.lpfnWndProc = timerWndProc;
+    wcex.hInstance = GetModuleHandleW(nullptr);
+    wcex.lpszClassName = L"Tools3000_HotkeyRealTimerTestWnd";
+    RegisterClassExW(&wcex);
+    HWND hostHwnd = CreateWindowExW(
+        0, wcex.lpszClassName, L"Host", WS_POPUP,
+        0, 0, 10, 10, nullptr, nullptr, wcex.hInstance, &probeState);
+    HWND rivalHwnd = CreateWindowExW(
+        0, L"STATIC", L"Rival", WS_POPUP,
+        0, 0, 10, 10, nullptr, nullptr, wcex.hInstance, nullptr);
+    ASSERT_NE(hostHwnd, nullptr);
+    ASSERT_NE(rivalHwnd, nullptr);
+
+    auto& hm = HotkeyManager::instance();
+    hm.shutdown();
+    hm.initialize(hostHwnd);
+    hm.setFullscreenSuspended(false);
+    hm.setRemoteSuspended(false);
+    hm.setPaused(false);
+    hm.setCaptureModalSuspended(false);
+    hm.setGlobalExcludedApps({});
+
+    const HotkeyDef def{ModKey::Ctrl | ModKey::Alt | ModKey::Shift, VK_F9};
+    const UINT mods = static_cast<UINT>(def.modifiers) | MOD_NOREPEAT;
+    ASSERT_TRUE(hm.registerHotkey("RealTimerKey", def, []() {}));
+
+    // 进远控 -> 外部占位 -> 离开远控触发真实 300ms SetTimer
+    hm.setRemoteSuspended(true);
+    ASSERT_TRUE(RegisterHotKey(rivalHwnd, 0x7941, mods, def.virtualKey));
+    hm.setRemoteSuspended(false);
+
+    // 外部进程很快释放槽位，等待 Windows 内核真实派发 WM_TIMER 触发自动复活
+    UnregisterHotKey(rivalHwnd, 0x7941);
+    const ULONGLONG deadline = GetTickCount64() + 1500ULL;
+    while (probeState.timerHits == 0 && GetTickCount64() < deadline) {
+        MSG msg{};
+        while (PeekMessageW(&msg, hostHwnd, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (probeState.timerHits == 0) {
+            Sleep(15);
+        }
+    }
+
+    EXPECT_EQ(probeState.timerHits, 1);
+    EXPECT_EQ(probeState.totalRecovered, 1u);
+
+    // 验证热键确实已夺回 OS 绑定
+    const BOOL rivalReclaim = RegisterHotKey(rivalHwnd, 0x7942, mods, def.virtualKey);
+    EXPECT_FALSE(rivalReclaim);
+    if (rivalReclaim) UnregisterHotKey(rivalHwnd, 0x7942);
+
+    // 稳态 0 定时唤醒：继续泵消息 450ms，不得再收到第二次 WM_TIMER
+    const ULONGLONG quietUntil = GetTickCount64() + 450ULL;
+    while (GetTickCount64() < quietUntil) {
+        MSG msg{};
+        while (PeekMessageW(&msg, hostHwnd, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Sleep(15);
+    }
+    EXPECT_EQ(probeState.timerHits, 1);
+
+    hm.shutdown();
+    DestroyWindow(rivalHwnd);
+    DestroyWindow(hostHwnd);
+}
+
+TEST(PluginManagerHotToggleTest, BuiltinHotToggleablePluginsNeverRequireRestartOnDisable) {
+    using tools3000::core::PluginManager;
+
+    for (const char* id : {"gesture", "dialogenhancer", "dialog_enhancer", "keycast", "search", "capture"}) {
+        EXPECT_TRUE(PluginManager::supportsHotToggle(id)) << "id=" << id;
+        // 运行中热关闭 -> 零重启 (restartRequired == false)
+        EXPECT_FALSE(PluginManager::computeRestartRequired(id, false, true, true)) << "id=" << id;
+        // 关闭后再次热开启 -> 零重启
+        EXPECT_FALSE(PluginManager::computeRestartRequired(id, true, true, true)) << "id=" << id;
+        // 冷启禁用态下保持关闭 -> 零重启
+        EXPECT_FALSE(PluginManager::computeRestartRequired(id, false, false, false)) << "id=" << id;
+    }
+
+    // 外部非热卸载第三方扩展关闭已初始化 DLL 时仍诚实提示需要重启
+    EXPECT_FALSE(PluginManager::supportsHotToggle("third_party_demo"));
+    EXPECT_TRUE(PluginManager::computeRestartRequired("third_party_demo", false, true, true));
+    EXPECT_FALSE(PluginManager::computeRestartRequired("third_party_demo", true, true, true));
+    EXPECT_FALSE(PluginManager::computeRestartRequired("third_party_demo", false, false, false));
+}
+
+TEST(TextExpanderPerAppScopeTest, ScopeParsingNormalizationAndRuleAppliesToProcess) {
+    using namespace tools3000::text_expander;
+
+    // 1. AppScopeMode 序列化与多别名解析
+    EXPECT_STREQ(appScopeModeToString(AppScopeMode::All), "all");
+    EXPECT_STREQ(appScopeModeToString(AppScopeMode::Whitelist), "whitelist");
+    EXPECT_STREQ(appScopeModeToString(AppScopeMode::Blacklist), "blacklist");
+
+    EXPECT_EQ(parseAppScopeMode(nlohmann::json("all")), AppScopeMode::All);
+    EXPECT_EQ(parseAppScopeMode(nlohmann::json("whitelist")), AppScopeMode::Whitelist);
+    EXPECT_EQ(parseAppScopeMode(nlohmann::json("INCLUDE")), AppScopeMode::Whitelist);
+    EXPECT_EQ(parseAppScopeMode(nlohmann::json("only")), AppScopeMode::Whitelist);
+    EXPECT_EQ(parseAppScopeMode(nlohmann::json(1)), AppScopeMode::Whitelist);
+    EXPECT_EQ(parseAppScopeMode(nlohmann::json("blacklist")), AppScopeMode::Blacklist);
+    EXPECT_EQ(parseAppScopeMode(nlohmann::json(" exclude ")), AppScopeMode::Blacklist);
+    EXPECT_EQ(parseAppScopeMode(nlohmann::json("except")), AppScopeMode::Blacklist);
+    EXPECT_EQ(parseAppScopeMode(nlohmann::json(2)), AppScopeMode::Blacklist);
+    EXPECT_EQ(parseAppScopeMode(nlohmann::json("unknown"), AppScopeMode::All), AppScopeMode::All);
+
+    // 2. 进程名归一化（去重、小写、剥路径/引号、无 .exe 自动归一）
+    const auto normalized = normalizeRuleApps({
+        "  WeChat.EXE ",
+        "\"C:\\Program Files\\Microsoft VS Code\\Code.exe\"",
+        "wechat.exe",
+        "notepad",
+        "NOTEPAD.EXE",
+        "",
+        "   ",
+    });
+    ASSERT_EQ(normalized.size(), 3u);
+    EXPECT_EQ(normalized[0], "wechat.exe");
+    EXPECT_EQ(normalized[1], "code.exe");
+    EXPECT_EQ(normalized[2], "notepad.exe");
+
+    const auto fromCsv = parseRuleAppsString("WeChat.exe, code; DingTalk.exe\nwechat.exe");
+    ASSERT_EQ(fromCsv.size(), 3u);
+    EXPECT_EQ(fromCsv[0], "wechat.exe");
+    EXPECT_EQ(fromCsv[1], "code.exe");
+    EXPECT_EQ(fromCsv[2], "dingtalk.exe");
+
+    // 3. ruleAppliesToProcess（All / Whitelist / 空 Whitelist 绝不全局触发 / Blacklist / 大小写）
+    TextExpanderRule allRule;
+    allRule.appScopeMode = AppScopeMode::All;
+    EXPECT_TRUE(ruleAppliesToProcess(allRule, ""));
+    EXPECT_TRUE(ruleAppliesToProcess(allRule, "notepad.exe"));
+
+    TextExpanderRule emptyWhiteRule;
+    emptyWhiteRule.appScopeMode = AppScopeMode::Whitelist;
+    emptyWhiteRule.apps.clear();
+    EXPECT_FALSE(ruleAppliesToProcess(emptyWhiteRule, ""));
+    EXPECT_FALSE(ruleAppliesToProcess(emptyWhiteRule, "wechat.exe"));
+    EXPECT_FALSE(ruleAppliesToProcess(emptyWhiteRule, "code.exe"));
+
+    TextExpanderRule whiteRule;
+    whiteRule.appScopeMode = AppScopeMode::Whitelist;
+    whiteRule.apps = {"wechat.exe", "code.exe"};
+    EXPECT_FALSE(ruleAppliesToProcess(whiteRule, ""));
+    EXPECT_TRUE(ruleAppliesToProcess(whiteRule, "wechat.exe"));
+    EXPECT_TRUE(ruleAppliesToProcess(whiteRule, "WECHAT.EXE"));
+    EXPECT_TRUE(ruleAppliesToProcess(whiteRule, "code"));
+    EXPECT_FALSE(ruleAppliesToProcess(whiteRule, "notepad.exe"));
+
+    TextExpanderRule blackRule;
+    blackRule.appScopeMode = AppScopeMode::Blacklist;
+    blackRule.apps = {"notepad.exe"};
+    EXPECT_TRUE(ruleAppliesToProcess(blackRule, ""));
+    EXPECT_FALSE(ruleAppliesToProcess(blackRule, "notepad.exe"));
+    EXPECT_FALSE(ruleAppliesToProcess(blackRule, "NOTEPAD.EXE"));
+    EXPECT_TRUE(ruleAppliesToProcess(blackRule, "wechat.exe"));
+}
+
+TEST(TextExpanderPerAppScopeTest, ScopeConflictMatrixAllowsCrossAppPolymorphismAndOverrides) {
+    using namespace tools3000::text_expander;
+
+    TextExpanderRule rAllA;
+    rAllA.appScopeMode = AppScopeMode::All;
+    TextExpanderRule rAllB;
+    rAllB.appScopeMode = AppScopeMode::All;
+
+    TextExpanderRule rWhiteWechat;
+    rWhiteWechat.appScopeMode = AppScopeMode::Whitelist;
+    rWhiteWechat.apps = {"wechat.exe"};
+
+    TextExpanderRule rWhiteCode;
+    rWhiteCode.appScopeMode = AppScopeMode::Whitelist;
+    rWhiteCode.apps = {"code.exe"};
+
+    TextExpanderRule rWhiteOverlap;
+    rWhiteOverlap.appScopeMode = AppScopeMode::Whitelist;
+    rWhiteOverlap.apps = {"chrome.exe", "CODE.EXE"};
+
+    TextExpanderRule rWhiteNoExt;
+    rWhiteNoExt.appScopeMode = AppScopeMode::Whitelist;
+    rWhiteNoExt.apps = {"wechat"};
+
+    TextExpanderRule rBlackNotepad;
+    rBlackNotepad.appScopeMode = AppScopeMode::Blacklist;
+    rBlackNotepad.apps = {"notepad.exe"};
+
+    TextExpanderRule rBlackChrome;
+    rBlackChrome.appScopeMode = AppScopeMode::Blacklist;
+    rBlackChrome.apps = {"chrome.exe"};
+
+    // 同触发词不同白名单允许共存
+    EXPECT_FALSE(rulesHaveScopeConflict(rWhiteWechat, rWhiteCode));
+    EXPECT_FALSE(rulesHaveScopeConflict(rWhiteCode, rWhiteWechat));
+
+    // 白名单存在交集时冲突（含大小写与无 .exe 归一等价）
+    EXPECT_TRUE(rulesHaveScopeConflict(rWhiteCode, rWhiteOverlap));
+    EXPECT_TRUE(rulesHaveScopeConflict(rWhiteWechat, rWhiteNoExt));
+
+    // 白名单可覆盖全局默认或黑名单兜底，零冲突
+    EXPECT_FALSE(rulesHaveScopeConflict(rWhiteWechat, rAllA));
+    EXPECT_FALSE(rulesHaveScopeConflict(rAllA, rWhiteWechat));
+    EXPECT_FALSE(rulesHaveScopeConflict(rWhiteWechat, rBlackNotepad));
+    EXPECT_FALSE(rulesHaveScopeConflict(rBlackNotepad, rWhiteWechat));
+
+    // 全局与全局、全局与黑名单、黑名单与黑名单均存在兜底歧义 -> 冲突
+    EXPECT_TRUE(rulesHaveScopeConflict(rAllA, rAllB));
+    EXPECT_TRUE(rulesHaveScopeConflict(rAllA, rBlackNotepad));
+    EXPECT_TRUE(rulesHaveScopeConflict(rBlackNotepad, rAllA));
+    EXPECT_TRUE(rulesHaveScopeConflict(rBlackNotepad, rBlackChrome));
+}
+
+TEST(TextExpanderPerAppScopeTest, MatcherPolymorphicDispatchPriorityAndFallback) {
+    using namespace tools3000::text_expander;
+
+    auto feed = [](TextExpanderMatcher& matcher, std::wstring_view input, std::string_view proc) {
+        matcher.clear();
+        std::optional<MatchResult> hit;
+        for (wchar_t ch : input) {
+            hit = matcher.pushChar(ch, proc);
+            if (hit.has_value()) break;
+        }
+        return hit;
+    };
+
+    // 故意把全局 All 排在前面，检验 setRules 的确定性特异性排序：Whitelist > Blacklist > All
+    TextExpanderRule globalSig;
+    globalSig.id = "sig_all";
+    globalSig.trigger = ";sig";
+    globalSig.replacement = "Global Signature";
+    globalSig.appScopeMode = AppScopeMode::All;
+
+    TextExpanderRule wechatSig;
+    wechatSig.id = "sig_wechat";
+    wechatSig.trigger = ";sig";
+    wechatSig.replacement = "WeChat Signature";
+    wechatSig.appScopeMode = AppScopeMode::Whitelist;
+    wechatSig.apps = {"wechat.exe"};
+
+    TextExpanderRule codeSig;
+    codeSig.id = "sig_code";
+    codeSig.trigger = ";sig";
+    codeSig.replacement = "// Code Signature";
+    codeSig.appScopeMode = AppScopeMode::Whitelist;
+    codeSig.apps = {"code.exe"};
+
+    TextExpanderMatcher matcher;
+    matcher.setRules({globalSig, wechatSig, codeSig});
+
+    const auto hitWechat = feed(matcher, L";sig", "wechat.exe");
+    ASSERT_TRUE(hitWechat.has_value());
+    EXPECT_EQ(hitWechat->rule.id, "sig_wechat");
+    EXPECT_EQ(hitWechat->rule.replacement, "WeChat Signature");
+
+    const auto hitCode = feed(matcher, L";sig", "code.exe");
+    ASSERT_TRUE(hitCode.has_value());
+    EXPECT_EQ(hitCode->rule.id, "sig_code");
+    EXPECT_EQ(hitCode->rule.replacement, "// Code Signature");
+
+    const auto hitNotepad = feed(matcher, L";sig", "notepad.exe");
+    ASSERT_TRUE(hitNotepad.has_value());
+    EXPECT_EQ(hitNotepad->rule.id, "sig_all");
+    EXPECT_EQ(hitNotepad->rule.replacement, "Global Signature");
+
+    // 兼容不传 activeProcessLower 的旧调用（回退至全局默认）
+    matcher.clear();
+    std::optional<MatchResult> defaultHit;
+    for (wchar_t ch : std::wstring_view(L";sig")) {
+        defaultHit = matcher.pushChar(ch);
+    }
+    ASSERT_TRUE(defaultHit.has_value());
+    EXPECT_EQ(defaultHit->rule.id, "sig_all");
+
+    // 验证 Blacklist + Whitelist 共存时的确定性优先级（Whitelist 覆盖 Blacklist）
+    TextExpanderRule blackNote;
+    blackNote.id = "note_black";
+    blackNote.trigger = ";note";
+    blackNote.replacement = "Default Except Notepad";
+    blackNote.appScopeMode = AppScopeMode::Blacklist;
+    blackNote.apps = {"notepad.exe"};
+
+    TextExpanderRule whiteWechatNote;
+    whiteWechatNote.id = "note_wechat";
+    whiteWechatNote.trigger = ";note";
+    whiteWechatNote.replacement = "WeChat Custom Note";
+    whiteWechatNote.appScopeMode = AppScopeMode::Whitelist;
+    whiteWechatNote.apps = {"wechat.exe"};
+
+    TextExpanderRule whiteNotepadNote;
+    whiteNotepadNote.id = "note_notepad";
+    whiteNotepadNote.trigger = ";note";
+    whiteNotepadNote.replacement = "Notepad Override Note";
+    whiteNotepadNote.appScopeMode = AppScopeMode::Whitelist;
+    whiteNotepadNote.apps = {"notepad.exe"};
+
+    matcher.setRules({blackNote, whiteWechatNote, whiteNotepadNote});
+
+    const auto noteWechat = feed(matcher, L";note", "wechat.exe");
+    ASSERT_TRUE(noteWechat.has_value());
+    EXPECT_EQ(noteWechat->rule.id, "note_wechat");
+
+    const auto noteNotepad = feed(matcher, L";note", "notepad.exe");
+    ASSERT_TRUE(noteNotepad.has_value());
+    EXPECT_EQ(noteNotepad->rule.id, "note_notepad");
+
+    const auto noteChrome = feed(matcher, L";note", "chrome.exe");
+    ASSERT_TRUE(noteChrome.has_value());
+    EXPECT_EQ(noteChrome->rule.id, "note_black");
+
+    // 验证 matchSampleInput 携带 activeProcessLower 的精确过滤
+    EXPECT_TRUE(TextExpanderMatcher::matchSampleInput(wechatSig, L";sig", "wechat.exe").has_value());
+    EXPECT_FALSE(TextExpanderMatcher::matchSampleInput(wechatSig, L";sig", "code.exe").has_value());
+    EXPECT_FALSE(TextExpanderMatcher::matchSampleInput(wechatSig, L";sig", "").has_value());
+}
+
+TEST(TextExpanderPerAppScopeTest, ManagerUpsertConflictEmptyAppsCsvLegacyJsonAndImportRoundTrip) {
+    using namespace tools3000::text_expander;
+
+    // 1. 老版本 JSON 缺省字段 100% 向下兼容
+    TextExpanderRule legacyRule;
+    ASSERT_TRUE(ruleFromJson(
+        nlohmann::json{{"id", "legacy_1"}, {"trigger", ";old"}, {"replacement", "Old Value"}},
+        legacyRule));
+    EXPECT_EQ(legacyRule.appScopeMode, AppScopeMode::All);
+    EXPECT_TRUE(legacyRule.apps.empty());
+
+    // 2. 新字段序列化/反序列化往返（含字符串逗号兼容）
+    TextExpanderRule csvParsed;
+    ASSERT_TRUE(ruleFromJson(
+        nlohmann::json{
+            {"id", "csv_1"},
+            {"trigger", ";csv"},
+            {"replacement", "CSV Value"},
+            {"appScopeMode", "whitelist"},
+            {"apps", "WeChat.exe, code; wechat.exe"},
+        },
+        csvParsed));
+    EXPECT_EQ(csvParsed.appScopeMode, AppScopeMode::Whitelist);
+    ASSERT_EQ(csvParsed.apps.size(), 2u);
+    EXPECT_EQ(csvParsed.apps[0], "wechat.exe");
+    EXPECT_EQ(csvParsed.apps[1], "code.exe");
+
+    const nlohmann::json serialized = ruleToJson(csvParsed);
+    EXPECT_EQ(serialized.value("appScopeMode", ""), "whitelist");
+    ASSERT_TRUE(serialized.contains("apps") && serialized["apps"].is_array());
+    ASSERT_EQ(serialized["apps"].size(), 2u);
+
+    // 3. 端到端 Manager 隔离测试（使用独立临时规则文件并在结束时恢复原状态）
+    auto& mgr = TextExpanderManager::instance();
+    const nlohmann::json priorExport = mgr.exportRulesJson();
+    const auto tempPath = std::filesystem::temp_directory_path() /
+        (L"tools3000_te_scope_test_" + std::to_wstring(GetCurrentProcessId()) +
+         L"_" + std::to_wstring(GetTickCount64()) + L".json");
+
+    struct ScopeTestGuard {
+        TextExpanderManager& manager;
+        std::filesystem::path tmpFile;
+        nlohmann::json backup;
+        ~ScopeTestGuard() {
+            manager.setRulesFilePathForTesting(
+                tools3000::core::WinUtils::getConfigDirectory() / L"text_expander_rules.json");
+            if (backup.contains("rules") && backup["rules"].is_array()) {
+                (void)manager.importRules({{"rules", backup["rules"]}, {"mode", "replace"}});
+            }
+            std::error_code ec;
+            std::filesystem::remove(tmpFile, ec);
+        }
+    } guard{mgr, tempPath, priorExport};
+
+    mgr.setRulesFilePathForTesting(tempPath);
+    ASSERT_TRUE(mgr.importRules({{"rules", nlohmann::json::array()}, {"mode", "replace"}}).value("success", false));
+
+    // 3a. 空列表白名单 / 黑名单必须拒绝并返回 empty_scope_apps
+    const auto emptyWhite = mgr.upsertRule({
+        {"trigger", ";sig"},
+        {"replacement", "Invalid Empty"},
+        {"appScopeMode", "whitelist"},
+        {"apps", nlohmann::json::array()},
+    });
+    EXPECT_FALSE(emptyWhite.value("success", true));
+    EXPECT_EQ(emptyWhite.value("error", ""), "empty_scope_apps");
+
+    const auto emptyBlack = mgr.upsertRule({
+        {"trigger", ";sig"},
+        {"replacement", "Invalid Empty"},
+        {"appScopeMode", "blacklist"},
+        {"apps", "   "},
+    });
+    EXPECT_FALSE(emptyBlack.value("success", true));
+    EXPECT_EQ(emptyBlack.value("error", ""), "empty_scope_apps");
+
+    // 3b. 创建全局默认 ;sig
+    const auto addAll = mgr.upsertRule({
+        {"trigger", ";sig"},
+        {"replacement", "Global Sig"},
+        {"appScopeMode", "all"},
+    });
+    ASSERT_TRUE(addAll.value("success", false));
+    const std::string allId = addAll["rule"].value("id", "");
+    ASSERT_FALSE(allId.empty());
+
+    // 3c. 同触发词第二个全局或黑名单规则必须被判定为冲突拒绝
+    const auto dupAll = mgr.upsertRule({
+        {"trigger", ";sig"},
+        {"replacement", "Another Global"},
+        {"appScopeMode", "all"},
+    });
+    EXPECT_FALSE(dupAll.value("success", true));
+    EXPECT_EQ(dupAll.value("error", ""), "duplicate_trigger");
+
+    const auto dupBlackVsAll = mgr.upsertRule({
+        {"trigger", ";sig"},
+        {"replacement", "Blacklist Conflict"},
+        {"appScopeMode", "blacklist"},
+        {"apps", nlohmann::json::array({"notepad.exe"})},
+    });
+    EXPECT_FALSE(dupBlackVsAll.value("success", true));
+    EXPECT_EQ(dupBlackVsAll.value("error", ""), "duplicate_trigger");
+
+    // 3d. 同触发词不同白名单允许共存（同时测试逗号分隔字符串与数组两种 apps 载荷）
+    const auto addWechat = mgr.upsertRule({
+        {"trigger", ";sig"},
+        {"replacement", "WeChat Sig"},
+        {"appScopeMode", "whitelist"},
+        {"apps", "WeChat.exe, QQ"},
+    });
+    ASSERT_TRUE(addWechat.value("success", false));
+    const std::string wechatId = addWechat["rule"].value("id", "");
+    ASSERT_FALSE(wechatId.empty());
+    ASSERT_EQ(addWechat["rule"]["apps"].size(), 2u);
+    EXPECT_EQ(addWechat["rule"]["apps"][0], "wechat.exe");
+    EXPECT_EQ(addWechat["rule"]["apps"][1], "qq.exe");
+
+    const auto addCode = mgr.upsertRule({
+        {"trigger", ";sig"},
+        {"replacement", "Code Sig"},
+        {"appScopeMode", "whitelist"},
+        {"apps", nlohmann::json::array({"Code"})},
+    });
+    ASSERT_TRUE(addCode.value("success", false));
+    ASSERT_EQ(addCode["rule"]["apps"].size(), 1u);
+    EXPECT_EQ(addCode["rule"]["apps"][0], "code.exe");
+
+    // 3e. 白名单应用重叠必须被拒绝
+    const auto dupWhiteOverlap = mgr.upsertRule({
+        {"trigger", ";sig"},
+        {"replacement", "Conflicting Code Sig"},
+        {"appScopeMode", "whitelist"},
+        {"apps", nlohmann::json::array({"CODE.EXE", "chrome.exe"})},
+    });
+    EXPECT_FALSE(dupWhiteOverlap.value("success", true));
+    EXPECT_EQ(dupWhiteOverlap.value("error", ""), "duplicate_trigger");
+
+    // 3f. 编辑更新已有白名单规则自身（不与自身冲突）
+    const auto editWechat = mgr.upsertRule({
+        {"id", wechatId},
+        {"trigger", ";sig"},
+        {"replacement", "WeChat Sig Updated"},
+        {"appScopeMode", "whitelist"},
+        {"apps", nlohmann::json::array({"wechat.exe", "dingtalk.exe"})},
+    });
+    ASSERT_TRUE(editWechat.value("success", false));
+    EXPECT_EQ(mgr.listRulesJson().size(), 3u);
+
+    // 3g. 导出并重新导入（replace 模式）：3 条同触发词跨应用规则 100% 完整往返无覆盖
+    const auto exported = mgr.exportRulesJson();
+    ASSERT_EQ(exported["rules"].size(), 3u);
+    const auto reimported = mgr.importRules({{"rules", exported["rules"]}, {"mode", "replace"}});
+    ASSERT_TRUE(reimported.value("success", false));
+    EXPECT_EQ(reimported.value("imported", 0), 3);
+    EXPECT_EQ(mgr.listRulesJson().size(), 3u);
+
+    // 3h. testRuleJson 支持白名单默认试跑与显式 activeProcess 作用域验证
+    const auto testAuto = mgr.testRuleJson({
+        {"rule", editWechat["rule"]},
+        {"sampleInput", ";sig"},
+    });
+    EXPECT_TRUE(testAuto.value("success", false));
+    EXPECT_TRUE(testAuto.value("matched", false));
+    EXPECT_EQ(testAuto.value("output", ""), "WeChat Sig Updated");
+
+    const auto testWrongProc = mgr.testRuleJson({
+        {"rule", editWechat["rule"]},
+        {"sampleInput", ";sig"},
+        {"activeProcess", "notepad.exe"},
+    });
+    EXPECT_TRUE(testWrongProc.value("success", false));
+    EXPECT_FALSE(testWrongProc.value("matched", true));
+
+    // 3i. 删除测试规则
+    EXPECT_TRUE(mgr.deleteRule(wechatId).value("success", false));
+    EXPECT_EQ(mgr.listRulesJson().size(), 2u);
+}
+
+
+
+
+
+

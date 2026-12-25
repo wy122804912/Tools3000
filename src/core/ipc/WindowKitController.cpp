@@ -14,6 +14,7 @@
 #include "core/ipc/MessageBridge.h"
 #include "core/logger/Logger.h"
 #include "core/utils/OutOfProcessFileDialog.h"
+#include "core/utils/ProcessShutdownCoordinator.h"
 #include "core/utils/TraceId.h"
 #include "core/utils/WinUtils.h"
 
@@ -700,9 +701,7 @@ WindowKitController& WindowKitController::instance() {
     return inst;
 }
 
-WindowKitController::~WindowKitController() {
-    shutdown();
-}
+WindowKitController::~WindowKitController() { shutdownInternal(/*unregisterHotkeys=*/false); }
 
 bool WindowKitController::isRunningDesired() const noexcept {
     return m_shouldRun.load(std::memory_order_acquire);
@@ -1431,6 +1430,9 @@ bool WindowKitController::postControlMessageLocked(UINT msg, WPARAM wp, LPARAM l
 }
 
 bool WindowKitController::launchManagedProcessLocked(const std::string& traceId) {
+    if (ProcessShutdownCoordinator::instance().isOsShutdownInProgress()) {
+        return false;
+    }
     if (isProcessAliveLocked()) {
         return true;
     }
@@ -1623,6 +1625,18 @@ void WindowKitController::watchdogLoop() {
         if (!processExited) {
             continue;
         }
+        if (ProcessShutdownCoordinator::instance().isOsShutdownInProgress()) {
+            LOG_INFO("[WindowKit] Managed process exited during OS shutdown; suppressing crash recovery");
+            if (ProcessShutdownCoordinator::instance().state() == ShutdownState::FastShutdownExecuting) {
+                break;
+            }
+            std::unique_lock cvLock(m_watchdogCvMutex);
+            m_watchdogCv.wait_for(cvLock, std::chrono::milliseconds(200), [this]() {
+                return !m_watchdogRunning.load(std::memory_order_acquire) ||
+                       !ProcessShutdownCoordinator::instance().isOsShutdownInProgress();
+            });
+            continue;
+        }
 
         bool shouldRestart = false;
         int backoffMs = 1000;
@@ -1699,6 +1713,12 @@ void WindowKitController::watchdogLoop() {
         if (!m_watchdogRunning.load(std::memory_order_acquire) ||
             m_shuttingDown.load(std::memory_order_acquire)) {
             break;
+        }
+        if (ProcessShutdownCoordinator::instance().isOsShutdownInProgress()) {
+            if (ProcessShutdownCoordinator::instance().state() == ShutdownState::FastShutdownExecuting) {
+                break;
+            }
+            continue;
         }
 
         {
@@ -1901,16 +1921,15 @@ void WindowKitController::initialize() {
     }
 }
 
-void WindowKitController::shutdown() {
+void WindowKitController::shutdown() { shutdownInternal(/*unregisterHotkeys=*/true); }
+void WindowKitController::shutdownInternal(bool unregisterHotkeys) {
     m_shuttingDown.store(true, std::memory_order_release);
     m_shouldRun.store(false, std::memory_order_release);
     stopWatchdog();
-    unregisterAllHotkeys();
-    {
-        std::lock_guard lock(m_mutex);
-        stopManagedProcessLocked(kGracefulShutdownTimeoutMs);
-        m_initialized = false;
-    }
+    if (unregisterHotkeys) unregisterAllHotkeys();
+    std::lock_guard lock(m_mutex);
+    stopManagedProcessLocked(kGracefulShutdownTimeoutMs);
+    m_initialized = false;
 }
 
 nlohmann::json WindowKitController::getSettingsJson() const {
@@ -2386,32 +2405,32 @@ nlohmann::json WindowKitController::execAction(const std::string& actionName, co
     return {{"success", true}, {"action", actionName}};
 }
 
-void WindowKitController::syncMutedFlags(bool fullscreenMuted, bool remoteMuted) {
-    const uint32_t newFlags = (fullscreenMuted ? 0x01u : 0u) | (remoteMuted ? 0x02u : 0u);
-    const uint32_t prev = m_mutedFlags.exchange(newFlags, std::memory_order_acq_rel);
-    if (prev == newFlags) return;
-    if (!m_shouldRun.load(std::memory_order_acquire)) return;
-
-    std::lock_guard lock(m_mutex);
-    if (isProcessAliveLocked()) {
-        postControlMessageLocked(kWindowKitMsgSetMutedFlags, static_cast<WPARAM>(newFlags), 0);
-    }
-}
-
-void WindowKitController::setRemoteMuted(bool remoteMuted) {
+void WindowKitController::updateMutedFlagBits(uint32_t clearMask, uint32_t setMask) {
     uint32_t cur = m_mutedFlags.load(std::memory_order_acquire);
     uint32_t next = 0;
     do {
-        next = remoteMuted ? (cur | 0x02u) : (cur & ~0x02u);
+        next = (cur & ~clearMask) | setMask;
         if (next == cur) return;
-    } while (!m_mutedFlags.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire));
+    } while (!m_mutedFlags.compare_exchange_weak(
+        cur, next, std::memory_order_acq_rel, std::memory_order_acquire));
 
     if (!m_shouldRun.load(std::memory_order_acquire)) return;
-
     std::lock_guard lock(m_mutex);
     if (isProcessAliveLocked()) {
         postControlMessageLocked(kWindowKitMsgSetMutedFlags, static_cast<WPARAM>(next), 0);
     }
+}
+
+void WindowKitController::syncMutedFlags(bool fullscreenMuted, bool remoteMuted) {
+    updateMutedFlagBits(0x03u, (fullscreenMuted ? 0x01u : 0u) | (remoteMuted ? 0x02u : 0u));
+}
+
+void WindowKitController::setRemoteMuted(bool remoteMuted) {
+    updateMutedFlagBits(0x02u, remoteMuted ? 0x02u : 0u);
+}
+
+void WindowKitController::setRecordingMuted(bool recordingMuted) {
+    updateMutedFlagBits(0x04u, recordingMuted ? 0x04u : 0u);
 }
 
 uint32_t WindowKitController::getMutedFlags() const noexcept {

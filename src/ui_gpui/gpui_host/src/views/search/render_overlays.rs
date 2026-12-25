@@ -787,179 +787,13 @@ impl SearchAppView {
             )
     }
 
-    /// 识别当前搜索启动页偏好档位（"pinned" | "all_files" | "recent"）
-    pub(super) fn current_search_home_mode_key(&self) -> &'static str {
-        if self.settings.empty_query_show_all {
-            "all_files"
-        } else if self.settings.show_history_on_empty
-            && self
-                .settings
-                .home_section_order
-                .first()
-                .map(String::as_str)
-                == Some("recentHistory")
-        {
-            "recent"
-        } else {
-            "pinned"
-        }
-    }
-
-    /// 搜索首页微引导：所见即所得实时切换启动页偏好并同步后端 `search.updateSettings`
-    pub(super) fn apply_search_home_mode_preference(
-        &mut self,
-        mode: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let ui_patch = match mode {
-            "all_files" => {
-                self.settings.empty_query_show_all = true;
-                self.local_empty_query_override = Some((true, Instant::now()));
-                json!({
-                    "emptyQueryShowAll": true,
-                })
-            }
-            "recent" => {
-                let order = vec![
-                    "recentHistory".to_string(),
-                    "pinnedItems".to_string(),
-                    "pinnedSearches".to_string(),
-                ];
-                self.settings.empty_query_show_all = false;
-                self.local_empty_query_override = Some((false, Instant::now()));
-                self.settings.show_pinned_items_on_empty = true;
-                self.settings.show_pinned_on_empty = false;
-                self.settings.show_history_on_empty = true;
-                self.settings.home_section_order = order.clone();
-                json!({
-                    "emptyQueryShowAll": false,
-                    "showPinnedItemsOnEmpty": true,
-                    "showPinnedOnEmpty": false,
-                    "showHistoryOnEmpty": true,
-                    "homeSectionOrder": order,
-                })
-            }
-            _ => {
-                let order = vec![
-                    "pinnedItems".to_string(),
-                    "pinnedSearches".to_string(),
-                    "recentHistory".to_string(),
-                ];
-                self.settings.empty_query_show_all = false;
-                self.local_empty_query_override = Some((false, Instant::now()));
-                self.settings.show_pinned_items_on_empty = true;
-                self.settings.show_pinned_on_empty = true;
-                self.settings.show_history_on_empty = false;
-                self.settings.home_section_order = order.clone();
-                json!({
-                    "emptyQueryShowAll": false,
-                    "showPinnedItemsOnEmpty": true,
-                    "showPinnedOnEmpty": true,
-                    "showHistoryOnEmpty": false,
-                    "homeSectionOrder": order,
-                })
-            }
-        };
-
-        if is_ipc_connected() {
-            call_rpc_fire_and_forget(
-                "search",
-                "search.updateSettings",
-                json!({ "uiPreferences": ui_patch }),
-            );
-        }
-
-        if self.settings.empty_query_show_all {
-            if is_ipc_connected() {
-                request_search_service_warmup();
-            }
-            self.trigger_search(cx);
-        } else if self.query.trim().is_empty() && self.folder_scope.is_none() {
-            self.query_seq = self.query_seq.wrapping_add(1);
-            self.close_active_viewport_session();
-            self.results.clear();
-            self.elapsed_ms = 0;
-            self.searching = false;
-            self.service_initializing = false;
-            self.error_banner = None;
-            self.selected_idx = None;
-            self.vscroll_row_pos = 0.0;
-            self.var_vscroll_px = 0.0;
-        }
-        // 严守零抢焦：切换后焦点保持在搜索输入框，随时可直接敲键秒搜
-        self.query_input.update(cx, |st, cx| st.focus(window, cx));
-        cx.notify();
-    }
-
-    /// 点击微引导右侧「知道了」：立即隐藏并持久化 `dismissed: true` 永不再弹
-    pub(super) fn dismiss_search_home_mode_guide(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.search_home_guide_visible = false;
-        self.micro_guides
-            .mark_dismissed(crate::views::micro_guide::TIP_SEARCH_HOME_MODE);
-        crate::views::micro_guide::persist_micro_guide_tip(
-            "search",
-            crate::views::micro_guide::TIP_SEARCH_HOME_MODE,
-            &self.micro_guides,
-        );
-        self.query_input.update(cx, |st, cx| st.focus(window, cx));
-        cx.notify();
-    }
-
-    /// 首批标杆上下文微引导：搜索启动页偏好实时预览切换条（零抢焦、所见即所得）
+    /// 搜索首页顶部「温和二选一」风格卡（委托至 prefs_tabs 统一渲染，零重复引导）
     pub(super) fn render_search_home_mode_guide_bar(
         &self,
         pal: GpuiPalette,
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::AnyElement> {
-        if !self.search_home_guide_visible {
-            return None;
-        }
-        let active_mode = self.current_search_home_mode_key();
-        let modes: [(&'static str, &'static str); 3] = [
-            ("pinned", "快捷启动页"),
-            ("all_files", "全部文件"),
-            ("recent", "最近搜索"),
-        ];
-        let actions: Vec<gpui_kit::AnyElement> = modes
-            .into_iter()
-            .map(|(mode_id, label_zh)| {
-                crate::views::micro_guide::micro_guide_choice_button(
-                    SharedString::from(format!("mg-search-home-{mode_id}")),
-                    i18n::tr_zh(label_zh),
-                    active_mode == mode_id,
-                    pal,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.apply_search_home_mode_preference(mode_id, window, cx);
-                }))
-                .into_any_element()
-            })
-            .collect();
-        let dismiss = crate::views::micro_guide::micro_guide_dismiss_button(
-            "mg-search-home-dismiss",
-            pal,
-        )
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.dismiss_search_home_mode_guide(window, cx);
-        }))
-        .into_any_element();
-
-        Some(
-            crate::views::micro_guide::render_micro_guide_bar(
-                "mg-search-home-bar",
-                "sparkles",
-                i18n::tr_zh("首次使用 · 选择搜索启动页偏好"),
-                actions,
-                dismiss,
-                pal,
-            )
-            .into_any_element(),
-        )
+        self.render_first_run_style_preset_card(pal, cx)
     }
 
     /// 空态首页 3 件套（消灭左右空框，单栏全宽舒展：固定常用搜索 + 最近历史气泡 + 就绪与 6 枚语法芯片）
@@ -1487,13 +1321,14 @@ impl SearchAppView {
             .overflow_y_scrollbar()
     }
 
-    /// 15 项完整右键上下文菜单浮层
+    /// 16 项完整右键上下文菜单浮层（自动翻转、安全区夹紧、矮窗精确整行对齐 + 常驻纤细滚条）
     pub(super) fn render_context_menu_overlay(
         &self,
         menu: &ContextMenuState,
         pal: GpuiPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let rtl = is_rtl();
         let hit = menu.hit.clone();
         let is_file = hit.result_type == "file";
         let is_shortcut = hit.result_type == "shortcut";
@@ -1505,6 +1340,26 @@ impl SearchAppView {
         let is_img = is_file && !hit.is_dir && is_pinnable_image_name(&hit.name);
         let can_send_phone = (is_file && !hit.is_dir) || is_bm || is_cmd;
         let can_admin = can_run_as_admin_hit(&hit);
+        let can_scope_folder = is_disk && Self::resolve_hit_scope_folder(&hit).is_some();
+
+        let scroll_sig = (
+            hit.path.clone(),
+            menu.x.round() as i32,
+            menu.y.round() as i32,
+        );
+        {
+            let mut key_guard = self.context_menu_scroll_key.borrow_mut();
+            if key_guard.as_ref() != Some(&scroll_sig) {
+                *key_guard = Some(scroll_sig);
+                self.context_menu_scroll_handle
+                    .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+            }
+        }
+
+        let row_h = scale_dim(CTX_MENU_ROW_H).round();
+        let row_gap = scale_dim(CTX_MENU_ROW_GAP).round();
+        let pad_y_each = scale_dim(CTX_MENU_LIST_PAD_Y_EACH).round();
+        let header_row_h = scale_dim(CTX_MENU_HEADER_H).round();
 
         let open_label = if is_cmd {
             i18n::tr_zh("运行系统命令")
@@ -1528,15 +1383,22 @@ impl SearchAppView {
             i18n::tr_zh("复制完整路径")
         };
 
-        let menu_row = |id: &'static str, icon: &'static str, label: SharedString, shortcut: &str| {
+        // 严格等高菜单项原语（分组边界使用零额外高度的顶部发丝线，保障整行对齐误差 = 0px）
+        let menu_row = |id: &'static str,
+                        icon: &'static str,
+                        label: SharedString,
+                        shortcut: &str,
+                        group_sep: bool| {
             let tip_label = label.clone();
             h_dir()
                 .id(id)
+                .relative()
                 .w_full()
-                .h(spx(30.0))
-                .px(spx(9.5))
+                .h(px(row_h))
+                .flex_shrink_0()
+                .px(spx(9.0))
                 .rounded(spx(R_CONTROL))
-                .gap(spx(8.5))
+                .gap(spx(8.0))
                 .items_center()
                 .justify_between()
                 .cursor_pointer()
@@ -1544,13 +1406,24 @@ impl SearchAppView {
                 .tooltip(move |w, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(tip_label.clone()).build(w, cx)
                 })
+                .when(group_sep, |row| {
+                    row.child(
+                        div()
+                            .absolute()
+                            .top(px(-1.0))
+                            .left(spx(6.0))
+                            .right(spx(6.0))
+                            .h(px(1.0))
+                            .bg(pal.border_hairline),
+                    )
+                })
                 .child(
                     h_dir()
                         .flex_1()
-                        .gap(spx(8.5))
+                        .gap(spx(8.0))
                         .items_center()
                         .min_w_0()
-                        .child(lucide_svg(icon, scale_dim(14.0)).text_color(pal.text_secondary))
+                        .child(lucide_svg(icon, scale_dim(13.5)).text_color(pal.text_secondary))
                         .child(
                             div()
                                 .flex_1()
@@ -1568,24 +1441,424 @@ impl SearchAppView {
                 })
         };
 
-        let h1 = hit.clone();
-        let h2 = hit.clone();
-        let h_scope = hit.clone();
-        let can_scope_folder = is_disk && Self::resolve_hit_scope_folder(&hit).is_some();
-        let h3 = hit.clone();
-        let h4 = hit.clone();
-        let h5 = hit.clone();
-        let h6 = hit.clone();
-        let h7 = hit.clone();
-        let h8 = hit.clone();
-        let h9 = hit.clone();
-        let h10 = hit.clone();
-        let h11 = hit.clone();
-        let h12 = hit.clone();
-        let h13 = hit.clone();
-        let h14 = hit.clone();
-        let h15 = hit.clone();
         let preview_hk = self.settings.preview_shortcut.clone();
+        let mut items: Vec<gpui_kit::AnyElement> = Vec::with_capacity(18);
+
+        // 1. 打开
+        let h1 = hit.clone();
+        items.push(
+            menu_row("ctx-open", "external-link", open_label, "Enter", false)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.context_menu = None;
+                    this.open_hit(h1.clone(), false, window, cx);
+                }))
+                .into_any_element(),
+        );
+
+        // 2. 打开所在文件夹
+        if is_disk {
+            let h2 = hit.clone();
+            items.push(
+                menu_row(
+                    "ctx-folder",
+                    "folder-open",
+                    i18n::tr_zh("打开所在文件夹"),
+                    "Ctrl+Enter",
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.context_menu = None;
+                    this.open_hit(h2.clone(), true, window, cx);
+                }))
+                .into_any_element(),
+            );
+        }
+
+        // 2a. 固定到启动页 / 取消固定 + 编辑名称与启动关键词 (#342 + #215)
+        let already_pinned = self.is_hit_pinned_to_home(&hit);
+        let h_pin = hit.clone();
+        items.push(
+            menu_row(
+                if already_pinned {
+                    "ctx-unpin-home"
+                } else {
+                    "ctx-pin-home"
+                },
+                if already_pinned { "pin-off" } else { "pin" },
+                if already_pinned {
+                    i18n::tr_zh("从启动页取消固定")
+                } else {
+                    i18n::tr_zh("固定到启动页")
+                },
+                "",
+                false,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.context_menu = None;
+                if already_pinned {
+                    this.unpin_target_from_home(&h_pin.path, cx);
+                } else {
+                    this.pin_hit_to_home(&h_pin, cx);
+                }
+            }))
+            .into_any_element(),
+        );
+        if already_pinned {
+            let h_edit_kw = hit.clone();
+            items.push(
+                menu_row(
+                    "ctx-edit-pin-kw",
+                    "pencil",
+                    i18n::tr_zh("编辑名称与启动关键词..."),
+                    "",
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.context_menu = None;
+                    this.open_pinned_item_editor_for_hit(&h_edit_kw, window, cx);
+                }))
+                .into_any_element(),
+            );
+        }
+
+        // 2b. 在此文件夹 / 所在文件夹内搜索 (Ctrl+Shift+F)
+        if can_scope_folder {
+            let h_scope = hit.clone();
+            let scope_lbl = if hit.is_dir {
+                i18n::tr_zh("在此文件夹内搜索")
+            } else {
+                i18n::tr_zh("在所在文件夹内搜索")
+            };
+            items.push(
+                menu_row("ctx-scope-folder", "search", scope_lbl, "Ctrl+Shift+F", false)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        this.scope_to_hit_folder(&h_scope, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        // 3. QuickLook 快速预览（动态展示用户真实 previewShortcut，无硬编码）
+        if is_local_file && !hit.is_dir {
+            let h3 = hit.clone();
+            let hk_label = if preview_hk.trim().is_empty() {
+                "Space".to_string()
+            } else {
+                preview_hk
+            };
+            items.push(
+                menu_row(
+                    "ctx-quicklook",
+                    "eye",
+                    i18n::tr_zh("QuickLook 快速预览"),
+                    &hk_label,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.quick_look_hit(&h3, true, cx);
+                }))
+                .into_any_element(),
+            );
+        }
+
+        // 4. 用记事本编辑
+        if is_file && !hit.is_dir {
+            let h4 = hit.clone();
+            items.push(
+                menu_row("ctx-notepad", "file-text", i18n::tr_zh("用记事本编辑"), "", false)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        this.open_hit_with_notepad(h4.clone(), window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        // 5 & 6 & 7. 重命名、占用解锁、排除文件夹与同类型文件 (#181)
+        if is_local_file {
+            let h5 = hit.clone();
+            items.push(
+                menu_row("ctx-rename", "pencil", i18n::tr_zh("重命名"), "F2", false)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_rename_hit(h5.clone(), window, cx);
+                    }))
+                    .into_any_element(),
+            );
+            let h6 = hit.clone();
+            items.push(
+                menu_row(
+                    "ctx-locksmith",
+                    "lock-open",
+                    i18n::tr_zh("查看文件占用与解锁"),
+                    "",
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.open_hit_file_locksmith(&h6, cx);
+                }))
+                .into_any_element(),
+            );
+            let h7 = hit.clone();
+            let ex_lbl = if hit.is_dir {
+                i18n::tr_zh("从搜索中排除此文件夹")
+            } else {
+                i18n::tr_zh("排除所在文件夹")
+            };
+            items.push(
+                menu_row("ctx-exclude", "trash-2", ex_lbl, "", false)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.exclude_hit_folder(&h7, cx);
+                    }))
+                    .into_any_element(),
+            );
+            if let Some((_, file_excl_lbl)) = resolve_hit_file_exclusion_rule(&hit) {
+                let h7_file = hit.clone();
+                items.push(
+                    menu_row(
+                        "ctx-exclude-file-type",
+                        "filter-x",
+                        SharedString::from(file_excl_lbl),
+                        "",
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.exclude_hit_file_type(&h7_file, cx);
+                    }))
+                    .into_any_element(),
+                );
+            }
+        }
+
+        // 7b. 书签精细排除（按书签文件夹 / 按浏览器来源）
+        if is_bm {
+            if let Some(folder) = hit.bookmark_folder.clone() {
+                let rule = if let Some(ref br) = hit.browser_source {
+                    format!("{br}:{folder}")
+                } else {
+                    folder.clone()
+                };
+                let lbl = i18n::tr_zh_fmt(
+                    "排除书签文件夹「{{folder}}」",
+                    &[("folder", folder.as_str())],
+                );
+                items.push(
+                    menu_row("ctx-bm-exclude-folder", "folder-minus", lbl, "", false)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.exclude_bookmark_folder_rule(rule.clone(), cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
+            if let Some(browser) = hit.browser_source.clone() {
+                let lbl = i18n::tr_zh_fmt(
+                    "隐藏来自「{{browser}}」的全部书签",
+                    &[("browser", browser.as_str())],
+                );
+                items.push(
+                    menu_row("ctx-bm-exclude-browser", "eye-off", lbl, "", false)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            if !this
+                                .settings
+                                .excluded_bookmark_browsers
+                                .iter()
+                                .any(|b| b.eq_ignore_ascii_case(&browser))
+                            {
+                                this.toggle_excluded_bookmark_browser(&browser, cx);
+                            }
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+
+        // 8. 图片屏幕贴图
+        if is_img {
+            let h8 = hit.clone();
+            items.push(
+                menu_row("ctx-pin-img", "pin", i18n::tr_zh("图片屏幕贴图"), "Ctrl+T", false)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.pin_hit_image(&h8, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        // 8b. 发送到手机
+        if can_send_phone {
+            let h_phone = hit.clone();
+            items.push(
+                menu_row(
+                    "ctx-send-phone",
+                    "smartphone",
+                    i18n::t("lanSync.sendToPhone"),
+                    "",
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.send_hit_to_phone(&h_phone, cx);
+                }))
+                .into_any_element(),
+            );
+        }
+
+        // 9. 以管理员身份运行
+        if can_admin {
+            let h9 = hit.clone();
+            items.push(
+                menu_row(
+                    "ctx-admin",
+                    "shield",
+                    i18n::tr_zh("以管理员身份运行"),
+                    "Ctrl+Shift+Enter",
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.context_menu = None;
+                    this.open_hit_as_admin(h9.clone(), window, cx);
+                }))
+                .into_any_element(),
+            );
+        }
+
+        // 10 ~ 13. 复制分组（首项附带零高度发丝顶线）
+        let mut copy_group_started = false;
+        if is_disk {
+            let h10 = hit.clone();
+            items.push(
+                menu_row(
+                    "ctx-copy-file",
+                    "clipboard-list",
+                    i18n::tr_zh("复制文件实体"),
+                    "Ctrl+C",
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.copy_hit_file_entity(&h10, cx);
+                }))
+                .into_any_element(),
+            );
+            copy_group_started = true;
+        }
+        let h11 = hit.clone();
+        items.push(
+            menu_row(
+                "ctx-copy-path",
+                "copy",
+                copy_path_label,
+                if is_disk { "Ctrl+Shift+C" } else { "Ctrl+C" },
+                !copy_group_started,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.context_menu = None;
+                this.copy_hit_path(&h11, cx);
+            }))
+            .into_any_element(),
+        );
+        let h12 = hit.clone();
+        items.push(
+            menu_row("ctx-copy-name", "file", i18n::tr_zh("复制文件名"), "", false)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.copy_text(h12.name.clone(), i18n::tr_zh_str("已复制文件名到剪贴板"), cx);
+                }))
+                .into_any_element(),
+        );
+        if is_disk && !hit.parent_dir.is_empty() {
+            let h13 = hit.clone();
+            items.push(
+                menu_row("ctx-copy-parent", "folder", i18n::tr_zh("复制父目录路径"), "", false)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.copy_text(
+                            h13.parent_dir.clone(),
+                            i18n::tr_zh_str("已复制父目录路径到剪贴板"),
+                            cx,
+                        );
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        // 14 & 15. Windows 原生右键菜单 + 属性分组
+        if is_disk {
+            let h14 = hit.clone();
+            let h15 = hit.clone();
+            let shell_hk = i18n::tr_zh_str("Shift+右键");
+            items.push(
+                menu_row(
+                    "ctx-shell-menu",
+                    "app-window",
+                    i18n::tr_zh("Windows 原生右键菜单"),
+                    &shell_hk,
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.show_hit_shell_context_menu(&h14, false, cx);
+                }))
+                .into_any_element(),
+            );
+            items.push(
+                menu_row("ctx-props", "info", i18n::tr_zh("属性"), "Alt+Enter", false)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.show_hit_properties(&h15, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        let (raw_vp_w, raw_vp_h) = self.last_viewport_size;
+        let vp_w = if raw_vp_w.is_finite() && raw_vp_w >= 240.0 {
+            raw_vp_w
+        } else {
+            (self.last_available_table_w + SCROLLBAR_GUTTER_W).max(640.0)
+        };
+        let vp_h = if raw_vp_h.is_finite() && raw_vp_h >= 240.0 {
+            raw_vp_h
+        } else {
+            (self.estimated_table_h + scale_dim(166.0)).max(480.0)
+        };
+        let layout = compute_search_context_menu_layout(
+            menu.x,
+            menu.y,
+            vp_w,
+            vp_h,
+            items.len(),
+            row_h,
+            row_gap,
+            pad_y_each * 2.0,
+            header_row_h,
+            scale_dim(TITLEBAR_H) + scale_dim(CTX_MENU_SAFE_PAD_Y),
+            scale_dim(STATUSBAR_H) + scale_dim(CTX_MENU_SAFE_PAD_Y),
+            scale_dim(CTX_MENU_MIN_W),
+            scale_dim(CTX_MENU_MAX_W),
+            scale_dim(CTX_MENU_EDGE_MARGIN),
+            rtl,
+        );
+
+        let scroll_body = render_floating_menu_scroll_body(
+            "search-ctx-menu-scroll",
+            "search-ctx-menu-scrollbar",
+            &self.context_menu_scroll_handle,
+            layout.list_h,
+            layout.scrollable,
+            scale_dim(5.0),
+            pad_y_each,
+            row_gap,
+            rtl,
+            items,
+        );
 
         div()
             .id("search-ctx-backdrop")
@@ -1604,383 +1877,43 @@ impl SearchAppView {
                 v_flex()
                     .id("search-ctx-menu-card")
                     .absolute()
-                    .left(px(menu.x))
-                    .top(px(menu.y))
-                    .min_w(spx(268.0))
-                    .max_w(spx(356.0))
-                    .p(spx(5.0))
+                    .left(px(layout.x))
+                    .top(px(layout.y))
+                    .w(px(layout.width))
+                    .h(px(layout.panel_h))
                     .rounded(spx(R_OVERLAY))
                     .bg(pal.popover_bg)
                     .border_1()
                     .border_color(pal.overlay_border)
                     .shadow(floating_shadows(pal.dark))
-                    .gap(spx(2.0))
+                    .overflow_hidden()
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    // 头部文件名
+                    // 固定文件名表头（滚动菜单时始终保留当前目标上下文）
                     .child(
                         div()
-                            .px(spx(9.5))
-                            .py(spx(5.0))
-                            .text_size(fpx(TYPE_CAPTION))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.text_muted)
-                            .text_start_dir()
-                            .truncate()
-                            .child(hit.name.clone()),
-                    )
-                    .child(flat_divider(pal))
-                    // 1. 打开
-                    .child(
-                        menu_row("ctx-open", "external-link", open_label, "Enter").on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.context_menu = None;
-                                this.open_hit(h1.clone(), false, window, cx);
-                            }),
-                        ),
-                    )
-                    // 2. 打开所在文件夹
-                    .when(is_disk, |col| {
-                        col.child(
-                            menu_row(
-                                "ctx-folder",
-                                "folder-open",
-                                i18n::tr_zh("打开所在文件夹"),
-                                "Ctrl+Enter",
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.context_menu = None;
-                                this.open_hit(h2.clone(), true, window, cx);
-                            })),
-                        )
-                    })
-                    // 2a. 固定到启动页 / 取消固定 + 编辑名称与启动关键词 (#342 + #215)
-                    .child({
-                        let already_pinned = self.is_hit_pinned_to_home(&hit);
-                        let h_pin = hit.clone();
-                        let h_edit_kw = hit.clone();
-                        v_flex()
                             .w_full()
-                            .gap(spx(2.0))
+                            .h(px(layout.header_h))
+                            .flex_shrink_0()
+                            .px(spx(10.0))
+                            .flex()
+                            .items_center()
                             .child(
-                                menu_row(
-                                    if already_pinned {
-                                        "ctx-unpin-home"
-                                    } else {
-                                        "ctx-pin-home"
-                                    },
-                                    if already_pinned { "pin-off" } else { "pin" },
-                                    if already_pinned {
-                                        i18n::tr_zh("从启动页取消固定")
-                                    } else {
-                                        i18n::tr_zh("固定到启动页")
-                                    },
-                                    "",
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.context_menu = None;
-                                    if already_pinned {
-                                        this.unpin_target_from_home(&h_pin.path, cx);
-                                    } else {
-                                        this.pin_hit_to_home(&h_pin, cx);
-                                    }
-                                })),
-                            )
-                            .when(already_pinned, |c| {
-                                c.child(
-                                    menu_row(
-                                        "ctx-edit-pin-kw",
-                                        "pencil",
-                                        i18n::tr_zh("编辑名称与启动关键词..."),
-                                        "",
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.context_menu = None;
-                                        this.open_pinned_item_editor_for_hit(&h_edit_kw, window, cx);
-                                    })),
-                                )
-                            })
-                    })
-                    // 2b. 在此文件夹 / 所在文件夹内搜索 (Ctrl+Shift+F)
-                    .when(can_scope_folder, |col| {
-                        let scope_lbl = if hit.is_dir {
-                            i18n::tr_zh("在此文件夹内搜索")
-                        } else {
-                            i18n::tr_zh("在所在文件夹内搜索")
-                        };
-                        col.child(
-                            menu_row("ctx-scope-folder", "search", scope_lbl, "Ctrl+Shift+F")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.context_menu = None;
-                                    this.scope_to_hit_folder(&h_scope, window, cx);
-                                })),
-                        )
-                    })
-                    // 3. QuickLook 快速预览（动态展示用户真实 previewShortcut，无硬编码）
-                    .when(is_local_file && !hit.is_dir, |col| {
-                        let hk_label = if preview_hk.trim().is_empty() {
-                            "Space".to_string()
-                        } else {
-                            preview_hk.clone()
-                        };
-                        col.child(
-                            menu_row(
-                                "ctx-quicklook",
-                                "eye",
-                                i18n::tr_zh("QuickLook 快速预览"),
-                                &hk_label,
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                this.quick_look_hit(&h3, true, cx);
-                            })),
-                        )
-                    })
-                    // 4. 用记事本编辑
-                    .when(is_file && !hit.is_dir, |col| {
-                        col.child(
-                            menu_row("ctx-notepad", "file-text", i18n::tr_zh("用记事本编辑"), "")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.context_menu = None;
-                                    this.open_hit_with_notepad(h4.clone(), window, cx);
-                                })),
-                        )
-                    })
-                    // 5. 重命名 (F2)
-                    .when(is_local_file, |col| {
-                        col.child(
-                            menu_row("ctx-rename", "pencil", i18n::tr_zh("重命名"), "F2").on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.start_rename_hit(h5.clone(), window, cx);
-                                }),
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_size(fpx(TYPE_CAPTION))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_muted)
+                                    .text_start_dir()
+                                    .truncate()
+                                    .child(hit.name.clone()),
                             ),
-                        )
-                    })
-                    // 6. 查看文件占用与解锁
-                    .when(is_local_file, |col| {
-                        col.child(
-                            menu_row(
-                                "ctx-locksmith",
-                                "lock-open",
-                                i18n::tr_zh("查看文件占用与解锁"),
-                                "",
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                this.open_hit_file_locksmith(&h6, cx);
-                            })),
-                        )
-                    })
-                    // 7. 排除所在文件夹 & 一键排除同类型文件 (#181)
-                    .when(is_local_file, |col| {
-                        let ex_lbl = if hit.is_dir {
-                            i18n::tr_zh("从搜索中排除此文件夹")
-                        } else {
-                            i18n::tr_zh("排除所在文件夹")
-                        };
-                        let file_excl_opt = resolve_hit_file_exclusion_rule(&hit);
-                        let h7_file = h7.clone();
-                        col.child(
-                            menu_row("ctx-exclude", "trash-2", ex_lbl, "").on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.exclude_hit_folder(&h7, cx);
-                                },
-                            )),
-                        )
-                        .when_some(file_excl_opt, |c, (_, file_excl_lbl)| {
-                            c.child(
-                                menu_row(
-                                    "ctx-exclude-file-type",
-                                    "filter-x",
-                                    SharedString::from(file_excl_lbl),
-                                    "",
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.exclude_hit_file_type(&h7_file, cx);
-                                })),
-                            )
-                        })
-                    })
-                    // 7b. 书签精细排除（按书签文件夹 / 按浏览器来源）
-                    .when(is_bm, |col| {
-                        let bm_folder = hit.bookmark_folder.clone();
-                        let bm_browser = hit.browser_source.clone();
-                        let bm_browser_for_folder = bm_browser.clone();
-                        col.when_some(bm_folder, |c, folder| {
-                            let rule = if let Some(ref br) = bm_browser_for_folder {
-                                format!("{br}:{folder}")
-                            } else {
-                                folder.clone()
-                            };
-                            let lbl = i18n::tr_zh_fmt(
-                                "排除书签文件夹「{{folder}}」",
-                                &[("folder", folder.as_str())],
-                            );
-                            c.child(
-                                menu_row("ctx-bm-exclude-folder", "folder-minus", lbl, "").on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.context_menu = None;
-                                        this.exclude_bookmark_folder_rule(rule.clone(), cx);
-                                    }),
-                                ),
-                            )
-                        })
-                        .when_some(bm_browser, |c, browser| {
-                            let lbl = i18n::tr_zh_fmt(
-                                "隐藏来自「{{browser}}」的全部书签",
-                                &[("browser", browser.as_str())],
-                            );
-                            c.child(
-                                menu_row("ctx-bm-exclude-browser", "eye-off", lbl, "").on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.context_menu = None;
-                                        if !this
-                                            .settings
-                                            .excluded_bookmark_browsers
-                                            .iter()
-                                            .any(|b| b.eq_ignore_ascii_case(&browser))
-                                        {
-                                            this.toggle_excluded_bookmark_browser(&browser, cx);
-                                        }
-                                    }),
-                                ),
-                            )
-                        })
-                    })
-                    // 8. 图片贴图到屏幕
-                    .when(is_img, |col| {
-                        col.child(
-                            menu_row(
-                                "ctx-pin-img",
-                                "pin",
-                                i18n::tr_zh("图片贴图到屏幕"),
-                                "Ctrl+T",
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                this.pin_hit_image(&h8, cx);
-                            })),
-                        )
-                    })
-                    // 8b. 发送到手机
-                    .when(can_send_phone, |col| {
-                        let h_phone = hit.clone();
-                        col.child(
-                            menu_row(
-                                "ctx-send-phone",
-                                "smartphone",
-                                i18n::t("lanSync.sendToPhone"),
-                                "",
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                this.send_hit_to_phone(&h_phone, cx);
-                            })),
-                        )
-                    })
-                    // 9. 以管理员身份运行
-                    .when(can_admin, |col| {
-                        col.child(
-                            menu_row(
-                                "ctx-admin",
-                                "shield",
-                                i18n::tr_zh("以管理员身份运行"),
-                                "Ctrl+Shift+Enter",
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.context_menu = None;
-                                this.open_hit_as_admin(h9.clone(), window, cx);
-                            })),
-                        )
-                    })
+                    )
                     .child(flat_divider(pal))
-                    // 10. 复制文件实体
-                    .when(is_disk, |col| {
-                        col.child(
-                            menu_row(
-                                "ctx-copy-file",
-                                "clipboard-list",
-                                i18n::tr_zh("复制文件实体"),
-                                "Ctrl+C",
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                this.copy_hit_file_entity(&h10, cx);
-                            })),
-                        )
-                    })
-                    // 11. 复制完整路径
-                    .child(
-                        menu_row(
-                            "ctx-copy-path",
-                            "copy",
-                            copy_path_label,
-                            if is_disk { "Ctrl+Shift+C" } else { "Ctrl+C" },
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            this.copy_hit_path(&h11, cx);
-                        })),
-                    )
-                    // 12. 复制文件名
-                    .child(
-                        menu_row("ctx-copy-name", "file", i18n::tr_zh("复制文件名"), "").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                this.copy_text(
-                                    h12.name.clone(),
-                                    i18n::tr_zh_str("已复制文件名到剪贴板"),
-                                    cx,
-                                );
-                            }),
-                        ),
-                    )
-                    // 13. 复制父目录路径
-                    .when(is_disk && !hit.parent_dir.is_empty(), |col| {
-                        col.child(
-                            menu_row(
-                                "ctx-copy-parent",
-                                "folder",
-                                i18n::tr_zh("复制父目录路径"),
-                                "",
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                this.copy_text(
-                                    h13.parent_dir.clone(),
-                                    i18n::tr_zh_str("已复制父目录路径到剪贴板"),
-                                    cx,
-                                );
-                            })),
-                        )
-                    })
-                    // 14 & 15. Windows 原生右键菜单 + 属性
-                    .when(is_disk, |col| {
-                        let shell_hk = i18n::tr_zh_str("Shift+右键");
-                        col.child(flat_divider(pal))
-                            .child(
-                                menu_row(
-                                    "ctx-shell-menu",
-                                    "app-window",
-                                    i18n::tr_zh("Windows 原生右键菜单"),
-                                    &shell_hk,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.show_hit_shell_context_menu(&h14, false, cx);
-                                })),
-                            )
-                            .child(
-                                menu_row("ctx-props", "info", i18n::tr_zh("属性"), "Alt+Enter")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.context_menu = None;
-                                        this.show_hit_properties(&h15, cx);
-                                    })),
-                            )
-                    }),
+                    // 内层物理分层定高滚动体（严格遵守 Rule 5：永不在 .absolute() 节点链滚条）
+                    .child(scroll_body),
             )
     }
 
@@ -2426,7 +2359,7 @@ impl SearchAppView {
                                 })
                                 .when(is_image_file, |col| {
                                     col.child(
-                                        t3k_button("insp-pin-image", i18n::tr_zh("一键贴图到桌面"), BTN_H_COMPACT)
+                                        t3k_button("insp-pin-image", i18n::tr_zh("一键屏幕贴图"), BTN_H_COMPACT)
                                             .outline()
                                             .w_full()
                                             .text_size(fpx(TYPE_CAPTION))

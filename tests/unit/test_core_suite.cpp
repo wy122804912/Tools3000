@@ -47,6 +47,7 @@
 #include "core/commands/SmartScrollController.h"
 #include "core/utils/ActiveFolderDetector.h"
 #include "core/utils/ArkeIntegrationClient.h"
+#include "core/utils/FileManagerAdapterRegistry.h"
 #include "core/utils/DiskAwareWarmupScheduler.h"
 #include "core/utils/DragCursorUtils.h"
 #include "core/utils/SystemResourceProfile.h"
@@ -84,6 +85,7 @@
 #include "core/utils/OutOfProcessFileDialog.h"
 #include "core/utils/QuickLookSelectionProvider.h"
 #include "core/utils/QuickLookCompatPipeServer.h"
+#include "core/utils/XyplorerIntegrationClient.h"
 #include "core/utils/WindowContextResolver.h"
 #include "core/utils/ScreenWindowPicker.h"
 #include "core/utils/GameRuntimePolicy.h"
@@ -97,6 +99,7 @@
 #include "core/logger/WideUniversalRotatingFileSink.h"
 #include "core/i18n/UiI18n.h"
 #include "core/utils/ElevationPolicy.h"
+#include "core/utils/ProcessShutdownCoordinator.h"
 #include "core/utils/SharedGpuContext.h"
 #include "core/utils/PathOperations.h"
 #include "core/utils/ShellContextMenuService.h"
@@ -132,7 +135,12 @@ using tools3000::gesture::HotCornerEngine;
 
 #include "test_core.inc"
 #include "test_backup_v2.inc"
+#include "test_config_domain_sync.inc"
+#include "test_shell_integration_manager.inc"
+#include "test_quicklook_file_dialog.inc"
 #include "test_chinese_script_converter.inc"
+#include "test_data_dir_migration.inc"
+#include "test_process_shutdown.inc"
 
 TEST(ScreenWindowPickerTest, FiltersAllTools3000SuiteProcessesCaseInsensitively) {
     EXPECT_TRUE(ScreenWindowPicker::isTools3000SuiteProcess(L"Tools3000.exe"));
@@ -845,4 +853,42 @@ TEST(SharedGpuContextTest, SharedD2DDeviceReuseAndColdTrimZeroHandleGrowth) {
     EXPECT_LE(static_cast<int>(handlesAfter) - static_cast<int>(handlesBefore), 2)
         << "Shared D3D11/D2D1 device reuse + trim leaked handles: before="
         << handlesBefore << ", after=" << handlesAfter;
+}
+
+TEST(SharedGpuContextTest, SharedDCompositionDeviceReuseAndInvalidateRebuild) {
+    namespace gpu = tools3000::core::gpu;
+
+    Microsoft::WRL::ComPtr<IDCompositionDevice> dcomp0;
+    const HRESULT hr0 = gpu::acquireSharedDCompositionDevice(dcomp0.GetAddressOf());
+    if (FAILED(hr0) || !dcomp0) {
+        GTEST_SKIP() << "DirectComposition unavailable in this headless session";
+    }
+    const std::string adapterDesc = gpu::describeSharedGpuAdapter();
+    EXPECT_FALSE(adapterDesc.empty());
+    EXPECT_NE(adapterDesc, "uninitialized");
+
+    IDCompositionDevice* const firstPtr = dcomp0.Get();
+    dcomp0.Reset();
+
+    DWORD handlesBefore = 0;
+    ASSERT_TRUE(GetProcessHandleCount(GetCurrentProcess(), &handlesBefore));
+    for (int i = 0; i < 12; ++i) {
+        Microsoft::WRL::ComPtr<IDCompositionDevice> dc;
+        ASSERT_HRESULT_SUCCEEDED(gpu::acquireSharedDCompositionDevice(dc.GetAddressOf()));
+        EXPECT_EQ(dc.Get(), firstPtr);
+        dc.Reset();
+    }
+    DWORD handlesAfter = 0;
+    ASSERT_TRUE(GetProcessHandleCount(GetCurrentProcess(), &handlesAfter));
+    EXPECT_LE(static_cast<int>(handlesAfter) - static_cast<int>(handlesBefore), 2)
+        << "Shared IDCompositionDevice repeated acquire/release leaked handles: before="
+        << handlesBefore << ", after=" << handlesAfter;
+
+    // 模拟设备丢失/拓扑失效后 invalidateSharedD2DDevice 必须同步重置 dcomp 并成功重建
+    gpu::invalidateSharedD2DDevice();
+    Microsoft::WRL::ComPtr<IDCompositionDevice> dcompRebuilt;
+    ASSERT_HRESULT_SUCCEEDED(gpu::acquireSharedDCompositionDevice(dcompRebuilt.GetAddressOf()));
+    ASSERT_NE(dcompRebuilt.Get(), nullptr);
+    dcompRebuilt.Reset();
+    gpu::trimSharedGpuDevice();
 }

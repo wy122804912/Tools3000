@@ -24,8 +24,10 @@ use tools3000_win32_shell::{
     apply_dwm_surface_backdrop, apply_dwm_surface_backdrop_force, apply_window_rect_two_stage,
     cleanup_dwm_backdrop_cache, force_foreground_window, force_hide_hwnd,
     install_gpui_maximize_backdrop_guard, is_any_mouse_button_down, is_cursor_outside_hwnd,
-    is_hwnd_flagged_full_monitor, probe_windows_gpu_environment, set_window_topmost,
-    window_dpi_scale, DwmBackdropMode, GpuAdapterClass, GpuEnvironmentReport, RenderFallbackPolicy,
+    is_hwnd_flagged_full_monitor, is_window_maximized, probe_windows_gpu_environment,
+    record_external_dwm_backdrop_mode, set_window_topmost, update_window_normal_placement_silently,
+    window_dpi_scale, DwmBackdropMode, GpuAdapterClass, GpuEnvironmentReport, PhysicalRect,
+    RenderFallbackPolicy,
 };
 use crate::theme_bridge::{
     current_surface_material, desired_gpui_background_appearance,
@@ -322,6 +324,16 @@ pub fn sync_all_app_windows_backdrop(dark: bool, material: SurfaceMaterial) {
     }
 }
 
+/// 当 GPUI 主窗跨「Opaque <-> Translucent」边界直接写入 Win32 `DWMWA_SYSTEMBACKDROP_TYPE` 时，
+/// 同步校准全部已打开主窗的 `dwm_backdrop_cache.mode`，杜绝缓存失步引发的重复写入或材质降级覆盖。
+pub fn record_main_windows_external_dwm_backdrop_mode(mode: DwmBackdropMode) {
+    for &title in MAIN_APP_WINDOW_TITLES {
+        if let Some(hwnd) = find_own_window_by_title(title) {
+            record_external_dwm_backdrop_mode(hwnd, mode);
+        }
+    }
+}
+
 /// 按窗口标题单向同步显示器 ICC 色彩空间（维护 `color_management <- window_shell` 单向 DAG，零反依赖）
 pub fn sync_color_profile_for_window_title(expected_title: &str) -> bool {
     let Some(hwnd) = find_own_window_by_title(expected_title) else {
@@ -335,6 +347,51 @@ pub fn find_own_window_hwnd_u64(expected_title: &str) -> u64 {
     find_own_window_by_title(expected_title)
         .map(|h| h.0 as usize as u64)
         .unwrap_or(0)
+}
+
+/// 计算自有 GPUI 窗口内容舞台在桌面上的物理屏幕矩形（自动跟随显示器 DPI 与用户界面缩放）
+/// 返回 `(hwnd_u64, left, top, right, bottom, is_visible_and_not_minimized)`
+pub fn compute_own_window_stage_screen_rect(
+    expected_title: &str,
+    inset_left_dip: f32,
+    inset_top_dip: f32,
+    inset_right_dip: f32,
+    inset_bottom_dip: f32,
+) -> Option<(u64, i32, i32, i32, i32, bool)> {
+    use windows::Win32::Graphics::Gdi::{ClientToScreen, MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsIconic};
+    let hwnd = find_own_window_by_title(expected_title)?;
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return None;
+        }
+        let visible = IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool();
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc).is_err() {
+            return None;
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let (_dev, _work, dpi_scale) = query_monitor_work_and_scale(hmon);
+        let ui_scale = crate::typography::current_ui_scale_factor() as f64;
+        let eff_scale = dpi_scale * ui_scale;
+        let mut tl = POINT {
+            x: rc.left + (inset_left_dip as f64 * eff_scale).round() as i32,
+            y: rc.top + (inset_top_dip as f64 * eff_scale).round() as i32,
+        };
+        let mut br = POINT {
+            x: rc.right - (inset_right_dip as f64 * eff_scale).round() as i32,
+            y: rc.bottom - (inset_bottom_dip as f64 * eff_scale).round() as i32,
+        };
+        if br.x <= tl.x + 80 {
+            br.x = tl.x + 80;
+        }
+        if br.y <= tl.y + 60 {
+            br.y = tl.y + 60;
+        }
+        let _ = ClientToScreen(hwnd, &mut tl);
+        let _ = ClientToScreen(hwnd, &mut br);
+        Some((hwnd.0 as usize as u64, tl.x, tl.y, br.x, br.y, visible))
+    }
 }
 
 /// 设置或取消自有窗口置顶 (`HWND_TOPMOST` / `HWND_NOTOPMOST`)
@@ -514,7 +571,22 @@ pub fn resize_and_center_own_window_dip(
     let phys_h = ((height_dip as f64 * ui_scale * scale).round() as i32).clamp(360.min(max_h), max_h);
     let x = wl + ((wr - wl - phys_w) / 2).max(0);
     let y = wt + ((wb - wt - phys_h) / 2).max(0);
-    apply_window_rect_two_stage(hwnd, x, y, phys_w, phys_h, false, false);
+    if is_window_maximized(hwnd) {
+        // 最大化状态下切换预设尺寸：严禁对 WS_MAXIMIZE 窗口直接 SetWindowPos 缩框，先更新还原矩形再异步 SW_RESTORE
+        let normal_rect =
+            PhysicalRect::new(x, y, x.saturating_add(phys_w), y.saturating_add(phys_h));
+        let _ = update_window_normal_placement_silently(hwnd, normal_rect);
+        unsafe {
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindowAsync(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                );
+            }
+        }
+    } else {
+        apply_window_rect_two_stage(hwnd, x, y, phys_w, phys_h, false, false);
+    }
     true
 }
 
@@ -1596,6 +1668,30 @@ pub const fn should_install_elevated_uipi_drop_bridge(process_elevated: bool) ->
     process_elevated
 }
 
+/// UIPI `WM_DROPFILES` 桥接器已挂接 HWND 幂等注册表（纯状态机，保障重复挂接仅刷新回调、销毁后自动回收）
+#[derive(Default)]
+pub(crate) struct UipiDropBridgeRegistry {
+    installed_hwnds: std::collections::HashSet<isize>,
+}
+
+impl UipiDropBridgeRegistry {
+    /// 登记一个 HWND：若首次登记返回 `true`（需要执行 `SetWindowSubclass`）；若已登记返回 `false`（仅刷新回调）。
+    pub(crate) fn register_if_absent(&mut self, raw_hwnd: isize) -> bool {
+        if raw_hwnd == 0 {
+            return false;
+        }
+        self.installed_hwnds.insert(raw_hwnd)
+    }
+
+    pub(crate) fn is_installed(&self, raw_hwnd: isize) -> bool {
+        raw_hwnd != 0 && self.installed_hwnds.contains(&raw_hwnd)
+    }
+
+    pub(crate) fn unregister(&mut self, raw_hwnd: isize) -> bool {
+        self.installed_hwnds.remove(&raw_hwnd)
+    }
+}
+
 /// 为处于管理员提权状态的 GPUI 窗口挂载 UIPI 穿透文件拖放桥（WM_DROPFILES）：
 /// - 非管理员态（Medium IL 标准架构）：100% 保留 GPUI 原生 OLE `.on_drop::<ExternalPaths>` 零干扰；
 /// - 管理员提权回退态：Windows UIPI 默认拦截普通桌面/资源管理器向高权限窗发起的 OLE Drag&Drop；
@@ -1603,6 +1699,8 @@ pub const fn should_install_elevated_uipi_drop_bridge(process_elevated: bool) ->
 ///   与窗口级 (`ChangeWindowMessageFilterEx`) 显式放行 `WM_DROPFILES` / `WM_COPYDATA` /
 ///   `WM_COPYGLOBALDATA(0x0049)` 并挂载 `DragAcceptFiles` + 子类化接收器，
 ///   保障极端降权回退态下拖入 `.exe` / `.lnk` / 文件夹依然不漏消息。
+/// - 幂等自检重入保护：同一 HWND 已安装时仅原子刷新回调并返回 `true`，绝不重复 `SetWindowSubclass`；
+///   `WM_NCDESTROY` 时自动从注册表清理，窗口重建后可无缝重新挂接。
 pub fn install_elevated_uipi_drop_bridge<F>(expected_title: &str, on_drop: F) -> bool
 where
     F: Fn(Vec<std::path::PathBuf>) + Send + Sync + 'static,
@@ -1635,6 +1733,7 @@ where
 
     type DropCb = Arc<dyn Fn(Vec<std::path::PathBuf>) + Send + Sync + 'static>;
     static CALLBACKS: OnceLock<Mutex<HashMap<isize, DropCb>>> = OnceLock::new();
+    static INSTALLED_HWNDS: OnceLock<Mutex<UipiDropBridgeRegistry>> = OnceLock::new();
 
     unsafe extern "system" fn elevated_drop_subclass_proc(
         hwnd: HWND,
@@ -1681,6 +1780,11 @@ where
                     g.remove(&raw);
                 }
             }
+            if let Some(reg) = INSTALLED_HWNDS.get() {
+                if let Ok(mut g) = reg.lock() {
+                    g.unregister(raw);
+                }
+            }
             let _ = RemoveWindowSubclass(
                 hwnd,
                 Some(elevated_drop_subclass_proc),
@@ -1696,7 +1800,14 @@ where
         g.insert(raw, Arc::new(on_drop));
     }
 
-    unsafe {
+    let registry = INSTALLED_HWNDS.get_or_init(|| Mutex::new(UipiDropBridgeRegistry::default()));
+    if let Ok(g) = registry.lock() {
+        if g.is_installed(raw) {
+            return true;
+        }
+    }
+
+    let subclass_ok = unsafe {
         // 撤销 GPUI 原生注册的高权限 OLE IDropTarget，确保系统切换至已放行 UIPI 的 WM_DROPFILES 通道
         if let Ok(ole32) = GetModuleHandleA(PCSTR(b"ole32.dll\0".as_ptr())) {
             if let Some(proc_fn) = GetProcAddress(ole32, PCSTR(b"RevokeDragDrop\0".as_ptr())) {
@@ -1721,6 +1832,18 @@ where
             0,
         )
         .as_bool()
+    };
+
+    if subclass_ok {
+        if let Ok(mut g) = registry.lock() {
+            g.register_if_absent(raw);
+        }
+        true
+    } else {
+        if let Ok(mut g) = map.lock() {
+            g.remove(&raw);
+        }
+        false
     }
 }
 
@@ -1816,6 +1939,31 @@ mod tests {
         assert!(!should_install_elevated_uipi_drop_bridge(false));
         assert!(should_install_elevated_uipi_drop_bridge(true));
         assert_eq!(UIPI_DROP_ALLOWED_MESSAGES, [0x0233, 0x004A, 0x0049]);
+    }
+
+    #[test]
+    fn uipi_drop_bridge_registry_is_idempotent_and_recovers_after_destroy() {
+        let mut reg = UipiDropBridgeRegistry::default();
+        assert!(!reg.register_if_absent(0));
+        assert!(!reg.is_installed(0));
+
+        // 首次安装返回 true，同 HWND 重复安装返回 false（防止重复 SetWindowSubclass）
+        let hwnd_a: isize = 0x001A_2B3C;
+        let hwnd_b: isize = 0x004D_5E6F;
+        assert!(reg.register_if_absent(hwnd_a));
+        assert!(reg.is_installed(hwnd_a));
+        assert!(!reg.register_if_absent(hwnd_a));
+
+        // 独立 HWND 互不干扰
+        assert!(reg.register_if_absent(hwnd_b));
+        assert!(reg.is_installed(hwnd_b));
+
+        // WM_NCDESTROY 回收后可安全重新挂接（覆盖窗口销毁重建场景）
+        assert!(reg.unregister(hwnd_a));
+        assert!(!reg.is_installed(hwnd_a));
+        assert!(reg.is_installed(hwnd_b));
+        assert!(reg.register_if_absent(hwnd_a));
+        assert!(reg.is_installed(hwnd_a));
     }
 
     #[test]

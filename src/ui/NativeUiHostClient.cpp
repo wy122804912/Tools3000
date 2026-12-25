@@ -7,8 +7,11 @@
 #include "core/events/MainThreadDispatcher.h"
 #include "core/hotkey/HotkeyManager.h"
 #include "core/hotkey/KeyboardHook.h"
+#include "core/hotkey/MouseHook.h"
 #include "core/ipc/MessageBridge.h"
+#include "core/ipc/WindowKitController.h"
 #include "core/logger/Logger.h"
+#include "core/utils/ProcessShutdownCoordinator.h"
 #include "core/utils/WinUtils.h"
 #include "core/utils/WinUtilsShellWorkers.h"
 
@@ -282,7 +285,7 @@ bool readExactPipeOverlapped(
     return true;
 }
 
-/// 便携模式下将权威数据根目录写入当前进程环境 `TOOLS3000_DATA_ROOT`，
+/// 便携模式或自定义数据目录模式下将权威数据根目录写入当前进程环境 `TOOLS3000_DATA_ROOT`，
 /// 确保 `CreateProcessWithTokenW(inheritCallerEnvironment=true)` 与 `CreateProcessW` 均精准透传给子进程。
 void ensureChildDataRootEnvironment() noexcept {
     try {
@@ -298,7 +301,8 @@ void ensureChildDataRootEnvironment() noexcept {
                 }
             }
         }
-        if (!tools3000::core::WinUtils::isPortableMode()) {
+        if (!tools3000::core::WinUtils::isPortableMode() &&
+            !tools3000::core::WinUtils::isUsingCustomDataDirectory()) {
             return;
         }
         const auto dataDir = tools3000::core::WinUtils::getAppDataDirectory();
@@ -327,10 +331,12 @@ std::wstring quoteCommandArg(const std::wstring& s) {
     return out;
 }
 
-/// 宿主断连或会话清理时兜底解除热键暂停与原生录键态，防止设置窗异常关闭后全系统热键永久锁死。
+/// 宿主断连或会话清理时兜底解除热键暂停、原生录键态与鼠标/窗口管理录制静默态，防止设置窗异常关闭后输入钩子永久锁死。
 void restoreHotkeysAfterUiHostDisconnect(bool allowSyncPauseReset) noexcept {
     try {
         tools3000::core::KeyboardHook::instance().setNativeCaptureActive(false);
+        tools3000::core::MouseHook::instance().setPaused(false);
+        tools3000::core::WindowKitController::instance().setRecordingMuted(false);
         if (tools3000::core::HotkeyManager::instance().isPaused()) {
             auto& dispatcher = tools3000::core::MainThreadDispatcher::instance();
             if (!allowSyncPauseReset && dispatcher.isInitialized()) {
@@ -519,13 +525,22 @@ json NativeUiHostClient::lastHostInfo() const {
 
 void NativeUiHostClient::setAutoRestartEnabled(bool enabled) noexcept {
     m_autoRestartEnabled.store(enabled, std::memory_order_release);
+    if (!enabled) {
+        m_recoveryCv.notify_all();
+    }
 }
 
 bool NativeUiHostClient::ensureConnected(uint32_t timeoutMs) {
+    if (tools3000::core::ProcessShutdownCoordinator::instance().isOsShutdownInProgress()) {
+        return false;
+    }
     if (m_connected.load(std::memory_order_acquire)) {
         return true;
     }
     std::lock_guard<std::mutex> lock(m_lifecycleMutex);
+    if (tools3000::core::ProcessShutdownCoordinator::instance().isOsShutdownInProgress()) {
+        return false;
+    }
     if (m_connected.load(std::memory_order_acquire)) {
         return true;
     }
@@ -1325,6 +1340,12 @@ void NativeUiHostClient::onSessionDisconnected(uint64_t sessionId) {
     if (!wasConnected || m_shuttingDown.load(std::memory_order_acquire)) {
         return;
     }
+    if (tools3000::core::ProcessShutdownCoordinator::instance().isOsShutdownInProgress()) {
+        m_hostPid.store(0, std::memory_order_release);
+        LOG_INFO("NativeUiHostClient: UI host disconnected during OS shutdown (session={}); suppressing crash recovery",
+                 sessionId);
+        return;
+    }
     const bool gracefulIdle = m_gracefulIdleExit.exchange(false, std::memory_order_acq_rel);
     bool exitedZero = false;
     // 通过原子 PID 独立查询退出码，绝不无锁解引用 m_childProcess（杜绝与 stopSessionInternal CloseHandle 竞态）
@@ -1353,6 +1374,10 @@ void NativeUiHostClient::onSessionDisconnected(uint64_t sessionId) {
 }
 
 void NativeUiHostClient::scheduleCrashRecovery(uint64_t failedSessionId) {
+    if (tools3000::core::ProcessShutdownCoordinator::instance().isOsShutdownInProgress() ||
+        !m_autoRestartEnabled.load(std::memory_order_acquire)) {
+        return;
+    }
     const uint64_t nowMs = GetTickCount64();
     uint32_t backoffMs = 100u;
     {
@@ -1376,13 +1401,22 @@ void NativeUiHostClient::scheduleCrashRecovery(uint64_t failedSessionId) {
             {
                 std::unique_lock<std::mutex> wl(m_recoveryMutex);
                 m_recoveryCv.wait_for(wl, std::chrono::milliseconds(backoffMs), [this]() {
-                    return m_shuttingDown.load(std::memory_order_acquire);
+                    return m_shuttingDown.load(std::memory_order_acquire) ||
+                           !m_autoRestartEnabled.load(std::memory_order_acquire) ||
+                           tools3000::core::ProcessShutdownCoordinator::instance().isOsShutdownInProgress();
                 });
             }
-            if (m_shuttingDown.load(std::memory_order_acquire)) return;
+            if (m_shuttingDown.load(std::memory_order_acquire) ||
+                !m_autoRestartEnabled.load(std::memory_order_acquire) ||
+                tools3000::core::ProcessShutdownCoordinator::instance().isOsShutdownInProgress()) {
+                return;
+            }
             if (failedSessionId != m_sessionSeq.load(std::memory_order_acquire)) return;
             std::lock_guard<std::mutex> lock(m_lifecycleMutex);
-            if (m_shuttingDown.load(std::memory_order_acquire) || m_connected.load(std::memory_order_acquire)) {
+            if (m_shuttingDown.load(std::memory_order_acquire) ||
+                m_connected.load(std::memory_order_acquire) ||
+                !m_autoRestartEnabled.load(std::memory_order_acquire) ||
+                tools3000::core::ProcessShutdownCoordinator::instance().isOsShutdownInProgress()) {
                 return;
             }
             if (startSessionLocked(4000)) {

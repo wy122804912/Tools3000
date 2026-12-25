@@ -1,4 +1,5 @@
 #include "core/stats/StatsManager.h"
+#include "core/config/ConfigManager.h"
 #include "core/logger/Logger.h"
 #include "core/utils/SystemResourceProfile.h"
 #include "core/utils/WinUtils.h"
@@ -173,6 +174,10 @@ StatsManager& StatsManager::instance() {
     return inst;
 }
 
+StatsManager::~StatsManager() {
+    shutdown();
+}
+
 std::string StatsManager::getCurrentDateStr() const {
     auto now = std::chrono::system_clock::now();
     auto time_t_now = std::chrono::system_clock::to_time_t(now);
@@ -188,6 +193,13 @@ void StatsManager::initialize() {
     {
         std::lock_guard lock(m_mutex);
         if (m_initialized.load(std::memory_order_acquire)) return;
+        const auto& cfg = ConfigManager::instance();
+        m_collectionEnabled.store(
+            cfg.get<bool>(kConfigKeyEnabled, kDefaultCollectionEnabled),
+            std::memory_order_release);
+        m_countKeyRepeat.store(
+            cfg.get<bool>(kConfigKeyCountKeyRepeat, kDefaultCountKeyRepeat),
+            std::memory_order_release);
         m_currentDate = getCurrentDateStr();
         loadFromFile();
         m_dirty = false;
@@ -221,6 +233,13 @@ void StatsManager::shutdown() {
         m_initialized.store(false, std::memory_order_release);
     }
     LOG_INFO("按键统计管理器已关闭");
+}
+
+void StatsManager::flushForShutdown() {
+    if (!m_initialized.load(std::memory_order_acquire)) {
+        return;
+    }
+    flushPending(true);
 }
 
 void StatsManager::loadFromFile() {
@@ -370,8 +389,27 @@ void StatsManager::checkDateRollover() {
     }
 }
 
-// 节流保存
+void StatsManager::setCollectionEnabled(bool enabled) noexcept {
+    m_collectionEnabled.store(enabled, std::memory_order_release);
+}
+
+bool StatsManager::isCollectionEnabled() const noexcept {
+    return m_collectionEnabled.load(std::memory_order_acquire);
+}
+
+void StatsManager::setCountKeyRepeat(bool enabled) noexcept {
+    m_countKeyRepeat.store(enabled, std::memory_order_release);
+}
+
+bool StatsManager::isCountKeyRepeat() const noexcept {
+    return m_countKeyRepeat.load(std::memory_order_acquire);
+}
+
+// 节流保存（关闭统计时在首行无锁短路：零计数、零标脏、零写盘）
 void StatsManager::recordKey(int virtualKey) {
+    if (!m_collectionEnabled.load(std::memory_order_relaxed)) {
+        return;
+    }
     m_pendingTotalKeys.fetch_add(1, std::memory_order_relaxed);
     if (virtualKey >= 0 && virtualKey < static_cast<int>(m_pendingKeys.size())) {
         m_pendingKeys[static_cast<size_t>(virtualKey)].fetch_add(1, std::memory_order_relaxed);
@@ -379,18 +417,30 @@ void StatsManager::recordKey(int virtualKey) {
 }
 
 void StatsManager::recordLeftClick() {
+    if (!m_collectionEnabled.load(std::memory_order_relaxed)) {
+        return;
+    }
     m_pendingLeftClicks.fetch_add(1, std::memory_order_relaxed);
 }
 
 void StatsManager::recordRightClick() {
+    if (!m_collectionEnabled.load(std::memory_order_relaxed)) {
+        return;
+    }
     m_pendingRightClicks.fetch_add(1, std::memory_order_relaxed);
 }
 
 void StatsManager::recordScroll() {
+    if (!m_collectionEnabled.load(std::memory_order_relaxed)) {
+        return;
+    }
     m_pendingScrolls.fetch_add(1, std::memory_order_relaxed);
 }
 
 void StatsManager::recordMouseDistance(double pixels) {
+    if (!m_collectionEnabled.load(std::memory_order_relaxed)) {
+        return;
+    }
     if (pixels > 0.0) m_pendingMouseDistance.fetch_add(pixels, std::memory_order_relaxed);
 }
 
@@ -661,6 +711,27 @@ void StatsManager::clearToday() {
     m_dirty = true;
     saveToFile();
     m_lastSaveTick = GetTickCount64();
+}
+
+void StatsManager::clearAll() {
+    std::lock_guard lock(m_mutex);
+    // 先原子清零所有待合并的键鼠计数槽，避免残余增量写回已清空记录
+    (void)m_pendingTotalKeys.exchange(0, std::memory_order_relaxed);
+    (void)m_pendingLeftClicks.exchange(0, std::memory_order_relaxed);
+    (void)m_pendingRightClicks.exchange(0, std::memory_order_relaxed);
+    (void)m_pendingScrolls.exchange(0, std::memory_order_relaxed);
+    (void)m_pendingMouseDistance.exchange(0.0, std::memory_order_relaxed);
+    for (auto& slot : m_pendingKeys) {
+        (void)slot.exchange(0, std::memory_order_relaxed);
+    }
+    m_currentDate = getCurrentDateStr();
+    m_todayStats = DailyStats();
+    m_historyData = nlohmann::json::object();
+    m_dirty = true;
+    if (m_initialized.load(std::memory_order_acquire)) {
+        saveToFile();
+        m_lastSaveTick = GetTickCount64();
+    }
 }
 
 void StatsManager::flushPending(bool forceSave) {
