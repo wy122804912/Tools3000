@@ -11769,5 +11769,28 @@
     "advisoryCtrlShiftF": "Dễ trùng với tìm kiếm toàn bộ tệp trong VS Code và JetBrains",
     "advisoryCtrlShiftC": "Dễ trùng với Kiểm tra phần tử trên trình duyệt và Sao chép trong terminal",
     "advisoryCtrlShiftV": "Dễ trùng với phím Dán dạng văn bản thuần phổ dụng"
+  },
+  "lanSync": {
+    "title": "Phone LAN Real-Time Sync",
+    "hint": "Sync clipboard bidirectionally with Tools3000-Android over LAN or OpenVPN (end-to-end AES-256-GCM, disabled by default, passwords never leave PC).",
+    "port": "Port",
+    "autoCopy": "Auto-copy incoming",
+    "showDevice": "Show source device",
+    "hosts": "Local hosts",
+    "onlineCount": "Online",
+    "showPairQr": "Show Pair QR",
+    "pairTitle": "Scan to Pair",
+    "pairHint": "Scan with Tools3000-Android within 2 minutes (one-time code).",
+    "pairCode": "Pair code",
+    "listening": "Listening",
+    "waiting": "Starting",
+    "off": "Off",
+    "error": "Error",
+    "online": "Online",
+    "offline": "Offline",
+    "unbind": "Unbind",
+    "saved": "LAN sync settings saved",
+    "failed": "Failed to load or save LAN sync settings",
+    "pairFailed": "Failed to create pair QR. Enable and save first."
   }
 }

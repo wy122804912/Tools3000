@@ -62,6 +62,7 @@ mod backup;
 mod backup_page;
 mod backup_sync;
 mod drive_sync;
+mod lan_sync;
 mod drop_bridge;
 mod general;
 mod hotkeys;

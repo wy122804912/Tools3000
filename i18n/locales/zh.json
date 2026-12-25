@@ -11769,5 +11769,28 @@
     "advisoryCtrlShiftF": "易与 VS Code / JetBrains 等编辑器「全局项目搜索」冲突",
     "advisoryCtrlShiftC": "易与浏览器元素审查及终端「复制选中文本」冲突",
     "advisoryCtrlShiftV": "易与全系统通用的「粘贴为纯文本」快捷键冲突"
+  },
+  "lanSync": {
+    "title": "手机局域网实时同步",
+    "hint": "与 Tools3000-Android 通过局域网或 OpenVPN 实时双向同步剪贴板（端到端 AES-256-GCM 加密，默认关闭，密码绝不外发）。",
+    "port": "监听端口",
+    "autoCopy": "收到自动复制",
+    "showDevice": "显示来源设备",
+    "hosts": "本机地址",
+    "onlineCount": "在线设备",
+    "showPairQr": "显示配对二维码",
+    "pairTitle": "手机扫码配对",
+    "pairHint": "请在 2 分钟内使用 Tools3000-Android 扫码识别绑定（一次性有效）。",
+    "pairCode": "配对码",
+    "listening": "监听中",
+    "waiting": "启动中",
+    "off": "已关闭",
+    "error": "异常",
+    "online": "在线",
+    "offline": "离线",
+    "unbind": "解绑",
+    "saved": "已保存局域网同步配置",
+    "failed": "读取或保存局域网同步配置失败",
+    "pairFailed": "生成配对二维码失败，请先开启并保存服务"
   }
 }

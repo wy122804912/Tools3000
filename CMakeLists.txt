@@ -429,6 +429,7 @@ set(UI_OBJECT_SOURCES
     src/clipboard/ClipboardManager.cpp
     src/clipboard/ClipboardBackup.cpp
     src/clipboard/DriveSync.cpp
+    src/clipboard/LanSync.cpp
     src/clipboard/DriveChannel.cpp
     src/clipboard/DriveToolbox.cpp
     src/clipboard/PasswordVault.cpp
@@ -462,7 +463,7 @@ add_library(ui_objects OBJECT ${UI_OBJECT_SOURCES})
 add_dependencies(ui_objects tools3000_clipboard_rs_target tools3000_kbd_remap_rs_target)
 target_include_directories(ui_objects PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(ui_objects PUBLIC "${RUST_CLIPBOARD_LIB}" "${RUST_KBD_REMAP_LIB}" Tools3000Core
-    shlwapi shell32 user32 gdi32 ole32 oleaut32 advapi32 comctl32 shcore d2d1 dwrite wtsapi32 dwmapi windowscodecs version ${TOOLS3000_RUST_STD_WIN_LIBS}
+    shlwapi shell32 user32 gdi32 ole32 oleaut32 advapi32 comctl32 shcore d2d1 dwrite wtsapi32 dwmapi windowscodecs version ws2_32 iphlpapi bcrypt ${TOOLS3000_RUST_STD_WIN_LIBS}
 )
 
 # 7. ocr_objects (13 个源文件 — 供 Plugin_Capture 与 Capture/OCR 单测零重复编译共享)
@@ -890,6 +891,7 @@ if(BUILD_TESTING)
             tests/unit/test_password_vault.cpp
             tests/unit/test_drive_toolbox.cpp
             tests/unit/test_drive_sync.cpp
+            tests/unit/test_lan_sync.cpp
             tests/unit/test_industry_preview_suite.cpp
         OBJECT_LIBS ui_objects gesture_objects service_objects dialog_objects
         CMAKE_DEPS tools3000_content_rs_target tools3000_clipboard_rs_target tools3000_kbd_remap_rs_target
@@ -899,7 +901,7 @@ if(BUILD_TESTING)
             ole32 oleaut32 wbemuuid shcore advapi32 shlwapi d2d1 dwrite winmm winhttp
             windowsapp dbghelp version propsys uiautomationcore ${TOOLS3000_RUST_STD_WIN_LIBS}
         OWNED_DIRS src/core src/common src/clipboard src/keyboard_remapper src/text_expander
-        TEST_SOURCES tests/unit/test_core.inc tests/unit/test_backup_v2.inc tests/unit/test_dev_toolbox.cpp tests/unit/test_password_vault.cpp tests/unit/test_drive_toolbox.cpp tests/unit/test_drive_sync.cpp tests/unit/test_industry_preview.inc
+        TEST_SOURCES tests/unit/test_core.inc tests/unit/test_backup_v2.inc tests/unit/test_dev_toolbox.cpp tests/unit/test_password_vault.cpp tests/unit/test_drive_toolbox.cpp tests/unit/test_drive_sync.cpp tests/unit/test_lan_sync.cpp tests/unit/test_industry_preview.inc
         FALLBACK_DIRS src/core src/common src/ui src/clipboard src/keyboard_remapper src/gesture src/service
     )
 

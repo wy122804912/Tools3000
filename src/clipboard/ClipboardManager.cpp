@@ -4,6 +4,7 @@
 
 #include "clipboard/ClipboardManager.h"
 #include "clipboard/DriveSync.h"
+#include "clipboard/LanSync.h"
 #include "clipboard/ClipboardRustFfi.h"
 #include "clipboard/PasswordClipboardPolicy.h"
 #include "clipboard/PasswordVault.h"
@@ -1241,7 +1242,10 @@ bool ClipboardManager::initialize(
     tools3000::core::backup::ConfigBackupService::instance().setClipboardBackupProvider(
         std::move(backupProvider));
 
-    if (customDataDir.empty()) drive::start(m_dataDir.parent_path());
+    if (customDataDir.empty()) {
+        drive::start(m_dataDir.parent_path());
+        lan_sync::start(m_dataDir.parent_path());
+    }
     LOG_INFO("ClipboardManager: initialized (enabled={}, dataDir={})", loaded.enabled, dataDirUtf8);
     return true;
 }
@@ -1250,6 +1254,7 @@ void ClipboardManager::shutdown() {
     if (!m_initialized.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    lan_sync::stop();
     drive::stop();
     // 首要注销备份回调，彻底杜绝停机/析构后悬空 this 指针
     tools3000::core::backup::ConfigBackupService::instance().setClipboardBackupProvider({});

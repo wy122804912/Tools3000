@@ -162,6 +162,7 @@ impl SettingsAppView {
             );
 
         let drive_card = self.render_drive_sync_card(pal, window, cx);
+        let lan_card = self.render_lan_sync_card(pal, window, cx);
         let cloud_card = self.render_cloud_backup_card(pal, is_narrow, cx);
 
         v_flex()
@@ -182,6 +183,7 @@ impl SettingsAppView {
                 }
             }))
             .child(hero_strip)
+            .child(lan_card)
             .child(drive_card)
             .child(cloud_card)
     }

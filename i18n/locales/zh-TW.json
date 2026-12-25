@@ -11769,5 +11769,28 @@
     "advisoryCtrlShiftF": "易與 VS Code / JetBrains 等編輯器「全域專案搜尋」衝突",
     "advisoryCtrlShiftC": "易與瀏覽器元素檢查及終端機「複製選取文字」衝突",
     "advisoryCtrlShiftV": "易與全系統通用的「貼上為純文字」快速鍵衝突"
+  },
+  "lanSync": {
+    "title": "手機區域網路即時同步",
+    "hint": "與 Tools3000-Android 透過區域網路或 OpenVPN 即時雙向同步剪貼簿（端對端 AES-256-GCM 加密，預設關閉，密碼絕不外發）。",
+    "port": "監聽連接埠",
+    "autoCopy": "收到自動複製",
+    "showDevice": "顯示來源裝置",
+    "hosts": "本機位址",
+    "onlineCount": "線上裝置",
+    "showPairQr": "顯示配對二維碼",
+    "pairTitle": "手機掃碼配對",
+    "pairHint": "請在 2 分鐘內使用 Tools3000-Android 掃碼辨識綁定（一次性有效）。",
+    "pairCode": "配對碼",
+    "listening": "監聽中",
+    "waiting": "啟動中",
+    "off": "已關閉",
+    "error": "異常",
+    "online": "線上",
+    "offline": "離線",
+    "unbind": "解除綁定",
+    "saved": "已儲存區域網路同步設定",
+    "failed": "讀取或儲存區域網路同步設定失敗",
+    "pairFailed": "產生配對二維碼失敗，請先開啟並儲存服務"
   }
 }

@@ -11769,5 +11769,28 @@
     "advisoryCtrlShiftF": "VS Code / JetBrains 전체 파일 검색과 충돌할 수 있습니다",
     "advisoryCtrlShiftC": "브라우저 요소 검사 및 터미널 복사와 충돌할 수 있습니다",
     "advisoryCtrlShiftV": "시스템 공통 서식 없이 붙여넣기 단축키와 충돌할 수 있습니다"
+  },
+  "lanSync": {
+    "title": "Phone LAN Real-Time Sync",
+    "hint": "Sync clipboard bidirectionally with Tools3000-Android over LAN or OpenVPN (end-to-end AES-256-GCM, disabled by default, passwords never leave PC).",
+    "port": "Port",
+    "autoCopy": "Auto-copy incoming",
+    "showDevice": "Show source device",
+    "hosts": "Local hosts",
+    "onlineCount": "Online",
+    "showPairQr": "Show Pair QR",
+    "pairTitle": "Scan to Pair",
+    "pairHint": "Scan with Tools3000-Android within 2 minutes (one-time code).",
+    "pairCode": "Pair code",
+    "listening": "Listening",
+    "waiting": "Starting",
+    "off": "Off",
+    "error": "Error",
+    "online": "Online",
+    "offline": "Offline",
+    "unbind": "Unbind",
+    "saved": "LAN sync settings saved",
+    "failed": "Failed to load or save LAN sync settings",
+    "pairFailed": "Failed to create pair QR. Enable and save first."
   }
 }
