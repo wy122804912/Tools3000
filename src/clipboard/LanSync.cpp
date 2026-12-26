@@ -16,6 +16,8 @@
 
 #include "clipboard/LanSync.h"
 #include "clipboard/LanSyncRemote.h"
+#include "clipboard/LanSyncVaultBackup.h"
+#include "common/WipeString.h"
 
 #include <algorithm>
 #include <array>
@@ -361,15 +363,17 @@ bool readHttpHeaders(SOCKET sock, HttpRequest& req, std::string& outLeftover) {
     return true;
 }
 
-bool readHttpBodyFully(SOCKET sock, HttpRequest& req, const std::string& leftover) {
-    if (req.contentLength > kMaxHttpBodyBytes) return false;
+bool readHttpBodyFully(SOCKET sock, HttpRequest& req, const std::string& leftover, size_t maxBodyBytes = kMaxHttpBodyBytes) {
+    if (req.contentLength > maxBodyBytes) return false;
     std::string bodyPart = leftover;
-    char buf[2048];
+    char buf[4096];
     while (bodyPart.size() < req.contentLength) {
-        const int n = recv(sock, buf, sizeof(buf), 0);
+        const size_t remaining = static_cast<size_t>(req.contentLength) - bodyPart.size();
+        const int want = static_cast<int>(std::min<size_t>(sizeof(buf), remaining));
+        const int n = recv(sock, buf, want, 0);
         if (n <= 0) return false;
         bodyPart.append(buf, static_cast<size_t>(n));
-        if (bodyPart.size() > kMaxHttpBodyBytes) return false;
+        if (bodyPart.size() > maxBodyBytes) return false;
     }
     req.body = bodyPart.substr(0, static_cast<size_t>(req.contentLength));
     return true;
@@ -1390,6 +1394,43 @@ void handleClientSocket(SOCKET sock) {
             handleFileUpload(sock, req, leftover);
         } else if (req.method == "GET" && req.path.rfind("/api/v1/files/", 0) == 0) {
             handleFileDownload(sock, req);
+        } else if (req.method == "POST" && req.path == "/api/v1/vault/backup") {
+            std::string deviceId, mobileName;
+            std::vector<uint8_t> sessionKey;
+            if (!authenticateRequest(req, deviceId, mobileName, sessionKey)) {
+                sendHttpResponse(sock, 401, "Unauthorized", "application/json", R"({"ok":false,"error":"unauthorized"})");
+            } else if (!readHttpBodyFully(sock, req, leftover, kMaxVaultBackupBytes)) {
+                sendHttpResponse(sock, 413, "Payload Too Large", "application/json", R"({"ok":false,"error":"invalid_size"})");
+            } else {
+                std::string plain, decErr;
+                common::WipeString<char> wipe{plain};
+                if (!aesGcmDecryptEnvelope(req.body, sessionKey, plain, decErr)) {
+                    sendHttpResponse(sock, 400, "Bad Request", "application/json", R"({"ok":false,"error":"decrypt_failed"})");
+                } else {
+                    Path dataRoot;
+                    {
+                        std::lock_guard lock(rt().mutex);
+                        dataRoot = rt().root;
+                    }
+                    MobileVaultBackupMeta meta;
+                    std::string saveErr;
+                    if (!saveMobileVaultBackup(dataRoot, deviceId, mobileName, plain, nowMs(), meta, saveErr)) {
+                        LOG_WARN("LanSync: vault backup rejected for device={} ({})", deviceId, saveErr);
+                        Json resp = {{"ok", false}, {"error", saveErr}};
+                        sendHttpResponse(sock, 400, "Bad Request", "application/json", resp.dump());
+                    } else {
+                        Json resp = {
+                            {"ok", true},
+                            {"backupId", meta.deviceId},
+                            {"revision", meta.revision},
+                            {"entryCount", meta.entryCount},
+                            {"backedUpAtMs", meta.backedUpAtMs},
+                            {"payloadSha256", meta.payloadSha256},
+                        };
+                        sendHttpResponse(sock, 200, "OK", "application/json", resp.dump());
+                    }
+                }
+            }
         } else if (req.method == "GET" && req.path == "/ws/v1") {
             handleWsSession(sock, req);
         } else if (!readHttpBodyFully(sock, req, leftover)) {
@@ -1413,6 +1454,52 @@ void handleClientSocket(SOCKET sock) {
             sendHttpResponse(sock, 200, "OK", "application/json", resp.dump());
         } else if (req.method == "POST" && req.path == "/api/v1/pair") {
             handlePairRequest(sock, req);
+        } else if (req.method == "GET" && req.path == "/api/v1/vault/backups") {
+            std::string deviceId, mobileName;
+            std::vector<uint8_t> sessionKey;
+            if (!authenticateRequest(req, deviceId, mobileName, sessionKey)) {
+                sendHttpResponse(sock, 401, "Unauthorized", "application/json", R"({"ok":false,"error":"unauthorized"})");
+            } else {
+                Path dataRoot;
+                {
+                    std::lock_guard lock(rt().mutex);
+                    dataRoot = rt().root;
+                }
+                Json plain = {{"ok", true}, {"backups", listMobileVaultBackups(dataRoot, deviceId)}};
+                std::string env, err;
+                if (aesGcmEncryptEnvelope(plain.dump(), sessionKey, env, err)) {
+                    sendHttpResponse(sock, 200, "OK", "application/json", env);
+                } else {
+                    sendHttpResponse(sock, 500, "Internal Server Error", "application/json", R"({"ok":false,"error":"encrypt_failed"})");
+                }
+            }
+        } else if (req.method == "GET" && req.path.rfind("/api/v1/vault/backup/", 0) == 0) {
+            std::string deviceId, mobileName;
+            std::vector<uint8_t> sessionKey;
+            if (!authenticateRequest(req, deviceId, mobileName, sessionKey)) {
+                sendHttpResponse(sock, 401, "Unauthorized", "application/json", R"({"ok":false,"error":"unauthorized"})");
+            } else {
+                std::string targetId = req.path.substr(std::string_view("/api/v1/vault/backup/").size());
+                if (targetId == "self") targetId = deviceId;
+                Path dataRoot;
+                {
+                    std::lock_guard lock(rt().mutex);
+                    dataRoot = rt().root;
+                }
+                std::string plain, loadErr;
+                common::WipeString<char> wipe{plain};
+                MobileVaultBackupMeta meta;
+                if (!loadMobileVaultBackupPlaintext(dataRoot, targetId, plain, meta, loadErr)) {
+                    sendHttpResponse(sock, 404, "Not Found", "application/json", R"({"ok":false,"error":"backup_not_found"})");
+                } else {
+                    std::string env, err;
+                    if (aesGcmEncryptEnvelope(plain, sessionKey, env, err)) {
+                        sendHttpResponse(sock, 200, "OK", "application/json", env);
+                    } else {
+                        sendHttpResponse(sock, 500, "Internal Server Error", "application/json", R"({"ok":false,"error":"encrypt_failed"})");
+                    }
+                }
+            }
         } else if (req.method == "GET" && req.path == "/api/v1/sync/delta") {
             std::string deviceId, mobileName;
             std::vector<uint8_t> sessionKey;
