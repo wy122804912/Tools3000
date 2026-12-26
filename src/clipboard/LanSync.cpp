@@ -15,6 +15,7 @@
 #pragma comment(lib, "comdlg32.lib")
 
 #include "clipboard/LanSync.h"
+#include "clipboard/LanSyncRemote.h"
 
 #include <algorithm>
 #include <array>
@@ -1064,6 +1065,74 @@ void handleWsSession(SOCKET sock, const HttpRequest& req) {
             if (!msgId.empty()) {
                 sendEncryptedText(client, {{"type", "ack"}, {"msgId", msgId}});
             }
+        } else if (type == "url.open") {
+            const std::string msgId = msg.value("msgId", "");
+            const std::string originName = msg.value("originName", client->name);
+            std::string rawUrl;
+            if (msg.contains("payload") && msg["payload"].is_object()) {
+                rawUrl = msg["payload"].value("url", "");
+            }
+            const std::string url = normalizeOpenUrl(rawUrl);
+            if (!isAllowedOpenUrl(url)) {
+                LOG_WARN("LanSync: rejected invalid url.open from {} (msgId={})", originName, msgId);
+                if (!msgId.empty()) {
+                    sendEncryptedText(client, {{"type", "ack"}, {"msgId", msgId}, {"ok", false}, {"error", "invalid_url"}});
+                }
+            } else {
+                LOG_INFO("LanSync: opening url from {} (msgId={})", originName, msgId);
+                const std::wstring urlW = Win::utf8ToWstring(url);
+                const bool opened = Win::openUrl(urlW);
+                if (!opened) {
+                    LOG_WARN("LanSync: WinUtils::openUrl failed for url.open (msgId={})", msgId);
+                }
+                if (!msgId.empty()) {
+                    sendEncryptedText(client, {{"type", "ack"}, {"msgId", msgId}, {"ok", opened}});
+                }
+            }
+        } else if (type == "remote.action") {
+            const std::string msgId = msg.value("msgId", "");
+            const std::string originName = msg.value("originName", client->name);
+            std::string action;
+            if (msg.contains("payload") && msg["payload"].is_object()) {
+                action = msg["payload"].value("action", "");
+            }
+            if (!isAllowedRemoteAction(action)) {
+                LOG_WARN("LanSync: rejected unsupported remote.action '{}' from {} (msgId={})",
+                         action, originName, msgId);
+                if (!msgId.empty()) {
+                    sendEncryptedText(client, {{"type", "ack"}, {"msgId", msgId}, {"ok", false}, {"error", "unsupported_action"}});
+                }
+            } else {
+                LOG_INFO("LanSync: executing remote.action '{}' from {} (msgId={})", action, originName, msgId);
+                bool ok = false;
+                if (action == "lock_screen") {
+                    ok = executeLockScreenAction();
+                } else if (action == "screenshot_to_phone") {
+                    Path dataRoot;
+                    {
+                        std::lock_guard lock(rt().mutex);
+                        dataRoot = rt().root;
+                    }
+                    if (!dataRoot.empty()) {
+                        const Path shotsDir = dataRoot / "lan_sync" / "remote_shots";
+                        const std::string shotName = "pc_screen_" + std::to_string(nowMs()) + ".png";
+                        const Path shotPath = shotsDir / Win::utf8ToWstring(shotName);
+                        std::string shotErr;
+                        if (capturePrimaryScreenToPng(shotPath, shotErr)) {
+                            const auto offerRes = sendFilePathToPhones(shotPath, shotName);
+                            ok = offerRes.value("ok", false);
+                            pruneOldRemoteScreenshots(shotsDir, 5, shotPath);
+                        } else {
+                            LOG_WARN("LanSync: screenshot_to_phone failed ({})", shotErr);
+                        }
+                    }
+                } else {
+                    ok = executeRemoteKeyAction(action);
+                }
+                if (!msgId.empty()) {
+                    sendEncryptedText(client, {{"type", "ack"}, {"msgId", msgId}, {"ok", ok}, {"action", action}});
+                }
+            }
         }
     }
     LOG_INFO("LanSync: ws client disconnected (device={})", deviceId);
@@ -1817,6 +1886,57 @@ std::string sanitizeFileName(std::string_view raw) {
     if (cleaned.empty() || cleaned == "..") return "file.bin";
     if (cleaned.size() > 180) cleaned.resize(180);
     return cleaned;
+}
+
+std::string normalizeOpenUrl(std::string_view raw) {
+    auto isAsciiTrim = [](unsigned char ch) {
+        return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+    };
+    size_t start = 0;
+    size_t end = raw.size();
+    while (start < end && isAsciiTrim(static_cast<unsigned char>(raw[start]))) ++start;
+    while (end > start && isAsciiTrim(static_cast<unsigned char>(raw[end - 1]))) --end;
+    return std::string(raw.substr(start, end - start));
+}
+
+bool isAllowedOpenUrl(std::string_view url) {
+    if (url.empty() || url.size() > kMaxOpenUrlBytes) return false;
+    for (const char ch : url) {
+        const auto u = static_cast<unsigned char>(ch);
+        if (u < 0x20 || u == 0x7F) return false;
+        if (std::isspace(u)) return false;
+        if (ch == '\\' || ch == '"' || ch == '<' || ch == '>') return false;
+    }
+
+    size_t authorityStart = 0;
+    const auto lowerPrefix = toLowerAscii(url.substr(0, std::min<size_t>(url.size(), 8)));
+    if (lowerPrefix.rfind("https://", 0) == 0) {
+        authorityStart = 8;
+    } else if (lowerPrefix.rfind("http://", 0) == 0) {
+        authorityStart = 7;
+    } else {
+        return false;
+    }
+
+    if (authorityStart >= url.size()) return false;
+    const size_t authorityEnd = url.find_first_of("/?#", authorityStart);
+    const std::string_view authority = (authorityEnd == std::string_view::npos)
+        ? url.substr(authorityStart)
+        : url.substr(authorityStart, authorityEnd - authorityStart);
+    if (authority.empty()) return false;
+
+    std::string_view host = authority;
+    if (authority.front() == '[') {
+        const size_t closeBracket = authority.find(']');
+        if (closeBracket == std::string_view::npos || closeBracket <= 1) return false;
+        host = authority.substr(1, closeBracket - 1);
+    } else {
+        const size_t colon = authority.rfind(':');
+        if (colon != std::string_view::npos) {
+            host = authority.substr(0, colon);
+        }
+    }
+    return !host.empty();
 }
 
 Json openReceivedDir() {

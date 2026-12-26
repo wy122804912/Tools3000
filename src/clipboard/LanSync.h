@@ -35,6 +35,7 @@ inline constexpr int64_t kPairExpireMs = 120000;
 inline constexpr int64_t kAuthWindowMs = 60000;
 inline constexpr size_t kMaxWsFrameBytes = 2u * 1024u * 1024u;
 inline constexpr uint64_t kMaxFileBytes = 512ULL * 1024ULL * 1024ULL;
+inline constexpr size_t kMaxOpenUrlBytes = 4096;
 
 /// 会话密钥派生：SHA256("tools3000-lan-v1|" + secretRawBytes)
 std::vector<uint8_t> deriveSessionKey(const std::vector<uint8_t>& secretBytes);
@@ -75,6 +76,12 @@ std::string computeWebSocketAccept(std::string_view clientKey);
 
 /// 清洗上传文件名，阻断路径穿越、控制字符与 Windows 非法字符
 std::string sanitizeFileName(std::string_view raw);
+
+/// 规范化待打开的 URL（仅裁剪首尾 ASCII 空白）
+std::string normalizeOpenUrl(std::string_view raw);
+
+/// 校验 URL 是否为允许唤起浏览器的安全 http/https 链接
+bool isAllowedOpenUrl(std::string_view url);
 
 /// 防回环短期忽略缓存（默认 3000ms TTL）
 class EchoIgnoreCache {

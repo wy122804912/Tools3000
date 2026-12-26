@@ -40,7 +40,7 @@ namespace {
 constexpr wchar_t ApiHost[] = L"api.github.com";
 constexpr wchar_t LatestReleasePath[] = L"/repos/wy122804912/Tools3000/releases/latest";
 constexpr std::string_view ReleaseRoot = "https://github.com/wy122804912/Tools3000/releases/";
-constexpr std::string_view CustomRevision = "-custom.1";
+constexpr std::string_view CustomRevision = "-custom.2";
 constexpr wchar_t RequestHeaders[] =
     L"Accept: application/vnd.github+json\r\n"
     L"X-GitHub-Api-Version: 2022-11-28\r\n";

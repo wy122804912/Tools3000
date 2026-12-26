@@ -431,6 +431,7 @@ set(UI_OBJECT_SOURCES
     src/clipboard/ClipboardBackup.cpp
     src/clipboard/DriveSync.cpp
     src/clipboard/LanSync.cpp
+    src/clipboard/LanSyncRemote.cpp
     src/clipboard/DriveChannel.cpp
     src/clipboard/DriveToolbox.cpp
     src/clipboard/PasswordVault.cpp
