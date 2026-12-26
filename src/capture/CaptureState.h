@@ -13,6 +13,7 @@
 
 #include <windows.h>
 #include <d2d1.h>
+#include <algorithm>
 #include <array>
 #include <string>
 #include <string_view>
@@ -363,6 +364,10 @@ struct CaptureCompletion {
     std::string windowTitle;
     /// 可选的幂等收尾回调：供交付管线在写入剪贴板之后、执行慢速磁盘落盘之前，即时隐藏覆盖层并归还前台焦点
     std::function<void()> onReadyToHideOverlay;
+    /// 可选的导出期 Sidecar 与底图分组键上下文（由 CaptureOverlay 填入，供 ScreenCapture 用同一份水印成品图原子落盘 Sidecar 并透传剪贴板策略）
+    cv::Mat sidecarCleanBase;
+    std::vector<MarkupElement> sidecarElements;
+    std::string baseGroupKey;
 };
 
 /// 截图完成交付决策单一事实源（供 ScreenCapture 与防回退单测复用）
@@ -801,8 +806,58 @@ public:
     bool modelessPinEdit = false;
     POINT pinEditOrigin{0, 0};
     cv::Mat pinEditBaseImage;
+    bool pinEditBaseHasAlpha = false;
+    bool pinEditBaseAlphaValid = false;
+    const uint8_t* pinEditBaseAlphaDataPtr = nullptr;
+    int pinEditBaseAlphaRows = 0;
+    int pinEditBaseAlphaCols = 0;
+    int pinEditBaseAlphaChannels = 0;
     bool isDraggingModelessPin = false;
     POINT modelessPinDragLast{0, 0};
+
+    void invalidatePinEditBaseAlphaCache() noexcept {
+        pinEditBaseHasAlpha = false;
+        pinEditBaseAlphaValid = false;
+        pinEditBaseAlphaDataPtr = nullptr;
+        pinEditBaseAlphaRows = 0;
+        pinEditBaseAlphaCols = 0;
+        pinEditBaseAlphaChannels = 0;
+    }
+
+    void refreshPinEditBaseAlphaCache() noexcept {
+        if (pinEditBaseImage.empty()) {
+            invalidatePinEditBaseAlphaCache();
+            return;
+        }
+        bool hasAlpha = false;
+        if (pinEditBaseImage.channels() == 4) {
+            for (int y = 0; y < pinEditBaseImage.rows && !hasAlpha; ++y) {
+                const auto* row = pinEditBaseImage.ptr<cv::Vec4b>(y);
+                for (int x = 0; x < pinEditBaseImage.cols; ++x) {
+                    if (row[x][3] < 255) {
+                        hasAlpha = true;
+                        break;
+                    }
+                }
+            }
+        }
+        pinEditBaseHasAlpha = hasAlpha;
+        pinEditBaseAlphaValid = true;
+        pinEditBaseAlphaDataPtr = pinEditBaseImage.data;
+        pinEditBaseAlphaRows = pinEditBaseImage.rows;
+        pinEditBaseAlphaCols = pinEditBaseImage.cols;
+        pinEditBaseAlphaChannels = pinEditBaseImage.channels();
+    }
+
+    void setPinEditBaseImage(const cv::Mat& img) {
+        pinEditBaseImage = img.empty() ? cv::Mat{} : img.clone();
+        refreshPinEditBaseAlphaCache();
+    }
+
+    void clearPinEditBaseImage() noexcept {
+        pinEditBaseImage.release();
+        invalidatePinEditBaseAlphaCache();
+    }
 
     bool isModelessPinEditMode() const noexcept { return modelessPinEdit; }
     const cv::Mat& activeBaseImage() const noexcept {
@@ -883,6 +938,15 @@ public:
     ToolFamilyProfile familyPrivacyBrush{MarkupColor::Red(), 16};
     ToolFamilyProfile familyText{MarkupColor::White(), static_cast<int>(kDefaultTextLogicalFontSize)};
     ToolFamilyProfile familyMagnifier{MarkupColor::White(), 3};
+    // 图形工具独立填充风格记忆槽（矩形 / 椭圆 / 序号各自独立，不跨工具继承串台 #551）
+    struct ToolFillStyleProfile {
+        bool fillMode = false;
+        bool shapeBorderEnabled = true;
+        MarkupColor shapeFillColor{254, 243, 199, 255};
+    };
+    ToolFillStyleProfile rectangleFillStyle{false, true, MarkupColor{254, 243, 199, 255}};
+    ToolFillStyleProfile ellipseFillStyle{false, true, MarkupColor{254, 243, 199, 255}};
+    ToolFillStyleProfile numberFillStyle{true, true, MarkupColor{254, 243, 199, 255}};
     // 文字四通道高定样式与曲线文字状态（完全独立，不与矩形/椭圆边框串味）
     std::string currentTextFontFamily;                             // UTF-8 字体名，空串为默认思源/微软雅黑回退栈
     bool currentTextBold = true;                                   // 粗体
@@ -1126,6 +1190,7 @@ public:
     AspectRatioPopupState aspectRatioPopup{};
     D2D1_RECT_F loupeHudRect{};
     D2D1_RECT_F hierarchyBadgeRect{};
+    D2D1_RECT_F lastTooltipRect{};
     int lastSizeHudEdge = -1; ///< 用于 HUD 自动躲避防抖动迟滞跟踪的上一次布局边缘
 
     /// 顶部尺寸胶囊原地行内精确尺寸输入状态 (支持 1200x800 / 1200*800 / 1200 800 或 Tab 切换宽/高)
@@ -1164,19 +1229,104 @@ public:
     /// 截图工具栏「现场就地自定义」浮卡与栏内 Alt+拖拽排序状态
     ToolbarCustomizerState toolbarCustomizer{};
 
+    /// 统一遍历当前所有已展开且矩形有效的交互阻挡型悬浮弹出层（Single Source of Truth）：
+    /// 供 isPointBlockedByCapturePopup、DXGI Present1 局部脏区与分层透明窗脏区共同消费，
+    /// 从架构上彻底杜绝以后新增弹层遗漏进脏区或点击穿透拦截。
+    template <typename Fn>
+    void forEachActivePopupRect(Fn&& fn) const {
+        auto emit = [&](const D2D1_RECT_F& rc) {
+            if (rc.right > rc.left + 0.1f && rc.bottom > rc.top + 0.1f) {
+                fn(rc);
+            }
+        };
+        if (toolbarCustomizer.visible) {
+            emit(toolbarCustomizer.panelRect);
+        }
+        if (stylePopover.type != StylePopoverType::None) {
+            emit(stylePopover.popupRect);
+        }
+        if (dropdownMenu.type != DropdownType::None) {
+            emit(dropdownMenu.menuRect);
+            emit(dropdownMenu.childMenuRect);
+        }
+        if (sliderPopup.type != SliderPopupType::None) {
+            emit(sliderPopup.popupRect);
+        }
+        if (openSubmenu != SubmenuType::None) {
+            emit(openSubmenuRect);
+        }
+        if (isSizeMenuOpen) {
+            emit(sizeMenuRect);
+        }
+        if (aspectRatioPopup.visible) {
+            emit(aspectRatioPopup.panelRect);
+        }
+        if (qrResultPopup.visible) {
+            emit(qrResultPopup.panelRect);
+        }
+    }
+
+    /// 统一遍历当前所有已展开或可见的悬浮弹出层与辅助浮动浮层（含拖拽浮影卡、引导胶囊、
+    /// 历史回溯控制条、录屏底座、二维码胶囊、层级提示与悬停 Tooltip 气泡）
+    template <typename Fn>
+    void forEachActiveOverlayRect(Fn&& fn) const {
+        forEachActivePopupRect(fn);
+        auto emit = [&](const D2D1_RECT_F& rc) {
+            if (rc.right > rc.left + 0.1f && rc.bottom > rc.top + 0.1f) {
+                fn(rc);
+            }
+        };
+        const float czScale = (toolbarCustomizer.scale > 0.1f)
+            ? toolbarCustomizer.scale
+            : ((dpiScale > 0.0f) ? dpiScale : 1.0f);
+        if (toolbarCustomizer.visible &&
+            toolbarCustomizer.dragging &&
+            !toolbarCustomizer.dragToolId.empty()) {
+            const float halfW = 68.0f * czScale;
+            const float halfH = 13.0f * czScale;
+            emit(D2D1::RectF(
+                toolbarCustomizer.dragCurrentPt.x - halfW,
+                toolbarCustomizer.dragCurrentPt.y - halfH,
+                toolbarCustomizer.dragCurrentPt.x + halfW,
+                toolbarCustomizer.dragCurrentPt.y + halfH));
+        }
+        if (toolbarCustomizer.inlineDragActive &&
+            toolbarCustomizer.inlineDragMoved &&
+            toolbarCustomizer.inlineDragWillHide) {
+            const float s = (toolbarLayoutScale > 0.1f)
+                ? toolbarLayoutScale
+                : ((dpiScale > 0.0f) ? dpiScale : 1.0f);
+            const float halfW = 46.0f * s;
+            const float badgeH = 26.0f * s;
+            emit(D2D1::RectF(
+                toolbarCustomizer.inlineDragCurrentPt.x - halfW,
+                toolbarCustomizer.inlineDragCurrentPt.y - badgeH - 10.0f * s,
+                toolbarCustomizer.inlineDragCurrentPt.x + halfW,
+                toolbarCustomizer.inlineDragCurrentPt.y - 10.0f * s));
+        }
+        emit(firstRunGuide.panelRect);
+        if (historyMode) {
+            emit(historyRecall.panelRect);
+        }
+        emit(recordModeDock.dockRect);
+        if (!detectedQrText.empty() && !qrResultPopup.visible) {
+            emit(qrChipRect);
+        }
+        emit(hierarchyBadgeRect);
+        emit(lastTooltipRect);
+    }
+
     /// 判断点是否被任意展开的悬浮弹出层遮挡（避免底层工具栏误收穿透点击）
     [[nodiscard]] bool isPointBlockedByCapturePopup(POINT pt) const noexcept {
-        const auto inRect = [&](const D2D1_RECT_F& rc) noexcept {
-            return rc.right > rc.left && rc.bottom > rc.top &&
-                   static_cast<float>(pt.x) >= rc.left && static_cast<float>(pt.x) <= rc.right &&
-                   static_cast<float>(pt.y) >= rc.top && static_cast<float>(pt.y) <= rc.bottom;
-        };
-        return (toolbarCustomizer.visible && inRect(toolbarCustomizer.panelRect)) ||
-               (stylePopover.type != StylePopoverType::None && inRect(stylePopover.popupRect)) ||
-               (dropdownMenu.type != DropdownType::None &&
-                (inRect(dropdownMenu.menuRect) || inRect(dropdownMenu.childMenuRect))) ||
-               (sliderPopup.type != SliderPopupType::None && inRect(sliderPopup.popupRect)) ||
-               (openSubmenu != SubmenuType::None && inRect(openSubmenuRect));
+        bool blocked = false;
+        const float px = static_cast<float>(pt.x);
+        const float py = static_cast<float>(pt.y);
+        forEachActivePopupRect([&](const D2D1_RECT_F& rc) noexcept {
+            if (!blocked && px >= rc.left && px <= rc.right && py >= rc.top && py <= rc.bottom) {
+                blocked = true;
+            }
+        });
+        return blocked;
     }
 
     /// 获取当前生效的有效圆角半径（美化外壳模式下返回外壳圆角，否则返回选区圆角）
@@ -1479,6 +1629,115 @@ public:
         }
     }
 
+    static constexpr bool hasIndependentFillStyle(MarkupTool tool) noexcept {
+        return tool == MarkupTool::Rectangle ||
+               tool == MarkupTool::Ellipse ||
+               tool == MarkupTool::Number;
+    }
+
+    ToolFillStyleProfile* findFillStyleSlot(MarkupTool tool) noexcept {
+        switch (tool) {
+            case MarkupTool::Rectangle: return &rectangleFillStyle;
+            case MarkupTool::Ellipse:   return &ellipseFillStyle;
+            case MarkupTool::Number:    return &numberFillStyle;
+            default:                    return nullptr;
+        }
+    }
+
+    const ToolFillStyleProfile* findFillStyleSlot(MarkupTool tool) const noexcept {
+        switch (tool) {
+            case MarkupTool::Rectangle: return &rectangleFillStyle;
+            case MarkupTool::Ellipse:   return &ellipseFillStyle;
+            case MarkupTool::Number:    return &numberFillStyle;
+            default:                    return nullptr;
+        }
+    }
+
+    static constexpr void sanitizeFillStyleSlot(MarkupTool tool, ToolFillStyleProfile& slot) noexcept {
+        if ((tool == MarkupTool::Rectangle || tool == MarkupTool::Ellipse) &&
+            !slot.shapeBorderEnabled && !slot.fillMode) {
+            slot.shapeBorderEnabled = true;
+        }
+    }
+
+    bool fillModeForTool(MarkupTool tool) const noexcept {
+        if (const auto* slot = findFillStyleSlot(tool)) {
+            return slot->fillMode;
+        }
+        return false;
+    }
+
+    bool shapeBorderEnabledForTool(MarkupTool tool) const noexcept {
+        if (const auto* slot = findFillStyleSlot(tool)) {
+            return slot->shapeBorderEnabled || !slot->fillMode;
+        }
+        return currentShapeBorderEnabled || !currentFillMode;
+    }
+
+    MarkupColor shapeFillColorForTool(MarkupTool tool) const noexcept {
+        if (const auto* slot = findFillStyleSlot(tool)) {
+            return slot->shapeFillColor;
+        }
+        return currentShapeFillColor;
+    }
+
+    void saveFillStyleForTool(MarkupTool tool) noexcept {
+        if (auto* slot = findFillStyleSlot(tool)) {
+            slot->fillMode = currentFillMode;
+            if (tool == MarkupTool::Rectangle || tool == MarkupTool::Ellipse) {
+                slot->shapeBorderEnabled = currentShapeBorderEnabled;
+                slot->shapeFillColor = currentShapeFillColor;
+                sanitizeFillStyleSlot(tool, *slot);
+                currentShapeBorderEnabled = slot->shapeBorderEnabled;
+            }
+        }
+    }
+
+    void loadFillStyleForTool(MarkupTool tool) noexcept {
+        if (const auto* slot = findFillStyleSlot(tool)) {
+            currentFillMode = slot->fillMode;
+            if (tool == MarkupTool::Rectangle || tool == MarkupTool::Ellipse) {
+                currentShapeBorderEnabled = slot->shapeBorderEnabled || !slot->fillMode;
+                currentShapeFillColor = slot->shapeFillColor;
+            }
+        } else {
+            currentFillMode = false;
+        }
+    }
+
+    /// 按工具独立槽位切换填充状态（SSOT：供 ToolbarCommand::ToggleFill 与离线单测共用，严禁跨工具污染 #551）
+    MarkupTool resolveToggleFillTargetTool(MarkupTool buttonTool) const noexcept {
+        if (activeElement && hasIndependentFillStyle(activeElement->tool)) {
+            return activeElement->tool;
+        }
+        return hasIndependentFillStyle(buttonTool) ? buttonTool : currentTool;
+    }
+
+    bool toggleFillModeForTool(MarkupTool buttonTool, MarkupTool* outTargetTool = nullptr) noexcept {
+        const MarkupTool targetTool = resolveToggleFillTargetTool(buttonTool);
+        if (outTargetTool) {
+            *outTargetTool = targetTool;
+        }
+        const bool curFill =
+            (activeElement && activeElement->tool == targetTool)
+                ? activeElement->fill
+                : ((targetTool == currentTool) ? currentFillMode : fillModeForTool(targetTool));
+        const bool nextFill = !curFill;
+        if (auto* slot = findFillStyleSlot(targetTool)) {
+            slot->fillMode = nextFill;
+            sanitizeFillStyleSlot(targetTool, *slot);
+            if (targetTool == currentTool) {
+                currentFillMode = slot->fillMode;
+                if (targetTool == MarkupTool::Rectangle || targetTool == MarkupTool::Ellipse) {
+                    currentShapeBorderEnabled = slot->shapeBorderEnabled;
+                }
+            }
+        } else {
+            currentFillMode = nextFill;
+        }
+        return nextFill;
+    }
+
     void saveCurrentToToolFamily(MarkupTool tool) noexcept {
         if (tool == MarkupTool::Eraser) {
             eraserRadius = std::clamp(eraserRadius, 8, 60);
@@ -1504,11 +1763,13 @@ public:
             prof.color = currentColor;
             prof.strokeWidth = std::clamp(currentStrokeWidth, 1, 32);
         }
+        saveFillStyleForTool(tool);
     }
 
     void loadFromToolFamily(MarkupTool tool) noexcept {
         if (tool == MarkupTool::Eraser) {
             eraserRadius = std::clamp(eraserRadius, 8, 60);
+            loadFillStyleForTool(tool);
             return;
         }
         const auto fam = resolveMarkupToolFamily(tool);
@@ -1529,15 +1790,21 @@ public:
             currentColor = prof.color;
             currentStrokeWidth = std::clamp(prof.strokeWidth, 1, 32);
         }
+        loadFillStyleForTool(tool);
     }
 
     void switchToolFamily(MarkupTool fromTool, MarkupTool toTool) noexcept {
+        if (fromTool == toTool) {
+            return;
+        }
         if (fromTool == MarkupTool::Eraser || toTool == MarkupTool::Eraser) {
             saveCurrentToToolFamily(fromTool);
             loadFromToolFamily(toTool);
             return;
         }
         if (resolveMarkupToolFamily(fromTool) == resolveMarkupToolFamily(toTool)) {
+            saveFillStyleForTool(fromTool);
+            loadFillStyleForTool(toTool);
             return;
         }
         saveCurrentToToolFamily(fromTool);
@@ -1549,7 +1816,10 @@ public:
             (tool == MarkupTool::Rectangle || tool == MarkupTool::Ellipse)) {
             return activeElement->fill;
         }
-        return currentFillMode;
+        if (tool == currentTool) {
+            return currentFillMode;
+        }
+        return fillModeForTool(tool);
     }
 
     bool effectiveShapeBorderEnabled(MarkupTool tool) const noexcept {
@@ -1561,7 +1831,10 @@ public:
             }
             return true;
         }
-        return currentShapeBorderEnabled || !currentFillMode;
+        if (tool == currentTool) {
+            return currentShapeBorderEnabled || !currentFillMode;
+        }
+        return shapeBorderEnabledForTool(tool);
     }
 
     MarkupColor effectiveShapeBorderColor(MarkupTool tool) const noexcept {
@@ -1584,7 +1857,10 @@ public:
             activeElement->fill && !activeElement->color.isAuto()) {
             return activeElement->color;
         }
-        return currentShapeFillColor;
+        if (tool == currentTool) {
+            return currentShapeFillColor;
+        }
+        return shapeFillColorForTool(tool);
     }
 
     int effectiveShapeBorderWidth(MarkupTool tool) const noexcept {

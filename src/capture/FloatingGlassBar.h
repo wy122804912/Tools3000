@@ -12,8 +12,12 @@
 //   4. 极细微晶边界描边与多态按键微晶胶囊 (Interactive Pills & Separators)
 // ─────────────────────────────────────────────────────────────────────────────
 
+#include <cstddef>
+#include <string>
+#include <string_view>
 #include <d2d1.h>
 #include <wrl/client.h>
+#include <opencv2/core.hpp>
 #include "core/utils/WinUtils.h"
 #include "core/utils/ThemeUtils.h"
 #include "core/config/ConfigManager.h"
@@ -24,6 +28,7 @@ class FloatingGlassBar {
 public:
     struct ThemePalette {
         bool isDark = false;
+        bool isHighContrast = false;
         D2D1_COLOR_F accent{};
         D2D1_COLOR_F onAccent{};
         D2D1_COLOR_F accentSoftBg{};
@@ -75,7 +80,43 @@ public:
         ID2D1Factory* factory = nullptr;
         ID2D1Bitmap* blurredBitmap = nullptr;
         D2D1_SIZE_F canvasSize{};
+        /// blurredBitmap 所覆盖区域在当前渲染坐标系下的左上角原点（默认 (0, 0)）
+        D2D1_POINT_2F canvasOrigin{0.0f, 0.0f};
     };
+
+    /// 独立浮窗局部模糊背板缓存（严格遵守 0 自拍、0 拖拽卡顿、0 句柄泄漏与冷路径显存归零）
+    struct BackdropCache {
+        Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+        ID2D1RenderTarget* ownerTarget = nullptr;
+        RECT capturedScreenRect{};
+        bool valid = false;
+
+        void reset() noexcept;
+
+        /// 仅在窗口不可见（!windowVisible）或目标屏幕矩形与当前可见窗口矩形无交集时安全抓屏；
+        /// 同位重绘（hover/计时刷新）直接 O(1) 复用；拖拽期与可能自拍场景严禁抓屏。
+        bool ensureForScreenRect(
+            ID2D1RenderTarget* rt,
+            const RECT& targetScreenRect,
+            bool windowVisible,
+            const RECT* currentVisibleWindowRect = nullptr,
+            bool isDragging = false,
+            int maxLongEdge = 1280);
+
+        [[nodiscard]] GlassBackdropContext makeContext(
+            ID2D1Factory* factory,
+            D2D1_POINT_2F canvasOrigin,
+            D2D1_SIZE_F canvasSize) const noexcept;
+    };
+
+    /// 精准捕获指定物理屏幕矩形为 32bpp Top-Down BGRA（严格释放全部 GDI 句柄）
+    static cv::Mat captureScreenRectBgra(const RECT& screenRect);
+
+    /// 统一轻磨砂 Vibrancy 背板生成（单一事实源 SSOT：供全屏截图、非模态标注与所有 B 类浮窗共享）
+    static cv::Mat buildBlurredVibrancyBackdrop(const cv::Mat& bgra, int maxLongEdge = 1280);
+
+    /// 将模糊 BGRA 矩阵上传为 96-DPI Direct2D 位图（像素与 DIP 1:1，配合 canvasOrigin/canvasSize 实现 HiDPI 0 偏移）
+    static bool createBackdropBitmap(ID2D1RenderTarget* rt, const cv::Mat& blurredBgra, ID2D1Bitmap** outBitmap);
 
     /// RAII 作用域：在一次截屏渲染帧内复用已缓存的动态微晶调色板（0 每帧配置/注册表读取）
     class ScopedDisplayPalette {
@@ -103,18 +144,69 @@ public:
         const GlassBackdropContext* m_previous = nullptr;
     };
 
-    /// 解析当前全套动态微晶调色板（雪瓷白 / 黑曜石玻璃 + 用户强调色）
+    /// RAII 作用域：在拖拽热路径或纯 CPU WARP 软渲染帧内为所有浮岛启用轻量光学快速路径
+    class ScopedFastInteractiveMode {
+    public:
+        explicit ScopedFastInteractiveMode(bool enabled) noexcept
+            : m_previous(exchangeFastInteractiveMode(enabled)) {}
+        ~ScopedFastInteractiveMode() { exchangeFastInteractiveMode(m_previous); }
+        ScopedFastInteractiveMode(const ScopedFastInteractiveMode&) = delete;
+        ScopedFastInteractiveMode& operator=(const ScopedFastInteractiveMode&) = delete;
+
+    private:
+        bool m_previous = false;
+    };
+
+    /// 微晶玻璃面板绘制选项（支持显式开启拖拽期/WARP 轻量快速路径）
+    struct StyleOptions {
+        bool isDark = false;
+        float shadowScale = 1.0f;
+        bool fastInteractiveMode = false;
+    };
+
+    /// 微晶玻璃面板渲染管线决策结果（纯策略单一事实源，供 drawGlassPanel 与防回退单测共用）
+    struct GlassPanelRenderPlan {
+        size_t shadowLayerCount = 0;
+        bool useLiveBackdropLayer = false;
+        bool useBodyGradient = false;
+        bool useRimGradient = false;
+    };
+
+    /// 解析当前微晶玻璃面板应采用的渲染管线规格：
+    /// - 硬件 GPU 静止态（fastInteractiveMode == false）：完整 7 层光学投影 + 离屏毛玻璃折射 + 垂直渐变主体与高光棱；
+    /// - 拖拽热路径或 WARP 软渲染（fastInteractiveMode == true）：收敛为 2 层平滑外投影 + 0 离屏 PushLayer + 实底微晶与内描边。
+    static GlassPanelRenderPlan resolveGlassPanelRenderPlan(
+        bool fullSurfaceWindowMode,
+        bool hasLiveBackdrop,
+        bool fastInteractiveMode) noexcept;
+
+    /// 解析当前全套动态微晶调色板（雪瓷白 / 黑曜石玻璃 + 用户强调色，高对比度下自动切换不透明高对比实底）
     static ThemePalette resolveThemePalette() noexcept;
     // Only scoped UI draws may override the sRGB palette. Image pixels never use it.
     static const ThemePalette* exchangeDisplayPalette(const ThemePalette* palette) noexcept;
     static const GlassBackdropContext* exchangeGlassBackdrop(const GlassBackdropContext* context) noexcept;
+    static bool exchangeFastInteractiveMode(bool enabled) noexcept;
+    static bool isFastInteractiveModeActive() noexcept;
     static ThemePalette resolveThemePalette(bool isDark) noexcept;
+    /// 纯可单测调色板解析入口：显式指定明暗态、高对比度模式、表面材质与强调色（留空回退当前配置）
+    static ThemePalette resolveThemePaletteForState(
+        bool isDark,
+        bool highContrast,
+        const std::string& surfaceMaterial = "",
+        const std::string& accentColor = "") noexcept;
 
     // Direct2D overlays use a tinted surface; never blur the captured image itself.
     static D2D1_COLOR_F surfaceTint(bool dark, std::string_view material) noexcept;
     static D2D1_COLOR_F contrastingInk(D2D1_COLOR_F background) noexcept;
     /// Legacy dark HUD used by pinned images.
     static ThemePalette resolveHudPalette() noexcept;
+
+    /// 绘制通用微晶玻璃浮岛底板（完整配置重载，支持 fastInteractiveMode）
+    static void drawGlassPanel(
+        ID2D1RenderTarget* rt,
+        const D2D1_RECT_F& rect,
+        float radius,
+        const StyleOptions& options);
 
     /// 绘制通用微晶玻璃浮岛底板
     /// @param shadowScale 外阴影按 DPI 缩放倍率（默认 1.0f 保持历史画布内调用一致；独立高分屏分层浮窗传入 dpiScale 以避免 175%+ 圆角透明穿透）

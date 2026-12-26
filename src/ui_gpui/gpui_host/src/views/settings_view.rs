@@ -88,10 +88,11 @@ use self::settings_domain_sync::parse_invalidated_domains_payload;
 #[allow(unused_imports)]
 pub use self::settings_hotkey::{
     classify_global_hotkey_safety, detect_solo_modifier, extract_shift_only_typing_key,
-    format_recorded_hotkey_ex, is_reserved_or_invalid_hotkey_token,
-    is_valid_recorded_hotkey_combo, parse_recorded_hotkey_ex, HotkeySafetyTier,
-    RecordedHotkeyOutcome,
+    is_reserved_or_invalid_hotkey_token, is_valid_recorded_hotkey_combo,
+    parse_recorded_hotkey_ex, HotkeySafetyTier, RecordedHotkeyOutcome,
 };
+#[cfg(test)]
+pub use self::settings_hotkey::format_recorded_hotkey_ex;
 use self::settings_hotkey::{
     advance_double_modifier_tap, compute_recording_pause_state,
     inline_hotkey_allows_system_combos, inline_hotkey_supports_double_modifier_tap,
@@ -246,6 +247,7 @@ pub(super) enum ActiveModal {
         hotkey_name: String,
     },
     DataDirMigration(settings_modals::DataDirMigrationModalState),
+    AutoThemeRegistryConfirm(pages_system::auto_theme::AutoThemeRegistryConfirmModalState),
 }
 
 /// 精确规范化 WindowManager 动作名（严格对齐 C++ WindowKitController 蛇形协议）
@@ -949,6 +951,7 @@ pub struct SettingsAppView {
     pub(super) pin_group_state: Value,
     pub(super) saved_regions: Vec<Value>,
     pub(super) rec_capabilities: Value,
+    pub(super) editable_layers_stats: Value,
     pub(super) editing_pin_group_id: Option<i64>,
     pub(super) history_items: Vec<Value>,
     pub(super) history_filter: String,
@@ -1094,7 +1097,7 @@ impl SettingsAppView {
                 && (key.eq_ignore_ascii_case("b") || key.eq_ignore_ascii_case("k")))
                 || is_ui_scale_shortcut
                 || key.eq_ignore_ascii_case("escape");
-            let (is_recording, should_handle, feedback_form_active, choice_dd_key) = weak_self
+            let (is_recording, should_handle, feedback_form_active, choice_dd_key, fb_lightbox_key) = weak_self
                 .upgrade()
                 .map(|ent| {
                     let s = ent.read(cx);
@@ -1106,12 +1109,18 @@ impl SettingsAppView {
                         && s.feedback_result.is_none()
                         && !s.ui_flags.get("fb_preview_open").copied().unwrap_or(false);
                     let dd_active = !rec && s.should_intercept_choice_dropdown_key(key);
-                    (rec, rec || modal_esc || is_global_shortcut, fb_form, dd_active)
+                    let lb_active = !rec && s.should_intercept_feedback_lightbox_key(key);
+                    (rec, rec || modal_esc || is_global_shortcut, fb_form, dd_active, lb_active)
                 })
-                .unwrap_or((false, false, false, false));
+                .unwrap_or((false, false, false, false, false));
 
             if choice_dd_key {
                 let _ = weak_self.update(cx, |this, cx| { this.handle_choice_dropdown_key_down(key, window, cx); });
+                cx.stop_propagation();
+                return;
+            }
+            if fb_lightbox_key {
+                let _ = weak_self.update(cx, |this, cx| { this.handle_feedback_lightbox_key_down(key, cx); });
                 cx.stop_propagation();
                 return;
             }
@@ -1482,6 +1491,7 @@ impl SettingsAppView {
             pin_group_state: json!({}),
             saved_regions: Vec::new(),
             rec_capabilities: json!({}),
+            editable_layers_stats: json!({}),
             editing_pin_group_id: None,
             history_items: Vec::new(),
             history_filter: String::new(),
@@ -2788,6 +2798,12 @@ impl SettingsAppView {
         self.fetch_rpc_into("_view_mode", "config.get", json!({ "key": "/settings/viewMode" }), cx);
         self.fetch_rpc_into("_hotkey_exclusions", "hotkey.getExclusions", json!({}), cx);
         self.fetch_rpc_into("_changelog_state", "app.getChangelogState", json!({}), cx);
+        self.fetch_rpc_into(
+            pages_system::STAR_PROMPT_UI_KEY,
+            "app.getStarPromptState",
+            json!({}),
+            cx,
+        );
         self.fetch_rpc_into("_onboarding_done", "config.get", json!({ "key": "/app/onboardingCompleted" }), cx);
         self.fetch_rpc_into("_stats_layout_pref", "config.get", json!({ "key": "/stats/keyboardLayout" }), cx);
         // 全局搜索可直接编辑工具箱设置，首次打开设置中心也需要真实值。
@@ -2845,6 +2861,7 @@ impl SettingsAppView {
             }
             "capture" => {
                 self.fetch_rpc_into("capture", "capture.getSettings", json!({}), cx);
+                self.fetch_rpc_into("_editable_layers_stats", "capture.getEditableLayersStats", json!({}), cx);
                 self.fetch_rpc_into("recording", "recording.getSettings", json!({}), cx);
                 self.fetch_rpc_into("ocr", "ocr.getSettings", json!({}), cx);
                 self.fetch_rpc_into("_rec_caps", "recording.getCapabilities", json!({}), cx);
@@ -3039,35 +3056,6 @@ pub(super) fn plan_process_icon_batches(
     pending.chunks(MAX_BATCH).map(|c| c.to_vec()).collect()
 }
 
-/// 统计当前反馈弹窗已附加截图数量（与 settings_modals.rs 的 `fb_screenshots_json` / `fb_screenshot_uri` 协议对齐）
-fn count_feedback_screenshots_from_strings(ui_strings: &HashMap<String, String>) -> usize {
-    if let Some(raw_json) = ui_strings
-        .get("fb_screenshots_json")
-        .map(String::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw_json) {
-            return arr
-                .iter()
-                .filter(|item| {
-                    item.get("dataUri")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty())
-                })
-                .count()
-                .min(5);
-        }
-    }
-    if ui_strings
-        .get("fb_screenshot_uri")
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        1
-    } else {
-        0
-    }
-}
-
 /// 解析 C++ stats.getHistory 返回的 JSON Object (`{ "YYYY-MM-DD": DailyStats }`) 为按日期升序数组
 pub(super) fn parse_stats_history_value(v: &Value) -> Vec<Value> {
     if let Some(obj) = v.as_object() {
@@ -3254,6 +3242,9 @@ impl SettingsAppView {
                         self.active_modal = Some(ActiveModal::WhatsNew);
                     }
                 }
+                pages_system::STAR_PROMPT_UI_KEY => {
+                    self.ui_values.insert(pages_system::STAR_PROMPT_UI_KEY.into(), v);
+                }
                 settings_modals::FB_HISTORY_DOMAIN_KEY => {
                     self.ui_flags.remove(settings_modals::FB_HISTORY_REFRESHING_KEY);
                     let has_items = v
@@ -3383,6 +3374,9 @@ impl SettingsAppView {
                 }
                 "_rec_caps" => {
                     self.rec_capabilities = v;
+                }
+                "_editable_layers_stats" => {
+                    self.editable_layers_stats = v;
                 }
                 "_history" => {
                     if let Some(arr) = v.as_array() {
@@ -6584,6 +6578,11 @@ impl SettingsAppView {
                     .child(wrapped_control),
             )
         };
+        if def.id == "cap-keep-editable-layers" {
+            shell = shell
+                .gap(px(10.0))
+                .child(self.render_capture_editable_layers_cache_strip(pal, cx));
+        }
         shell.into_any_element()
     }
 
@@ -7222,6 +7221,10 @@ impl Render for SettingsAppView {
             .pt(px(14.0))
             .pb(px(48.0))
             .gap(px(16.0))
+            .when_some(
+                if !searching { self.render_nav_return_banner(pal, cx) } else { None },
+                |c, el| c.child(el),
+            )
             // 搜索命中已停用模块一键启用卡片（扁平无套盒，全面支持 RTL）
             .when(!disabled_hit_pages.is_empty(), |col| {
                 col.child(
@@ -7314,6 +7317,15 @@ impl Render for SettingsAppView {
             .when_some(workbench_el, |c, el| c.child(el))
             .children(bottom_section_cards)
             .when_some(wm_snap_excluded_tail, |c, el| c.child(el))
+            // 价值兑现后的非模态 GitHub Star 轻横幅（零弹窗打断、零红点、点击即全局收敛）
+            .when_some(
+                if !searching && !self.modified_only {
+                    self.render_settings_star_prompt_banner(pal, cx)
+                } else {
+                    None
+                },
+                |c, el| c.child(el),
+            )
             // 仅看已修改态下本页已全部恢复默认时的友好空态引导（避免留下空白画布）
             .when(
                 !searching

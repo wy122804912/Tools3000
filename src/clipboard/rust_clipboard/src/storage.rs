@@ -27,7 +27,8 @@ const MAGIC: &[u8; 8] = b"T3KCLIP1";
 const FORMAT_VERSION_V1: u32 = 1;
 const FORMAT_VERSION_V2: u32 = 2;
 const FORMAT_VERSION_V3: u32 = 3;
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION_V4: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STRING_FIELD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -144,6 +145,7 @@ fn encode_snapshot(
         write_str_field(&mut payload, &e.note);
         payload.extend_from_slice(&e.deleted_at_ms.to_le_bytes());
         payload.extend_from_slice(&e.pin_order.to_le_bytes());
+        write_str_field(&mut payload, &e.source_group_key);
     }
 
     let checksum = fnv1a_64(&payload);
@@ -294,6 +296,7 @@ fn load_snapshot_file(path: &Path) -> Option<LoadedSnapshot> {
     if ver != FORMAT_VERSION_V1
         && ver != FORMAT_VERSION_V2
         && ver != FORMAT_VERSION_V3
+        && ver != FORMAT_VERSION_V4
         && ver != FORMAT_VERSION
     {
         return None;
@@ -354,10 +357,15 @@ fn load_snapshot_file(path: &Path) -> Option<LoadedSnapshot> {
         } else {
             0
         };
-        let pin_order = if ver >= FORMAT_VERSION {
+        let pin_order = if ver >= FORMAT_VERSION_V4 {
             read_u64(body, &mut pos)? as i64
         } else {
             0
+        };
+        let source_group_key = if ver >= FORMAT_VERSION {
+            read_str_field(body, &mut pos)?
+        } else {
+            String::new()
         };
 
         if id >= next_id {
@@ -385,6 +393,7 @@ fn load_snapshot_file(path: &Path) -> Option<LoadedSnapshot> {
             rtf_rel_path,
             note,
             deleted_at_ms,
+            source_group_key,
             search_blob_lower: String::new(),
         };
         entry.rebuild_derived_fields();

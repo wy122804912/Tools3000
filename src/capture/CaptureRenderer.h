@@ -27,13 +27,18 @@ public:
     static constexpr UINT kLayeredPresentMsg = WM_APP + 0x35;
     static constexpr UINT_PTR kFramePacingTimerId = 0x5CE9;
 
-    bool initialize(HWND hwnd, CaptureState& state, bool useLayeredPerPixelAlpha = false);
+    bool initialize(
+        HWND hwnd,
+        CaptureState& state,
+        bool useLayeredPerPixelAlpha = false,
+        bool useTransparentComposition = false);
     bool initializeViewports(
         HWND primaryHwnd,
         const std::vector<std::pair<HWND, CaptureMonitorViewportSpec>>& viewports,
         const CaptureMultiMonitorPlan& plan,
         CaptureState& state,
-        bool useLayeredPerPixelAlpha = false);
+        bool useLayeredPerPixelAlpha = false,
+        bool useTransparentComposition = false);
     void shutdown();
     /// Release HWND/render-target resources while retaining thread-safe,
     /// device-independent factories for the next capture.
@@ -43,10 +48,15 @@ public:
     void invalidateDisplayPalette() {
         m_displayPalette.invalidate();
         m_themeColorsInitialized = false;
+        invalidateToolbarDragSceneCache();
         markAllViewportsDirty();
         invalidate(true);
     }
     bool isLayeredPerPixelAlpha() const noexcept { return m_useLayeredDcTarget; }
+    bool isTransparentComposition() const noexcept { return m_transparentComposition; }
+    bool isTransparentOverlay() const noexcept { return m_useLayeredDcTarget || m_transparentComposition; }
+    bool isSoftwareAdapter() const noexcept { return m_isSoftwareAdapter; }
+    void invalidateToolbarDragSceneCache() noexcept;
     void clearLayeredPresentPosted() noexcept { m_layeredPresentPosted = false; }
     bool isMultiViewportActive() const noexcept { return m_viewports.size() > 1; }
     bool isUsingDirectComposition() const noexcept { return m_dcompDevice != nullptr && (!m_viewports.empty() || m_singleDcompTarget != nullptr); }
@@ -73,9 +83,13 @@ public:
     bool needsRender() const { return m_needsRender; }
     void clearNeedsRender() { m_needsRender = false; }
     bool updateScreenBitmap(const cv::Mat& image);
+    /// 供非模态透明编辑浮层在窗口显现前抓取指定物理屏幕区域的轻磨砂毛玻璃背板（不触碰 m_screenBitmap）
+    void updateBlurredBackdropForScreenRect(const RECT& screenRect);
     
     void markMarkupDirty() {
         endElementDragSprite();
+        ++m_markupRevision;
+        invalidateToolbarDragSceneCache();
         m_markupCacheDirty = true;
         m_needsRender = true;
     }
@@ -95,7 +109,9 @@ private:
     void releaseLayeredSurface() noexcept;
     bool beginLayeredFrame(CaptureState& state) noexcept;
     HRESULT commitLayeredFrame(const CaptureState& state) noexcept;
+    void syncTransparentHitRegion(const CaptureState& state) noexcept;
     HRESULT endAndPresentFrame(const CaptureState& state) noexcept;
+    ID2D1BitmapBrush* ensureCheckerboardBrush(bool darkTheme);
     void drawModelessPinBackdrop(const D2D1_RECT_F& selRect, CaptureState& state);
     bool createTextFormatsForScale(float scale);
 
@@ -148,6 +164,8 @@ private:
         Microsoft::WRL::ComPtr<ID2D1Bitmap1> targetBitmap;
         Microsoft::WRL::ComPtr<ID2D1Bitmap> screenBitmap;
         Microsoft::WRL::ComPtr<ID2D1Bitmap1> dimmedScreenBitmap;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> toolbarDragSceneCache;
+        multi_monitor_policy::ToolbarDragSceneCacheKey toolbarDragSceneCacheKey{};
         std::vector<BitmapTile> screenTiles;
         int screenTilesW = 0;
         int screenTilesH = 0;
@@ -171,6 +189,12 @@ private:
     bool uploadMultiViewportBitmaps(const cv::Mat& bgra, D2D1_ALPHA_MODE alphaMode);
     bool bakeViewportDimmedBitmap(MonitorViewportSurface& vp);
     void ensureLoupeGridBitmap(float scale);
+    void renderSelectedStaticSceneLayer(
+        const D2D1_RECT_F& selRect,
+        CaptureState& state,
+        const MonitorViewportSurface* activeVp);
+    bool ensureViewportToolbarDragSceneCache(CaptureState& state, MonitorViewportSurface& vp);
+    bool ensureSingleTargetToolbarDragSceneCache(CaptureState& state);
     void renderLogicalScene(CaptureState& state, const MonitorViewportSurface* activeVp);
     void renderAllDirtyViewports(CaptureState& state, HWND onlyViewportHwnd);
     void drawViewportScreenBase(const MonitorViewportSurface* vp, bool dimmed);
@@ -183,6 +207,10 @@ private:
     HRESULT presentViewportSwapChain(
         MonitorViewportSurface& vp,
         const CaptureViewportDirtyPlan& dirtyPlan) noexcept;
+    void drawDebugDirtyRectsOverlay(
+        const CaptureViewportDirtyPlan& dirtyPlan,
+        int viewportW,
+        int viewportH) noexcept;
     void resolveMonitorBoundsInCanvas(float canvasX, float canvasY, D2D1_SIZE_F surfaceSize,
                                       D2D1_RECT_F& outMonitorRect, D2D1_RECT_F& outWorkRect) const;
     bool rebuildBitmapTiles(const cv::Mat& bgra, D2D1_ALPHA_MODE alphaMode,
@@ -246,6 +274,9 @@ private:
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> m_hwndRenderTarget;
     Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> m_dcRenderTarget;
     bool m_useLayeredDcTarget = false;
+    bool m_transparentComposition = false;
+    bool m_transparentHitRegionApplied = false;
+    std::vector<RECT> m_lastTransparentHitRects;
     bool m_layeredPresentPosted = false;
     bool m_layeredHasPresentedOnce = false;
     HDC m_layeredDc = nullptr;
@@ -259,6 +290,10 @@ private:
     D2D1_RECT_F m_lastFloatingToastRect{};
     Microsoft::WRL::ComPtr<ID2D1Bitmap> m_screenBitmap;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> m_blurredBackdropBitmap;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> m_checkerTileBitmap;
+    Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_checkerTileBrush;
+    bool m_checkerTileDark = false;
+    bool m_checkerTileValid = false;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> m_markupCacheBitmap;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> m_historyBitmap;
     std::vector<BitmapTile> m_historyTiles;
@@ -329,6 +364,8 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_infoTextBrush;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_crosshairBrush;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_windowHighlightBrush;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_debugDirtyStrokeBrush;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_debugDirtyFillBrush;
     Microsoft::WRL::ComPtr<IDWriteFactory> m_dwriteFactory;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_infoTextFormat;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_hudPrimaryFormat;
@@ -341,6 +378,10 @@ private:
     float m_textScale = 0.0f;
     bool m_themeColorsInitialized = false;
     bool m_cachedHudDark = false;
+    bool m_isSoftwareAdapter = false;
+    uint64_t m_markupRevision = 0;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> m_singleToolbarDragSceneCache;
+    multi_monitor_policy::ToolbarDragSceneCacheKey m_singleToolbarDragSceneCacheKey{};
 };
 
 } // namespace tools3000::capture

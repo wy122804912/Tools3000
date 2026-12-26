@@ -631,6 +631,20 @@ const CAP_OVERLAY_RENDERER_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "dcomp", label_key: "capture.overlayRendererDcomp", fallback_zh: "DirectComposition 硬件", fallback_en: "DirectComposition" },
     ChoiceOption { value: "software", label_key: "capture.overlayRendererSoftware", fallback_zh: "软件兼容 (D2D)", fallback_en: "Software (D2D)" },
 ];
+const CAP_REANNOTATE_CLIPBOARD_POLICY_CHOICES: &[ChoiceOption] = &[
+    ChoiceOption {
+        value: "append",
+        label_key: "capture.reannotateClipboardAppend",
+        fallback_zh: "追加为新记录（默认）",
+        fallback_en: "Append as New Entry (Default)",
+    },
+    ChoiceOption {
+        value: "replace_base",
+        label_key: "capture.reannotateClipboardReplaceBase",
+        fallback_zh: "按底图覆盖仅留最新",
+        fallback_en: "Replace Latest by Base Image",
+    },
+];
 const BEAUTY_STYLE_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "canvas", label_key: "", fallback_zh: "渐变美学画布", fallback_en: "Gradient Canvas" },
     ChoiceOption { value: "macos_window", label_key: "", fallback_zh: "macOS 窗口外壳", fallback_en: "macOS Window" },
@@ -1251,6 +1265,66 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_toggle!("cap-copy-color-exit", "capture", "screenshot", "选区与交互行为", "Selection & Behavior", SettingLevel::Standard, "capture", "copyColorAutoExit", "capture.updateSettings", "true", "取色复制后自动退出截图", "Auto-Exit After Copying Color", "未框选时按 C 复制色值后自动退出截图界面", "Exit capture overlay after pressing C to copy color before selection", "copyColorAutoExit color picker c copy exit quse se zhi tuichu"),
     def_toggle!("cap-scroll-auto", "capture", "screenshot", "选区与交互行为", "Selection & Behavior", SettingLevel::Standard, "capture", "scrollAutoStart", "capture.updateSettings", "false", "长截图进入后自动向下滚动", "Auto-Scroll on Scrolling Capture Start", "开启后进入长截图立即自动滚动，关闭则先手动就绪", "Start scrolling automatically on entry; off waits in manual mode", "scrollAutoStart long capture manual arrow key changjietu"),
     def_toggle!("cap-persist-history", "capture", "screenshot", "保存与输出策略", "Output & Save Policy", SettingLevel::Standard, "capture", "persistHistory", "capture.updateSettings", "true", "重启后保留截图历史", "Persist Capture History Across Restarts", "本地缓存近期截图（上限 120MB），关闭则退出不留痕", "Cache recent screenshots locally (up to 120 MB); turn off for zero trace", "persistHistory history capture restart chongqi jietulishi"),
+    SettingDef {
+        id: "cap-keep-editable-layers",
+        page_id: "capture",
+        tab_id: "screenshot",
+        section_zh: "标注与二次编辑",
+        section_en: "Annotation & Re-Editing",
+        level: SettingLevel::Standard,
+        kind: ControlKind::Toggle,
+        domain: "capture",
+        field_path: "keepEditableLayers",
+        rpc_method: "capture.updateSettings",
+        default_json: "true",
+        label_key: "capture.keepEditableLayersTitle",
+        desc_key: "capture.keepEditableLayersDesc",
+        fallback_zh: "保留已标注截图的可编辑图层",
+        fallback_en: "Keep Editable Annotation Layers",
+        desc_fallback_zh: "关闭后不再本地留存未打码原图，隐私更稳妥（开启时最多保留 100 份 / 120 MB，剪贴板删除时自动联动清理）",
+        desc_fallback_en: "Turn off to stop keeping unredacted originals locally (when on, caches up to 100 items / 120 MB and auto-clears on clipboard delete)",
+        keywords: "keepEditableLayers editable layer sidecar reannotate privacy mosaic redact 标注 图层 二次编辑 隐私 打码 原图 缓存",
+        min_val: 0,
+        max_val: 0,
+        step_val: 1,
+        unit: "",
+        choices: &[],
+        hotkey_or_action: "",
+        secondary_action: "",
+        danger_action: false,
+        depends_on: None,
+        locked_by_flag: None,
+    },
+    SettingDef {
+        id: "cap-reannotate-clipboard-policy",
+        page_id: "capture",
+        tab_id: "screenshot",
+        section_zh: "标注与二次编辑",
+        section_en: "Annotation & Re-Editing",
+        level: SettingLevel::Standard,
+        kind: ControlKind::Choice,
+        domain: "capture",
+        field_path: "reannotateClipboardPolicy",
+        rpc_method: "capture.updateSettings",
+        default_json: "\"append\"",
+        label_key: "capture.reannotateClipboardPolicyTitle",
+        desc_key: "capture.reannotateClipboardPolicyDesc",
+        fallback_zh: "重复编辑同一底图时的剪贴板记录",
+        fallback_en: "Clipboard Entry on Re-Annotating Same Image",
+        desc_fallback_zh: "二次编辑同一张截图并写入剪贴板时，选择追加为新历史版本或原位覆盖同底图旧记录",
+        desc_fallback_en: "Choose whether re-annotating the same screenshot appends a new clipboard entry or updates the existing one in place",
+        keywords: "reannotateClipboardPolicy append replace_base clipboard reannotate version history 重复编辑 同一底图 剪贴板 追加 覆盖",
+        min_val: 0,
+        max_val: 0,
+        step_val: 1,
+        unit: "",
+        choices: CAP_REANNOTATE_CLIPBOARD_POLICY_CHOICES,
+        hotkey_or_action: "",
+        secondary_action: "",
+        danger_action: false,
+        depends_on: None,
+        locked_by_flag: None,
+    },
     def_choice!("cap-format", "capture", "screenshot", "保存与输出策略", "Output & Save Policy", SettingLevel::Essential, "capture", "format", "capture.updateSettings", "\"png\"", CAP_FORMAT_CHOICES, "默认图片格式", "Image Format", "无损 PNG 或高压缩 JPG / WebP", "Image encoding format", "format png jpg webp bmp"),
     def_int!("cap-quality", "capture", "screenshot", "保存与输出策略", "Output & Save Policy", SettingLevel::Standard, "capture", "quality", "capture.updateSettings", "90", 70, 100, 5, "%", "JPG / WebP 压缩质量", "Compression Quality", "数值越高画质越清晰，体积略增（仅 JPG / WebP 生效）", "Lossy compression quality", "quality jpg webp")
         .with_dep("cap-format", DepCondition::OneOf(&["jpg", "webp"]), DepUnmetBehavior::Hide, "仅在默认格式为 JPG / WebP 时生效", "Only active when default format is JPG / WebP"),
@@ -1839,7 +1913,7 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_toggle!("srch-takeover-wins", "search", "general", "呼出热键与窗口行为", "Hotkeys & Window Behavior", SettingLevel::Standard, "search", "takeoverWinS", "search.saveSettings", "false", "接管系统 Win+S 快捷键", "Take Over System Win+S Shortcut", "开启后按 Win+S 直接呼出 Tools3000 搜索，关闭立即还原", "Open Tools3000 Search on Win+S; restores Windows Search when off", "takeoverWinS win+s windows search"),
     def_hotkey!("srch-hk-folder", "search", "general", "呼出热键与窗口行为", "Hotkeys & Window Behavior", SettingLevel::Standard, "Search In Current Folder", "限定当前目录极速搜索快捷键", "Search In Current Folder Shortcut", "在资源管理器中一键只搜当前文件夹内部文件", "Search strictly within active Explorer folder", "folder search hotkey"),
     def_text!("srch-preview-sc", "search", "general", "呼出热键与窗口行为", "Hotkeys & Window Behavior", SettingLevel::Standard, "search", "previewShortcut", "search.saveSettings", "\"Alt+P\"", "搜索结果快速预览快捷键", "Quick Preview Shortcut", "在搜索窗口内快速打开/关闭 QuickLook 预览面板（默认 Alt+P）", "Shortcut inside Search to toggle QuickLook preview", "previewShortcut quicklook"),
-    def_toggle!("srch-hide-blur", "search", "general", "呼出热键与窗口行为", "Hotkeys & Window Behavior", SettingLevel::Essential, "search", "hideOnBlur", "search.saveSettings", "false", "点击窗外失焦时自动隐藏", "Auto-Hide on Focus Loss", "类似 Listary / uTools，点击外部立即收起", "Hide search window when clicking outside", "search hideOnBlur"),
+    def_toggle!("srch-hide-blur", "search", "general", "呼出热键与窗口行为", "Hotkeys & Window Behavior", SettingLevel::Essential, "search", "hideOnBlur", "search.saveSettings", "false", "点击窗外失焦时自动隐藏", "Auto-Hide on Focus Loss", "点击搜索窗口外部区域时立即自动收起", "Hide search window when clicking outside", "search hideOnBlur"),
     def_toggle!("srch-hide-open", "search", "general", "呼出热键与窗口行为", "Hotkeys & Window Behavior", SettingLevel::Essential, "search", "hideOnOpen", "search.saveSettings", "false", "回车打开目标文件后自动隐藏", "Hide After Opening Item", "启动程序或打开文档后自动收起搜索框", "Dismiss search after launching result", "search hideOnOpen"),
     def_toggle!("srch-clear-show", "search", "general", "呼出热键与窗口行为", "Hotkeys & Window Behavior", SettingLevel::Standard, "search", "clearQueryOnShow", "search.saveSettings", "false", "每次呼出清空上次输入关键词", "Clear Query on Open", "关闭则自动全选上次关键词方便接着查或直接覆盖", "Reset search text each time opened", "clearQueryOnShow"),
     def_toggle!("srch-bypass-fs", "search", "general", "呼出热键与窗口行为", "Hotkeys & Window Behavior", SettingLevel::Standard, "search", "autoBypassFullscreen", "search.saveSettings", "true", "全屏应用自动避让搜索热键", "Auto-Bypass Fullscreen", "全屏游戏或观影中自动静默搜索热键防止误切桌面", "Avoid opening Search over fullscreen apps", "autoBypassFullscreen"),
@@ -1882,7 +1956,7 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_choice!("srch-ranking", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Standard, "search", "rankingProfile", "search.saveSettings", "\"balanced_frecency\"", SEARCH_RANKING_CHOICES, "智能排序权重档案", "Result Ranking Profile", "选择启动器优先、文件优先或书签与开发排序预设", "Choose Launcher First, Files First, or Bookmarks & Dev preset", "rankingProfile frecency"),
     def_toggle!("srch-path", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Advanced, "search", "matchPath", "search.saveSettings", "false", "默认同时匹配完整父目录路径", "Match Full Path", "关闭则优先精准匹配文件名，结果更干净", "Match directory path in addition to filename", "matchPath"),
     def_toggle!("srch-case", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Advanced, "search", "caseSensitive", "search.saveSettings", "false", "默认区分大小写", "Case Sensitive", "开启后严格区分英文大小写", "Case-sensitive filename matching", "caseSensitive"),
-    def_choice!("srch-def-cat", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Standard, "search", "defaultCategory", "search.saveSettings", "\"all\"", SEARCH_CAT_CHOICES, "呼出默认搜索分类", "Default Category", "打开搜索窗时默认选中的标签页", "Default tab on open", "defaultCategory")
+    def_choice!("srch-def-cat", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Standard, "search", "defaultCategory", "search.saveSettings", "\"all\"", SEARCH_CAT_CHOICES, "呼出默认搜索分类", "Default Category", "打开搜索窗时默认选中的标签页", "Default tab on open", "defaultCategory defaultPinnedSearchId 呼出默认范围 常用搜索 pinned default scope")
         .with_dep("srch-def-mode", DepCondition::NotEquals("content"), DepUnmetBehavior::Hide, "仅搜正文内容模式不区分默认分类", "Content-only search mode ignores default category"),
     def_path!("srch-wechat-dir", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Standard, "search", "wechatFilesPath", "search.saveSettings", "打开目录", "微信文件目录", "WeChat Files Directory", "用于搜索栏「微信」分类直接定位的本地文件夹（例如 WeChat Files\\wxid_xxx\\FileStorage\\File）；留空时点击「微信」显示为空", "Local folder used by the WeChat category in Search (e.g. WeChat Files\\wxid_xxx\\FileStorage\\File); leave empty to show no results", "wechat weixin wx file dir path 微信 文件 目录 路径"),
     def_choice!("srch-icon", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Advanced, "search", "iconStyle", "search.saveSettings", "\"native\"", SEARCH_ICON_CHOICES, "结果列表图标风格", "Result Icon Style", "使用原生 Shell 缩略图标或极致轻量矢量图标", "Native Shell or vector icons", "iconStyle"),
@@ -1913,7 +1987,7 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_toggle!("dlg-inline", "dialog_enhancer", "behavior", "内嵌即打即搜与系统集成", "Inline Search & System Recent", SettingLevel::Standard, "dialog", "inlineSearchEnabled", "dialog.updateConfig", "true", "对话框内嵌极速路径搜索浮窗", "Inline Path Search", "直接在文件框里打字搜全盘目录毫秒跳转", "Search folders inline inside dialogs", "inlineSearchEnabled"),
     def_text!("dlg-hk-inline", "dialog_enhancer", "behavior", "内嵌即打即搜与系统集成", "Inline Search & System Recent", SettingLevel::Standard, "dialog", "inlineSearchHotkey", "dialog.updateConfig", "\"Ctrl+Shift+G\"", "内嵌路径搜索热键", "Inline Search Hotkey", "仅在文件对话框前台生效（默认 Ctrl+Shift+G），清空即禁用", "Scoped inline search shortcut inside dialogs", "inlineSearchHotkey ctrl+shift+g")
         .with_dep("dlg-inline", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先启用对话框内嵌路径搜索", "Enable Inline Path Search first"),
-    def_toggle!("dlg-type-dlg", "dialog_enhancer", "behavior", "内嵌即打即搜与系统集成", "Inline Search & System Recent", SettingLevel::Advanced, "dialog", "directTypeInDialog", "dialog.updateConfig", "true", "文件对话框空白处直接打字呼出搜索", "Direct Type-to-Search in Dialog", "无需快捷键，直接敲字母即可即搜即跳", "Start typing directly inside file dialogs", "directTypeInDialog"),
+    def_toggle!("dlg-type-dlg", "dialog_enhancer", "behavior", "内嵌即打即搜与系统集成", "Inline Search & System Recent", SettingLevel::Advanced, "dialog", "directTypeInDialog", "dialog.updateConfig", "false", "打开/保存窗口中直接打字搜索", "Type to Search in File Dialogs", "选中文件列表时直接敲字母即可快速搜文件并跳转（不影响文件名输入框与重命名）", "Start typing in a file dialog's file list to search and jump directly (does not affect filename inputs or renaming)", "directTypeInDialog"),
     def_toggle!("dlg-sys-rec", "dialog_enhancer", "behavior", "内嵌即打即搜与系统集成", "Inline Search & System Recent", SettingLevel::Standard, "dialog", "includeSystemRecent", "dialog.updateConfig", "true", "「最近」菜单融合 Windows 系统最近位置", "Merge Windows Recent Locations", "合并系统历史打开过的文件夹记录", "Include Windows Recent folders", "includeSystemRecent"),
     SettingDef {
         id: "dlg-ctx-fav",
@@ -2633,6 +2707,13 @@ pub fn is_setting_locked(domains: &HashMap<String, Value>, def: &SettingDef) -> 
         .unwrap_or(false)
 }
 
+/// 判定该设置项是否已由对应页面的专属动态工作台统一接管渲染：
+/// - 常规页签视图下自动跳过重复静态 Schema 行（避免同一设置页出现两份同类控件）；
+/// - 保留完整 `SETTINGS_SCHEMA` 元数据以支持 `Ctrl+K` 全局检索直达与「仅看已修改」追踪。
+pub fn is_workbench_owned_setting(id: &str) -> bool {
+    matches!(id, "srch-def-cat")
+}
+
 pub fn query_settings(
     domains: &HashMap<String, Value>,
     i18n: &SettingsI18n,
@@ -2652,6 +2733,9 @@ pub fn query_settings(
                 continue;
             }
             if !def.tab_id.is_empty() && !filter.sub_tab.is_empty() && def.tab_id != filter.sub_tab {
+                continue;
+            }
+            if !filter.modified_only && is_workbench_owned_setting(def.id) {
                 continue;
             }
         }

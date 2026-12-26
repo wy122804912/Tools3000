@@ -493,12 +493,9 @@ void renderToolbarCustomizerPopover(
     softAccentBg.a = isDark ? 0.15f : 0.09f;
     auto softAccentBrush = brush(softAccentBg);
     const auto titleRight = cz.more ? cz.closeBtnRect.left : cz.presetRects.front().left - 10.f * scale;
-    const bool scrollHint = cz.more && cz.hoveredRow >= 0 &&
-        static_cast<size_t>(cz.hoveredRow) < cz.rows.size() && cz.rows[cz.hoveredRow].id == "scroll";
-    label(scrollHint ? scrollDirectionHint(isZh) :
-          cz.more ? core::trWCstrFor(isZh, L"更多工具", L"More tools") : customize,
+    label(cz.more ? core::trWCstrFor(isZh, L"更多工具", L"More tools") : customize,
           {header.left + inset, header.top, titleRight, header.bottom},
-          textPrimary.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, scrollHint ? textFormat : titleFormat);
+          textPrimary.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, titleFormat);
     if (cz.hoveredClose) fill(cz.closeBtnRect, 7.f, hover.Get());
     icon(CaptureIconId::ActionCancel, (cz.closeBtnRect.left + cz.closeBtnRect.right) / 2,
          (header.top + header.bottom) / 2, 24.f, cz.hoveredClose ? iconHot.Get() : secondary.Get());
@@ -584,9 +581,11 @@ void renderToolbarCustomizerPopover(
             mutedBrush.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
 
         // 三列现代微圆角分组卡片底槽（消除老式白纸平铺感）
-        const wchar_t* titles[] = {isZh ? L"绘图标注" : L"Annotate",
-                                   isZh ? L"强调与编辑" : L"Effects & edits",
-                                   isZh ? L"识别与输出" : L"Capture & share"};
+        const wchar_t* titles[] = {
+            core::trWCstrFor(isZh, L"绘图标注", L"Annotate"),
+            core::trWCstrFor(isZh, L"强调与编辑", L"Effects & edits"),
+            core::trWCstrFor(isZh, L"识别与输出", L"Capture & share")
+        };
         const float colGap = 6.f * scale;
         const float colW = ((header.right - header.left) - 2.f * colGap) / 3.f;
         const float cardTop = header.bottom + 4.f * scale;

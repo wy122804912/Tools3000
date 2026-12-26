@@ -68,6 +68,17 @@ export function buildDraftUpdatePayload({ tag, title, notesBody, preRelease }) {
 }
 
 /**
+ * 解析当前发布通道模式，便于日志与 CI 审计清晰区分：
+ *   - beta-prerelease          : prerelease=true, make_latest="false"
+ *   - stable-rollout-no-latest : prerelease=false, make_latest="false"（灰度放量或非主架构）
+ *   - stable-latest            : prerelease=false, make_latest="true"（正式全量）
+ */
+export function resolveReleaseMode({ preRelease, makeLatest }) {
+  if (preRelease) return 'beta-prerelease';
+  return makeLatest ? 'stable-latest' : 'stable-rollout-no-latest';
+}
+
+/**
  * 构造原子转正发布 PATCH 载荷：显式重传 tag_name 并绑定不可变正式/预发布标记
  */
 export function buildPublishPayload({ tag, preRelease, makeLatest }) {
@@ -173,22 +184,44 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function ghApi(url, { token, method = 'GET', body = undefined, headers = {} } = {}) {
-  const res = await fetch(url, {
-    method,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'Tools3000-Release-Publisher/1.1',
-      ...headers,
-    },
-    body,
-  });
-  const text = await res.text();
-  let json = null;
-  try { json = text ? JSON.parse(text) : null; } catch {}
-  return { ok: res.ok, status: res.status, json, text };
+async function ghApi(url, { token, method = 'GET', body = undefined, headers = {}, maxAttempts = 4 } = {}) {
+  const canRetry = !body || typeof body === 'string' || Buffer.isBuffer(body) || body instanceof Uint8Array;
+  const attempts = canRetry ? Math.max(1, maxAttempts) : 1;
+  let lastError = null;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const res = await fetch(url, {
+        method,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28',
+          'User-Agent': 'Tools3000-Release-Publisher/1.2',
+          ...headers,
+        },
+        body,
+      });
+      const text = await res.text();
+      let json = null;
+      try { json = text ? JSON.parse(text) : null; } catch {}
+      if (!res.ok && attempt < attempts && (res.status === 429 || res.status >= 500)) {
+        const delayMs = attempt * 2000;
+        console.warn(`[WARN] GitHub API ${method} ${url} 返回 HTTP ${res.status}，${delayMs}ms 后执行第 ${attempt + 1}/${attempts} 次重试...`);
+        await sleep(delayMs);
+        continue;
+      }
+      return { ok: res.ok, status: res.status, json, text };
+    } catch (err) {
+      lastError = err;
+      if (attempt < attempts) {
+        const delayMs = attempt * 2000;
+        console.warn(`[WARN] GitHub API ${method} ${url} 网络瞬断 (${err?.message || err})，${delayMs}ms 后执行第 ${attempt + 1}/${attempts} 次重试...`);
+        await sleep(delayMs);
+        continue;
+      }
+    }
+  }
+  throw lastError || new Error(`GitHub API ${method} ${url} 请求失败`);
 }
 
 async function uploadAssetViaGhCli({ repo, tag, asset, proxyUrl, token }) {
@@ -388,7 +421,11 @@ async function main() {
     preRelease: opts.preRelease,
     makeLatest: opts.makeLatest,
   });
-  console.log(`[INFO] [Step 3/3] 原子发布并锁定 ${opts.tag} (draft=false, prerelease=${pubPayload.prerelease}, make_latest=${pubPayload.make_latest})...`);
+  const releaseMode = resolveReleaseMode({
+    preRelease: opts.preRelease,
+    makeLatest: opts.makeLatest,
+  });
+  console.log(`[INFO] [Step 3/3] 原子发布并锁定 ${opts.tag} (mode=${releaseMode}, draft=false, prerelease=${pubPayload.prerelease}, make_latest=${pubPayload.make_latest})...`);
   const pubRes = await ghApi(`${apiBase}/releases/${draft.id}`, {
     token,
     method: 'PATCH',
@@ -420,7 +457,7 @@ async function main() {
   if (Boolean(finalCheck.json.prerelease) !== Boolean(opts.preRelease)) {
     throw new Error(`发布后线上 prerelease 标志不匹配: expected=${opts.preRelease}, actual=${finalCheck.json.prerelease}`);
   }
-  console.log(`[OK] GitHub Release ${opts.tag} 原子发布并验真成功: ${finalCheck.json.html_url} (prerelease=${finalCheck.json.prerelease}, assets=${finalCheck.json.assets.length}, immutable=${finalCheck.json.immutable})`);
+  console.log(`[OK] GitHub Release ${opts.tag} 原子发布并验真成功: ${finalCheck.json.html_url} (mode=${releaseMode}, prerelease=${finalCheck.json.prerelease}, make_latest=${pubPayload.make_latest}, assets=${finalCheck.json.assets.length}, immutable=${finalCheck.json.immutable})`);
 }
 
 const isEntrypoint =

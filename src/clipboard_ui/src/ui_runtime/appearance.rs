@@ -2,42 +2,60 @@
 use super::*;
 
 pub(super) fn apply_i18n_and_theme_to_window(win: &ClipboardPopupWindow) {
-    let (dark, accent_col, font_family, is_rtl, ui_scale, locale, total_count, settings, queue, sel_cnt) =
-        match with_state(|st| {
-            let accent_col = resolve_accent_color(&st.accent_color, st.dark);
-            let bundled_noto = if font_loader::is_system_font_preferred(&st.font_family_pref) {
-                None
-            } else {
-                font_loader::cached_noto_sc_family()
-            };
-            let font_family = st
-                .locale
-                .lang
-                .primary_font_family(bundled_noto)
-                .to_string();
-            (
-                st.dark,
-                accent_col,
-                font_family,
-                st.locale.is_rtl,
-                st.ui_scale,
-                st.locale.clone(),
-                st.total_count,
-                st.settings.clone(),
-                st.queue_state.clone(),
-                st.list_model.inner.borrow().selection.selected_ids.len(),
-            )
-        }) {
-            Some(v) => v,
-            None => return,
+    let caps = tools3000_win32_shell::runtime_capabilities();
+    win32_host::sync_last_caps_revision(caps.revision);
+    let (
+        dark,
+        accent_col,
+        font_family,
+        is_rtl,
+        effective_ui_scale,
+        locale,
+        total_count,
+        settings,
+        queue,
+        sel_cnt,
+    ) = match with_state(|st| {
+        let accent_col =
+            resolve_clipboard_accent_color(&st.accent_color, st.dark, caps.high_contrast);
+        let effective_ui_scale =
+            resolve_clipboard_effective_ui_scale(st.ui_scale, caps.text_scale_factor);
+        st.list_model.inner.borrow_mut().ui_scale = effective_ui_scale;
+        let bundled_noto = if font_loader::is_system_font_preferred(&st.font_family_pref) {
+            None
+        } else {
+            font_loader::cached_noto_sc_family()
         };
+        let font_family = st
+            .locale
+            .lang
+            .primary_font_family(bundled_noto)
+            .to_string();
+        (
+            st.dark,
+            accent_col,
+            font_family,
+            st.locale.is_rtl,
+            effective_ui_scale,
+            st.locale.clone(),
+            st.total_count,
+            st.settings.clone(),
+            st.queue_state.clone(),
+            st.list_model.inner.borrow().selection.selected_ids.len(),
+        )
+    }) {
+        Some(v) => v,
+        None => return,
+    };
 
     let tokens = win.global::<ThemeTokens>();
     tokens.invoke_sync_palette(dark);
+    tokens.set_high_contrast(caps.high_contrast);
+    tokens.set_reduced_motion(caps.reduced_motion);
     tokens.set_accent(accent_col);
     tokens.set_font_family(SharedString::from(font_family));
     tokens.set_is_rtl(is_rtl);
-    tokens.set_ui_scale(ui_scale);
+    tokens.set_ui_scale(effective_ui_scale);
 
     let tr = win.global::<I18nStrings>();
     tr.set_popup_title(SharedString::from(locale.tr("popupTitle")));
@@ -76,6 +94,8 @@ pub(super) fn apply_i18n_and_theme_to_window(win: &ClipboardPopupWindow) {
     tr.set_action_pin_image(SharedString::from(locale.tr("actionPinImage")));
     tr.set_action_pin_to_screen(SharedString::from(locale.tr("actionPinToScreen")));
     tr.set_action_send_to_phone(SharedString::from(locale.tr("actionSendToPhone")));
+    let reannotate_label = SharedString::from(locale.tr("reannotateImageBtn"));
+    tr.set_action_reannotate(reannotate_label.clone());
     tr.set_action_ocr_image(SharedString::from(locale.tr("actionOcrImage")));
     tr.set_action_translate_image(SharedString::from(locale.tr("actionTranslateImage")));
     tr.set_action_pin(SharedString::from(locale.tr("actionPin")));
@@ -163,6 +183,8 @@ pub(super) fn apply_i18n_and_theme_to_window(win: &ClipboardPopupWindow) {
         )
     };
     win.set_detail_pin_image_label(SharedString::from(pin_img_label));
+    win.set_detail_reannotate_image_label(reannotate_label);
+    win.set_detail_editable_layers_badge(SharedString::from(locale.tr("editableLayersBadge")));
 
     sync_queue_bar_to_window(win, &locale, &settings, &queue);
     sync_selection_bar_to_window(win, &locale, sel_cnt);

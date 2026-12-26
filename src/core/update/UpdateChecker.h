@@ -143,6 +143,7 @@ public:
 
     /// Returns a JSON snapshot string of the latest update & download state.
     std::string getStateJsonString() const;
+    static std::filesystem::path resolveLatestPreUpgradeBackupDir();
 
     /// Returns a preview of the fork update request and disabled analytics slots
     /// that this installation would send (for Settings -> General -> Privacy transparency UI).

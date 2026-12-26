@@ -536,7 +536,7 @@ pub struct SearchHit {
     pub icon_request_path: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedSearchItem {
     pub id: String,
     pub name: String,
@@ -603,6 +603,7 @@ pub struct SearchUserSettings {
     pub web_search: WebSearchConfig,
     pub default_category: String,
     pub wechat_files_path: String,
+    pub default_pinned_search_id: String,
     pub pinyin_enabled: bool,
     pub match_path: bool,
     pub case_sensitive: bool,
@@ -649,6 +650,7 @@ pub struct SearchUserSettings {
     pub show_history_on_empty: bool, // 空态引导页是否展开「最近搜索历史」区（默认隐藏，顶栏时钟随时可用）
     pub explorer_type_to_search: bool, // 在资源管理器文件列表区直接打字自动搜索当前文件夹 (#278)
     pub prefs_hint_seen: bool, // 是否已首次打开过搜索设置抽屉（用于首次高亮胶囊与提示点一次性收敛）
+    pub seasonal: seasonal_decorations::SeasonalConfig, // 离线节日点缀配置（来自 /general/seasonal*）
 }
 
 impl Default for SearchUserSettings {
@@ -661,6 +663,7 @@ impl Default for SearchUserSettings {
             web_search: WebSearchConfig::default(),
             default_category: "all".into(),
             wechat_files_path: String::new(),
+            default_pinned_search_id: String::new(),
             pinyin_enabled: true,
             match_path: false,
             case_sensitive: false,
@@ -710,6 +713,7 @@ impl Default for SearchUserSettings {
             show_history_on_empty: false,
             explorer_type_to_search: false,
             prefs_hint_seen: false,
+            seasonal: seasonal_decorations::SeasonalConfig::default(),
         }
     }
 }
@@ -736,6 +740,8 @@ pub(super) struct RemoteSearchSyncSnapshot {
     default_search_mode: String,
     default_category: String,
     wechat_files_path: String,
+    default_pinned_search_id: String,
+    pinned_searches: Vec<PinnedSearchItem>,
     active_mode: &'static str,
     active_category: &'static str,
     pub(super) icon_style: String,
@@ -753,6 +759,7 @@ pub(super) struct RemoteSearchSyncSnapshot {
     explorer_type_to_search: bool,
     prefs_hint_seen: bool,
     web_search: WebSearchConfig,
+    pub(super) seasonal: seasonal_decorations::SeasonalConfig,
 }
 
 impl RemoteSearchSyncSnapshot {
@@ -782,6 +789,8 @@ impl RemoteSearchSyncSnapshot {
             default_search_mode: s.default_search_mode.clone(),
             default_category: s.default_category.clone(),
             wechat_files_path: s.wechat_files_path.clone(),
+            default_pinned_search_id: s.default_pinned_search_id.clone(),
+            pinned_searches: s.pinned_searches.clone(),
             active_mode,
             active_category,
             icon_style: s.icon_style.clone(),
@@ -799,6 +808,7 @@ impl RemoteSearchSyncSnapshot {
             explorer_type_to_search: s.explorer_type_to_search,
             prefs_hint_seen: s.prefs_hint_seen,
             web_search: s.web_search.clone(),
+            seasonal: s.seasonal.clone(),
         }
     }
 
@@ -818,7 +828,6 @@ impl RemoteSearchSyncSnapshot {
             || self.custom_excluded_file_patterns != next.custom_excluded_file_patterns
             || self.max_results != next.max_results
             || self.default_search_mode != next.default_search_mode
-            || self.default_category != next.default_category
             || self.wechat_files_path != next.wechat_files_path
             || self.active_mode != next.active_mode
             || self.active_category != next.active_category
@@ -842,6 +851,10 @@ impl RemoteSearchSyncSnapshot {
             || self.style_preset_chosen != next.style_preset_chosen
             || self.empty_query_mode != next.empty_query_mode
             || self.web_search != next.web_search
+            || self.default_category != next.default_category
+            || self.default_pinned_search_id != next.default_pinned_search_id
+            || self.pinned_searches != next.pinned_searches
+            || self.seasonal != next.seasonal
     }
 }
 
@@ -849,6 +862,7 @@ pub(super) fn apply_remote_settings_to_struct(s: &mut SearchUserSettings, val: &
     if !val.is_object() {
         return;
     }
+    s.seasonal.apply_from_json(val);
     if let Some(m) = val.get("defaultSearchMode").and_then(Value::as_str) {
         if matches!(m, "name" | "both" | "content") {
             s.default_search_mode = m.to_string();
@@ -880,7 +894,7 @@ pub(super) fn apply_remote_settings_to_struct(s: &mut SearchUserSettings, val: &
             s.web_search = WebSearchConfig::from_json(ws_val);
         }
     }
-    if let Some(cat) = val.get("defaultCategory").and_then(Value::as_str) {
+    let has_top_level_default_category = if let Some(cat) = val.get("defaultCategory").and_then(Value::as_str) {
         if !cat.is_empty() {
             s.default_category = if cat == "content" {
                 "all".into()
@@ -888,10 +902,19 @@ pub(super) fn apply_remote_settings_to_struct(s: &mut SearchUserSettings, val: &
                 cat.to_string()
             };
         }
-    }
+        true
+    } else {
+        false
+    };
     if let Some(wp) = val.get("wechatFilesPath").and_then(Value::as_str) {
         s.wechat_files_path = wp.trim().to_string();
     }
+    let has_top_level_default_pinned = if let Some(pid) = val.get("defaultPinnedSearchId").and_then(Value::as_str) {
+        s.default_pinned_search_id = pid.trim().to_string();
+        true
+    } else {
+        false
+    };
     if let Some(v) = val.get("pinyinEnabled").and_then(Value::as_bool) {
         s.pinyin_enabled = v;
     }
@@ -1041,6 +1064,22 @@ pub(super) fn apply_remote_settings_to_struct(s: &mut SearchUserSettings, val: &
                 s.default_search_mode = m.to_string();
             }
         }
+        if !has_top_level_default_category {
+            if let Some(cat) = prefs.get("defaultCategory").and_then(Value::as_str) {
+                if !cat.is_empty() {
+                    s.default_category = if cat == "content" {
+                        "all".into()
+                    } else {
+                        cat.to_string()
+                    };
+                }
+            }
+        }
+        if !has_top_level_default_pinned {
+            if let Some(pid) = prefs.get("defaultPinnedSearchId").and_then(Value::as_str) {
+                s.default_pinned_search_id = pid.trim().to_string();
+            }
+        }
         // 以顶层权威 maxResults 为单一事实源；仅当顶层缺席时兼容回退 uiPreferences.maxResultLimit，不再受旧枚举白名单覆写
         if !has_top_level_max_results {
             if let Some(lim) = prefs.get("maxResultLimit").and_then(Value::as_u64) {
@@ -1175,6 +1214,9 @@ pub(super) fn apply_remote_settings_to_struct(s: &mut SearchUserSettings, val: &
 
     if let Some(v) = val.get("explorerTypeToSearch").and_then(Value::as_bool) {
         s.explorer_type_to_search = v;
+    }
+    if let Some(ps_val) = val.get("pinnedSearches") {
+        s.pinned_searches = parse_pinned_searches_from_value(ps_val);
     }
     if let Some(pi_val) = val.get("pinnedItems") {
         s.pinned_items = super::pinned_items::parse_pinned_items_from_value(pi_val);
@@ -1576,7 +1618,7 @@ pub(super) const SYNTAX_GUIDE_ITEMS: &[SyntaxGuideItem] = &[
     SyntaxGuideItem { tab: "path", group: "仅文件", example: "file: *.pdf", desc: "仅匹配普通文件，自动排除同名文件夹", highlight: false },
     SyntaxGuideItem { tab: "path", group: "短语", example: "\"Program Files\"", desc: "双引号精确短语匹配（完美支持带空格路径）", highlight: false },
     SyntaxGuideItem { tab: "path", group: "全名精确", example: "exact:README.md", desc: "精确匹配完整文件名，排除部分子串干扰", highlight: false },
-    SyntaxGuideItem { tab: "path", group: "完整文件名", example: "wfn:Cargo.toml", desc: "Everything 原生 wfn: 精确完整文件名匹配", highlight: false },
+    SyntaxGuideItem { tab: "path", group: "完整文件名", example: "wfn:Cargo.toml", desc: "wfn: 精确匹配完整文件名（不含路径）", highlight: false },
     SyntaxGuideItem { tab: "path", group: "整词匹配", example: "ww:main", desc: "按单词边界精确匹配（不误中 remain/domain）", highlight: false },
     SyntaxGuideItem { tab: "path", group: "名称前缀", example: "startwith:2026", desc: "仅匹配文件名以指定字符开头的条目", highlight: false },
     SyntaxGuideItem { tab: "path", group: "名称后缀", example: "endwith:_v2", desc: "仅匹配文件名（不含扩展名）以指定字符结尾的条目", highlight: false },
@@ -1595,7 +1637,7 @@ pub(super) const SYNTAX_GUIDE_ITEMS: &[SyntaxGuideItem] = &[
     SyntaxGuideItem { tab: "meta_calc", group: "同大小重复", example: "sizedupe: size:>1mb", desc: "跨全盘查找体积相同的重复文件（支持同大小:、按体积降序成组对比）", highlight: true },
     SyntaxGuideItem { tab: "meta_calc", group: "同名重复", example: "dupe: *.pdf", desc: "跨全盘查找同名重复文件（支持重复:、同名紧挨排列方便对比）", highlight: false },
     SyntaxGuideItem { tab: "meta_calc", group: "文件体积", example: "size:>10mb", desc: "按体积筛选（支持 kb/mb/gb、区间 1mb..50mb 与 > < >= <=）", highlight: true },
-    SyntaxGuideItem { tab: "meta_calc", group: "体积档位", example: "size:gigantic", desc: "Everything 档位词（empty/tiny/small/medium/large/huge/gigantic）", highlight: false },
+    SyntaxGuideItem { tab: "meta_calc", group: "体积档位", example: "size:gigantic", desc: "按体积预设档位筛选（empty/tiny/small/medium/large/huge/gigantic）", highlight: false },
     SyntaxGuideItem { tab: "meta_calc", group: "修改时间", example: "dm:today", desc: "按修改日期筛选（today/yesterday/thisweek/2026-12）", highlight: true },
     SyntaxGuideItem { tab: "meta_calc", group: "相对日期", example: "dm:lastweek", desc: "支持 lastweek/lastmonth/lastyear/past7days/past30days/上周", highlight: false },
     SyntaxGuideItem { tab: "meta_calc", group: "创建时间", example: "dc:thisweek", desc: "按文件创建日期筛选（支持 dc:/datecreated:/创建日期:）", highlight: true },

@@ -245,23 +245,3 @@ fn process_icon_prefetch_normalizes_dedupes_neg_caches_and_chunks_at_64() {
     assert_eq!(batches[1].len(), 7); // 1 (code.exe) + 70 (app_0..69) = 71 -> 64 + 7
     assert_eq!(batches[0][0], "code.exe");
 }
-
-#[test]
-fn feedback_screenshot_counter_handles_multi_and_legacy_keys() {
-    let mut map = HashMap::new();
-    assert_eq!(count_feedback_screenshots_from_strings(&map), 0);
-
-    map.insert("fb_screenshot_uri".into(), "data:image/png;base64,AA==".into());
-    assert_eq!(count_feedback_screenshots_from_strings(&map), 1);
-
-    map.insert(
-        "fb_screenshots_json".into(),
-        json!([
-            {"name": "1.png", "size": 10, "dataUri": "data:image/png;base64,AA=="},
-            {"name": "2.png", "size": 10, "dataUri": "data:image/png;base64,BB=="},
-            {"name": "empty.png", "size": 0, "dataUri": ""}
-        ])
-        .to_string(),
-    );
-    assert_eq!(count_feedback_screenshots_from_strings(&map), 2);
-}

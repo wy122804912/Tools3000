@@ -1,5 +1,6 @@
 #pragma once
 #include "capture/CaptureBindings.h"
+#include "capture/FloatingGlassBar.h"
 #include "capture/ScrollCapture.h"
 #include "capture/ScrollFilmstripDockPolicy.h"
 #include "capture/CaptureActionShortcutsConfig.h"
@@ -273,6 +274,13 @@ private:
     void destroyStatusBanner() noexcept;
 
     // ── 悬浮控制栏、玻璃 Tooltip 与 Popover (ScrollCaptureOverlayControlBar.cpp) ──
+    static constexpr float kControlShadowPadXDip = 18.0f;
+    static constexpr float kControlShadowPadTopDip = 10.0f;
+    static constexpr float kControlShadowPadBottomDip = 24.0f;
+    int controlShadowPadX() const noexcept { return static_cast<int>(std::ceil(kControlShadowPadXDip * m_dpiScale)); }
+    int controlShadowPadTop() const noexcept { return static_cast<int>(std::ceil(kControlShadowPadTopDip * m_dpiScale)); }
+    int controlShadowPadBottom() const noexcept { return static_cast<int>(std::ceil(kControlShadowPadBottomDip * m_dpiScale)); }
+
     ScrollControlBarLayoutSnapshot rebuildLayout(
         int workWidth, const std::wstring& metricsStr, bool isPausedOrHold, ScrollMode mode);
     void updateControlPlacement(const RECT* thumbScreenRect);
@@ -530,7 +538,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteFactory> m_dwriteFactory;
     Microsoft::WRL::ComPtr<IDWriteTypography> m_tabularTypography;
     Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> m_renderTarget;
-    Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> m_controlRenderTarget;
+    Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> m_controlRenderTarget;
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> m_dockRenderTarget;
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> m_loupeRenderTarget;
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> m_popoverRenderTarget;
@@ -611,6 +619,9 @@ private:
     Microsoft::WRL::ComPtr<ID2D1Bitmap> m_dockBitmap;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> m_loupeSliceBitmap;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> m_d2dBitmap;
+    FloatingGlassBar::BackdropCache m_controlBackdropCache;
+    FloatingGlassBar::BackdropCache m_popoverBackdropCache;
+    FloatingGlassBar::BackdropCache m_tooltipBackdropCache;
     LayeredDibCache m_overlayDibCache{};
     LayeredDibCache m_controlDibCache{};
 };

@@ -733,11 +733,14 @@ std::vector<ButtonSpec> secondaryButtonSpecs(const CaptureState& state, bool zh)
                 const std::wstring fmtTag = dispHideLabel
                     ? std::wstring(tools3000::core::trWCstrFor(zh, L"圆点", L"Dot"))
                     : numberFormatToolbarTag(dispFmt);
+                const bool dispFill = (state.activeElement && state.activeElement->tool == MarkupTool::Number)
+                    ? state.activeElement->fill
+                    : ((state.currentTool == MarkupTool::Number) ? state.currentFillMode : state.fillModeForTool(MarkupTool::Number));
                 specs.push_back({ToolbarCommand::ResetNumberCounter, MarkupTool::Number, {}, L"", 28.0f, 0, LineStyle::Solid, ArrowStyle::Standard, false, false, true, false});
                 // 序号形状并排二选一分段槽：[圆标 | 方标]
                 specs.push_back({ToolbarCommand::ToggleNumberShape, MarkupTool::Number, {}, L"", 28.0f, static_cast<int>(NumberBadgeShape::Circle), LineStyle::Solid, ArrowStyle::Standard, dispShape == NumberBadgeShape::Circle, false, true, true});
                 specs.push_back({ToolbarCommand::ToggleNumberShape, MarkupTool::Number, {}, L"", 28.0f, static_cast<int>(NumberBadgeShape::RoundedSquare), LineStyle::Solid, ArrowStyle::Standard, dispShape == NumberBadgeShape::RoundedSquare, false, true, false});
-                specs.push_back({ToolbarCommand::ToggleFill, MarkupTool::Number, {}, L"", 28.0f, 0, LineStyle::Solid, ArrowStyle::Standard, state.currentFillMode, false, true, true});
+                specs.push_back({ToolbarCommand::ToggleFill, MarkupTool::Number, {}, L"", 28.0f, 0, LineStyle::Solid, ArrowStyle::Standard, dispFill, false, true, true});
                 specs.push_back({ToolbarCommand::ToggleNumberFormatDropdown, MarkupTool::Number, {}, fmtTag, 48.0f, dispHideLabel ? kNumberFormatHideLabelMenuId : static_cast<int>(dispFmt), LineStyle::Solid, ArrowStyle::Standard, false, true, true, false});
                 specs.push_back({ToolbarCommand::CycleStrokeWidth, MarkupTool::Number, {}, std::format(L"{}", state.currentStrokeWidth), 46.0f, state.currentStrokeWidth, LineStyle::Solid, ArrowStyle::Standard, false, false, true, false});
 
@@ -1901,11 +1904,6 @@ void rebuildCaptureToolbar(CaptureState& state, const D2D1_RECT_F& selectionRect
     state.toolbarLayoutValid = true;
 }
 
-const wchar_t* scrollDirectionHint(bool chinese) {
-    return tools3000::core::trWCstrFor(chinese, L"悬停可选 纵向 / 横向 / 全向",
-                                      L"Hover for vertical / horizontal / omni");
-}
-
 std::wstring tooltipForButton(
     const ToolbarButton& button,
     bool chinese,
@@ -1920,7 +1918,6 @@ std::wstring tooltipForButton(
         std::wstring title = cmd->title(chinese);
         if (id=="spotlight") title += chinese ? L" · 右键切换几何图形" : L" · Right-click for shapes";
         if (id=="rect" && button.hasDropdown) title += chinese ? L" · 右键切换聚光灯" : L" · Right-click for spotlight";
-        if (id=="scroll") title += std::wstring(L" · ") + scrollDirectionHint(chinese);
         if (id=="save") return bindings::saveDescription(chinese);
         if (id=="eraser") title = chinese ? L"标注橡皮擦 · 滚轮调大小" : L"Annotation Eraser · Wheel for size";
         if (button.command==ToolbarCommand::SelectTool && button.tool==MarkupTool::Blur)
@@ -2275,7 +2272,7 @@ D2D1_RECT_F calculateTooltipRect(const D2D1_RECT_F& buttonRect, float tw, float 
         return D2D1::RectF(tx, ty, tx + tw, ty + th);
     }
 
-    // 2. 水平主/副工具栏跨栏双向防遮挡弹出
+    // 2. 水平主/副工具栏跨栏双向防遮挡弹出（保留清晰呼吸间隙，优先不覆盖选区边线与内部边缘）
     float bcx = (buttonRect.left + buttonRect.right) * 0.5f;
     float minTx = vpLeft + 8.0f * safeScale;
     float maxTx = (std::max)(minTx, vpRight - tw - 8.0f * safeScale);
@@ -2287,19 +2284,39 @@ D2D1_RECT_F calculateTooltipRect(const D2D1_RECT_F& buttonRect, float tw, float 
     auto horizOverlaps = [&](const D2D1_RECT_F& bar) {
         return (tx < bar.right + 4.0f * safeScale) && (tx + tw > bar.left - 4.0f * safeScale);
     };
+    auto containsButton = [&](const D2D1_RECT_F& bar) {
+        if (bar.right <= bar.left || bar.bottom <= bar.top) return false;
+        const float bcy = (buttonRect.top + buttonRect.bottom) * 0.5f;
+        return (bcx >= bar.left - 4.0f * safeScale && bcx <= bar.right + 4.0f * safeScale &&
+                bcy >= bar.top - 4.0f * safeScale && bcy <= bar.bottom + 4.0f * safeScale);
+    };
+
+    // 定位按钮所属宿主工具栏的外框顶/底边，以面板真实外缘计呼吸间隙（避免贴死面板圆角边）
+    float hostTop = buttonRect.top;
+    float hostBottom = buttonRect.bottom;
+    bool hasHostBar = false;
+    if (hasPrimary && containsButton(primaryRect)) {
+        hostTop = (std::min)(hostTop, primaryRect.top);
+        hostBottom = (std::max)(hostBottom, primaryRect.bottom);
+        hasHostBar = true;
+    } else if (hasSecondary && containsButton(secondaryRect)) {
+        hostTop = (std::min)(hostTop, secondaryRect.top);
+        hostBottom = (std::max)(hostBottom, secondaryRect.bottom);
+        hasHostBar = true;
+    }
 
     // 检查按钮正上方/正下方是否紧贴着另一条工具栏（主栏或二级属性栏）
     bool barImmediatelyAbove = false;
     bool barImmediatelyBelow = false;
-    float combinedTop = buttonRect.top;
-    float combinedBottom = buttonRect.bottom;
+    float combinedTop = hostTop;
+    float combinedBottom = hostBottom;
 
     auto inspectBar = [&](const D2D1_RECT_F& bar) {
         if (bar.right <= bar.left || bar.bottom <= bar.top) return;
         combinedTop = (std::min)(combinedTop, bar.top);
         combinedBottom = (std::max)(combinedBottom, bar.bottom);
         if (!horizOverlaps(bar)) return;
-        // 若该 bar 位于当前按钮正上方紧邻区域（距离 <= 18*scale）
+        // 若该 bar 位于当前按钮正上方紧邻区域（距离 <= 22*scale）
         if (bar.bottom <= buttonRect.top + 4.0f * safeScale &&
             buttonRect.top - bar.bottom <= 22.0f * safeScale) {
             barImmediatelyAbove = true;
@@ -2313,31 +2330,44 @@ D2D1_RECT_F calculateTooltipRect(const D2D1_RECT_F& buttonRect, float tw, float 
     if (hasPrimary) inspectBar(primaryRect);
     if (hasSecondary) inspectBar(secondaryRect);
 
-    const float minTy = vpTop + edgePad;
-    const float maxTy = (std::max)(minTy, vpBottom - th - edgePad);
+    const float outerGap = hasHostBar ? (7.0f * safeScale) : gap;
+    const float safeEdgePad = (hasHostBar || hasPrimary || hasSecondary) ? (8.0f * safeScale) : edgePad;
+    const float minTy = vpTop + safeEdgePad;
+    const float maxTy = (std::max)(minTy, vpBottom - th - safeEdgePad);
+
+    const float upwardY = barImmediatelyAbove ? (combinedTop - th - outerGap) : (hostTop - th - outerGap);
+    const float downwardY = barImmediatelyBelow ? (combinedBottom + outerGap) : (hostBottom + outerGap);
+    const bool upwardFits = (upwardY >= minTy);
+    const bool downwardFits = (downwardY + th <= vpBottom - safeEdgePad);
+
+    const bool toolbarBelowSelection = selValid && (hostTop >= selRect.bottom - 4.0f * safeScale);
+    const bool toolbarAboveSelection = selValid && (hostBottom <= selRect.top + 4.0f * safeScale);
+    const bool upwardInvadesSelection = selValid &&
+        (upwardY < selRect.bottom + 2.0f * safeScale) &&
+        (upwardY + th > selRect.top - 2.0f * safeScale);
+
     float ty = 0.0f;
     if (barImmediatelyAbove && !barImmediatelyBelow) {
-        // 典型场景：二级属性栏位于主工具栏正下方 -> 优先向下弹出，绝不盖住上方主工具栏！
-        ty = buttonRect.bottom + gap;
-        if (ty + th > vpBottom - edgePad) {
-            ty = combinedTop - th - gap;
+        // 二级属性栏位于主工具栏正下方（或主栏在上方栏下方） -> 优先向下弹出，绝不遮挡上方工具栏
+        ty = downwardFits ? downwardY : upwardY;
+    } else if (toolbarBelowSelection && (!hasSecondary || upwardInvadesSelection)) {
+        // 主栏位于选区正下方：下方无二级栏，或向上弹出会切进选区底边/选区内部时，
+        // 若下方（跨过二级栏后）留有充裕屏幕空间则优先朝外向下弹出，彻底不压选区边线与屏幕顶边
+        if (downwardFits) {
+            ty = downwardY;
+        } else if (upwardFits) {
+            ty = upwardY;
+        } else {
+            ty = downwardY;
         }
+    } else if (toolbarAboveSelection && !barImmediatelyAbove) {
+        // 工具栏位于选区正上方 -> 优先朝外向上弹出，避免切入选区顶边；顶边不足再翻转跨栏向下
+        ty = upwardFits ? upwardY : downwardY;
     } else if (barImmediatelyBelow && !barImmediatelyAbove) {
-        // 典型场景：主工具栏下方紧贴二级属性栏 -> 优先向上弹出；顶部空间不足翻转时直接跨过二级属性栏底边！
-        ty = buttonRect.top - th - gap;
-        if (ty < minTy) {
-            ty = combinedBottom + gap;
-        }
-    } else if (selValid && buttonRect.top >= selRect.bottom - 4.0f * safeScale && !hasSecondary) {
-        ty = buttonRect.bottom + gap;
-        if (ty + th > vpBottom - edgePad) {
-            ty = combinedTop - th - gap;
-        }
+        // 无选区约束且下方紧贴二级栏 -> 优先向上弹出；顶部空间不足翻转时跨过二级栏底边
+        ty = upwardFits ? upwardY : downwardY;
     } else {
-        ty = buttonRect.top - th - gap;
-        if (ty < minTy) {
-            ty = combinedBottom + gap;
-        }
+        ty = upwardFits ? upwardY : downwardY;
     }
 
     ty = std::clamp(ty, minTy, maxTy);
@@ -2572,6 +2602,12 @@ void adjustPaletteColorByWheel(CaptureState& state, MarkupTool btnTool, int delt
             }
             applyAdjust(state.currentShapeFillColor);
             state.currentFillMode = true;
+            const MarkupTool shapeTool =
+                (state.activeElement &&
+                 (state.activeElement->tool == MarkupTool::Rectangle || state.activeElement->tool == MarkupTool::Ellipse))
+                    ? state.activeElement->tool
+                    : state.currentTool;
+            state.saveFillStyleForTool(shapeTool);
             if (state.activeElement && (state.activeElement->tool == MarkupTool::Rectangle || state.activeElement->tool == MarkupTool::Ellipse)) {
                 if (!state.activeElement->fill) {
                     state.activeElement->textOutlineColor = state.activeElement->color;

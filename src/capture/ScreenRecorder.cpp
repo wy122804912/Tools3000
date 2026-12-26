@@ -9,6 +9,7 @@
 #include "capture/ScreenRecorder.h"
 #include "capture/RecordEncoderPolicy.h"
 #include "capture/RecordEncodeWorker.h"
+#include "capture/SafeSwsScale.h"
 #include "capture/StudioVideoCompositor.h"
 #include "capture/WgcWindowCaptureBackend.h"
 #include "core/i18n/UiI18n.h"
@@ -1629,26 +1630,23 @@ RecordingCapabilities ScreenRecorder::capabilities() {
     RecordingCapabilities result;
     result.captureBackends = captureBackendCapabilities();
     result.audioDevices = AudioCapture::devices();
-    for (const auto format : {RecordFormat::MP4_H264, RecordFormat::MP4_H265,
-                              RecordFormat::WebM_VP9, RecordFormat::GIF}) {
+    result.encoderCapabilities = probeRecordingEncoderCapabilities();
+    const auto& ec = result.encoderCapabilities;
+    if (ec.nativeD3d11H264) result.encoders.push_back({"mp4_h264", kMfD3d11H264EncoderId, true});
+    if (ec.nativeD3d11Hevc) result.encoders.push_back({"mp4_h265", kMfD3d11HevcEncoderId, true});
+    for (const auto format : {RecordFormat::MP4_H264, RecordFormat::MP4_H265, RecordFormat::WebM_VP9, RecordFormat::GIF}) {
         for (const auto* codec : encoderCandidates(format)) {
-            result.encoders.push_back({formatId(format), codec->name,
-                                       isHardwareEncoderCodecName(codec->name)});
+            const bool mfHw = (std::strstr(codec->name, "hevc") != nullptr) ? ec.nativeD3d11Hevc : ec.nativeD3d11H264;
+            result.encoders.push_back({formatId(format), codec->name, resolveActualHardwareEncoderFlag(codec->name, 0, mfHw)});
         }
     }
     return result;
 }
 
-std::vector<std::string> ScreenRecorder::selectEncoderCandidateNames(
-    RecordFormat format,
-    bool softwareFallbackOnly) {
-    std::vector<std::string> names;
-    for (const auto* codec : encoderCandidates(format, softwareFallbackOnly)) {
-        if (codec && codec->name) {
-            names.emplace_back(codec->name);
-        }
-    }
-    return names;
+RecordingEncoderCapabilityReport ScreenRecorder::encoderCapabilities() { return probeRecordingEncoderCapabilities(); }
+
+std::vector<std::string> ScreenRecorder::selectEncoderCandidateNames(RecordFormat format, bool softwareFallbackOnly) {
+    return selectAvailableDualTrackEncoderNames(format, softwareFallbackOnly);
 }
 
 void ScreenRecorder::setStateCallback(RecordStateCallback callback) {
@@ -1764,6 +1762,7 @@ bool burnProgressBarIntoDirectGifFile(const std::filesystem::path& gifPath, int 
     AVPacket* pkt = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
     SwsContext* toBgr = nullptr;
+    SafeSwsScratchBuffer gifSwsScratch;
     const AVRational inTb = inFmt->streams[vIdx]->time_base;
 
     auto collectFrames = [&]() {
@@ -1778,11 +1777,8 @@ bool burnProgressBarIntoDirectGifFile(const std::filesystem::path& gifPath, int 
                     frame->width, frame->height, AV_PIX_FMT_BGR24,
                     SWS_POINT, nullptr, nullptr, nullptr);
             }
-            if (toBgr) {
-                cv::Mat bgr(frame->height, frame->width, CV_8UC3);
-                uint8_t* dstData[4] = {bgr.data, nullptr, nullptr, nullptr};
-                int dstLinesize[4] = {static_cast<int>(bgr.step[0]), 0, 0, 0};
-                sws_scale(toBgr, frame->data, frame->linesize, 0, frame->height, dstData, dstLinesize);
+            cv::Mat bgr;
+            if (toBgr && safeSwsScaleAvFrameToBgrMat(toBgr, frame, frame->width, frame->height, bgr, &gifSwsScratch)) {
                 const int64_t pts = (frame->best_effort_timestamp != AV_NOPTS_VALUE)
                     ? frame->best_effort_timestamp
                     : static_cast<int64_t>(frames.size());
@@ -2144,11 +2140,19 @@ bool ScreenRecorder::initializeEncoder(const RecordOptions& options, bool softwa
         static_cast<int64_t>(options.bitrateMbps) * 1'000'000LL,
         minAreaBitrate);
 
+    const auto mfHwProbe = (effectiveMode != RecordEncoderMode::SoftwareOnly &&
+        (options.format == RecordFormat::MP4_H264 || options.format == RecordFormat::MP4_H265))
+        ? probeMfD3d11HardwareEncoders() : MfHardwareEncoderProbeResult{};
     const AVCodec* codec = nullptr;
     AVCodecContext* codecCtx = nullptr;
+    int chosenMfPass = 0;
+    bool chosenMfHwVerified = false;
     for (const auto* candidate : effectiveCandidates) {
             const bool mediaFoundation = std::strstr(candidate->name, "_mf") != nullptr;
-            const int mfPasses = mediaFoundation ? 2 : 1; // pass 0: hw_encoding=1 显卡硬件直通; pass 1: 软件 MFT 兜底
+            const bool codecHasHwMft = mediaFoundation && ((std::strstr(candidate->name, "hevc") != nullptr)
+                ? mfHwProbe.hevcHardwareMftAvailable : mfHwProbe.h264HardwareMftAvailable);
+            if (mediaFoundation && effectiveMode == RecordEncoderMode::HardwareOnly && !codecHasHwMft) continue;
+            const int mfPasses = mediaFoundation ? ((effectiveMode == RecordEncoderMode::HardwareOnly) ? 1 : 2) : 1;
             const auto candidateStart = std::chrono::steady_clock::now();
             const auto candidateElapsedMs = [&]() noexcept {
                 return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - candidateStart).count();
@@ -2156,6 +2160,7 @@ bool ScreenRecorder::initializeEncoder(const RecordOptions& options, bool softwa
             bool mfTimedOut = false;
 
             for (int mfPass = 0; mfPass < mfPasses; ++mfPass) {
+                if (mediaFoundation && mfPass == 0 && !codecHasHwMft) continue;
                 if (mediaFoundation && candidateElapsedMs() >= 2500) {
                     LOG_WARN("ScreenRecorder: MFT candidate {} exceeded 2500ms budget before pass {}, skipping", candidate->name, mfPass);
                     break;
@@ -2271,6 +2276,8 @@ bool ScreenRecorder::initializeEncoder(const RecordOptions& options, bool softwa
             if (ret >= 0) {
                 codec = candidate;
                 codecCtx = attempt;
+                chosenMfPass = mfPass;
+                chosenMfHwVerified = mediaFoundation && (mfPass == 0) && codecHasHwMft;
                 break;
             }
             if (mfPass == mfPasses - 1 || mfTimedOut) {
@@ -2290,7 +2297,7 @@ bool ScreenRecorder::initializeEncoder(const RecordOptions& options, bool softwa
     {
         std::lock_guard lock(m_statsMutex);
         m_stats.encoderName = codec->name;
-        m_stats.hardwareEncoder = isHardwareEncoderCodecName(codec->name);
+        m_stats.hardwareEncoder = resolveActualHardwareEncoderFlag(codec->name, chosenMfPass, chosenMfHwVerified);
     }
     RecordEncoderProbeCache::instance().recordCodecSuccess(gpu.envKey, options.format, codec->name);
     notifyCodecFallbackToast(options.format, codec->name);
@@ -2791,11 +2798,9 @@ bool ScreenRecorder::captureAndEncodeFrame() {
                 } else {
                     if (!ensureScaler(CapturePixelFormat::Bgr24)) return false;
                     auto* swsCtx = static_cast<SwsContext*>(m_swsCtx);
-                    const uint8_t* srcSlice[] = { blackBgr.data() };
-                    int srcStride[] = { static_cast<int>(rowBytes) };
                     if (av_frame_make_writable(frame) < 0 ||
-                        sws_scale(swsCtx, srcSlice, srcStride, 0, m_options.height,
-                                  frame->data, frame->linesize) <= 0) {
+                        !safeSwsScalePackedToAvFrame(swsCtx, blackBgr.data(), static_cast<int>(rowBytes),
+                                                     m_options.width, m_options.height, 3, frame)) {
                         return false;
                     }
                 }
@@ -2913,13 +2918,11 @@ bool ScreenRecorder::captureAndEncodeFrame() {
     } else {
         if (!ensureScaler(captured.format)) return false;
         auto* swsCtx = static_cast<SwsContext*>(m_swsCtx);
-
-        const uint8_t* srcSlice[] = { captured.data };
-        int srcStride[] = { captured.stride };
-
+        thread_local SafeSwsScratchBuffer t_recordSwsScratch;
+        const int srcBpp = (captured.format == CapturePixelFormat::Bgra32) ? 4 : 3;
         if (av_frame_make_writable(frame) < 0 ||
-            sws_scale(swsCtx, srcSlice, srcStride, 0, m_options.height,
-                      frame->data, frame->linesize) <= 0) {
+            !safeSwsScalePackedToAvFrame(swsCtx, captured.data, captured.stride,
+                                         m_options.width, m_options.height, srcBpp, frame, &t_recordSwsScratch)) {
             return false;
         }
     }

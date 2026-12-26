@@ -9,6 +9,7 @@
 #include "clipboard/PasswordClipboardPolicy.h"
 #include "clipboard/PasswordVault.h"
 #include "common/PrivateClipboard.h"
+#include "common/SafePathProbe.h"
 
 extern "C" char* t3k_clip_query_json_v2(
     const char* query_utf8,
@@ -169,19 +170,24 @@ void extractExeVersionNames(
     outFileDesc.clear();
     outProdName.clear();
     if (exePath.empty()) return;
-    const DWORD attrs = GetFileAttributesW(exePath.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    namespace sp = tools3000::common::safe_path;
+    sp::SafeProbeOptions probeOpts{};
+    probeOpts.timeoutMs = 150u;
+    probeOpts.blockCloudPlaceholder = true;
+    const sp::SafePathProbeResult probe = sp::probePathSafe(exePath, probeOpts);
+    if (!probe.isAccessibleFile()) {
         return;
     }
+    const std::wstring& safeExePath = probe.resolvedPath.empty() ? exePath : probe.resolvedPath;
 
     DWORD dummyHandle = 0;
-    const DWORD infoSize = GetFileVersionInfoSizeW(exePath.c_str(), &dummyHandle);
+    const DWORD infoSize = GetFileVersionInfoSizeW(safeExePath.c_str(), &dummyHandle);
     if (infoSize == 0 || infoSize > 4u * 1024u * 1024u) {
         return;
     }
 
     std::vector<BYTE> buffer(infoSize);
-    if (!GetFileVersionInfoW(exePath.c_str(), 0, infoSize, buffer.data())) {
+    if (!GetFileVersionInfoW(safeExePath.c_str(), 0, infoSize, buffer.data())) {
         return;
     }
 
@@ -243,8 +249,11 @@ void extractExeVersionNames(
 
 bool isExistingRegularFile(const std::wstring& path) {
     if (path.empty()) return false;
-    const DWORD attrs = GetFileAttributesW(path.c_str());
-    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    namespace sp = tools3000::common::safe_path;
+    sp::SafeProbeOptions probeOpts{};
+    probeOpts.timeoutMs = 150u;
+    probeOpts.blockCloudPlaceholder = true;
+    return sp::probePathSafe(path, probeOpts).isAccessibleFile();
 }
 
 std::wstring queryAppPathsRegistry(const std::wstring& exeNameW) {
@@ -1349,6 +1358,8 @@ bool ClipboardManager::initialize(
                 task.kind = 1; // Image
                 task.rawPngBytes = ev.pngBytes;
                 task.sourceApp = ev.sourceApp.empty() ? "Tools3000.exe" : ev.sourceApp;
+                task.sourceGroupKey = ev.replaceBaseGroupKey;
+                task.replaceSameGroup = !ev.replaceBaseGroupKey.empty() && ev.replaceSameGroup;
                 enqueueTask(std::move(task));
             });
 
@@ -1582,6 +1593,17 @@ bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
 
     {
         std::lock_guard<std::mutex> lock(m_settingsMutex);
+        // #553：调用方修改 windowWidthDip 但未显式修改单/双栏宽度时，同步对齐当前有效栏位，避免旧栏位宽度吞掉新设置
+        const bool widthChanged = (clamped.windowWidthDip != m_settings.windowWidthDip);
+        const bool singleChanged = (clamped.singlePaneWidthDip != m_settings.singlePaneWidthDip);
+        const bool splitChanged = (clamped.splitPaneWidthDip != m_settings.splitPaneWidthDip);
+        if (widthChanged && !singleChanged && !splitChanged) {
+            if (!clamped.showPreviewPane || clamped.minimalMode) {
+                clamped.singlePaneWidthDip = std::clamp(clamped.windowWidthDip, 380, 1200);
+            } else {
+                clamped.splitPaneWidthDip = std::clamp(clamped.windowWidthDip, 560, 2400);
+            }
+        }
         m_settings = clamped;
     }
     m_enabled.store(clamped.enabled, std::memory_order_release);
@@ -2479,7 +2501,7 @@ void ClipboardManager::processTask(PendingCaptureTask& task, std::stop_token st)
             }
         }
 
-        addedId = t3k_clip_add_item(
+        addedId = t3k_clip_add_item_with_group(
             1,
             "",
             fileName.c_str(),
@@ -2491,7 +2513,9 @@ void ClipboardManager::processTask(PendingCaptureTask& task, std::stop_token st)
             static_cast<uint32_t>(snap.maxItems),
             static_cast<uint32_t>(snap.maxDays),
             "",
-            "");
+            "",
+            task.sourceGroupKey.c_str(),
+            task.replaceSameGroup ? 1 : 0);
     } else {
         if (task.textUtf8.empty()) return;
         // The store may still have been loading, or the vault changed, while this
@@ -3087,8 +3111,10 @@ int ClipboardManager::togglePin(uint64_t id) {
 
 bool ClipboardManager::deleteItem(uint64_t id) {
     if (!m_initialized.load(std::memory_order_acquire) || !waitForStoreReady()) return false;
+    auto deletedImgs = capturePendingDeletedImagesForIds({id}, /*skipPinned=*/false, /*fromTrash=*/false);
     const bool ok = t3k_clip_delete_item(id) != 0;
     if (ok) {
+        publishDeletedImagesEvent(std::move(deletedImgs));
         notifyChanged({{"deletedId", id}});
     }
     return ok;
@@ -3096,9 +3122,11 @@ bool ClipboardManager::deleteItem(uint64_t id) {
 
 uint32_t ClipboardManager::deleteItems(const std::vector<uint64_t>& ids, bool skipPinned) {
     if (!m_initialized.load(std::memory_order_acquire) || ids.empty() || !waitForStoreReady()) return 0;
+    auto deletedImgs = capturePendingDeletedImagesForIds(ids, skipPinned, /*fromTrash=*/false);
     const uint32_t removed = t3k_clip_delete_items_batch(
         ids.data(), static_cast<uint32_t>(ids.size()), skipPinned ? 1 : 0);
     if (removed > 0) {
+        publishDeletedImagesEvent(std::move(deletedImgs));
         notifyChanged({{"batchDeleted", removed}});
     }
     return removed;
@@ -3177,7 +3205,11 @@ uint32_t ClipboardManager::setItemsGroup(const std::vector<uint64_t>& ids, const
 
 uint32_t ClipboardManager::clearHistory(bool keepPinned) {
     if (!m_initialized.load(std::memory_order_acquire) || !waitForStoreReady()) return 0;
+    auto deletedImgs = capturePendingDeletedImagesForClear(keepPinned);
     const uint32_t removed = t3k_clip_clear_history(keepPinned ? 1 : 0);
+    if (removed > 0) {
+        publishDeletedImagesEvent(std::move(deletedImgs));
+    }
     notifyChanged({{"cleared", true}, {"removed", removed}});
     return removed;
 }

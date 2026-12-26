@@ -43,7 +43,7 @@ constexpr wchar_t WebHost[] = L"github.com";
 constexpr wchar_t WebLatestReleasePath[] = L"/wy122804912/Tools3000/releases/latest";
 constexpr std::string_view ReleaseRoot = "https://github.com/wy122804912/Tools3000/releases/";
 constexpr std::string_view WebRepoReleasePathPrefix = "/wy122804912/Tools3000/releases/";
-constexpr std::string_view CustomRevision = "-custom.3";
+constexpr std::string_view CustomRevision = "-custom.1";
 constexpr wchar_t RequestHeaders[] =
     L"Accept: application/vnd.github+json\r\n"
     L"X-GitHub-Api-Version: 2022-11-28\r\n";
@@ -1785,6 +1785,32 @@ std::string UpdateChecker::formatReleaseNotesSummary(std::string_view rawNotes, 
     return WinUtils::truncateUtf8Head(rawNotes, maxBytes) + "...";
 }
 
+std::filesystem::path UpdateChecker::resolveLatestPreUpgradeBackupDir() {
+    const auto backupsDir = WinUtils::getAppDataDirectory() / L"backups";
+    std::error_code ec;
+    if (!std::filesystem::is_directory(backupsDir, ec) || ec) {
+        return backupsDir;
+    }
+    std::filesystem::path latestDir;
+    std::filesystem::file_time_type latestTime{};
+    bool found = false;
+    for (const auto& entry : std::filesystem::directory_iterator(backupsDir, ec)) {
+        if (ec) break;
+        std::error_code itemEc;
+        if (!entry.is_directory(itemEc) || itemEc) continue;
+        const std::string nameLower = toLowerAscii(WinUtils::wstringToUtf8(entry.path().filename().wstring()));
+        if (!nameLower.starts_with("pre-upgrade-")) continue;
+        const auto mtime = entry.last_write_time(itemEc);
+        if (itemEc) continue;
+        if (!found || mtime > latestTime || (mtime == latestTime && entry.path().filename() > latestDir.filename())) {
+            found = true;
+            latestTime = mtime;
+            latestDir = entry.path();
+        }
+    }
+    return found ? latestDir : backupsDir;
+}
+
 std::string UpdateChecker::getStateJsonString() const {
     std::lock_guard lock(m_stateMutex);
     const auto& s = m_state;
@@ -1811,8 +1837,13 @@ std::string UpdateChecker::getStateJsonString() const {
         {"readyToInstall", readyToInstall},
         {"autoDownloadUpdates", updatesEnabledForBuild && ConfigManager::instance().get<bool>("/general/autoDownloadUpdates", true)},
         {"receiveBetaUpdates", false},
+        {"updateChannel", "stable"},
         {"isPreRelease", isPreReleaseVersion(s.latestVersion)},
         {"currentIsPreRelease", isPreReleaseVersion(s.currentVersion)},
+        {"rolloutActive", false},
+        {"rolloutPercent", 0},
+        {"rolloutHalted", false},
+        {"preUpgradeBackupDir", WinUtils::pathToUtf8(resolveLatestPreUpgradeBackupDir())},
         {"error", s.error}
     };
     return payload.dump(-1, ' ', false, json::error_handler_t::replace);
@@ -1843,8 +1874,13 @@ void UpdateChecker::broadcastStateLocked(bool emitLegacyResult, bool emitToast) 
         {"readyToInstall", readyToInstall},
         {"autoDownloadUpdates", updatesEnabledForBuild && ConfigManager::instance().get<bool>("/general/autoDownloadUpdates", true)},
         {"receiveBetaUpdates", false},
+        {"updateChannel", "stable"},
         {"isPreRelease", isPreReleaseVersion(s.latestVersion)},
         {"currentIsPreRelease", isPreReleaseVersion(s.currentVersion)},
+        {"rolloutActive", false},
+        {"rolloutPercent", 0},
+        {"rolloutHalted", false},
+        {"preUpgradeBackupDir", WinUtils::pathToUtf8(resolveLatestPreUpgradeBackupDir())},
         {"error", s.error}
     };
     MessageBridge::instance().pushEvent("update.state", statePayload);

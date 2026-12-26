@@ -1,13 +1,429 @@
 {
   "schemaVersion": 2,
-  "totalKnownReleases": 111,
+  "totalKnownReleases": 113,
   "bundledCount": 50,
   "releases": [
+    {
+      "version": "1.7.23",
+      "tag": "v1.7.23",
+      "kind": "patch",
+      "publishedAt": "2026-12-26T15:03:15+08:00",
+      "zh": {
+        "summary": "欢迎升级至 **Tools3000 v1.7.23**（以已发布的 **v1.7.22** 为对比基线）。本次版本全面落地 **12 维全域跨系统兼容性地基**，紧急根治极小区域录屏演播室堆损坏与恢复死循环崩溃（**`#556`**，感谢 @xxf1113），同步带来 **五档表面材质光学分层与全仓原生毛玻璃统一**、**原位再标注隐私开关与同底图策略**、**WinServer 2019 / Win10 截图兼容性能优化**，以及社区重点反馈修复 **`#541`–`#547`** 与 **`#551`–`#555`**：",
+        "counts": {
+          "feature": 0,
+          "improvement": 3,
+          "fix": 2,
+          "total": 5
+        },
+        "sections": [
+          {
+            "title": "P0 稳定性根治：极小/极扁区域录屏演播室崩溃与恢复死循环熔断",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 556,
+              "label": "#556，感谢 @xxf1113"
+            },
+            "items": [
+              "**彻底修复非 16 对齐/极小尺寸录屏触发的 `0xc0000374` 堆损坏崩溃**：在全仓所有录屏编码、缩略图探测、高分帧预览与演播室合成导出路径统一接入 64 字节行对齐 + 128 字节尾部安全垫 `SafeSwsScale`，同步加固极扁画布（如 `394x64`）下的圆角、阴影与标注边界钳制，根除任意奇葩分辨率下的堆越界。",
+              "**演播室崩溃恢复「毒丸熔断器」**：自动恢复会话打开前同步原子记录恢复尝试次数；若同一会话连续 2 次在启动恢复期崩溃，下次启动将自动将该异常恢复文件隔离至 `studio_recovery/quarantine/` 并弹出温和提示，**100% 完整保留你的原始 MP4 录屏文件**，彻底杜绝因异常恢复文件导致主程序永久闪退打不开的死循环。"
+            ]
+          },
+          {
+            "title": "12 维全域兼容性地基：云盘/网络盘防卡死、跨虚拟桌面跟手、广色域/HDR 热重载与全栈无障碍",
+            "category": "fix",
+            "items": [
+              "**云盘占位符防爆盘 & 离线网络盘零假死**：QuickLook 空格预览、文档内容检索、文件对话框快跳与历史剪贴板全面识别 OneDrive / iCloud 云端占位文件与断开的 SMB/NAS 映射网络盘——预览云端文件绝不静默触发大文件拉取，QuickLook 顶栏准确显示 `CLOUD` / `OFFLINE` 语义徽标（不再误显 `DOCX`）；离线网络盘限时快速熔断不卡界面；管理员模式下同样透明兼容映射网络盘。",
+              "**多虚拟桌面无感跟手**：在多个 Windows 虚拟桌面间切换办公时，呼出搜索、设置中心、翻译工作台、QuickLook、待办主窗 / 快速添加 / 到点提醒浮卡、托盘菜单、OCR 对照窗与历史剪贴板，均自动平滑迁至当前虚拟桌面。",
+              "**广色域 ICC 与 HDR 实时热同步**：热切换显示器色彩配置文件、开关 HDR/ACM 或拖窗跨屏时，全应用窗口自动重载屏幕色彩配置并即时刷新，截图引擎同步感知回填 HDR 活跃状态。",
+              "**全栈系统无障碍（WCAG AAA 高对比度 / 系统文本缩放 / 减少动画热同步）**：系统开启高对比度时，GPUI 全窗、历史剪贴板、OCR 结果窗、全局提示 Toast、粘贴队列浮条、框选浮标与全家族截图/贴图工具栏统一自动切入纯实底高对比配色；历史剪贴板协同 Windows「文本大小 (`TextScaleFactor`)」缩放；系统或远程桌面（RDP）开启减少动画时全仓动效（含搜索栏节日点缀）自动降级为静态呈现，系统切换后无需重启即时热同步。"
+            ]
+          },
+          {
+            "title": "截图、标注、翻译、剪贴板与反馈体验全面修复",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 551,
+              "label": "#551–#555"
+            },
+            "items": [
+              "**截图标注填充状态按图形工具独立记忆（`#551`，感谢 @AnLazyOtter）**：序号、矩形、椭圆等图形工具各自独立记忆与持久化填充开关与边框/填充样式（**序号默认实心填充**，**矩形与椭圆默认空心描边**），彻底杜绝序号开启填充后切回矩形连带变成实心块。",
+              "**彻底修复截图按 `Ctrl + 方向键` 后方向键微调失灵（`#554`）**：模态截图期间全面屏蔽聚光灯与双击 Ctrl 全局钩子防止抢焦，引入基于实时硬件键态的修饰键防粘滞自愈与纯模态失焦自愈守卫，连续 `方向键 -> Ctrl+方向键 -> 方向键` 像素微调始终稳健可控。",
+              "**独立翻译工作台「反向互译第二语言」生效 & 长截图悬停提示精简（`#552`）**：在独立翻译工作台源语为「自动检测」且输入内容与第一目标语言一致时，自动触发设置中配置的「反向互译第二语言」（如中文自动译为英语，并在顶部与译文卡片呈现清晰反向互译徽标）；同步删除截图主工具栏长截图按钮上已过期的「悬停可选 纵向 / 横向 / 全向」提示词。",
+              "**历史剪贴板弹出宽高设置即时生效且不再被临时缩放篡改（`#553`）**：修复设置页修改「面板弹出宽度 / 高度」被历史栏位宽度吞掉的问题（如固定坐标 `650 x 590` 修改即生效）；明确位置策略语义——仅「记住上次位置」模式自动持久化拖拽后的宽高，「固定坐标 / 跟随光标 / 屏幕居中」下临时拖边缩放仅本次有效，下次呼出严格回归你在设置页设定的标准尺寸。",
+              "**截图原位翻译浮层交互统一 & 反馈图片点击放大预览（`#555`）**：截图原位翻译结果浮层现自动继承「贴图」的关闭方式配置（支持双击关闭 / 中键关闭 / 默认右键关闭），并统一响应你在截图设置中自定义的「转为贴图」快捷键（按钮与悬停提示同步展示按键）；在设置 -> 反馈弹窗中点击任意已上传图片缩略图即可打开窗内大图预览（支持多图左右切换，按 `Esc` 优先关闭大图不误关表单）。"
+            ]
+          },
+          {
+            "title": "五档表面材质光学分层重构、全仓毛玻璃统一与原位再标注隐私治理",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 544,
+              "label": "#544"
+            },
+            "items": [
+              "**磨砂亚克力真通透 + 全仓原生浮层毛玻璃像素级统一**：重校五档表面材质的光学阻光分层，大幅解放「磨砂亚克力」透视背后窗口的通透质感并拉开「云母轻透」与「深层云母」层次差；将非模态二次标注、贴图浮条/右键菜单/分组条/备注条、录屏悬浮条、长截图控制栏、拼图工具栏全部统一至同一真模糊毛玻璃引擎；Windows 10 下不支持硬件材质的选项自动置灰并清晰标注「需 Win11」（`#544`）。",
+              "**已标注截图原位再标注隐私开关、删除联动与同底图策略**：新增「保留已标注截图的可编辑图层」开关（默认开启）与一键清理入口，在历史剪贴板删除/清空图片时（遵守置顶保留）自动物理抹除对应未打码原图与图层；新增同底图剪贴板策略（追加新记录 / 按底图原位更新）与单一水印导出管线。"
+            ]
+          },
+          {
+            "title": "WinServer 2019 / Win10 截图体验与社区重点问题修复",
+            "category": "fix",
+            "attribution": {
+              "issueNumber": 541,
+              "label": "#541–#547"
+            },
+            "items": [
+              "**全局搜索修复与默认范围（`#541`, `#546`）**：彻底根治输入 `|` 或运算符导致的搜索卡死；新增「呼出默认范围」设置（严守搜索服务按需启动）。",
+              "**OCR 对照窗三连控与 500% 缩放平移（`#545`）**：补齐原生最小化 / 最大化 / 关闭按钮与底部微晶缩放胶囊，支持最高 500% 光标中心缩放与拖拽平移。",
+              "**剪贴板按钮防误触排版（`#543`，感谢 @HenryTaoTao）、按键统计焦点修复（`#542`）与更新日志折行优化（`#547`，感谢 @AnLazyOtter）**：静置置顶标识归位元信息行并将删除按钮独立隔开置右；修复按键统计点击开关后空格误切；优化多人致谢标题自适应折行。",
+              "**WinServer 2019 弹层截断与 Win10 拖动工具栏流畅度修复**：消除 WinServer 2019 下「更多工具」弹层右下角裁切；引入拖拽期静态场景缓存与轻量光学直绘，大幅提升 Win10 与软件/核显环境下拖动工具栏的流畅跟手度。"
+            ]
+          }
+        ]
+      },
+      "en": {
+        "summary": "Welcome to **Tools3000 v1.7.23** (compared against **v1.7.22**). This release delivers our **12-Dimension Cross-System Compatibility Foundation**, fixes a critical ultra-small recording crash and recovery loop (**`#556`**, @xxf1113), refines **5-Tier Optical Surface Materials & Unified Native Frosted Glass**, adds **Re-Annotation Privacy & Base-Image Controls**, and resolves community reports **`#541`–`#547`** & **`#551`–`#555`**:",
+        "counts": {
+          "feature": 0,
+          "improvement": 4,
+          "fix": 1,
+          "total": 5
+        },
+        "sections": [
+          {
+            "title": "Critical Stability Fix: Ultra-Small Recording Studio Crash & Crash-Loop Circuit Breaker",
+            "category": "fix",
+            "attribution": {
+              "issueNumber": 556,
+              "label": "#556 · @xxf1113"
+            },
+            "items": [
+              "**Fixed `0xc0000374` Heap Corruption on Unaligned/Ultra-Flat Recordings**: Introduced a 64-byte row-aligned, 128-byte tail-padded `libswscale` pipeline (`SafeSwsScale`) across all recording, preview, thumbnail, and studio export paths, alongside boundary clamping for ultra-flat canvases (such as `394x64`), eliminating heap overruns on arbitrary non-16-aligned dimensions.",
+              "**Poison-Pill Recovery Circuit Breaker**: Recording studio crash recovery now tracks recovery attempts atomically before opening a recovered session. If the same session crashes twice consecutively during startup recovery, Tools3000 automatically quarantines the faulty session file while preserving your original raw MP4 recording untouched and notifies you via toast — preventing infinite startup crash loops."
+            ]
+          },
+          {
+            "title": "12-Dimension Compatibility Foundation: Cloud/Network Safety, Virtual Desktops, Color/HDR & Full Accessibility",
+            "category": "improvement",
+            "items": [
+              "**Cloud Placeholder & Offline Network Drive Protection**: QuickLook, content search, file dialog jump, and clipboard history safely detect OneDrive/iCloud cloud-only placeholders and unreachable SMB/NAS mapped drives. Previewing cloud-only files never triggers unwanted background downloads, QuickLook displays clear `CLOUD` / `OFFLINE` status badges instead of mislabeling files as `DOCX`, offline shares fail fast without freezing the UI, and mapped drives remain accessible when running elevated.",
+              "**Seamless Multi-Virtual-Desktop Migration**: Summoning Search, Settings, Translator, QuickLook, To Do (main window, Quick Add, and due reminder toast), Tray Menu, OCR Result, or Clipboard History automatically moves reused windows to your active Windows Virtual Desktop.",
+              "**Live Wide-Gamut ICC & HDR Resync**: Switching monitor color profiles, toggling HDR/ACM, or moving windows across wide-gamut displays dynamically reloads color profiles and resyncs themes across all native windows, while screen capture feeds live HDR state back into the runtime capability engine.",
+              "**Full-Stack Accessibility (WCAG AAA High Contrast, Text Scaling & Reduced Motion)**: Native overlays (capture/pin toolbars, OCR result window, global toasts, paste queue bar, marquee overlay), GPUI windows, and Slint Clipboard History uniformly switch to opaque WCAG AAA high-contrast palettes under Windows High Contrast, cooperate with Windows **Text Size (`TextScaleFactor`)**, automatically reduce motion under system Reduced Motion or Remote Desktop (RDP) sessions (including search bar seasonal accents), and hot-sync immediately on `WM_SETTINGCHANGE`."
+            ]
+          },
+          {
+            "title": "Capture, Annotation, Translation & Feedback UX Improvements",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 551,
+              "label": "#551–#555"
+            },
+            "items": [
+              "**Per-Tool Fill Style Memory (`#551`, @AnLazyOtter)**: Fill mode and border/fill styling are now remembered independently per shape tool (**Number** defaults to solid fill; **Rectangle** and **Ellipse** default to outline) and never bleed across tools.",
+              "**Reliable Arrow-Key Selection Nudging After `Ctrl + Arrow` (`#554`)**: Shielded modal capture sessions from Spotlight / Double-Ctrl hook interference, added real-time modifier state healing against dropped `KEYUP` events, and enabled safe modal focus recovery so continuous arrow-key nudging never locks up.",
+              "**Translator Workbench Reverse Target Language & Clean Capture Tooltip (`#552`)**: When source language is set to Auto-Detect in the standalone Translator Workbench and input matches your primary target language, Tools3000 now automatically translates into your configured **Secondary Target Language** (with live reverse-translation badges on result cards); removed the outdated hover direction hint from the capture toolbar's Scrolling Capture button.",
+              "**Clipboard Popup Size Respect & Preset Protection (`#553`)**: Changing **Popup Width / Height** in Settings now immediately overrides stale per-pane widths across all placement modes; temporary manual resizing no longer overwrites your configured preset dimensions in `Fixed`, `Follow Cursor`, or `Center` modes (only `Remember Last Position` persists interactive resize automatically).",
+              "**Unified Capture-Translate Overlay Shortcuts & Feedback Image Lightbox (`#555`)**: The in-place capture translation overlay now inherits your Pin Window close gesture (double-click or middle-click close) and responds to your configured capture **Pin to Screen** shortcut (with live shortcut tooltips); clicking any attached screenshot in the Feedback dialog now opens an in-dialog Lightbox preview with multi-image navigation and `Esc`-first dismissal."
+            ]
+          },
+          {
+            "title": "Refined 5-Tier Optical Surface Materials, Unified Frosted Glass & Re-Annotation Privacy",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 544,
+              "label": "#544"
+            },
+            "items": [
+              "**Distinct Mica / Mica Alt / Frosted Acrylic Layering & Unified Native Glass**: Recalibrated translucent opacity layering for crisp, airy Frosted Acrylic and distinct Mica vs. Mica Alt depth; aligned all native floating toolbars (capture, modeless re-annotation, pin bars/menus, recording, scroll capture, collage) onto one real-blur frosted glass engine. On Windows 10, hardware-only material cards now display cleanly as disabled with a **Requires Win11** badge (`#544`).",
+              "**Re-Annotation Privacy Controls & Same-Base Clipboard Policy**: Added **Keep editable layers for annotated screenshots** (on by default) with one-click storage cleanup and automatic sidecar purge on clipboard deletion, plus configurable same-base re-annotation policy (**Append as new entry** or **Update existing entry in place**) and unified single-pass watermark export."
+            ]
+          },
+          {
+            "title": "Windows Server 2019 / Windows 10 Capture Reliability & Community Fixes",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 541,
+              "label": "#541–#547"
+            },
+            "items": [
+              "**Global Search OR-Operator Hang Fix & Configurable Default Scope (`#541`, `#546`)**: Fixed an infinite loop when typing `|` in Search; added a **Default Scope on Open** option while preserving on-demand search service startup.",
+              "**OCR Result Window Controls & 500% Image Zoom/Pan (`#545`)**: Added native minimize / maximize / close window controls and a frosted bottom zoom capsule supporting up to 500% cursor-centered zooming and drag panning.",
+              "**Clipboard Action Bar Polish (`#543`, @HenryTaoTao), Keystroke Stats Focus (`#542`) & Changelog Wrapping (`#547`, @AnLazyOtter)**: Moved static pin indicator to the metadata line with Delete safely separated on the far right; fixed Space accidentally toggling switches in Keystroke Stats; improved multi-contributor changelog title wrapping.",
+              "**Windows Server 2019 Popup Clipping & Smooth Windows 10 Toolbar Dragging**: Fixed bottom-right clipping of the capture \"More Tools\" popup on Windows Server 2019 and added static scene caching + lightweight direct-draw rendering for smooth toolbar dragging on Windows 10 and software GPUs."
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "version": "1.7.22",
+      "tag": "v1.7.22",
+      "kind": "patch",
+      "publishedAt": "2026-12-26T01:04:26Z",
+      "zh": {
+        "summary": "欢迎升级至 **Tools3000 v1.7.22**（以已发布的 **v1.7.21** 为对比基线）。本次版本重磅带来全新功能——**已标注截图无损原位二次编辑与透明画布外扩（`#464`，感谢 @sean12591）**，并同步交付 **To Do 待办汇总驾驶舱**、**7 大场景快捷键全景与防迷失返回栈（`#511`）**、**纯离线自动深浅色切换与注册表安全防线（`#535`）**、**录屏真实 GPU 硬编双轨架构（`#536`）**、**键盘映射全屏单条精准豁免（`#537`）**、**快捷键冲突溯源与强制接管（`#538`）**、**文档内容搜索进程外防崩隔离（`#540`）**、**自定义语言包中英混排自动自愈（`#534`）**、**可选 Beta 通道与灰度熔断升级** 以及 **极简微晶节日点缀**：",
+        "counts": {
+          "feature": 0,
+          "improvement": 11,
+          "fix": 0,
+          "total": 11
+        },
+        "sections": [
+          {
+            "title": "重磅新功能：已标注截图无损原位二次编辑、透明画布外扩与全家族透光玻璃",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 464,
+              "label": "#464，感谢 @sean12591"
+            },
+            "items": [
+              "**画完发出的截图还能“反悔重改”，彻底告别重截重画**：平时截完图画好框线、箭头、文字、序号或马赛克发出去之后，突然发现箭头指偏了、文字写错了、马赛克打歪了，或者想补充几句说明却发现画面太挤？现在无需重新截图——只要通过 Tools3000 完成带标注的截图交付，系统会自动静默保留纯净原图与完整可编辑矢量图层（自动管理空间上限，零额外负担）。",
+              "**历史剪贴板三入口一键「重新标注」，所有历史笔迹原地复活**：打开 **历史剪贴板**，在图片卡片右上角悬停操作条、条目右键菜单或右侧详情预览栏中，点击铅笔图标 **「重新标注」**（原「编辑备注」已升级为纸张+铅笔图标清晰区分），即可原位还原之前的所有标注图层——每一处方框、箭头、文字、序号与马赛克都可自由拖移、缩放、修改文案或单独删改，完全不破坏底层原图。",
+              "**支持向外拖动扩展透明留白画布 + GPU 硬件丝滑跟手**：重新标注直接复用原生透明浮层编辑器（支持非模态操作，点击外部可照常切去其他窗口），按住选区四边或八向手柄即可向外自由扩展透明留白画布，方便在图外加长段批注与引出说明；底层全面升级至 GPU 硬件透明合成管线，大尺寸画布外扩拖拽依然丝滑跟手。",
+              "**全家族浮层工具栏通透微晶玻璃统一**：同步重校截图主/副工具栏、录屏选区栏与顶部模式切换栏、长图精修工作台、拼图浮条、长截图控制栏与录屏悬浮条的光学磨砂透光层次与柔和阴影，明暗背景下观感清透立体一致。"
+            ]
+          },
+          {
+            "title": "To Do 原生「待办汇总」驾驶舱与跨清单智能视图全面补强",
+            "category": "improvement",
+            "items": [
+              "**顶栏一键进入「汇总」驾驶舱（零挤占左侧客户清单区）**：在待办顶部 `导入待办` 左侧新增克制 **`汇总`** 切换按钮，采用完备闭合的 **「左 4 全局大盘 | 右 5 完整时间轴」双区数字卡**——左侧聚合 `全部待办 / 进行中与关注 / 无排期待办 / 已完成`，右侧在可点击的 `已计划` 组头下完整呈现 `已逾期 / 今天 / 明天 / 一周内 / 未来` 5 段排期，远期里程碑永不遗漏。",
+              "**多视角折叠分组与原位实操**：点击任意数字卡即刻联动下方列表，支持一键在 **按客户清单分组 / 按时间分段 / 按进度状态** 之间切换，自动收纳 0 待办的沉睡清单；每条任务均支持直接勾选完成、标星、一键加入「我的一天」或点开右侧详情栏改备注、附件、子步骤与记账本，顶部数字实时同步无闪烁。",
+              "**全部现有跨清单视图补齐三要素与分组能力**：在「我的一天 / 重要 / 已计划 / 全部任务 / 已完成 / 汇总」中统一补齐 **所属客户/清单微胶囊 + 子步骤进度 + 含星期几与精准逾期天数的到期日**；「已计划」升级为完整 5 段（含「未来」）可折叠时间轴，「全部任务」支持有排期优先的按客户清单折叠分组。"
+            ]
+          },
+          {
+            "title": "7 大场景快捷键全景与设置中心通用防迷失返回栈",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 511,
+              "label": "#511，感谢 @Baisbt"
+            },
+            "items": [
+              "**分层不刷屏 + 搜索全量穿透**：**快捷键一览** 默认聚焦清晰的「全局热键」视图，顶部可一键切入按 7 大场景折叠的「功能内快捷键」全景目录（覆盖截图、贴图、全局搜索、历史剪贴板、待办、Picasa 看图器与 QuickLook 共 70 条实证快捷键，明确区分可自定义改键与内置速查）；在顶部搜索框输入关键词或按键组合（如 `Ctrl++`）时自动穿透全局与全部 7 大场景并附作用域胶囊标注。",
+              "**直达所属功能设置 + 通用防迷失返回条**：每条快捷键行尾新增直达所属模块设置页（及对应子页签）的快捷入口；跳转后目标页顶部自动浮现柔和的 **`返回 快捷键一览`** 返回条，一键返回并无损恢复跳转前的页签、筛选域与搜索词。"
+            ]
+          },
+          {
+            "title": "纯离线定时与日出日落自动深浅色切换与注册表安全防线",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 535,
+              "label": "#535，感谢 @ttbadr"
+            },
+            "items": [
+              "**固定时段 & 纯离线 NOAA 天文日出日落**：在 `常规设置 -> 外观与材质` 下方新增默认关闭、可折叠的「定时与日出日落自动切换」设置卡，支持每日固定时间点或纯离线 NOAA 天文公式（内置 16 个国内外代表城市预设 + 手动经纬度 + `±60` 分钟偏移微调，高纬度极昼/极夜自动安全回退），全程 **零联网、零 IP 定位、零系统定位权限弹窗**。",
+              "**零侵入默认 + 修改注册表前置弹窗确认 + 无损快照还原**：默认范围设为零侵入的「仅 Tools3000」；切换至「系统任务栏与应用 / 仅 Windows 应用」或立即应用前**强制弹窗明示即将读写的系统注册表项**（未确认绝不修改），检测到 Windows 11 开启任务栏主题色时主动提醒并提供一键改用「仅 Windows 应用」；开启前自动备份完整系统双轨模式、任务栏着色开关与软件主题，关闭自动切换或切回「仅 Tools3000」时自动无损还原。全屏游戏、观影或录屏期间自动延后，休眠唤醒立即校准。"
+            ]
+          },
+          {
+            "title": "自定义语言包中英混排自动自愈与永久防线",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 534,
+              "label": "#534"
+            },
+            "items": [
+              "**官方简体中文原生真值词典 + 运行期自动自愈**：正式随包分发完整简体中文原生词典，彻底杜绝导出简体中文语言包时出现英文原键占位；对已安装了旧版覆盖包导致截屏工具栏中英混排的用户，升级后无需手动删包即可在运行期自动跳过英文原键毒化项并瞬间恢复纯正中文，同时 100% 保留用户合法自定义译文。",
+              "**显性提示条与一键恢复官方原版**：当本地自定义语言包正在覆写当前官方语种时，常规设置顶部自动展示柔和提示条并支持一键恢复官方原版译文。"
+            ]
+          },
+          {
+            "title": "可选 Beta 测试通道、零 PII 灰度熔断升级与克制开源致谢",
+            "category": "improvement",
+            "items": [
+              "**公开可选 Beta 通道与防升级失败冷备份**：在 `关于` 与标准/高级 `常规设置` 新增默认关闭的「接收测试版（Beta）更新」开关（配 3 点风险确认与托盘/关于页 `BETA` 标识）；跨版本升级前自动冷备份配置文件并支持一键打开冷备目录；退订 Beta 后温和停留当前版本并在新正式版上线时优先自然毕业；全链路采用本地匿名盲分桶（种子永不出机）、云端紧急熔断与 Ed25519 验签保护。",
+              "**开源社区克制 Star 引导**：仅在持续深度使用满 14 天且近期无异常/更新报错时，于关于页、设置画布底部与更新日志底部温和呈现，终身至多提醒 2 次且绝不弹窗打断。"
+            ]
+          },
+          {
+            "title": "截图工具栏 & 全局搜索栏极简微晶节日氛围点缀",
+            "category": "improvement",
+            "items": [
+              "**极克制、纯离线、零卡通贴纸的微晶玻璃氛围**：基于纯本地离线公历与 2024–2035 农历查表（零联网），在圣诞/冬日初雪（按语言文化自动中立适配）、元旦跨年、农历春节与中秋期间，严格于工具栏与搜索栏圆角内侧呈现羽化柔光顶棱与细腻边缘冰霜/星芒/祥云/弦月暗纹，100% 鼠标穿透、截图工具栏纯静态零持续 GPU 耗电，全面适配深浅双主题、5 档材质与 RTL 镜像，支持随时一键关闭。"
+            ]
+          },
+          {
+            "title": "键盘映射全屏应用单条规则精准豁免",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 537,
+              "label": "#537，感谢 @MohannedElfatih"
+            },
+            "items": [
+              "**默认零回归 + 单条按需豁免 + 分应用自动生效**：全局键盘映射规则在全屏游戏中继续保持默认自动避让；现支持在规则列表右侧一键点击盾牌图标或在规则表单中为单条规则开启「全屏应用中仍生效」（例如游戏内按 `F6` 暂停/继续背景音乐），对「启动外部程序」类规则同步给出防切出提醒；已明确绑定特定进程的分应用专属规则在该应用全屏时自动生效，切入/切出全屏状态机自动重置杜绝粘滞卡键。"
+            ]
+          },
+          {
+            "title": "录屏真实 GPU 硬编双轨架构与诚实能力展示",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 536,
+              "label": "#536，感谢 @MohannedElfatih"
+            },
+            "items": [
+              "**原生 D3D11 + Media Foundation 硬件编码 & FFmpeg 独立显卡硬编双轨**：新增纯 Windows 原生零外部依赖的硬件 H.264/HEVC 编码后端（GPU 零拷贝色彩转换并同步封装 48kHz 立体声 AAC 音轨，原生兼容 x64 与 ARM64），同时为 FFmpeg 补齐 AMD AMF 与 x64 NVIDIA NVENC / Intel QSV 硬件编码支持。",
+              "**彻底根治伪报硬编 + 设置页真实状态展示**：修复软件回退时误报硬件编码的问题，在「截图与录屏 -> 录屏」展示经实机核验的可用 GPU 硬编通道或诚实提示使用 CPU 软编（`libx264`）。"
+            ]
+          },
+          {
+            "title": "快捷键冲突溯源、智能推荐替代键与单条强制钩子接管",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 538,
+              "label": "#538"
+            },
+            "items": [
+              "**疑似占用软件识别 + 3 枚即刻可用替代键**：当全局热键发生外部冲突时，基于纯内存进程名快照与常见软件热键指纹库精准提示疑似占用方（微信、QQ、NVIDIA/AMD 浮层、PowerToys、Snipaste、Windows 系统保留键等），并结合实机探测智能推荐最多 3 枚保留主键肌肉记忆的无冲突替代快捷键，一键点击即可改绑生效。",
+              "**单条显式强制钩子接管**：支持对顽固外部冲突的热键按条开启「强制钩子接管」，通过底层键盘钩子优先抢占触发，同时 100% 遵循全屏避让、远程桌面静音、录制暂停与安全护栏，并可随时一键恢复标准注册。"
+            ]
+          },
+          {
+            "title": "文档内容搜索进程外防崩隔离（`#540`）、对话框默认调整（`#455`，感谢 @hbzyb）与代码清理",
+            "category": "improvement",
+            "items": [
+              "**彻底根治文档内容搜索服务崩溃（`#540`）**：将系统与第三方文档解析器（COM `IFilter`）彻底迁出搜索主服务进程，改由受限隔离短命子进程承载，配套异常文件自动熔断与 `.eml`/加密文档纯内存安全通道，彻底杜绝第三方解析器异常击毙后台搜索服务。",
+              "**降低新装打扰（`#455`，感谢 @hbzyb）与代码精简**：`打开/保存窗口中直接打字搜索` 新装默认改为关闭并优化为通俗中文说明（老用户已有配置完全保留）；全面清扫各原生模块冗余代码。"
+            ]
+          }
+        ]
+      },
+      "en": {
+        "summary": "Welcome to **Tools3000 v1.7.22** (compared against **v1.7.21**). Leading this release is a brand-new capability rarely seen in screenshot tools: **Non-Destructive Screenshot Re-Annotation & Outward Canvas Expansion (`#464`, @sean12591)**, alongside a **To Do Overview cockpit & smart grouping upgrade**, **7-domain contextual hotkey panorama with navigation return stack (`#511`, @Baisbt)**, **pure-offline automatic light/dark theme scheduling (`#535`, @ttbadr)**, **real GPU hardware recording (`#536`, @MohannedElfatih)**, **per-rule fullscreen remapping exemption (`#537`, @MohannedElfatih)**, **actionable hotkey conflict advisor (`#538`)**, **crash-proof out-of-process document content search (`#540`)**, **custom language pack self-healing (`#534`)**, **opt-in Beta channel & staged rollout**, and **subtle offline seasonal accents**:",
+        "counts": {
+          "feature": 1,
+          "improvement": 10,
+          "fix": 0,
+          "total": 11
+        },
+        "sections": [
+          {
+            "title": "New Feature: Non-Destructive Screenshot Re-Annotation, Outward Canvas Expansion & Unified Translucent Glass",
+            "category": "feature",
+            "attribution": {
+              "issueNumber": 464,
+              "label": "#464 · @sean12591"
+            },
+            "items": [
+              "**Edit Already-Annotated Screenshots Anytime - No More Starting Over**: Spotted a misplaced arrow, a typo in a callout, or an off-target mosaic right after sending a screenshot? Tools3000 now automatically keeps the clean original image alongside editable vector layers whenever you deliver an annotated screenshot, with bounded automatic storage cleanup.",
+              "**One-Click Re-Annotate Directly from Clipboard History**: Open **Clipboard History** and click **Re-Annotate** (pencil icon) from the card hover action bar, item right-click menu, or preview toolbar (note editing now uses a distinct paper-and-pen icon). Every previous rectangle, arrow, text box, step badge, or mosaic reopens in place as a live editable object - move, resize, edit text, or delete individual marks cleanly without touching the underlying image.",
+              "**Expand Transparent Canvas Outward with GPU-Accelerated Smoothness**: Drag any of the 8 selection handles outward inside the transparent modeless editor to add transparent whitespace around your image for extra notes or arrows (while still letting you click outside to work freely in other windows). Powered by hardware-accelerated GPU transparent composition for fluid high-refresh-rate dragging even on large 4K canvases.",
+              "**Unified Translucent Frosted Glass Across Capture & Recording**: Recalibrated frosted glass refraction, crisp soft shadows, and readability across the capture toolbar, recording selection dock and bar, long-capture studio, collage bar, scroll-capture control bar, and recording indicator."
+            ]
+          },
+          {
+            "title": "To Do Overview Cockpit & Cross-List Smart Grouping Upgrade",
+            "category": "improvement",
+            "items": [
+              "**Zero-Clutter Topbar Overview Cockpit (`Overview`)**: Added an `Overview` toggle beside `Import` (preserving full sidebar space for your project/client lists) featuring a complete dual-zone Bento counter bar - **4 global posture cards** (`All Active`, `In Progress / Attention`, `Unscheduled`, `Completed`) alongside **5 complete timeline cards** (`Overdue`, `Today`, `Tomorrow`, `Next 7 Days`, `Future`) under a clickable `Planned` group header.",
+              "**Live Multi-Perspective Grouping & Inline Action**: Click any card to instantly filter and group tasks by **List / Client**, **Timeline Bucket**, or **Work State**, collapse empty zero-task lists cleanly, check off tasks, toggle **My Day**, or slide open the full detail pane in place with instant counter updates.",
+              "**Unified Cross-List Metadata & Smart List Upgrades**: Every cross-list smart view (`My Day`, `Important`, `Planned`, `All Tasks`, `Completed`, `Overview`) now consistently displays each task's **List / Client badge**, **step progress (`done/total`)**, and **due date with weekday / exact overdue days**; `Planned` now folds cleanly across all 5 timeline buckets (including `Future`), and `All Tasks` supports scheduled-first client grouping."
+            ]
+          },
+          {
+            "title": "7-Domain Hotkey Panorama & Anti-Disorientation Return Stack",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 511,
+              "label": "#511 · @Baisbt"
+            },
+            "items": [
+              "**Global vs. Contextual Hotkeys Panorama**: Upgraded **Hotkeys** into a clean layered view (`Global Hotkeys` by default + collapsible 7-scene `In-App Shortcuts` covering 70 verified shortcuts across Capture, Pin, Search, Clipboard, To Do, Picasa Viewer, and QuickLook, clearly distinguishing editable bindings from built-in references), while the top search box searches both layers simultaneously with scope badges.",
+              "**Direct Jump to Module Settings & Universal Return Stack**: Every hotkey row now offers a one-click jump to its owning settings page and sub-tab; jumping shows a gentle `Back to Hotkeys` return banner that restores your exact prior tab, filter, and search query."
+            ]
+          },
+          {
+            "title": "Pure-Offline Automatic Light/Dark Theme Scheduler with Registry Safety Guard",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 535,
+              "label": "#535 · @ttbadr"
+            },
+            "items": [
+              "**Schedule & Offline NOAA Sunrise/Sunset Switching**: Added an opt-in (off by default) collapsible scheduler card under **General -> Appearance** supporting fixed daily schedules or pure-offline NOAA astronomical sunrise/sunset calculation (16 built-in cities + custom coordinates + `±60 min` offset, with safe polar day/night fallback - zero network calls, zero IP lookup, zero OS location prompts).",
+              "**Explicit Registry Confirmation & Lossless Snapshot Rollback**: Defaults to zero-intrusion **Tools3000 Only**; switching to **Windows System & Apps** or **Windows Apps Only** prompts an explicit confirmation dialog before modifying Windows theme registry keys, warns when Windows 11 taskbar accent color is enabled (offering one-click switch to **Windows Apps Only**), and automatically backs up and restores your exact prior system mode, app mode, taskbar accent color, and Tools3000 theme when disabled or switched back. Automatically defers during fullscreen apps or recording and calibrates on wake."
+            ]
+          },
+          {
+            "title": "Custom Language Pack Mixed-Language Self-Healing",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 534,
+              "label": "#534"
+            },
+            "items": [
+              "**Official Simplified Chinese Native Catalog & Runtime Self-Healing**: Shipped a verified native Simplified Chinese catalog so exported language packs are 100% authentic Chinese with zero untranslated English placeholders. Existing users with older custom overrides self-heal automatically while preserving all valid custom translations.",
+              "**One-Click Restore Banner**: When a custom pack overrides an official language, General settings shows a clear notice banner with one-click **Restore Official Translation**."
+            ]
+          },
+          {
+            "title": "Opt-In Beta Channel, Zero-PII Staged Rollout & Restrained Open-Source Support",
+            "category": "improvement",
+            "items": [
+              "**Opt-In Beta Channel & Pre-Upgrade Safety Backup**: Added an optional **Receive Beta / Pre-Release Updates** toggle (off by default, with clear confirmation and `[BETA]` tray/About badges), automatic pre-upgrade config backup with one-click folder access, smooth graduation back to Stable, and zero-PII local rollout bucketing with rapid cloud kill-switch protection.",
+              "**Restrained GitHub Star Support**: Added an unobtrusive, offline-gated open-source Star reminder (only after 14+ days of active use, suppressed for 7 days after any error or bug report, capped at 2 lifetime appearances)."
+            ]
+          },
+          {
+            "title": "Subtle Offline Ambient Glass Seasonal Accents (Capture Toolbar & Global Search Bar)",
+            "category": "improvement",
+            "items": [
+              "**Minimalist Ambient Glass Craft**: Added purely offline calendar-driven seasonal ambiance (Christmas / culturally neutral Winter Snow, New Year, Spring Festival, Mid-Autumn) rendered strictly inside panel edges as feather-soft luminous rim glows and subtle corner frost/sparkle accents (zero cartoon stickers, 100% click-through, zero idle GPU cost on the capture toolbar, Dark/Light + 5-material + RTL support, and instant one-click toggle off)."
+            ]
+          },
+          {
+            "title": "Per-Rule Fullscreen Exemption for Keyboard Remapper",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 537,
+              "label": "#537 · @MohannedElfatih"
+            },
+            "items": [
+              "**Granular Fullscreen Whitelist with Zero Regression**: Global remapping rules continue to yield automatically inside fullscreen games by default; users can now toggle **Stay active in fullscreen apps** per individual rule (for example, keeping media keys active while gaming) via a one-click shield toggle or the rule editor (with an explicit focus-switch warning if paired with launching an external app). Per-app rules bound to a specific executable now stay active automatically when that app runs fullscreen."
+            ]
+          },
+          {
+            "title": "Dual-Track Real GPU Hardware Recording & Honest Encoder Reporting",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 536,
+              "label": "#536 · @MohannedElfatih"
+            },
+            "items": [
+              "**Native Windows D3D11 Media Foundation + FFmpeg Discrete GPU Hardware Encoders**: Added a zero-dependency native Windows D3D11 + Media Foundation hardware H.264/HEVC encoding backend (GPU BGRA-to-NV12 conversion with synchronized 48 kHz stereo AAC audio) alongside FFmpeg NVENC / AMF / QSV hardware codecs.",
+              "**Eliminated False Hardware Reporting & Live Capability Badge**: Fixed `h264_mf` software fallback falsely reporting hardware encoding; Settings -> Capture & Recording now shows your verified real GPU hardware encoder or honestly indicates CPU software fallback (`libx264`)."
+            ]
+          },
+          {
+            "title": "Actionable Hotkey Conflict Advisor & Per-Hotkey Force Hook Override",
+            "category": "improvement",
+            "attribution": {
+              "issueNumber": 538,
+              "label": "#538"
+            },
+            "items": [
+              "**Suspected Occupant Identification & Smart Alternatives**: When an external hotkey conflict occurs, Hotkeys identifies the likely occupying running app (such as WeChat, QQ, NVIDIA Overlay, PowerToys, Snipaste, or Windows reserved shortcuts) and suggests up to 3 verified conflict-free replacement shortcuts that preserve your primary key muscle memory.",
+              "**Opt-In Per-Hotkey Force Hook Override**: Conflicted hotkeys can now be explicitly overridden via a low-level keyboard hook while still obeying fullscreen bypass, remote desktop suspension, recording pause, and safety guardrails - with one-click restoration back to standard registration."
+            ]
+          },
+          {
+            "title": "Out-of-Process Document Content Search Isolation (`#540`), Dialog Default (`#455`, @hbzyb) & Codebase Hygiene",
+            "category": "improvement",
+            "items": [
+              "**Crash-Proof Document Content Search (`#540`)**: Isolated Windows and third-party COM `IFilter` extraction into a short-lived sandboxed worker process with automatic poison-file circuit breaking and pure-memory `.eml` / encrypted document handling, preventing faulty third-party document parsers from crashing the background search service.",
+              "**Less Intrusive Dialog Default (`#455`, @hbzyb) & Cleaner Builds**: **Type to Search in File Dialogs** now defaults to off for fresh installs with clearer wording (existing user preferences preserved), and unused legacy code was cleaned up across native and Rust modules."
+            ]
+          }
+        ]
+      }
+    },
     {
       "version": "1.7.21",
       "tag": "v1.7.21",
       "kind": "patch",
-      "publishedAt": "2026-12-25T20:26:48+08:00",
+      "publishedAt": "2026-12-25T13:28:26Z",
       "zh": {
         "summary": "欢迎升级至 **Tools3000 v1.7.21**（以已发布的 **v1.7.20** 为对比基线）。本次版本集中攻克了社区高频反馈的稳定性、渲染、长截图与输入隔离难题，将原生 UI 内核升级至 **官方 `gpui 0.3.0` + `gpui-kit 1.1.0`**，全面重构 **QuickLook PPT/PPTX 演示文稿与视频内嵌播放**，并新增 **跨卷重复文件搜索（`dupe:` / `sizedupe:`）**、**键鼠统计长按连发默认过滤与本地独立开关**、**快捷短语按应用多态生效**、**XYplorer 原生空格预览** 与 **按键回显九宫格实时定位**：",
         "counts": {
@@ -6629,214 +7045,6 @@
             "items": [
               "**Accurate Vertical Dual-Monitor & Top-Dock Placement**: Fixed an issue where right-clicking the tray icon along a vertical dual-monitor boundary or inside top-mounted third-party docks (such as RustFiles) caused the tray menu to jump onto the other monitor.",
               "**Customizable Tray Left-Click Action**: Added a **Tray Icon Left-Click Action** setting under `Settings -> General & Appearance` supporting **Double-click to open settings (Default)**, **Single-click to open settings**, or **Single-click to open tray menu**, with improved double-click compatibility for third-party docks."
-            ]
-          }
-        ]
-      }
-    },
-    {
-      "version": "1.6.19",
-      "tag": "v1.6.19",
-      "kind": "patch",
-      "publishedAt": "2026-12-04T16:55:49+08:00",
-      "zh": {
-        "summary": "欢迎升级至 **Tools3000 v1.6.19**（以已正式发布的 **v1.6.17** 为对比基线）。本版本重点修复双屏不等高/混合 DPI 下截图工具栏消失的问题、将全部 47 项内置命令融入键盘映射并修复截图双按 `Esc` 才能退出的问题，以及为全局秒搜带来零侵入的活动文件夹范围搜索能力：",
-        "counts": {
-          "feature": 0,
-          "improvement": 1,
-          "fix": 2,
-          "total": 3
-        },
-        "sections": [
-          {
-            "title": "修复双屏不等高与混合 DPI 下截图工具栏消失",
-            "category": "fix",
-            "attribution": {
-              "issueNumber": 69,
-              "label": "#69 · @gzx19990101"
-            },
-            "items": [
-              "**按当前物理显示器边界精准排布**：截图主/副工具栏、选区侧边快捷圆钮、展开子菜单、样式浮层、尺寸菜单与悬停气泡现全部以选区所属物理显示器的真实可见边界为准，彻底杜绝不等高双屏（如 `2880x1800 @ 200%` 搭配 `1920x1080 @ 100%`）下工具栏掉入虚拟桌面 L 型盲区而凭空消失的问题；",
-              "**消除提示卡跨屏误避让与 DPI 抖动**：快捷键提示卡避让判定改为相对当前显示器局部象限计算，不再把主屏右下角提示卡误判为左下角；锁定截图选区后鼠标划过异构缩放比例副屏不再误触缩放跳变。"
-            ]
-          },
-          {
-            "title": "键盘映射全面融入 47 项内置命令，支持单键 `Esc` 最小化与智能防误触",
-            "category": "fix",
-            "attribution": {
-              "issueNumber": 68,
-              "label": "#68 · @LiangDongXing-cn"
-            },
-            "items": [
-              "**全能内置命令自由绑定**：在 `设置 -> 键盘映射` 的单键映射、快捷键映射与 CapsLock 引导层（含全局与分应用规则）中，新增「内置命令」输出类型，可直接绑定全部 47 项实用命令——包括最小化当前窗口、最小化到系统托盘、窗口置顶、最大化/还原、当前应用音量调节、屏幕亮度调节、屏幕截图、全局秒搜及全部窗口分屏与工作区动作；",
-              "**单键 `Esc` 右键菜单优先透传 + 根治截图双按 `Esc` 问题**：当单键 `Esc` 绑定到窗口管理内置命令（如「最小化当前窗口」）时，如果前台正展开右键或下拉菜单，按 `Esc` 会优先关闭菜单而不会误最小化窗口；同时修复了截图浮层激活期间键盘映射拦截第一下 `Esc` 导致需连按两下才能退出截图的问题；",
-              "**全链路模块故障隔离（零连坐）**：内置命令总线完全独立于鼠标手势插件运行，关闭鼠标手势插件不影响键盘映射正常执行任意内置命令；内置命令执行自带系统桌面/任务栏保护与独立异常隔离，单个命令或外部窗口异常绝不影响软件整体稳定运行。"
-            ]
-          },
-          {
-            "title": "秒搜新增当前活动文件夹范围限定，不侵入 Windows 原生右键菜单",
-            "category": "improvement",
-            "attribution": {
-              "issueNumber": 67,
-              "label": "#67 · @gavin2581"
-            },
-            "items": [
-              "**可选独立快捷键「在当前文件夹中搜索」**：可在 `设置 -> 文件搜索 -> 热键与触发` 中按需设置专属快捷键（默认留空）。在 Windows 资源管理器（精准识别 Win11 多标签当前激活页）或 Total Commander、Directory Opus、XYplorer、Q-Dir、Files、OneCommander 等第三方文件管理器前台按下时，直接限定到当前目录呼出秒搜，全程不改动系统右键菜单；",
-              "**可选「呼出秒搜时自动限定到当前活动文件夹」开关**：默认关闭，不打扰原有全盘秒搜习惯；开启后，在文件管理器窗口前台呼出全局秒搜会自动锁定当前目录，在其他应用窗口呼出则自动保持全盘搜索；",
-              "**一键清除作用域胶囊与清爽相对路径**：目录限定激活时，搜索栏左侧将展示当前文件夹胶囊（悬停显示完整路径），点击 `×` 或在空搜索框按退格键即可一键回归全盘搜索；结果路径列自动以简洁相对路径（如 `.\\`、`.\\subdir`）展示，同时保留完整绝对路径提示与全部打开、定位、拖拽功能。"
-            ]
-          }
-        ]
-      },
-      "en": {
-        "summary": "Welcome to **Tools3000 v1.6.19** (compared against **v1.6.17**). This release fixes disappearing capture toolbars on mixed-DPI multi-monitor setups, brings all 47 built-in commands directly into Keyboard Remapper with full fault isolation and fixes the double-Esc screenshot exit issue, and adds non-intrusive active-folder scoping to Instant File Search:",
-        "counts": {
-          "feature": 0,
-          "improvement": 2,
-          "fix": 1,
-          "total": 3
-        },
-        "sections": [
-          {
-            "title": "Fixed Disappearing Capture Toolbar on Mixed-DPI Multi-Monitor Setups",
-            "category": "fix",
-            "attribution": {
-              "issueNumber": 69,
-              "label": "#69 · @gzx19990101"
-            },
-            "items": [
-              "**Per-Monitor Viewport Layout**: Capture primary/secondary toolbars, side action buttons, submenus, style popovers, size menus, and tooltips are now strictly constrained to the physical monitor containing the selection instead of the combined virtual desktop bounding box—eliminating the issue where toolbars could be pushed into L-shaped dead zones between monitors of different resolutions/DPIs (such as 2880x1800 @ 200% paired with 1920x1080 @ 100%).",
-              "**Eliminated Shortcut-Hint False Avoidance & Cross-Monitor DPI Jitter**: Shortcut hint avoidance now checks coordinates relative to the active monitor only, and moving the mouse across a different-DPI secondary screen after locking a selection no longer triggers unexpected DPI scale jumps."
-            ]
-          },
-          {
-            "title": "All 47 Built-in Commands in Keyboard Remapper + Single-Key Esc Smart Guard + Double-Esc Capture Fix",
-            "category": "improvement",
-            "attribution": {
-              "issueNumber": 68,
-              "label": "#68 · @LiangDongXing-cn"
-            },
-            "items": [
-              "**Unified Built-in Command Support**: Single Keys, Shortcuts, and CapsLock Layer rules (both Global and Per-App profiles) can now trigger any of Tools3000's 47 built-in commands—including Minimize Window, Minimize to Tray, Always on Top, Maximize/Restore, Active App Volume, Screen Brightness, Screenshot, Instant Search, and all Window Manager actions.",
-              "**Smart Menu & Capture Protection for Plain `Esc`**: When plain `Esc` is mapped to a window management command (such as Minimize Window) and a context/dropdown menu is open, pressing `Esc` closes the menu first instead of minimizing the window. Additionally, fixed the bug where Keyboard Remapper intercepted the first `Esc` during screenshot capture.",
-              "**Zero-Cascade Module Isolation**: Built-in commands now run independently of the Mouse Gesture plugin with strict per-command fault isolation and desktop/taskbar shell protection—disabling Mouse Gestures will never break Keyboard Remapper commands, and any individual command failure will never crash the app."
-            ]
-          },
-          {
-            "title": "Active-Folder Scoping for Instant File Search Without Modifying Windows Context Menus",
-            "category": "improvement",
-            "attribution": {
-              "issueNumber": 67,
-              "label": "#67 · @gavin2581"
-            },
-            "items": [
-              "**Optional Dedicated Shortcut (\"Search in Current Folder\")**: Configure an optional shortcut in `Settings -> Search -> Hotkey & Trigger` (unassigned by default) to summon search already scoped to the active tab/folder of File Explorer (including Windows 11 multi-tab Explorer) or supported third-party file managers (Total Commander, Directory Opus, XYplorer, Q-Dir, Files, OneCommander), without modifying Windows right-click menus.",
-              "**Optional Auto-Scope Toggle**: Added an opt-in switch **\"Auto-Scope to Active Explorer Folder\"** (off by default to preserve classic global search habits). When enabled, opening global search while a file manager is focused automatically scopes to its active folder; opening search from any other app stays full-disk.",
-              "**One-Key Scope Capsule & Relative Paths**: Active folder scopes appear as a clean capsule in the search header—click `×` or press `Backspace` to return to full-disk search immediately. Matching file paths display concise relative paths (such as `.\\` or `.\\src`) while preserving full path tooltips and all file actions."
-            ]
-          }
-        ]
-      }
-    },
-    {
-      "version": "1.6.18",
-      "tag": "v1.6.18",
-      "kind": "patch",
-      "publishedAt": "2026-12-04T16:17:29+08:00",
-      "zh": {
-        "summary": "欢迎升级至 **Tools3000 v1.6.18**（以已正式发布的 **v1.6.17** 为对比基线）。本版本重点修复双屏不等高/混合 DPI 下截图工具栏消失的问题、将全部 47 项内置命令融入键盘映射并修复截图双按 `Esc` 才能退出的问题，以及为全局秒搜带来零侵入的活动文件夹范围搜索能力：",
-        "counts": {
-          "feature": 0,
-          "improvement": 1,
-          "fix": 2,
-          "total": 3
-        },
-        "sections": [
-          {
-            "title": "修复双屏不等高与混合 DPI 下截图工具栏消失",
-            "category": "fix",
-            "attribution": {
-              "issueNumber": 69,
-              "label": "#69 · @gzx19990101"
-            },
-            "items": [
-              "**按当前物理显示器边界精准排布**：截图主/副工具栏、选区侧边快捷圆钮、展开子菜单、样式浮层、尺寸菜单与悬停气泡现全部以选区所属物理显示器的真实可见边界为准，彻底杜绝不等高双屏（如 `2880x1800 @ 200%` 搭配 `1920x1080 @ 100%`）下工具栏掉入虚拟桌面 L 型盲区而凭空消失的问题；",
-              "**消除提示卡跨屏误避让与 DPI 抖动**：快捷键提示卡避让判定改为相对当前显示器局部象限计算，不再把主屏右下角提示卡误判为左下角；锁定截图选区后鼠标划过异构缩放比例副屏不再误触缩放跳变。"
-            ]
-          },
-          {
-            "title": "键盘映射全面融入 47 项内置命令，支持单键 `Esc` 最小化与智能防误触",
-            "category": "fix",
-            "attribution": {
-              "issueNumber": 68,
-              "label": "#68 · @LiangDongXing-cn"
-            },
-            "items": [
-              "**全能内置命令自由绑定**：在 `设置 -> 键盘映射` 的单键映射、快捷键映射与 CapsLock 引导层（含全局与分应用规则）中，新增「内置命令」输出类型，可直接绑定全部 47 项实用命令——包括最小化当前窗口、最小化到系统托盘、窗口置顶、最大化/还原、当前应用音量调节、屏幕亮度调节、屏幕截图、全局秒搜及全部窗口分屏与工作区动作；",
-              "**单键 `Esc` 右键菜单优先透传 + 根治截图双按 `Esc` 问题**：当单键 `Esc` 绑定到窗口管理内置命令（如「最小化当前窗口」）时，如果前台正展开右键或下拉菜单，按 `Esc` 会优先关闭菜单而不会误最小化窗口；同时修复了截图浮层激活期间键盘映射拦截第一下 `Esc` 导致需连按两下才能退出截图的问题；",
-              "**全链路模块故障隔离（零连坐）**：内置命令总线完全独立于鼠标手势插件运行，关闭鼠标手势插件不影响键盘映射正常执行任意内置命令；内置命令执行自带系统桌面/任务栏保护与独立异常隔离，单个命令或外部窗口异常绝不影响软件整体稳定运行。"
-            ]
-          },
-          {
-            "title": "秒搜新增当前活动文件夹范围限定，不侵入 Windows 原生右键菜单",
-            "category": "improvement",
-            "attribution": {
-              "issueNumber": 67,
-              "label": "#67 · @gavin2581"
-            },
-            "items": [
-              "**可选独立快捷键「在当前文件夹中搜索」**：可在 `设置 -> 文件搜索 -> 热键与触发` 中按需设置专属快捷键（默认留空）。在 Windows 资源管理器（精准识别 Win11 多标签当前激活页）或 Total Commander、Directory Opus、XYplorer、Q-Dir、Files、OneCommander 等第三方文件管理器前台按下时，直接限定到当前目录呼出秒搜，全程不改动系统右键菜单；",
-              "**可选「呼出秒搜时自动限定到当前活动文件夹」开关**：默认关闭，不打扰原有全盘秒搜习惯；开启后，在文件管理器窗口前台呼出全局秒搜会自动锁定当前目录，在其他应用窗口呼出则自动保持全盘搜索；",
-              "**一键清除作用域胶囊与清爽相对路径**：目录限定激活时，搜索栏左侧将展示当前文件夹胶囊（悬停显示完整路径），点击 `×` 或在空搜索框按退格键即可一键回归全盘搜索；结果路径列自动以简洁相对路径（如 `.\\`、`.\\subdir`）展示，同时保留完整绝对路径提示与全部打开、定位、拖拽功能。"
-            ]
-          }
-        ]
-      },
-      "en": {
-        "summary": "Welcome to **Tools3000 v1.6.18** (compared against **v1.6.17**). This release fixes disappearing capture toolbars on mixed-DPI multi-monitor setups, brings all 47 built-in commands directly into Keyboard Remapper with full fault isolation and fixes the double-Esc screenshot exit issue, and adds non-intrusive active-folder scoping to Instant File Search:",
-        "counts": {
-          "feature": 0,
-          "improvement": 2,
-          "fix": 1,
-          "total": 3
-        },
-        "sections": [
-          {
-            "title": "Fixed Disappearing Capture Toolbar on Mixed-DPI Multi-Monitor Setups",
-            "category": "fix",
-            "attribution": {
-              "issueNumber": 69,
-              "label": "#69 · @gzx19990101"
-            },
-            "items": [
-              "**Per-Monitor Viewport Layout**: Capture primary/secondary toolbars, side action buttons, submenus, style popovers, size menus, and tooltips are now strictly constrained to the physical monitor containing the selection instead of the combined virtual desktop bounding box—eliminating the issue where toolbars could be pushed into L-shaped dead zones between monitors of different resolutions/DPIs (such as 2880x1800 @ 200% paired with 1920x1080 @ 100%).",
-              "**Eliminated Shortcut-Hint False Avoidance & Cross-Monitor DPI Jitter**: Shortcut hint avoidance now checks coordinates relative to the active monitor only, and moving the mouse across a different-DPI secondary screen after locking a selection no longer triggers unexpected DPI scale jumps."
-            ]
-          },
-          {
-            "title": "All 47 Built-in Commands in Keyboard Remapper + Single-Key Esc Smart Guard + Double-Esc Capture Fix",
-            "category": "improvement",
-            "attribution": {
-              "issueNumber": 68,
-              "label": "#68 · @LiangDongXing-cn"
-            },
-            "items": [
-              "**Unified Built-in Command Support**: Single Keys, Shortcuts, and CapsLock Layer rules (both Global and Per-App profiles) can now trigger any of Tools3000's 47 built-in commands—including Minimize Window, Minimize to Tray, Always on Top, Maximize/Restore, Active App Volume, Screen Brightness, Screenshot, Instant Search, and all Window Manager actions.",
-              "**Smart Menu & Capture Protection for Plain `Esc`**: When plain `Esc` is mapped to a window management command (such as Minimize Window) and a context/dropdown menu is open, pressing `Esc` closes the menu first instead of minimizing the window. Additionally, fixed the bug where Keyboard Remapper intercepted the first `Esc` during screenshot capture.",
-              "**Zero-Cascade Module Isolation**: Built-in commands now run independently of the Mouse Gesture plugin with strict per-command fault isolation and desktop/taskbar shell protection—disabling Mouse Gestures will never break Keyboard Remapper commands, and any individual command failure will never crash the app."
-            ]
-          },
-          {
-            "title": "Active-Folder Scoping for Instant File Search Without Modifying Windows Context Menus",
-            "category": "improvement",
-            "attribution": {
-              "issueNumber": 67,
-              "label": "#67 · @gavin2581"
-            },
-            "items": [
-              "**Optional Dedicated Shortcut (\"Search in Current Folder\")**: Configure an optional shortcut in `Settings -> Search -> Hotkey & Trigger` (unassigned by default) to summon search already scoped to the active tab/folder of File Explorer (including Windows 11 multi-tab Explorer) or supported third-party file managers (Total Commander, Directory Opus, XYplorer, Q-Dir, Files, OneCommander), without modifying Windows right-click menus.",
-              "**Optional Auto-Scope Toggle**: Added an opt-in switch **\"Auto-Scope to Active Explorer Folder\"** (off by default to preserve classic global search habits). When enabled, opening global search while a file manager is focused automatically scopes to its active folder; opening search from any other app stays full-disk.",
-              "**One-Key Scope Capsule & Relative Paths**: Active folder scopes appear as a clean capsule in the search header—click `×` or press `Backspace` to return to full-disk search immediately. Matching file paths display concise relative paths (such as `.\\` or `.\\src`) while preserving full path tooltips and all file actions."
             ]
           }
         ]

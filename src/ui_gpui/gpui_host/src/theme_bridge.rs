@@ -36,7 +36,8 @@ use tools3000_design_tokens::{
     find_bundled_noto_sans_sc_font, preferred_font_stack_for_locale_and_scale,
 };
 use tools3000_win32_shell::{
-    probe_backdrop_capabilities, resolve_effective_dwm_backdrop, DwmBackdropMode,
+    probe_backdrop_capabilities, resolve_effective_dwm_backdrop, runtime_capabilities,
+    BackdropTier, DwmBackdropMode, RuntimeCapabilities,
 };
 
 /// 5 档世界级表面材质（支持运行期热切换与跨系统安全降级）
@@ -141,13 +142,13 @@ pub const MATERIAL_PRESETS: &[MaterialSpec] = &[
             kind: MaterialSwatchKind::AmbientGradient,
             has_frosted_grain: false,
             light: MaterialSwatchPalette {
-                bg_start_hex: 0xE0ECFF,
-                bg_end_hex: 0xF3E8FF,
+                bg_start_hex: 0xE6ECF4,
+                bg_end_hex: 0xECE9F4,
                 gradient_angle_deg: 135,
                 sidebar_hex: 0xFFFFFF,
-                sidebar_alpha: 0xA8,
+                sidebar_alpha: 0x70,
                 card_hex: 0xFFFFFF,
-                card_alpha: 0xDF,
+                card_alpha: 0xDE,
                 border_hex: 0x000000,
                 border_alpha: 0,
                 glow_a_hex: 0x000000,
@@ -156,13 +157,13 @@ pub const MATERIAL_PRESETS: &[MaterialSpec] = &[
                 glow_b_alpha: 0,
             },
             dark: MaterialSwatchPalette {
-                bg_start_hex: 0x1E293B,
-                bg_end_hex: 0x2E1F47,
+                bg_start_hex: 0x1E2532,
+                bg_end_hex: 0x262234,
                 gradient_angle_deg: 135,
-                sidebar_hex: 0x7FA7FF,
-                sidebar_alpha: 0x2A,
-                card_hex: 0x1B202C,
-                card_alpha: 0xCE,
+                sidebar_hex: 0x94A3B8,
+                sidebar_alpha: 0x1E,
+                card_hex: 0x1A1E29,
+                card_alpha: 0xC2,
                 border_hex: 0x000000,
                 border_alpha: 0,
                 glow_a_hex: 0x000000,
@@ -186,30 +187,30 @@ pub const MATERIAL_PRESETS: &[MaterialSpec] = &[
             kind: MaterialSwatchKind::AmbientGradient,
             has_frosted_grain: false,
             light: MaterialSwatchPalette {
-                bg_start_hex: 0xC7DDFE,
-                bg_end_hex: 0xE4D4FF,
+                bg_start_hex: 0xD2DFEE,
+                bg_end_hex: 0xDDD5EC,
                 gradient_angle_deg: 135,
                 sidebar_hex: 0xFFFFFF,
-                sidebar_alpha: 0x8C,
+                sidebar_alpha: 0x48,
                 card_hex: 0xFFFFFF,
-                card_alpha: 0xC6,
-                border_hex: 0x000000,
-                border_alpha: 0,
+                card_alpha: 0xA8,
+                border_hex: 0x182032,
+                border_alpha: 0x1C,
                 glow_a_hex: 0x000000,
                 glow_a_alpha: 0,
                 glow_b_hex: 0x000000,
                 glow_b_alpha: 0,
             },
             dark: MaterialSwatchPalette {
-                bg_start_hex: 0x1D3557,
-                bg_end_hex: 0x4C1D95,
+                bg_start_hex: 0x1D2D44,
+                bg_end_hex: 0x302348,
                 gradient_angle_deg: 135,
-                sidebar_hex: 0xB497FF,
-                sidebar_alpha: 0x36,
-                card_hex: 0x1A1E2B,
-                card_alpha: 0xB8,
-                border_hex: 0x000000,
-                border_alpha: 0,
+                sidebar_hex: 0x9BB2D6,
+                sidebar_alpha: 0x26,
+                card_hex: 0x1C2130,
+                card_alpha: 0x94,
+                border_hex: 0xDCE8FF,
+                border_alpha: 0x22,
                 glow_a_hex: 0x000000,
                 glow_a_alpha: 0,
                 glow_b_hex: 0x000000,
@@ -231,34 +232,34 @@ pub const MATERIAL_PRESETS: &[MaterialSpec] = &[
             kind: MaterialSwatchKind::FrostedGlass,
             has_frosted_grain: true,
             light: MaterialSwatchPalette {
-                bg_start_hex: 0xBAE6FD,
-                bg_end_hex: 0xFBCFE8,
+                bg_start_hex: 0xD4E8F8,
+                bg_end_hex: 0xEAE0F5,
                 gradient_angle_deg: 120,
                 sidebar_hex: 0xFFFFFF,
-                sidebar_alpha: 0x99,
+                sidebar_alpha: 0x62,
                 card_hex: 0xFFFFFF,
-                card_alpha: 0xD2,
-                border_hex: 0x000000,
-                border_alpha: 0,
+                card_alpha: 0xAE,
+                border_hex: 0x162036,
+                border_alpha: 0x22,
                 glow_a_hex: 0x60A5FA,
-                glow_a_alpha: 0x52,
-                glow_b_hex: 0xF472B6,
-                glow_b_alpha: 0x42,
+                glow_a_alpha: 0x48,
+                glow_b_hex: 0xC084FC,
+                glow_b_alpha: 0x38,
             },
             dark: MaterialSwatchPalette {
-                bg_start_hex: 0x0F4C5C,
-                bg_end_hex: 0x3B1D5E,
+                bg_start_hex: 0x143242,
+                bg_end_hex: 0x2A1F3D,
                 gradient_angle_deg: 120,
-                sidebar_hex: 0x12151E,
-                sidebar_alpha: 0x90,
-                card_hex: 0x1E222D,
-                card_alpha: 0xC6,
-                border_hex: 0x000000,
-                border_alpha: 0,
+                sidebar_hex: 0x121622,
+                sidebar_alpha: 0x60,
+                card_hex: 0x202638,
+                card_alpha: 0x8E,
+                border_hex: 0xDCEAFF,
+                border_alpha: 0x2A,
                 glow_a_hex: 0x38BDF8,
-                glow_a_alpha: 0x50,
+                glow_a_alpha: 0x46,
                 glow_b_hex: 0xA855F7,
-                glow_b_alpha: 0x46,
+                glow_b_alpha: 0x3A,
             },
         },
     },
@@ -496,10 +497,35 @@ pub const fn gpui_written_dwm_backdrop_mode(
     }
 }
 
+/// 查询当前运行环境是否处于高对比度模式（真实系统高对比度或 `TOOLS3000_SIMULATE_HIGH_CONTRAST=1`）
+#[inline]
+#[allow(dead_code)]
+pub fn is_high_contrast_active() -> bool {
+    runtime_capabilities().high_contrast
+}
+
+/// 纯函数：融合静态 DWM 探测与实时 `RuntimeCapabilities`（高对比度 / 透明关闭 / 混沌仿真）裁决半透材质可用性
+#[inline]
+pub const fn resolve_supports_win11_backdrop_for_runtime(
+    cap_supports_win11: bool,
+    rt: &RuntimeCapabilities,
+) -> bool {
+    cap_supports_win11
+        && !rt.high_contrast
+        && rt.transparency_enabled
+        && matches!(rt.backdrop_tier, BackdropTier::Win11MicaAndAcrylic)
+}
+
+#[inline]
+fn current_supports_win11_backdrop() -> bool {
+    let cap = probe_backdrop_capabilities();
+    let rt = runtime_capabilities();
+    resolve_supports_win11_backdrop_for_runtime(cap.supports_win11_backdrop, &rt)
+}
+
 /// 返回 GPUI D3D11 主应用窗（设置中心 / 搜索 / To Do / 翻译 / QuickLook）创建时应使用的背景清除模式
 pub fn desired_gpui_background_appearance(material: SurfaceMaterial) -> WindowBackgroundAppearance {
-    let cap = probe_backdrop_capabilities();
-    desired_gpui_background_appearance_for_capability(material, cap.supports_win11_backdrop)
+    desired_gpui_background_appearance_for_capability(material, current_supports_win11_backdrop())
 }
 
 static MAIN_APP_WINDOW_BG: OnceLock<Mutex<HashMap<WindowId, WindowBackgroundAppearance>>> =
@@ -587,8 +613,7 @@ fn sync_main_windows_gpui_background_appearance(
 /// - Win11 硬件材质主机恒定采用 `MicaBackdrop`（配合 `DWMWCP_ROUND` 与 `DWMWA_SYSTEMBACKDROP_TYPE` 真硬件 5 档材质）；
 /// - Win10 / 虚拟机 / RDP 安全降级主机恒定采用 `Transparent`（保留无边框软件圆角实体壳）。
 pub fn desired_gpui_popup_background_appearance() -> WindowBackgroundAppearance {
-    let cap = probe_backdrop_capabilities();
-    if cap.supports_win11_backdrop {
+    if current_supports_win11_backdrop() {
         WindowBackgroundAppearance::MicaBackdrop
     } else {
         WindowBackgroundAppearance::Transparent
@@ -646,6 +671,9 @@ struct AppliedThemeSignature {
     ui_scale_bits: u32,
     ui_scale_rev: u64,
     prefer_hinted_cjk: bool,
+    high_contrast: bool,
+    transparency_enabled: bool,
+    caps_rev: u64,
 }
 
 static LAST_APPLIED_THEME: OnceLock<Mutex<Option<AppliedThemeSignature>>> = OnceLock::new();
@@ -950,31 +978,205 @@ impl GpuiPalette {
     }
 
     /// 面向主应用窗口的防黑底安全色板构建入口：
-    /// 正常态与标准工作区最大化态完整保留 5 档材质；若窗口覆盖整块显示器物理边界或进入真全屏，
-    /// 立即回退为同明暗不透明瓷纸/暖纸色板，彻底封死浅色黑底错觉。
+    /// 正常态与标准工作区最大化态完整保留 5 档材质；若窗口覆盖整块显示器物理边界、进入真全屏、
+    /// 或系统处于高对比度 / 透明关闭态，立即回退为不透明实底色板，彻底封死浅色黑底错觉。
     pub fn from_tokens_with_fullscreen_guard(
         dark: bool,
         accent_id: &str,
         fullscreen_or_full_monitor: bool,
     ) -> Self {
         let material = current_surface_material();
-        let supports_dwm = probe_backdrop_capabilities().supports_win11_backdrop;
+        let rt = runtime_capabilities();
+        let supports_dwm = resolve_supports_win11_backdrop_for_runtime(
+            probe_backdrop_capabilities().supports_win11_backdrop,
+            &rt,
+        );
         let allow_translucent =
             resolve_effective_translucent_for_window(supports_dwm, fullscreen_or_full_monitor);
-        Self::build_palette(dark, accent_id, material, allow_translucent)
+        Self::build_palette_with_high_contrast(
+            dark,
+            accent_id,
+            material,
+            allow_translucent,
+            rt.high_contrast,
+        )
     }
 
-    /// 显式指定材质与主机能力构建色板（供材质预览卡与确定性单元测试复用）
+    /// 显式指定材质与当前运行环境能力构建色板（自动响应高对比度与透明开关关闭）
     pub fn from_tokens_with_material(
         dark: bool,
         accent_id: &str,
         material: SurfaceMaterial,
     ) -> Self {
-        let supports_dwm = probe_backdrop_capabilities().supports_win11_backdrop;
-        Self::build_palette(dark, accent_id, material, supports_dwm)
+        let rt = runtime_capabilities();
+        let supports_dwm = resolve_supports_win11_backdrop_for_runtime(
+            probe_backdrop_capabilities().supports_win11_backdrop,
+            &rt,
+        );
+        Self::build_palette_with_high_contrast(
+            dark,
+            accent_id,
+            material,
+            supports_dwm,
+            rt.high_contrast,
+        )
     }
 
+    /// 常规模式确定性光学色板构建入口（100% 保持原调色板与光学配方像素级不变）
+    #[allow(dead_code)]
     pub fn build_palette(
+        dark: bool,
+        accent_id: &str,
+        material: SurfaceMaterial,
+        supports_win11_backdrop: bool,
+    ) -> Self {
+        Self::build_palette_with_high_contrast(
+            dark,
+            accent_id,
+            material,
+            supports_win11_backdrop,
+            false,
+        )
+    }
+
+    /// 显式指定高对比度标志的完整色板构建入口：
+    /// - `high_contrast == true`：强制全部表面回退 100% 不透明实底，所有正文、次文、边框与强调色突破 WCAG AAA (>= 7:1)；
+    /// - `high_contrast == false`：100% 保持原 5 档材质与宝石色盘光学配方像素级不变。
+    pub fn build_palette_with_high_contrast(
+        dark: bool,
+        accent_id: &str,
+        material: SurfaceMaterial,
+        supports_win11_backdrop: bool,
+        high_contrast: bool,
+    ) -> Self {
+        if high_contrast {
+            return Self::build_high_contrast_palette(dark, material);
+        }
+        Self::build_standard_palette(dark, accent_id, material, supports_win11_backdrop)
+    }
+
+    /// 高对比度无障碍极高对比实底色板（WCAG AAA >= 7:1，全透明/模糊归零，深色纯黑 + 白框亮黄 / 浅色纯白 + 黑框深蓝）
+    fn build_high_contrast_palette(dark: bool, material: SurfaceMaterial) -> Self {
+        if dark {
+            let canvas = calibrated_rgb(0x000000);
+            let accent_hex = 0xFFE600u32;
+            let accent = calibrated_rgb(accent_hex);
+            let accent_hover = calibrated_rgb(0xFFF04D);
+            Self {
+                dark: true,
+                material,
+                translucent_active: false,
+                window_bg: canvas,
+                floating_glass_bg: canvas,
+                titlebar_bg: canvas,
+                sidebar_bg: canvas,
+                paper_bg: canvas,
+                status_bar_bg: canvas,
+                surface_bg: calibrated_rgb(0x0A0A0A),
+                surface_elevated: calibrated_rgb(0x121212),
+                surface_hover: calibrated_rgb(0x1C1C1C),
+                nav_active_bg: calibrated_rgb(0x1C1C1C),
+                overlay_bg: canvas,
+                popover_bg: canvas,
+                modal_scrim: hex_alpha(0x000000, 0xCC),
+                overlay_border: calibrated_rgb(0xFFFFFF),
+                input_bg: canvas,
+                control_track: calibrated_rgb(0x121212),
+                control_active: calibrated_rgb(0x1F1F1F),
+                wash: calibrated_rgb(0x1A1A1A),
+                wash_strong: calibrated_rgb(0x262626),
+                divider: calibrated_rgb(0xBDBDBD),
+                border_hairline: calibrated_rgb(0xD4D4D4),
+                border_subtle: calibrated_rgb(0xE6E6E6),
+                border_strong: calibrated_rgb(0xFFFFFF),
+                text_primary: calibrated_rgb(0xFFFFFF),
+                text_secondary: calibrated_rgb(0xF2F2F2),
+                text_muted: calibrated_rgb(0xE0E0E0),
+                accent_hex,
+                accent,
+                accent_hover,
+                accent_text: accent,
+                accent_soft: calibrated_rgb(0x2B2600),
+                accent_border: accent,
+                on_accent: canvas,
+                kbd_bg: calibrated_rgb(0x0A0A0A),
+                success: calibrated_rgb(0x3FF23F),
+                warning: accent,
+                danger: calibrated_rgb(0xFF7A7A),
+                tray_well_bg: calibrated_rgb(0x0A0A0A),
+                tray_pill_bg: calibrated_rgb(0x121212),
+                tray_pill_surface: calibrated_rgb(0x0A0A0A),
+                tray_row_hover_bg: calibrated_rgb(0x1E1E1E),
+                card_shadow_warm_tint: hex_alpha(0xFFFFFF, 0x40),
+                keycap_face_bg: calibrated_rgb(0x0A0A0A),
+                keycap_border: calibrated_rgb(0xFFFFFF),
+                keycap_wall_bottom: calibrated_rgb(0xD4D4D4),
+                keycap_text: calibrated_rgb(0xFFFFFF),
+                keycap_slot_bg: canvas,
+                keycap_slot_hover_bg: calibrated_rgb(0x1C1C1C),
+            }
+        } else {
+            let canvas = calibrated_rgb(0xFFFFFF);
+            let accent_hex = 0x003399u32;
+            let accent = calibrated_rgb(accent_hex);
+            let accent_hover = calibrated_rgb(0x001F66);
+            Self {
+                dark: false,
+                material,
+                translucent_active: false,
+                window_bg: canvas,
+                floating_glass_bg: canvas,
+                titlebar_bg: canvas,
+                sidebar_bg: canvas,
+                paper_bg: canvas,
+                status_bar_bg: canvas,
+                surface_bg: canvas,
+                surface_elevated: calibrated_rgb(0xF5F5F5),
+                surface_hover: calibrated_rgb(0xEBEBEB),
+                nav_active_bg: calibrated_rgb(0xE6E6E6),
+                overlay_bg: canvas,
+                popover_bg: canvas,
+                modal_scrim: hex_alpha(0x000000, 0x88),
+                overlay_border: calibrated_rgb(0x000000),
+                input_bg: canvas,
+                control_track: calibrated_rgb(0xF0F0F0),
+                control_active: canvas,
+                wash: calibrated_rgb(0xEBEBEB),
+                wash_strong: calibrated_rgb(0xDEDEDE),
+                divider: calibrated_rgb(0x333333),
+                border_hairline: calibrated_rgb(0x262626),
+                border_subtle: calibrated_rgb(0x141414),
+                border_strong: calibrated_rgb(0x000000),
+                text_primary: calibrated_rgb(0x000000),
+                text_secondary: calibrated_rgb(0x141414),
+                text_muted: calibrated_rgb(0x262626),
+                accent_hex,
+                accent,
+                accent_hover,
+                accent_text: calibrated_rgb(0x00297A),
+                accent_soft: calibrated_rgb(0xDCE6FF),
+                accent_border: accent,
+                on_accent: canvas,
+                kbd_bg: calibrated_rgb(0xF5F5F5),
+                success: calibrated_rgb(0x005A2B),
+                warning: calibrated_rgb(0x7A3B00),
+                danger: calibrated_rgb(0x990000),
+                tray_well_bg: calibrated_rgb(0xF5F5F5),
+                tray_pill_bg: calibrated_rgb(0xEBEBEB),
+                tray_pill_surface: canvas,
+                tray_row_hover_bg: calibrated_rgb(0xE6E6E6),
+                card_shadow_warm_tint: hex_alpha(0x000000, 0x30),
+                keycap_face_bg: canvas,
+                keycap_border: calibrated_rgb(0x000000),
+                keycap_wall_bottom: calibrated_rgb(0x000000),
+                keycap_text: calibrated_rgb(0x000000),
+                keycap_slot_bg: calibrated_rgb(0xF5F5F5),
+                keycap_slot_hover_bg: calibrated_rgb(0xE6E6E6),
+            }
+        }
+    }
+
+    fn build_standard_palette(
         dark: bool,
         accent_id: &str,
         material: SurfaceMaterial,
@@ -1015,61 +1217,61 @@ impl GpuiPalette {
                 text_muted,
                 kbd_bg,
             ) = match (material, translucent_active) {
-                // 1. 深色 · 云母轻透 (Obsidian Mica：顶栏/侧栏柔和沁出壁纸微光，二三级模态采用 100% 实底微冷云母曜石杜绝透字)
+                // 1. 深色 · 云母轻透 (Obsidian Mica：顶栏/侧栏轻盈透出壁纸微光，右侧主画布柔和漫射、卡片清晰浮起)
                 (SurfaceMaterial::Mica, true) => (
-                    hex_alpha(0x101218, 0x26),
-                    hex_alpha(0x151822, 0xB8),
-                    hex_alpha(0x1D212B, 0xD4),
-                    hex_alpha(0x252A38, 0xDC),
+                    hex_alpha(0x101218, 0x14),
+                    hex_alpha(0x151822, 0x96),
+                    hex_alpha(0x1E222E, 0xBC),
+                    hex_alpha(0x262B3A, 0xC8),
                     hsla(0.0, 0.0, 1.0, 0.11),
                     calibrated_rgb(0x1C202B),
                     calibrated_rgb(0x1E222E),
                     hex_alpha(0x060912, 0x78),
                     hsla(220.0 / 360.0, 0.24, 0.84, 0.16),
-                    hex_alpha(0x0E1016, 0xB4),
-                    hex_alpha(0x2A2F3D, 0xE6),
+                    hex_alpha(0x0E1016, 0xAA),
+                    hex_alpha(0x2A2F3D, 0xDC),
                     calibrated_rgb(0xF4F4F6),
-                    calibrated_rgb(0xA8ACB8),
-                    calibrated_rgb(0x7C8292),
-                    hex_alpha(0x252935, 0xE0),
+                    calibrated_rgb(0xADB2C0),
+                    calibrated_rgb(0x828898),
+                    hex_alpha(0x252935, 0xD8),
                 ),
-                // 2. 深色 · 深层云母 (Obsidian Mica Alt：温和深层壁纸渗透，保留 16% 暗幕护栏杜绝高亮壁纸下侧栏发虚)
+                // 2. 深色 · 深层云母 (Obsidian Mica Alt：近裸吃 DWMSBT_TABBEDWINDOW，右侧主画布显著提透，壁纸氛围漫射全窗)
                 (SurfaceMaterial::MicaAlt, true) => (
-                    hex_alpha(0x0E1118, 0x28),
-                    hex_alpha(0x131620, 0x94),
-                    hex_alpha(0x1C202B, 0xBD),
-                    hex_alpha(0x252A38, 0xCC),
+                    hex_alpha(0x0E1118, 0x0A),
+                    hex_alpha(0x141824, 0x62),
+                    hex_alpha(0x1E2332, 0x96),
+                    hex_alpha(0x272D40, 0xA8),
                     hsla(0.0, 0.0, 1.0, 0.13),
                     calibrated_rgb(0x181C2A),
                     calibrated_rgb(0x1A1E2D),
                     hex_alpha(0x060912, 0x74),
                     hsla(225.0 / 360.0, 0.28, 0.86, 0.18),
-                    hex_alpha(0x0E1016, 0xA6),
-                    hex_alpha(0x2A2F3E, 0xE2),
-                    calibrated_rgb(0xF4F4F6),
-                    calibrated_rgb(0xB6BAC8),
-                    calibrated_rgb(0x8D94A6),
-                    hex_alpha(0x252A36, 0xDC),
+                    hex_alpha(0x0E1016, 0x98),
+                    hex_alpha(0x2A2F3E, 0xD2),
+                    calibrated_rgb(0xF5F6FA),
+                    calibrated_rgb(0xBAC0CE),
+                    calibrated_rgb(0x9299AC),
+                    hex_alpha(0x252A36, 0xD0),
                 ),
-                // 3. 深色 · 磨砂亚克力 (WinUI 3 Fluent 2 Dark Acrylic 光学对称配方：
-                //    DWMSBT_TRANSIENTWINDOW 实时模糊背后任意浅色/纯白窗口，必须补足 ~62% 深曜石炭黑 Luminosity 压暗层，
-                //    彻底杜绝浅色桌面或白底网页穿透后把顶栏/侧边栏/底栏冲成灰白惨雾，同时保留流动毛玻璃层次与 >7:1 文字对比度)
+                // 3. 深色 · 磨砂亚克力 (Fluent 2 Layered Dark Acrylic 光学分层配方：
+                //    Win11 DWMSBT_TRANSIENTWINDOW 深色自身已叠加系统级 ~60% 深灰雾化，GPUI 层改为「轻护栏 32% + 极轻透光沟槽 19% + 霜面浮卡 55%」：
+                //    既能在背后垫纯白网页时稳守 AAA 正文对比度，又让卡片缝隙/页头/侧栏实时流动背后窗口的红绿蓝光影，与纯净瓷纸一秒区分！)
                 (SurfaceMaterial::Acrylic, true) => (
-                    hex_alpha(0x12151E, 0x9E),
-                    hex_alpha(0x161A25, 0x5C),
-                    hex_alpha(0x1F2432, 0xCE),
-                    hex_alpha(0x282E3F, 0xDC),
-                    hsla(0.0, 0.0, 1.0, 0.14),
+                    hex_alpha(0x111520, 0x52),
+                    hex_alpha(0x151A28, 0x30),
+                    hex_alpha(0x202638, 0x8C),
+                    hex_alpha(0x2A3248, 0x9E),
+                    hsla(0.0, 0.0, 1.0, 0.15),
                     calibrated_rgb(0x1A202E),
                     calibrated_rgb(0x1C2232),
-                    hex_alpha(0x060912, 0x6C),
-                    hsla(215.0 / 360.0, 0.32, 0.88, 0.22),
-                    hex_alpha(0x0F1218, 0xC2),
-                    hex_alpha(0x2D3242, 0xEA),
+                    hex_alpha(0x060912, 0x68),
+                    hsla(215.0 / 360.0, 0.36, 0.90, 0.24),
+                    hex_alpha(0x0E121B, 0x96),
+                    hex_alpha(0x2E3548, 0xD6),
                     calibrated_rgb(0xF7F8FA),
-                    calibrated_rgb(0xC8CDD9),
-                    calibrated_rgb(0x9EA5B8),
-                    hex_alpha(0x282D3B, 0xE4),
+                    calibrated_rgb(0xCFD4E0),
+                    calibrated_rgb(0xA8B0C4),
+                    hex_alpha(0x282E3E, 0xD2),
                 ),
                 // 4. 深色 · 护眼暖纸 (Warm Espresso Obsidian：烘培浓缩咖啡低蓝光暖黑，全层级统一暖调)
                 (SurfaceMaterial::Warm, _) => (
@@ -1162,11 +1364,30 @@ impl GpuiPalette {
             };
 
             let floating_glass_bg = if matches!(material, SurfaceMaterial::Acrylic) && translucent_active {
-                // 深色亚克力托盘菜单与超级面板无次级 paper_bg 衬底：对齐 WinUI 3 Fluent 2 Dark Acrylic (~72% 深曜石霜面)
-                hex_alpha(0x141822, 0xB8)
+                // 深色亚克力托盘菜单与超级面板无次级 paper_bg 衬底：52.5% 深曜石霜面，既能压住纯白网页保 AAA 可读，又保留实时毛玻璃流动感
+                hex_alpha(0x131724, 0x86)
             } else {
                 window_bg
             };
+
+            let (border_hairline, border_subtle, border_strong) =
+                match (material, translucent_active) {
+                    (SurfaceMaterial::Acrylic, true) => (
+                        hsla(215.0 / 360.0, 0.34, 0.92, 0.11),
+                        hsla(215.0 / 360.0, 0.36, 0.92, 0.165),
+                        hsla(215.0 / 360.0, 0.38, 0.94, 0.28),
+                    ),
+                    (SurfaceMaterial::MicaAlt, true) => (
+                        hsla(220.0 / 360.0, 0.24, 0.92, 0.088),
+                        hsla(220.0 / 360.0, 0.26, 0.92, 0.125),
+                        hsla(220.0 / 360.0, 0.28, 0.94, 0.22),
+                    ),
+                    _ => (
+                        hsla(0.0, 0.0, 1.0, 0.072),
+                        hsla(0.0, 0.0, 1.0, 0.095),
+                        hsla(0.0, 0.0, 1.0, 0.175),
+                    ),
+                };
 
             Self {
                 dark: true,
@@ -1192,9 +1413,9 @@ impl GpuiPalette {
                 wash: hsla(0.0, 0.0, 1.0, 0.048),
                 wash_strong: hsla(0.0, 0.0, 1.0, 0.095),
                 divider: hsla(0.0, 0.0, 1.0, 0.062),
-                border_hairline: hsla(0.0, 0.0, 1.0, 0.072),
-                border_subtle: hsla(0.0, 0.0, 1.0, 0.095),
-                border_strong: hsla(0.0, 0.0, 1.0, 0.175),
+                border_hairline,
+                border_subtle,
+                border_strong,
                 text_primary,
                 text_secondary,
                 text_muted,
@@ -1240,63 +1461,64 @@ impl GpuiPalette {
                 text_muted,
                 kbd_bg,
             ) = match (material, translucent_active) {
-                // 1. 浅色 · 云母轻透 (Studio Mica：侧栏/顶栏柔美沁出桌面壁纸色相，二三级模态采用 100% 实底清透冷云母白杜绝透字)
+                // 1. 浅色 · 云母轻透 (Studio Mica：外框无损承接原生云母，主画布轻透 73% 保持克制可读与柔光呼吸)
                 (SurfaceMaterial::Mica, true) => (
-                    hex_alpha(0xF6F7FA, 0x16),
-                    hex_alpha(0xFCFCFD, 0xDB),
-                    hex_alpha(0xFFFFFF, 0xF0),
-                    hex_alpha(0xF4F4F6, 0xE8),
-                    hex_alpha(0xFFFFFF, 0xEC),
+                    hex_alpha(0xF6F7FA, 0x0C),
+                    hex_alpha(0xFCFCFD, 0xBA),
+                    hex_alpha(0xFFFFFF, 0xE2),
+                    hex_alpha(0xF4F5F8, 0xDC),
+                    hex_alpha(0xFFFFFF, 0xDE),
                     calibrated_rgb(0xF8FAFD),
                     calibrated_rgb(0xF9FBFE),
                     hex_alpha(0x121826, 0x36),
                     hex_alpha(0x182238, 0x1E),
-                    hex_alpha(0xFFFFFF, 0xF2),
-                    hex_alpha(0xFFFFFF, 0xF2),
-                    0x18181Bu32,
-                    calibrated_rgb(0x18181B),
-                    calibrated_rgb(0x52525B),
-                    calibrated_rgb(0x71717A),
-                    hex_alpha(0xF4F4F5, 0xEC),
-                ),
-                // 2. 浅色 · 深层云母 (Studio Mica Alt：近裸 DWM 深层壁纸色韵，二三级模态采用 100% 实底珠光冷雾白杜绝透字)
-                (SurfaceMaterial::MicaAlt, true) => (
-                    hex_alpha(0xF5F6FA, 0x04),
-                    hex_alpha(0xFAFAFC, 0xBD),
-                    hex_alpha(0xFFFFFF, 0xE0),
-                    hex_alpha(0xF4F4F6, 0xD8),
-                    hex_alpha(0xFFFFFF, 0xE2),
-                    calibrated_rgb(0xF4F6FC),
-                    calibrated_rgb(0xF6F7FD),
-                    hex_alpha(0x121826, 0x34),
-                    hex_alpha(0x1E2542, 0x22),
                     hex_alpha(0xFFFFFF, 0xEA),
                     hex_alpha(0xFFFFFF, 0xEC),
                     0x18181Bu32,
                     calibrated_rgb(0x18181B),
-                    calibrated_rgb(0x464652),
-                    calibrated_rgb(0x646472),
-                    hex_alpha(0xF4F4F5, 0xE2),
+                    calibrated_rgb(0x4E4E58),
+                    calibrated_rgb(0x6B6B76),
+                    hex_alpha(0xF4F4F5, 0xE4),
                 ),
-                // 3. 浅色 · 磨砂亚克力 (Fluent 2 Frosted Milk Glass：补足 WinUI 3 乳白柔光 Luminosity 基底，
-                //    既保留实时 DWM 亚克力色韵晕染与呼吸感，又彻底杜绝压在深色窗口/壁纸上发灰发脏与“白贴纸浮在脏玻璃上”的割裂感)
+                // 2. 浅色 · 深层云母 (Studio Mica Alt：近裸 DWMSBT_TABBEDWINDOW + 48% 轻雾画布 + 74% 丝绒卡，壁纸色温漫射全窗)
+                (SurfaceMaterial::MicaAlt, true) => (
+                    hex_alpha(0xF4F6FC, 0x02),
+                    hex_alpha(0xF9FAFE, 0x7A),
+                    hex_alpha(0xFFFFFF, 0xBC),
+                    hex_alpha(0xF2F4F9, 0xB2),
+                    hex_alpha(0xFFFFFF, 0xC6),
+                    calibrated_rgb(0xF4F6FC),
+                    calibrated_rgb(0xF6F7FD),
+                    hex_alpha(0x121826, 0x34),
+                    hex_alpha(0x1E2542, 0x22),
+                    hex_alpha(0xFFFFFF, 0xD8),
+                    hex_alpha(0xFFFFFF, 0xDC),
+                    0x18181Bu32,
+                    calibrated_rgb(0x16161B),
+                    calibrated_rgb(0x3F3F4B),
+                    calibrated_rgb(0x5B5B68),
+                    hex_alpha(0xF4F5F8, 0xD6),
+                ),
+                // 3. 浅色 · 磨砂亚克力 (Fluent 2 Layered Frosted Glass：
+                //    Win11 DWMSBT_TRANSIENTWINDOW 浅色自身自带系统级雾化，GPUI 层采用「38% 冰霜护栏 + 18% 透光玻璃槽 + 65% 霜面浮卡」，
+                //    既消除纯黑背景穿透时的左侧泥灰感、令侧栏清透洁净，又保持 <=49% 的低复合阻光让背后光影实时流动，极端纯黑背景下仍稳守 AAA 可读！)
                 (SurfaceMaterial::Acrylic, true) => (
-                    hex_alpha(0xF8FAFD, 0x94),
-                    hex_alpha(0xFFFFFF, 0x5C),
-                    hex_alpha(0xFFFFFF, 0xC4),
-                    hex_alpha(0xF3F5F9, 0xBC),
-                    hex_alpha(0xFFFFFF, 0xDA),
+                    hex_alpha(0xF8FAFE, 0x60),
+                    hex_alpha(0xFFFFFF, 0x2E),
+                    hex_alpha(0xFFFFFF, 0xA6),
+                    hex_alpha(0xF4F7FC, 0x9C),
+                    hex_alpha(0xFFFFFF, 0xBA),
                     calibrated_rgb(0xF3F6FA),
                     calibrated_rgb(0xF5F8FC),
-                    hex_alpha(0x121826, 0x2E),
-                    hex_alpha(0x142038, 0x24),
-                    hex_alpha(0xFFFFFF, 0xE6),
-                    hex_alpha(0xFFFFFF, 0xEC),
+                    hex_alpha(0x121826, 0x2C),
+                    hex_alpha(0x142038, 0x26),
+                    hex_alpha(0xFFFFFF, 0xC8),
+                    hex_alpha(0xFFFFFF, 0xD6),
                     0x18181Bu32,
                     calibrated_rgb(0x111116),
                     calibrated_rgb(0x2E2E38),
                     calibrated_rgb(0x464652),
-                    hex_alpha(0xF4F4F6, 0xE2),
+                    hex_alpha(0xF4F5F8, 0xD2),
                 ),
                 // 4. 浅色 · 护眼暖纸 (Warm Editorial：Notion / Things 3 温润米杏宣纸感，全层级零冷白)
                 (SurfaceMaterial::Warm, _) => (
@@ -1346,9 +1568,8 @@ impl GpuiPalette {
             };
 
             let floating_glass_bg = if matches!(material, SurfaceMaterial::Acrylic) && translucent_active {
-                // 托盘菜单与超级面板无次级 paper_bg 衬底：对齐 WinUI 3 Fluent 2 Light Acrylic (~70% 冰霜乳白)，
-                // 既能柔和透出背后色彩光晕，又确保深黑菜单字在任意深色背景下具备 AAA 对比度且与瓦片自然融合
-                hex_alpha(0xF9FAFD, 0xB2)
+                // 托盘菜单与超级面板无次级 paper_bg 衬底：49.4% 冰霜乳白，轻透流动且深墨菜单字在任意纯黑背景下稳守 AAA 对比度
+                hex_alpha(0xF9FBFF, 0x7E)
             } else {
                 window_bg
             };
@@ -1398,6 +1619,25 @@ impl GpuiPalette {
                 ),
             };
 
+            let (border_hairline, border_subtle, border_strong) =
+                match (material, translucent_active) {
+                    (SurfaceMaterial::Acrylic, true) => (
+                        hex_alpha(0x162036, 0x15),
+                        hex_alpha(0x162036, 0x1E),
+                        hex_alpha(0x162036, 0x34),
+                    ),
+                    (SurfaceMaterial::MicaAlt, true) => (
+                        hex_alpha(0x182032, 0x12),
+                        hex_alpha(0x182032, 0x19),
+                        hex_alpha(0x182032, 0x2E),
+                    ),
+                    _ => (
+                        hex_alpha(ink_hex, 0x10),
+                        hex_alpha(ink_hex, 0x15),
+                        hex_alpha(ink_hex, 0x2A),
+                    ),
+                };
+
             Self {
                 dark: false,
                 material,
@@ -1422,9 +1662,9 @@ impl GpuiPalette {
                 wash: hex_alpha(ink_hex, 0x09),
                 wash_strong: hex_alpha(ink_hex, 0x13),
                 divider: hex_alpha(ink_hex, 0x0E),
-                border_hairline: hex_alpha(ink_hex, 0x10),
-                border_subtle: hex_alpha(ink_hex, 0x15),
-                border_strong: hex_alpha(ink_hex, 0x2A),
+                border_hairline,
+                border_subtle,
+                border_strong,
                 text_primary,
                 text_secondary,
                 text_muted,
@@ -1668,8 +1908,36 @@ pub struct ButtonThemeSurfaceTokens {
     pub primary_active: Hsla,
 }
 
-/// 根据当前色板与表面材质计算精雕按钮实体色板（浅色白瓷 / 深色暗钛，100% 独立实体按键感）
+/// 根据当前色板与表面材质计算精雕按钮实体色板（浅色白瓷 / 深色暗钛，高对比度下自动切为纯黑白高可见轮廓）
+#[allow(dead_code)]
 pub fn button_theme_surface_tokens(pal: GpuiPalette) -> ButtonThemeSurfaceTokens {
+    button_theme_surface_tokens_with_high_contrast(pal, is_high_contrast_active())
+}
+
+/// 显式高对比度开关的按钮实体色板纯函数
+pub fn button_theme_surface_tokens_with_high_contrast(
+    pal: GpuiPalette,
+    high_contrast: bool,
+) -> ButtonThemeSurfaceTokens {
+    if high_contrast {
+        return if pal.dark {
+            ButtonThemeSurfaceTokens {
+                bg: calibrated_rgb(0x000000),
+                hover: calibrated_rgb(0x1C1C1C),
+                active: calibrated_rgb(0x2B2B2B),
+                border: calibrated_rgb(0xFFFFFF),
+                primary_active: calibrated_rgb(0xE6CF00),
+            }
+        } else {
+            ButtonThemeSurfaceTokens {
+                bg: calibrated_rgb(0xFFFFFF),
+                hover: calibrated_rgb(0xEBEBEB),
+                active: calibrated_rgb(0xD6D6D6),
+                border: calibrated_rgb(0x000000),
+                primary_active: calibrated_rgb(0x001447),
+            }
+        };
+    }
     let primary_active = hsla(
         pal.accent_hover.h,
         pal.accent_hover.s,
@@ -1746,6 +2014,7 @@ pub fn apply_gpui_theme(dark: bool, accent_id: &str, window: Option<&mut Window>
             *g = canonical_accent.to_string();
         }
     }
+    let rt = runtime_capabilities();
     let icc_rev = crate::color_management::color_profile_revision();
     let ui_scale_bits = current_ui_scale_factor().to_bits();
     let ui_scale_rev = ui_scale_revision();
@@ -1758,6 +2027,9 @@ pub fn apply_gpui_theme(dark: bool, accent_id: &str, window: Option<&mut Window>
         ui_scale_bits,
         ui_scale_rev,
         prefer_hinted_cjk,
+        high_contrast: rt.high_contrast,
+        transparency_enabled: rt.transparency_enabled,
+        caps_rev: rt.revision,
     };
 
     let theme_lock = LAST_APPLIED_THEME.get_or_init(|| Mutex::new(None));
@@ -1777,7 +2049,9 @@ pub fn apply_gpui_theme(dark: bool, accent_id: &str, window: Option<&mut Window>
     }
 
     let cap = probe_backdrop_capabilities();
-    let next_effective = resolve_effective_dwm_backdrop(material.dwm_mode(), cap.supports_win11_backdrop);
+    let supports_backdrop =
+        resolve_supports_win11_backdrop_for_runtime(cap.supports_win11_backdrop, &rt);
+    let next_effective = resolve_effective_dwm_backdrop(material.dwm_mode(), supports_backdrop);
     let dwm_lock = LAST_DWM_BROADCAST.get_or_init(|| Mutex::new(None));
     let prev_dwm = dwm_lock.lock().ok().and_then(|g| *g);
     let order = resolve_backdrop_transition_order(prev_dwm, dark, next_effective);
@@ -1786,10 +2060,8 @@ pub fn apply_gpui_theme(dark: bool, accent_id: &str, window: Option<&mut Window>
     // 阶段 1（前置 DWM）：非「半透明 -> 不透明」转换且需变更 DWM 时，先切回透明背景清除并设好底层材质再绘新帧
     let mut current_win = window;
     if matches!(order, BackdropTransitionOrder::SyncDwmBeforeTheme) {
-        let target_bg = desired_gpui_background_appearance_for_capability(
-            material,
-            cap.supports_win11_backdrop,
-        );
+        let target_bg =
+            desired_gpui_background_appearance_for_capability(material, supports_backdrop);
         if target_bg != WindowBackgroundAppearance::Opaque {
             sync_main_windows_gpui_background_appearance(target_bg, current_win.as_deref_mut(), cx);
         }
@@ -1818,8 +2090,14 @@ pub fn apply_gpui_theme(dark: bool, accent_id: &str, window: Option<&mut Window>
         Theme::change(mode, None, cx);
     }
 
-    let pal = GpuiPalette::from_tokens_with_material(dark, canonical_accent, material);
-    let btn_tokens = button_theme_surface_tokens(pal);
+    let pal = GpuiPalette::build_palette_with_high_contrast(
+        dark,
+        canonical_accent,
+        material,
+        supports_backdrop,
+        rt.high_contrast,
+    );
+    let btn_tokens = button_theme_surface_tokens_with_high_contrast(pal, rt.high_contrast);
     let ui_font = resolved_ui_font_family(cx);
     let mono_font = resolved_mono_font_family(cx);
 
@@ -1872,7 +2150,9 @@ pub fn apply_gpui_theme(dark: bool, accent_id: &str, window: Option<&mut Window>
         theme.colors.list_active = pal.nav_active_bg;
         theme.colors.list_active_border = pal.border_subtle;
         theme.colors.list_hover = pal.wash;
-        theme.colors.switch = if dark {
+        theme.colors.switch = if rt.high_contrast {
+            pal.border_strong
+        } else if dark {
             hsla(0.0, 0.0, 1.0, 0.22)
         } else {
             hex_alpha(0x18181B, 0x30)
@@ -1889,12 +2169,16 @@ pub fn apply_gpui_theme(dark: bool, accent_id: &str, window: Option<&mut Window>
         theme.colors.status_bar = pal.status_bar_bg;
         theme.colors.status_bar_border = pal.border_hairline;
         theme.colors.scrollbar = hsla(0.0, 0.0, 0.0, 0.0);
-        theme.colors.scrollbar_thumb = if dark {
+        theme.colors.scrollbar_thumb = if rt.high_contrast {
+            pal.border_subtle
+        } else if dark {
             hsla(0.0, 0.0, 1.0, 0.16)
         } else {
             hex_alpha(0x18181B, 0x20)
         };
-        theme.colors.scrollbar_thumb_hover = if dark {
+        theme.colors.scrollbar_thumb_hover = if rt.high_contrast {
+            pal.border_strong
+        } else if dark {
             hsla(0.0, 0.0, 1.0, 0.28)
         } else {
             hex_alpha(0x18181B, 0x38)
@@ -1909,8 +2193,8 @@ pub fn apply_gpui_theme(dark: bool, accent_id: &str, window: Option<&mut Window>
         theme.mono_font_size = fpx(12.0);
         theme.radius = spx(8.0);
         theme.radius_lg = spx(10.0);
-        theme.shadow = true;
-        theme.focus_ring = false;
+        theme.shadow = !rt.high_contrast;
+        theme.focus_ring = rt.high_contrast;
         theme.scrollbar_mode = ScrollbarMode::Scrolling;
     });
 
@@ -1935,9 +2219,14 @@ pub fn apply_gpui_theme(dark: bool, accent_id: &str, window: Option<&mut Window>
                 }
                 let latest_mat = current_surface_material();
                 let latest_cap = probe_backdrop_capabilities();
+                let latest_rt = runtime_capabilities();
+                let latest_supports = resolve_supports_win11_backdrop_for_runtime(
+                    latest_cap.supports_win11_backdrop,
+                    &latest_rt,
+                );
                 let latest_eff = resolve_effective_dwm_backdrop(
                     latest_mat.dwm_mode(),
-                    latest_cap.supports_win11_backdrop,
+                    latest_supports,
                 );
                 if latest_eff == DwmBackdropMode::None {
                     let _ = cx.update(|cx| {
@@ -1973,318 +2262,5 @@ pub fn apply_gpui_theme(dark: bool, accent_id: &str, window: Option<&mut Window>
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gemstone_accents_match_webview2_modern_palette_and_normalize_legacy_ids() {
-        let blue = find_accent_spec("blue");
-        assert_eq!(blue.swatch_hex, 0x3B82F6);
-        assert_eq!(blue.hex, 0x2563EB);
-        assert_eq!(blue.light_text_hex, 0x2563EB);
-        assert_eq!(blue.dark_hex, 0x3B82F6);
-        assert_eq!(blue.label_zh, "深海蓝");
-        let mint = find_accent_spec("mint");
-        assert_eq!(mint.swatch_hex, 0x10B981);
-        assert_eq!(mint.hex, 0x059669);
-        assert_eq!(normalize_accent_id("emerald"), "mint");
-        assert_eq!(normalize_accent_id("rose"), "coral");
-        assert_eq!(find_accent_spec("emerald").id, "mint");
-        assert_eq!(find_accent_spec("rose").id, "coral");
-    }
-
-    #[test]
-    fn surface_materials_build_translucent_layers_on_win11_and_degrade_safely_on_win10() {
-        let mica_win11 = GpuiPalette::build_palette(false, "blue", SurfaceMaterial::Mica, true);
-        let mica_alt_win11 = GpuiPalette::build_palette(false, "blue", SurfaceMaterial::MicaAlt, true);
-        let acrylic_light = GpuiPalette::build_palette(false, "blue", SurfaceMaterial::Acrylic, true);
-        assert!(mica_win11.translucent_active);
-        assert!(mica_win11.window_bg.a < 0.20);
-        assert!(mica_win11.surface_bg.a > 0.80);
-        // 零重复叠涂铁律：半透材质下顶栏/侧栏/状态栏背景必须全透明，仅根容器涂唯一 1 层
-        assert_eq!(mica_win11.titlebar_bg.a, 0.0);
-        assert_eq!(mica_win11.sidebar_bg.a, 0.0);
-        assert_eq!(mica_win11.status_bar_bg.a, 0.0);
-        assert_eq!(acrylic_light.titlebar_bg.a, 0.0);
-        assert_eq!(acrylic_light.sidebar_bg.a, 0.0);
-        // 光学透光度与浅色亚克力乳白柔光阶梯铁律：
-        // - Mica / MicaAlt 由 DWM 内置 80% 桌面柔白，window_bg 保持低阻光且 MicaAlt 更通透；
-        // - Light Acrylic (DWMSBT_TRANSIENTWINDOW) 底层直透实时窗口且无高亮度白雾，
-        //   必须由 GPUI 补足 WinUI 3 Fluent 2 乳白柔光层（window_bg 0.55~0.65、floating_glass_bg 0.66~0.76），
-        //   同时主画布叠加后整体阻光 (1 - (1 - a_win)*(1 - a_paper)) 仍明显比 Mica 更通透、绝不变实底白墙！
-        assert!(mica_alt_win11.window_bg.a < mica_win11.window_bg.a);
-        assert!(acrylic_light.window_bg.a >= 0.55 && acrylic_light.window_bg.a <= 0.65);
-        assert!(acrylic_light.floating_glass_bg.a >= 0.66 && acrylic_light.floating_glass_bg.a <= 0.76);
-        let acrylic_paper_effective_a =
-            1.0 - (1.0 - acrylic_light.window_bg.a) * (1.0 - acrylic_light.paper_bg.a);
-        let mica_paper_effective_a =
-            1.0 - (1.0 - mica_win11.window_bg.a) * (1.0 - mica_win11.paper_bg.a);
-        assert!(acrylic_paper_effective_a < mica_paper_effective_a);
-        assert!(mica_alt_win11.paper_bg.a < mica_win11.paper_bg.a);
-        // 同窗二/三级模态与浮卡零透字红线：100% 不透明物理隔绝主页面文字，同时 5 档材质色温各异、背幕随材质通透呼吸
-        assert!((mica_win11.overlay_bg.a - 1.0).abs() < 0.001);
-        assert!((mica_alt_win11.overlay_bg.a - 1.0).abs() < 0.001);
-        assert!((acrylic_light.overlay_bg.a - 1.0).abs() < 0.001);
-        assert!((acrylic_light.popover_bg.a - 1.0).abs() < 0.001);
-        assert_ne!(acrylic_light.overlay_bg, mica_win11.overlay_bg);
-        assert_ne!(mica_alt_win11.overlay_bg, mica_win11.overlay_bg);
-        assert!(acrylic_light.modal_scrim.a < mica_win11.modal_scrim.a);
-
-        let mica_win10 = GpuiPalette::build_palette(false, "blue", SurfaceMaterial::Mica, false);
-        assert!(!mica_win10.translucent_active);
-        assert!((mica_win10.window_bg.a - 1.0).abs() < 0.01);
-        assert!((mica_win10.sidebar_bg.a - 1.0).abs() < 0.01);
-        assert!((mica_win10.overlay_bg.a - 1.0).abs() < 0.01);
-        assert!((mica_win10.popover_bg.a - 1.0).abs() < 0.01);
-        assert_ne!(acrylic_light.overlay_bg, mica_win10.overlay_bg);
-
-        let acrylic_dark = GpuiPalette::build_palette(true, "violet", SurfaceMaterial::Acrylic, true);
-        let mica_dark = GpuiPalette::build_palette(true, "violet", SurfaceMaterial::Mica, true);
-        assert!(acrylic_dark.translucent_active);
-        // 深色亚克力 WinUI 3 Fluent 2 曜石压暗防灰雾红线：
-        // 即使背后垫纯白网页也必须稳压出深邃炭黑毛玻璃（window_bg 0.58~0.66、floating_glass_bg 0.68~0.76），
-        // 且叠加 paper_bg 后整体通透度仍高于或接近 Mica，绝不糊成不透明死黑！
-        assert!(acrylic_dark.window_bg.a >= 0.58 && acrylic_dark.window_bg.a <= 0.66);
-        assert!(acrylic_dark.floating_glass_bg.a >= 0.68 && acrylic_dark.floating_glass_bg.a <= 0.76);
-        let acrylic_dark_paper_eff =
-            1.0 - (1.0 - acrylic_dark.window_bg.a) * (1.0 - acrylic_dark.paper_bg.a);
-        let mica_dark_paper_eff =
-            1.0 - (1.0 - mica_dark.window_bg.a) * (1.0 - mica_dark.paper_bg.a);
-        assert!(acrylic_dark_paper_eff <= mica_dark_paper_eff);
-        assert!(acrylic_dark.paper_bg.a < mica_dark.paper_bg.a);
-        assert!((acrylic_dark.overlay_bg.a - 1.0).abs() < 0.001);
-        assert!((acrylic_dark.popover_bg.a - 1.0).abs() < 0.001);
-        assert_ne!(acrylic_dark.overlay_bg, mica_dark.overlay_bg);
-
-        let warm_light = GpuiPalette::build_palette(false, "amber", SurfaceMaterial::Warm, true);
-        assert!(!warm_light.translucent_active);
-        assert!((warm_light.window_bg.a - 1.0).abs() < 0.01);
-        assert!((warm_light.overlay_bg.a - 1.0).abs() < 0.01);
-        assert!((warm_light.popover_bg.a - 1.0).abs() < 0.01);
-        assert_ne!(warm_light.window_bg, mica_win10.window_bg);
-        assert_ne!(warm_light.overlay_bg, mica_win10.overlay_bg);
-        assert_ne!(warm_light.popover_bg, mica_win10.popover_bg);
-    }
-
-    #[test]
-    fn backdrop_transition_order_eliminates_flash_on_all_material_switches() {
-        // 首次初始化：先 DWM 后 Theme
-        assert_eq!(
-            resolve_backdrop_transition_order(None, false, DwmBackdropMode::Mica),
-            BackdropTransitionOrder::SyncDwmBeforeTheme
-        );
-        // 半透明 -> 实底（云母/亚克力 -> 瓷纸/暖纸）：必须先呈递不透明帧，再延迟撤 DWM 防止黑闪
-        assert_eq!(
-            resolve_backdrop_transition_order(
-                Some((false, DwmBackdropMode::Mica)),
-                false,
-                DwmBackdropMode::None
-            ),
-            BackdropTransitionOrder::DeferDwmAfterOpaqueFrame
-        );
-        assert_eq!(
-            resolve_backdrop_transition_order(
-                Some((true, DwmBackdropMode::Acrylic)),
-                true,
-                DwmBackdropMode::None
-            ),
-            BackdropTransitionOrder::DeferDwmAfterOpaqueFrame
-        );
-        // 实底 -> 半透明（瓷纸/暖纸 -> 云母/亚克力）：先开启 DWM（被实底遮挡不可见）再绘半透帧
-        assert_eq!(
-            resolve_backdrop_transition_order(
-                Some((false, DwmBackdropMode::None)),
-                false,
-                DwmBackdropMode::Acrylic
-            ),
-            BackdropTransitionOrder::SyncDwmBeforeTheme
-        );
-        // 实底 <-> 实底（纯净瓷纸 <-> 护眼暖纸）或同材质换强调色：零 DWM 变更
-        assert_eq!(
-            resolve_backdrop_transition_order(
-                Some((false, DwmBackdropMode::None)),
-                false,
-                DwmBackdropMode::None
-            ),
-            BackdropTransitionOrder::SkipDwm
-        );
-        assert_eq!(
-            resolve_backdrop_transition_order(
-                Some((false, DwmBackdropMode::Mica)),
-                false,
-                DwmBackdropMode::Mica
-            ),
-            BackdropTransitionOrder::SkipDwm
-        );
-    }
-
-    #[test]
-    fn material_presets_ocp_registry_is_complete_unique_and_builds_all_palettes() {
-        use std::collections::HashSet;
-
-        assert!(!MATERIAL_PRESETS.is_empty());
-        let mut seen_ids = HashSet::new();
-        for spec in MATERIAL_PRESETS {
-            assert!(!spec.id.trim().is_empty(), "material id must not be empty");
-            assert!(seen_ids.insert(spec.id), "duplicate material id: {}", spec.id);
-            assert!(!spec.label_zh.trim().is_empty(), "label_zh empty for {}", spec.id);
-            assert!(!spec.label_en.trim().is_empty(), "label_en empty for {}", spec.id);
-            assert!(!spec.short_tag_zh.trim().is_empty(), "short_tag_zh empty for {}", spec.id);
-            assert!(!spec.short_tag_en.trim().is_empty(), "short_tag_en empty for {}", spec.id);
-            assert!(!spec.desc_zh.trim().is_empty(), "desc_zh empty for {}", spec.id);
-            assert!(!spec.desc_en.trim().is_empty(), "desc_en empty for {}", spec.id);
-
-            assert_eq!(SurfaceMaterial::from_id(spec.id), spec.material);
-            assert_eq!(spec.material.as_str(), spec.id);
-            assert_eq!(find_material_spec(spec.material).id, spec.id);
-            assert_eq!(find_material_spec_by_id(spec.id).id, spec.id);
-            assert!(!spec.localized_label().is_empty());
-            assert!(!spec.localized_short_tag().is_empty());
-            assert!(!spec.localized_desc().is_empty());
-
-            // 预览色板浅深双态完整性校验
-            for sw in [spec.preview_swatch_spec.light, spec.preview_swatch_spec.dark] {
-                assert!(sw.sidebar_alpha > 0, "sidebar_alpha must be > 0 for {}", spec.id);
-                assert!(sw.card_alpha > 0, "card_alpha must be > 0 for {}", spec.id);
-            }
-
-            // 全部明暗 × Win11 DWM 能力组合均可无 panic 生成完整语义色板
-            for dark in [false, true] {
-                for supports_dwm in [false, true] {
-                    let pal = GpuiPalette::build_palette(dark, "blue", spec.material, supports_dwm);
-                    assert_eq!(pal.dark, dark);
-                    assert_eq!(pal.material, spec.material);
-                    assert!((pal.overlay_bg.a - 1.0).abs() < 0.001);
-                    assert!((pal.popover_bg.a - 1.0).abs() < 0.001);
-                    assert!(pal.tray_well_bg.a > 0.0);
-                    assert!(pal.tray_pill_bg.a > 0.0);
-                    assert!(pal.tray_pill_surface.a > 0.9);
-                    assert!(pal.tray_row_hover_bg.a > 0.0);
-                    assert!(pal.card_shadow_warm_tint.a > 0.0);
-                    assert!(pal.keycap_face_bg.a > 0.9);
-                    assert!(pal.keycap_slot_bg.a > 0.9);
-
-                    // 微晶实体按钮色板在全部 5 档材质 × 深浅双态下绝不透明发糊，边框清晰可见
-                    let btn = button_theme_surface_tokens(pal);
-                    if dark {
-                        assert!(btn.bg.a >= 0.085, "dark button bg too faint for {}", spec.id);
-                        assert!(btn.border.a >= 0.20, "dark button border too faint for {}", spec.id);
-                    } else {
-                        assert!(btn.bg.a >= 0.92, "light button bg must stay crisp porcelain for {}", spec.id);
-                        assert!(btn.border.a >= 0.16, "light button border too faint for {}", spec.id);
-                    }
-                    assert!(btn.primary_active.l <= pal.accent_hover.l);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn config_json_ui_scale_parser_handles_auto_explicit_numeric_and_malformed_inputs() {
-        assert_eq!(parse_ui_scale_pref_from_config_json(r#"{"general":{"uiScale":"125"}}"#), "125");
-        assert_eq!(parse_ui_scale_pref_from_config_json(r#"{"general":{"uiScale":"115%"}}"#), "115");
-        assert_eq!(parse_ui_scale_pref_from_config_json(r#"{"general":{"uiScale":1.1}}"#), "110");
-        assert_eq!(parse_ui_scale_pref_from_config_json(r#"{"general":{"uiScale":"auto"}}"#), "auto");
-        assert_eq!(parse_ui_scale_pref_from_config_json(r#"{"general":{}}"#), "auto");
-        assert_eq!(parse_ui_scale_pref_from_config_json("not-json"), "auto");
-
-        let auto_lbl = format_ui_scale_toast_label("auto", 1.12);
-        assert!(auto_lbl.contains("112%"));
-        let fixed_lbl = format_ui_scale_toast_label("125", 1.25);
-        assert!(fixed_lbl.contains("125%"));
-    }
-
-    #[test]
-    fn opaque_materials_unlock_gpui_cleartype_while_translucent_materials_keep_mica_backdrop() {
-        assert_eq!(
-            desired_gpui_background_appearance_for_capability(SurfaceMaterial::Solid, true),
-            WindowBackgroundAppearance::Opaque
-        );
-        assert_eq!(
-            desired_gpui_background_appearance_for_capability(SurfaceMaterial::Warm, true),
-            WindowBackgroundAppearance::Opaque
-        );
-        assert_eq!(
-            desired_gpui_background_appearance_for_capability(SurfaceMaterial::Mica, true),
-            WindowBackgroundAppearance::MicaBackdrop
-        );
-        assert_eq!(
-            desired_gpui_background_appearance_for_capability(SurfaceMaterial::MicaAlt, true),
-            WindowBackgroundAppearance::MicaAltBackdrop
-        );
-        assert_eq!(
-            desired_gpui_background_appearance_for_capability(SurfaceMaterial::Acrylic, true),
-            WindowBackgroundAppearance::MicaBackdrop
-        );
-        assert_eq!(
-            desired_gpui_background_appearance_for_capability(SurfaceMaterial::Mica, false),
-            WindowBackgroundAppearance::Opaque
-        );
-    }
-
-    #[test]
-    fn zero_flash_gpui_background_guard_skips_redundant_writes_within_same_opacity_class() {
-        let all = [
-            SurfaceMaterial::Mica,
-            SurfaceMaterial::MicaAlt,
-            SurfaceMaterial::Acrylic,
-            SurfaceMaterial::Solid,
-            SurfaceMaterial::Warm,
-        ];
-        for from in all {
-            for to in all {
-                let cur = desired_gpui_background_appearance_for_capability(from, true);
-                let next = desired_gpui_background_appearance_for_capability(to, true);
-                let from_opaque = matches!(from, SurfaceMaterial::Solid | SurfaceMaterial::Warm);
-                let to_opaque = matches!(to, SurfaceMaterial::Solid | SurfaceMaterial::Warm);
-                assert_eq!(
-                    should_sync_gpui_background_appearance(cur, next),
-                    from_opaque != to_opaque,
-                    "unexpected GPUI background sync decision for {from:?} -> {to:?}"
-                );
-            }
-        }
-        assert_eq!(
-            gpui_written_dwm_backdrop_mode(WindowBackgroundAppearance::MicaBackdrop),
-            Some(DwmBackdropMode::Mica)
-        );
-        assert_eq!(
-            gpui_written_dwm_backdrop_mode(WindowBackgroundAppearance::MicaAltBackdrop),
-            Some(DwmBackdropMode::MicaAlt)
-        );
-        assert_eq!(
-            gpui_written_dwm_backdrop_mode(WindowBackgroundAppearance::Opaque),
-            None
-        );
-    }
-
-    #[test]
-    fn fullscreen_backdrop_safety_guard_prevents_black_void_across_all_materials_and_modes() {
-        assert!(resolve_effective_translucent_for_window(true, false));
-        assert!(!resolve_effective_translucent_for_window(true, true));
-        assert!(!resolve_effective_translucent_for_window(false, false));
-        assert!(!resolve_effective_translucent_for_window(false, true));
-
-        // 浅色/深色 × 全部 5 档材质在触发全屏边界安全保底 (fullscreen_or_full_monitor = true) 时：
-        // 1. 根底板、顶栏、侧边栏、状态栏必须 100% 不透明 (alpha == 1.0)，绝不透出 DirectComposition (0,0,0,0) 纯黑；
-        // 2. 浅色模式下底板亮度 (l > 0.85) 保持浅亮瓷纸/暖纸，深色模式下保持深邃暗底 (l < 0.15)，绝不串明暗！
-        for spec in MATERIAL_PRESETS {
-            let allow_fs = resolve_effective_translucent_for_window(true, true);
-            let light_fs = GpuiPalette::build_palette(false, "blue", spec.material, allow_fs);
-            assert!(!light_fs.translucent_active);
-            assert!((light_fs.window_bg.a - 1.0).abs() < 0.001, "light fullscreen window_bg must be opaque for {}", spec.id);
-            assert!((light_fs.titlebar_bg.a - 1.0).abs() < 0.001, "light fullscreen titlebar_bg must be opaque for {}", spec.id);
-            assert!((light_fs.sidebar_bg.a - 1.0).abs() < 0.001, "light fullscreen sidebar_bg must be opaque for {}", spec.id);
-            assert!((light_fs.status_bar_bg.a - 1.0).abs() < 0.001, "light fullscreen status_bar_bg must be opaque for {}", spec.id);
-            assert!(light_fs.window_bg.l > 0.85, "light fullscreen window_bg must remain bright for {}", spec.id);
-
-            let dark_fs = GpuiPalette::build_palette(true, "blue", spec.material, allow_fs);
-            assert!(!dark_fs.translucent_active);
-            assert!((dark_fs.window_bg.a - 1.0).abs() < 0.001, "dark fullscreen window_bg must be opaque for {}", spec.id);
-            assert!((dark_fs.titlebar_bg.a - 1.0).abs() < 0.001, "dark fullscreen titlebar_bg must be opaque for {}", spec.id);
-            assert!((dark_fs.sidebar_bg.a - 1.0).abs() < 0.001, "dark fullscreen sidebar_bg must be opaque for {}", spec.id);
-            assert!((dark_fs.status_bar_bg.a - 1.0).abs() < 0.001, "dark fullscreen status_bar_bg must be opaque for {}", spec.id);
-            assert!(dark_fs.window_bg.l < 0.15, "dark fullscreen window_bg must remain dark for {}", spec.id);
-        }
-    }
-}
+#[path = "theme_bridge_tests.rs"]
+mod tests;

@@ -12,6 +12,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -21,8 +22,9 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DWM_WINDOW_CORNER_PREFERENCE,
 };
-use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
-use crate::hardware_probe::{probe_windows_gpu_environment, GpuAdapterClass, RenderFallbackPolicy};
+use crate::capabilities::{
+    runtime_capabilities, BackdropTier, RenderTier, RuntimeCapabilities, WIN11_BACKDROP_MIN_BUILD,
+};
 use crate::maximize_guard::{
     clamp_maximized_nccalcsize_rect, clamp_maximized_windowpos_rect,
     compute_minmax_maximize_bounds, is_immersive_color_set_lparam,
@@ -58,7 +60,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOW, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WINDOWPOS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_DWMCOMPOSITIONCHANGED, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCPAINT,
-    WM_NULL, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_WINDOWPOSCHANGING, WS_CAPTION,
+    WM_NULL, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_THEMECHANGED, WM_WINDOWPOSCHANGING,
+    WS_CAPTION,
     WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
@@ -71,6 +74,27 @@ const WM_APP_HEAL_MAXIMIZED_GEOM: u32 = WM_APP + 0x3052;
 
 /// 跨线程 `AttachThreadInput` 探活超时上限（毫秒）：超过此阈值视为目标线程繁忙或挂起，严禁挂载输入队列
 pub const ATTACH_THREAD_PROBE_TIMEOUT_MS: u32 = 50;
+
+/// 显示拓扑 / 系统主题 / 辅助功能设置变更的单调递增运行期代次（初始为 1）
+static DISPLAY_OR_THEME_CHANGE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// 读取当前进程显示拓扑与系统主题/辅助功能变更代次（单调递增，O(1) 无锁），
+/// 供 GPUI / 渲染管线精准嗅探 `WM_DISPLAYCHANGE`、`WM_SETTINGCHANGE` 与 `WM_THEMECHANGED`。
+#[inline]
+pub fn display_or_theme_change_epoch() -> u64 {
+    DISPLAY_OR_THEME_CHANGE_EPOCH.load(Ordering::Acquire)
+}
+
+#[inline]
+fn notify_display_or_theme_changed() {
+    let _ = crate::capabilities::refresh_runtime_capabilities();
+    DISPLAY_OR_THEME_CHANGE_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+#[cfg(test)]
+pub fn bump_display_or_theme_change_epoch_for_test() -> u64 {
+    DISPLAY_OR_THEME_CHANGE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+}
 
 #[derive(Debug, Clone)]
 pub struct UniversalWindowChromeConfig {
@@ -471,6 +495,7 @@ pub fn apply_universal_chrome(hwnd: HWND, cfg: &UniversalWindowChromeConfig) {
             DWMWCP_ROUND
         };
         let dwm_round_ok = dwm_enabled
+            && runtime_capabilities().is_win11
             && DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -664,11 +689,23 @@ unsafe extern "system" fn universal_frameless_subclass_proc(
             }
             let _ = reassert_dwm_surface_backdrop(hwnd, true);
         }
+        WM_DISPLAYCHANGE => {
+            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            notify_display_or_theme_changed();
+            return res;
+        }
         WM_SETTINGCHANGE => {
             let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            notify_display_or_theme_changed();
             if is_immersive_color_set_lparam(lparam) {
                 let _ = reassert_dwm_surface_backdrop(hwnd, false);
             }
+            return res;
+        }
+        WM_THEMECHANGED => {
+            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            notify_display_or_theme_changed();
+            let _ = reassert_dwm_surface_backdrop(hwnd, false);
             return res;
         }
         WM_SIZE => {
@@ -692,7 +729,7 @@ unsafe extern "system" fn universal_frameless_subclass_proc(
                         }
                     });
                     let dwm_enabled = DwmIsCompositionEnabled().map(|b| b.as_bool()).unwrap_or(false);
-                    if dwm_enabled {
+                    if dwm_enabled && runtime_capabilities().is_win11 {
                         let pref: DWM_WINDOW_CORNER_PREFERENCE = if now_maximized {
                             DWMWCP_DONOTROUND
                         } else {
@@ -1075,6 +1112,9 @@ unsafe extern "system" fn gpui_maximize_backdrop_guard_proc(
         }
         WM_DPICHANGED | WM_DISPLAYCHANGE => {
             let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            if msg == WM_DISPLAYCHANGE {
+                notify_display_or_theme_changed();
+            }
             let is_iconic = IsIconic(hwnd).as_bool();
             let is_zoomed = IsZoomed(hwnd).as_bool();
             let mut cr = RECT::default();
@@ -1109,11 +1149,18 @@ unsafe extern "system" fn gpui_maximize_backdrop_guard_proc(
         }
         WM_SETTINGCHANGE => {
             let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            notify_display_or_theme_changed();
             // GPUI 在收到系统 ImmersiveColorSet 广播后会按系统明暗覆写 DWMWA_USE_IMMERSIVE_DARK_MODE；
             // 此处立即以 Tools3000 权威明暗态与材质重申 DWM 属性，杜绝锁浅/锁深模式被系统广播冲翻！
             if is_immersive_color_set_lparam(lparam) {
                 let _ = reassert_dwm_surface_backdrop(hwnd, false);
             }
+            return res;
+        }
+        WM_THEMECHANGED => {
+            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            notify_display_or_theme_changed();
+            let _ = reassert_dwm_surface_backdrop(hwnd, false);
             return res;
         }
         WM_IME_STARTCOMPOSITION => {
@@ -1220,6 +1267,11 @@ unsafe extern "system" fn gpui_ime_observer_proc(
 ) -> LRESULT {
     let raw = hwnd.0 as isize;
     match msg {
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            notify_display_or_theme_changed();
+            return res;
+        }
         WM_IME_STARTCOMPOSITION => set_ime_tracked_state(raw, true),
         WM_IME_COMPOSITION => update_ime_tracked_on_composition(raw, lparam.0 as u32),
         WM_IME_ENDCOMPOSITION => set_ime_tracked_state(raw, false),
@@ -1633,6 +1685,9 @@ pub fn force_foreground_window(hwnd: HWND, want_maximized: bool, keep_topmost: b
     if hwnd.0.is_null() || !unsafe { IsWindow(hwnd).as_bool() } {
         return false;
     }
+    // 跨虚拟桌面平滑呼出守卫：多桌面场景下先将停留在旧虚拟桌面的常驻窗无感迁入当前桌面，
+    // 彻底杜绝 ShowWindowAsync / SetForegroundWindow 把用户强行拽回原桌面（单桌面 0 COM 零开销）。
+    let _ = crate::virtual_desktop::ensure_window_on_current_virtual_desktop(hwnd);
     unsafe {
         let is_iconic = IsIconic(hwnd).as_bool();
         let is_zoomed = IsZoomed(hwnd).as_bool();
@@ -1783,20 +1838,7 @@ pub struct BackdropCapabilityReport {
 
 /// 通过 ntdll!RtlGetVersion 读取真实 Windows 内核 Build 号（不受清单虚拟化欺骗，x64 / ARM64 通用）
 pub fn query_windows_build_number() -> u32 {
-    #[link(name = "ntdll")]
-    extern "system" {
-        fn RtlGetVersion(lpVersionInformation: *mut OSVERSIONINFOW) -> i32;
-    }
-    let mut info = OSVERSIONINFOW {
-        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
-        ..Default::default()
-    };
-    let status = unsafe { RtlGetVersion(&mut info) };
-    if status == 0 {
-        info.dwBuildNumber
-    } else {
-        0
-    }
+    crate::capabilities::query_os_build_and_server().0
 }
 
 /// 纯函数：根据主机硬件与系统能力裁决实际生效的 DWM 材质（Win10 / VM / WARP / RDP 自动回退纯色瓷纸）
@@ -1812,43 +1854,58 @@ pub const fn resolve_effective_dwm_backdrop(
     }
 }
 
-/// 探测本机是否支持 Windows 11 22H2+ 原生硬件 DWM 云母与亚克力合成（结果缓存，O(1) 零抖动）
+/// 纯函数：由 `RuntimeCapabilities` 确定性推导 `BackdropCapabilityReport`（尊重 Win10 / 高对比度 / WARP 混沌仿真与透明开关）
+pub fn backdrop_capability_report_from_runtime(
+    caps: &RuntimeCapabilities,
+) -> BackdropCapabilityReport {
+    let supports_win11_backdrop = matches!(caps.backdrop_tier, BackdropTier::Win11MicaAndAcrylic);
+    let is_software_or_remote = caps.is_remote_session
+        || matches!(caps.render_tier, RenderTier::SoftwareWarp)
+        || (matches!(caps.render_tier, RenderTier::HardwareReduced)
+            && !caps.is_windows_server
+            && caps.dwm_composition_enabled);
+
+    let summary_zh = if caps.high_contrast {
+        "系统已启用高对比度模式，半透材质自动切换为高对比纯色实底".to_string()
+    } else if supports_win11_backdrop {
+        format!(
+            "Windows 11 原生 DWM 硬件材质已就绪 (Build {})",
+            caps.os_build
+        )
+    } else if caps.is_windows_server {
+        format!(
+            "当前为 Windows Server 环境 (Build {})，半透材质自动平滑降级为纯净瓷纸",
+            caps.os_build
+        )
+    } else if !caps.dwm_composition_enabled {
+        "系统桌面窗口合成 (DWM) 未启用，材质自动平滑降级为纯净瓷纸".to_string()
+    } else if !caps.transparency_enabled {
+        "系统已关闭窗口透明效果，半透材质自动平滑降级为纯净瓷纸".to_string()
+    } else if caps.os_build > 0 && caps.os_build < WIN11_BACKDROP_MIN_BUILD {
+        format!(
+            "当前系统 Build {} 低于 Win11 22H2，云母与亚克力自动平滑降级为纯净瓷纸",
+            caps.os_build
+        )
+    } else {
+        "当前为虚拟机 / 远程桌面或软渲染环境，半透材质自动平滑降级为纯净瓷纸".to_string()
+    };
+
+    BackdropCapabilityReport {
+        windows_build: caps.os_build,
+        dwm_composition_enabled: caps.dwm_composition_enabled,
+        is_software_or_remote,
+        supports_win11_backdrop,
+        summary_zh,
+    }
+}
+
+/// 探测本机是否支持 Windows 11 22H2+ 原生硬件 DWM 云母与亚克力合成（结果缓存，O(1) 零抖动；
+/// 自动联动 `RuntimeCapabilities`，支持 `TOOLS3000_SIMULATE_WIN10=1` 与 `TOOLS3000_SIMULATE_HIGH_CONTRAST=1`）
 pub fn probe_backdrop_capabilities() -> &'static BackdropCapabilityReport {
     static CAP: OnceLock<BackdropCapabilityReport> = OnceLock::new();
     CAP.get_or_init(|| {
-        let windows_build = query_windows_build_number();
-        let dwm_composition_enabled = unsafe {
-            DwmIsCompositionEnabled()
-                .map(|b| b.as_bool())
-                .unwrap_or(false)
-        };
-        let gpu = probe_windows_gpu_environment();
-        let is_software_or_remote = gpu.is_remote_session
-            || matches!(gpu.recommended_policy, RenderFallbackPolicy::SoftwareWarp)
-            || matches!(
-                gpu.adapter_class,
-                GpuAdapterClass::SoftwareWarp | GpuAdapterClass::VirtualGpu
-            );
-        let supports_win11_backdrop =
-            windows_build >= 22621 && dwm_composition_enabled && !is_software_or_remote;
-
-        let summary_zh = if supports_win11_backdrop {
-            format!("Windows 11 原生 DWM 硬件材质已就绪 (Build {windows_build})")
-        } else if is_software_or_remote {
-            "当前为虚拟机 / 远程桌面或软渲染环境，半透材质自动平滑降级为纯净瓷纸".to_string()
-        } else if windows_build > 0 && windows_build < 22621 {
-            format!("当前系统 Build {windows_build} 低于 Win11 22H2，云母与亚克力自动平滑降级为纯净瓷纸")
-        } else {
-            "系统桌面窗口合成 (DWM) 未启用，材质自动平滑降级为纯净瓷纸".to_string()
-        };
-
-        BackdropCapabilityReport {
-            windows_build,
-            dwm_composition_enabled,
-            is_software_or_remote,
-            supports_win11_backdrop,
-            summary_zh,
-        }
+        let caps = runtime_capabilities();
+        backdrop_capability_report_from_runtime(&caps)
     })
 }
 
@@ -2174,3 +2231,80 @@ pub fn apply_dwm_popup_surface_backdrop(
 #[cfg(test)]
 #[path = "chrome_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod epoch_tests {
+    use super::*;
+
+    #[test]
+    fn display_or_theme_change_epoch_is_monotonic() {
+        use windows::core::w;
+        use windows::Win32::Foundation::HINSTANCE;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SendMessageW,
+            WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        };
+
+        let e0 = display_or_theme_change_epoch();
+        assert!(e0 >= 1);
+
+        let e1 = bump_display_or_theme_change_epoch_for_test();
+        assert!(e1 > e0);
+        assert!(display_or_theme_change_epoch() >= e1);
+
+        let e2 = bump_display_or_theme_change_epoch_for_test();
+        assert!(e2 > e1);
+
+        unsafe extern "system" fn dummy_epoch_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        unsafe {
+            let cls = w!("Tools3000_DisplayThemeEpoch_TestWnd");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(dummy_epoch_proc),
+                hInstance: HINSTANCE::default(),
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                cls,
+                w!("EpochProbe"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                320,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("CreateWindowExW epoch probe");
+            assert!(install_gpui_maximize_backdrop_guard(hwnd));
+
+            let before_display = display_or_theme_change_epoch();
+            let _ = SendMessageW(hwnd, WM_DISPLAYCHANGE, WPARAM(32), LPARAM(0));
+            let after_display = display_or_theme_change_epoch();
+            assert!(after_display > before_display);
+
+            let _ = SendMessageW(hwnd, WM_SETTINGCHANGE, WPARAM(0), LPARAM(0));
+            let after_setting = display_or_theme_change_epoch();
+            assert!(after_setting > after_display);
+
+            let _ = SendMessageW(hwnd, WM_THEMECHANGED, WPARAM(0), LPARAM(0));
+            let after_theme = display_or_theme_change_epoch();
+            assert!(after_theme > after_setting);
+
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}

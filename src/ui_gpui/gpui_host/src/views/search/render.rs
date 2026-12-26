@@ -13,14 +13,34 @@ impl Render for SearchAppView {
             self.sync_all_input_placeholders(window, cx);
         }
         let rtl = is_rtl();
+        if std::mem::take(&mut self.pending_sync_query_input_and_placeholder) {
+            let synced_q = self.query.clone();
+            self.query_input.update(cx, |st, cx| {
+                if st.value().to_string() != synced_q {
+                    st.set_value(synced_q, window, cx);
+                }
+            });
+            self.sync_input_placeholder(window, cx);
+        }
         let live_input = self.query_input.read(cx).value().to_string();
         if live_input != self.query {
+            self.pending_apply_default_scope_on_settings_sync = false;
+            self.last_applied_launch_scope = None;
             self.query = live_input;
             self.selected_idx = None;
             self.trigger_search(cx);
             self.schedule_auto_record_history(cx);
         }
         let _ = self.drain_async_updates(cx);
+        if std::mem::take(&mut self.pending_sync_query_input_and_placeholder) {
+            let synced_q = self.query.clone();
+            self.query_input.update(cx, |st, cx| {
+                if st.value().to_string() != synced_q {
+                    st.set_value(synced_q, window, cx);
+                }
+            });
+            self.sync_input_placeholder(window, cx);
+        }
         if self.pending_external_drop.is_some() && !cx.has_active_drag() {
             self.pending_external_drop = None;
         }
@@ -123,6 +143,17 @@ impl Render for SearchAppView {
 
         // 全局统一响应 5 档表面材质（云母轻透 / 深层云母 / 磨砂亚克力 / 纯净瓷纸 / 护眼暖纸）且零重复叠涂
         let canvas_bg = pal.paper_bg;
+        let active_seasonal_theme = self.active_seasonal_theme();
+        let seasonal_overlay_el = seasonal_decorations::render_search_bar_seasonal_overlay(
+            active_seasonal_theme,
+            self.settings.seasonal.motion_mode,
+            self.seasonal_reduced_motion,
+            self.seasonal_entrance_epoch,
+            self.seasonal_snow_tick,
+            pal,
+            self.surface_material,
+            rtl,
+        );
         let ipc_online = is_ipc_connected();
         let ordered_cats = self.ordered_categories();
         let selected_hit = self.selected_idx.and_then(|i| self.hit_cloned(i));
@@ -721,6 +752,7 @@ impl Render for SearchAppView {
             // 2. 全宽无缝 Spotlight 命令面板主搜索栏（宽敞 54px 基准高度 + 16px 大字号 × 全局 UI 缩放）
             .child(
                 h_dir()
+                    .relative()
                     .w_full()
                     .h(spx(54.0))
                     .flex_shrink_0()
@@ -730,6 +762,7 @@ impl Render for SearchAppView {
                     .bg(canvas_bg)
                     .border_b_1()
                     .border_color(pal.border_hairline)
+                    .when_some(seasonal_overlay_el, |row, overlay| row.child(overlay))
                     .child(
                         lucide_svg("search", scale_dim(19.0))
                             .flex_shrink_0()
@@ -1711,6 +1744,36 @@ impl Render for SearchAppView {
                                     }))
                                     .child(kbd_cap_compact("Esc", pal))
                                     .child(i18n::t("common.close")),
+                            )
+                            .when(
+                                active_seasonal_theme != seasonal_decorations::SeasonalTheme::None,
+                                |row| {
+                                    row.child(
+                                        div()
+                                            .id("status-seasonal-dismiss")
+                                            .size(spx(22.0))
+                                            .rounded(spx(R_CHIP))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_shrink_0()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(pal.wash_strong))
+                                            .tooltip(|w, cx| {
+                                                gpui_kit::component::tooltip::Tooltip::new(
+                                                    i18n::tr_zh("关闭节日性点缀"),
+                                                )
+                                                .build(w, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.dismiss_seasonal_decorations_in_place(cx);
+                                            }))
+                                            .child(
+                                                lucide_svg("sparkles", scale_dim(11.5))
+                                                    .text_color(pal.text_muted),
+                                            ),
+                                    )
+                                },
                             ),
                     ),
             )
