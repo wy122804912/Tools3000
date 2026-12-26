@@ -4,12 +4,15 @@
 #include "core/i18n/UiI18n.h"
 #include "core/events/EventBus.h"
 #include "core/hotkey/KeyboardHook.h"
+#include "core/utils/OutOfProcessFileDialog.h"
 #include "core/utils/ThemeUtils.h"
 #include "core/utils/WinUtils.h"
 #include "resource.h"
 
 #include <commctrl.h>
 #include <roapi.h>
+#include <map>
+#include <set>
 #include "ui/PasswordDialogStyle.h"
 #include "ui/PasswordVerification.h"
 
@@ -22,7 +25,9 @@ using core::WinUtils;
 
 HWND activeDialog = nullptr;
 constexpr UINT_PTR kPoll = 1;
-enum class Action { None, Save, Copy, Delete };
+enum class Action { None, Save, Copy, Delete, Import };
+constexpr const wchar_t* kFilterAllKey = L"__t3k_all__";
+constexpr const wchar_t* kFilterNoneKey = L"__t3k_none__";
 
 struct PasswordDialog {
     ClipboardManager& manager = ClipboardManager::instance();
@@ -33,13 +38,23 @@ struct PasswordDialog {
     bool editing = false, wasUnlocked = false, polling = false, closing = false;
     Action pending = Action::None;
     size_t row = 0;
+    std::vector<std::wstring> filterKeys_;
+    std::wstring selectedFilterKey_ = kFilterAllKey;
     password_auth::Verification verification;
     PasswordDialogStyle style;
 
     PasswordDialog(const nlohmann::json& strings, uint64_t source, uint64_t stamp)
         : labels(strings), sourceId(source), updatedAt(stamp) {}
+    bool isZh() const {
+        return core::UiI18n::getEffectiveLanguageTag().starts_with("zh");
+    }
     std::wstring tr(const char* key) const {
         return WinUtils::utf8ToWstring(labels.value(key, ""));
+    }
+    std::wstring trOr(const char* key, const wchar_t* zh, const wchar_t* en) const {
+        const auto v = labels.value(key, std::string{});
+        if (!v.empty()) return WinUtils::utf8ToWstring(v);
+        return isZh() ? std::wstring(zh) : std::wstring(en);
     }
     void label(int id, const char* key) {
         SetDlgItemTextW(window, id, tr(key).c_str());
@@ -73,22 +88,82 @@ struct PasswordDialog {
     void buttons() {
         const bool idle = pending == Action::None;
         const bool hasRow = SendDlgItemMessageW(window, IDC_PW_LIST, LB_GETCURSEL, 0, 0) != LB_ERR;
-        for (int id : {IDC_PW_SEARCH, IDC_PW_LIST, IDC_PW_NEW, IDC_PW_NAME, IDC_PW_SECRET})
+        for (int id : {IDC_PW_SEARCH, IDC_PW_CAT_FILTER, IDC_PW_LIST, IDC_PW_IMPORT, IDC_PW_NEW, IDC_PW_NAME, IDC_PW_CAT_EDIT, IDC_PW_SECRET})
             EnableWindow(child(id), idle);
         EnableWindow(child(IDC_PW_DELETE), idle && hasRow);
         EnableWindow(child(IDOK), idle && (editing || hasRow));
         EnableWindow(child(IDC_PW_LOCK), idle && unlocked());
     }
+    void populateCategoryEditor() {
+        HWND combo = child(IDC_PW_CAT_EDIT);
+        const std::wstring current = read(IDC_PW_CAT_EDIT);
+        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+        std::set<std::wstring> seen;
+        auto addOpt = [&](const std::wstring& s) {
+            if (s.empty() || !seen.insert(s).second) return;
+            SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s.c_str()));
+        };
+        for (size_t i = 0; i < session.size(); ++i) {
+            addOpt(WinUtils::utf8ToWstring(session.category(i)));
+        }
+        if (isZh()) {
+            for (const wchar_t* p : {L"工作", L"生活", L"金融", L"社交", L"服务器", L"游戏"}) addOpt(p);
+        } else {
+            for (const wchar_t* p : {L"Work", L"Life", L"Finance", L"Social", L"Server", L"Game"}) addOpt(p);
+        }
+        SetWindowTextW(combo, current.c_str());
+    }
+    void refreshCategoryFilter() {
+        HWND combo = child(IDC_PW_CAT_FILTER);
+        std::map<std::wstring, size_t> counts;
+        size_t uncategorized = 0;
+        for (size_t i = 0; i < session.size(); ++i) {
+            auto cat = WinUtils::utf8ToWstring(session.category(i));
+            if (cat.empty()) ++uncategorized;
+            else ++counts[cat];
+        }
+        filterKeys_.clear();
+        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+        auto addFilter = [&](const std::wstring& key, const std::wstring& text) {
+            filterKeys_.push_back(key);
+            SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
+        };
+        const std::wstring allPrefix = trOr("pwCatAll", L"全部分类", L"All Categories");
+        addFilter(kFilterAllKey, allPrefix + L" (" + std::to_wstring(session.size()) + L")");
+        for (const auto& [cat, cnt] : counts) {
+            addFilter(cat, cat + L" (" + std::to_wstring(cnt) + L")");
+        }
+        if (uncategorized > 0) {
+            const std::wstring nonePrefix = trOr("pwCatNone", L"未分类", L"Uncategorized");
+            addFilter(kFilterNoneKey, nonePrefix + L" (" + std::to_wstring(uncategorized) + L")");
+        }
+        int selIdx = 0;
+        for (size_t i = 0; i < filterKeys_.size(); ++i) {
+            if (filterKeys_[i] == selectedFilterKey_) { selIdx = static_cast<int>(i); break; }
+        }
+        selectedFilterKey_ = filterKeys_[selIdx];
+        SendMessageW(combo, CB_SETCURSEL, selIdx, 0);
+    }
     void refresh() {
+        refreshCategoryFilter();
         const auto query = read(IDC_PW_SEARCH);
         HWND list = child(IDC_PW_LIST);
         SendMessageW(list, WM_SETREDRAW, FALSE, 0);
         SendMessageW(list, LB_RESETCONTENT, 0, 0);
         for (size_t i = 0; i < session.size(); ++i) {
             auto name = WinUtils::utf8ToWstring(session.description(i));
-            if (!query.empty() && FindNLSStringEx(LOCALE_NAME_USER_DEFAULT, FIND_FROMSTART | NORM_IGNORECASE,
-                    name.c_str(), -1, query.c_str(), -1, nullptr, nullptr, nullptr, 0) < 0) continue;
-            auto idx = SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
+            auto cat = WinUtils::utf8ToWstring(session.category(i));
+            if (selectedFilterKey_ == kFilterNoneKey && !cat.empty()) continue;
+            if (selectedFilterKey_ != kFilterAllKey && selectedFilterKey_ != kFilterNoneKey && cat != selectedFilterKey_) continue;
+            if (!query.empty()) {
+                const bool matchName = FindNLSStringEx(LOCALE_NAME_USER_DEFAULT, FIND_FROMSTART | NORM_IGNORECASE,
+                    name.c_str(), -1, query.c_str(), -1, nullptr, nullptr, nullptr, 0) >= 0;
+                const bool matchCat = !cat.empty() && FindNLSStringEx(LOCALE_NAME_USER_DEFAULT, FIND_FROMSTART | NORM_IGNORECASE,
+                    cat.c_str(), -1, query.c_str(), -1, nullptr, nullptr, nullptr, 0) >= 0;
+                if (!matchName && !matchCat) continue;
+            }
+            const std::wstring itemText = cat + L"\t" + name;
+            auto idx = SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(itemText.c_str()));
             if (idx >= 0) SendMessageW(list, LB_SETITEMDATA, idx, i);
         }
         const bool empty = SendMessageW(list, LB_GETCOUNT, 0, 0) == 0;
@@ -103,9 +178,18 @@ struct PasswordDialog {
         editing = edit;
         wipeEdit();
         SetDlgItemTextW(window, IDC_PW_NAME, L"");
-        for (int id : {IDC_PW_SEARCH, IDC_PW_LIST, IDC_PW_EMPTY, IDC_PW_NEW, IDC_PW_DELETE, IDC_PW_LOCK})
+        if (edit) {
+            std::wstring seedCat;
+            if (selectedFilterKey_ != kFilterAllKey && selectedFilterKey_ != kFilterNoneKey) {
+                seedCat = selectedFilterKey_;
+            }
+            SetDlgItemTextW(window, IDC_PW_CAT_EDIT, seedCat.c_str());
+            populateCategoryEditor();
+        }
+        for (int id : {IDC_PW_SEARCH, IDC_PW_CAT_FILTER, IDC_PW_LIST, IDC_PW_EMPTY, IDC_PW_IMPORT, IDC_PW_NEW, IDC_PW_DELETE, IDC_PW_LOCK})
             ShowWindow(child(id), edit ? SW_HIDE : SW_SHOW);
-        for (int id : {IDC_PW_NAME_LABEL, IDC_PW_NAME}) ShowWindow(child(id), edit ? SW_SHOW : SW_HIDE);
+        for (int id : {IDC_PW_NAME_LABEL, IDC_PW_NAME, IDC_PW_CAT_LABEL, IDC_PW_CAT_EDIT})
+            ShowWindow(child(id), edit ? SW_SHOW : SW_HIDE);
         for (int id : {IDC_PW_SECRET_LABEL, IDC_PW_SECRET})
             ShowWindow(child(id), edit && !sourceId ? SW_SHOW : SW_HIDE);
         label(IDC_PW_HINT, sourceId ? "pwTransferHint" : "pwHint");
@@ -145,9 +229,12 @@ struct PasswordDialog {
             SetWindowLongPtrW(window, GWL_EXSTYLE, GetWindowLongPtrW(window, GWL_EXSTYLE) | WS_EX_LAYOUTRTL);
         }
         SendDlgItemMessageW(window, IDC_PW_NAME, EM_SETLIMITTEXT, 120, 0);
+        SendDlgItemMessageW(window, IDC_PW_CAT_EDIT, CB_LIMITTEXT, 64, 0);
         SendDlgItemMessageW(window, IDC_PW_SECRET, EM_SETLIMITTEXT, 32767, 0);
-        SendDlgItemMessageW(window, IDC_PW_SEARCH, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(tr("pwSearch").c_str()));
+        SendDlgItemMessageW(window, IDC_PW_SEARCH, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(trOr("pwSearchCat", L"搜索描述或分类", L"Search description or category").c_str()));
         SendDlgItemMessageW(window, IDC_PW_NAME, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(tr("pwPlaceholder").c_str()));
+        SetDlgItemTextW(window, IDC_PW_IMPORT, trOr("pwImport", L"导入", L"Import").c_str());
+        SetDlgItemTextW(window, IDC_PW_CAT_LABEL, trOr("pwCategory", L"分类（可选）", L"Category (optional)").c_str());
         label(IDC_PW_NEW, "pwNew");
         label(IDC_PW_LOCK, "pwLock");
         label(IDC_PW_DELETE, "pwDelete");
@@ -165,6 +252,7 @@ struct PasswordDialog {
 
     void save() {
         const auto name = WinUtils::wstringToUtf8(read(IDC_PW_NAME));
+        const auto cat = WinUtils::wstringToUtf8(read(IDC_PW_CAT_EDIT));
         if (sourceId) {
             if (manager.passwordSourceBusy(sourceId)) { warn("pwQueue"); return; }
             auto item = manager.getItem(sourceId);
@@ -173,8 +261,9 @@ struct PasswordDialog {
                 !item.contains("text") || !item["text"].is_string()) { warn("pwError"); return; }
             auto& original = item["text"].get_ref<std::string&>();
             WipeString<char> wipe{original};
-            if (!ClipboardManager::PasswordSession::valid(name, original)) { style.feedback(tr("pwInvalid"), true); return; }
-            if (!session.add(name, original)) { warn("pwError"); return; }
+            if (!ClipboardManager::PasswordSession::valid(name, original) ||
+                !ClipboardManager::PasswordSession::validCategory(cat, original)) { style.feedback(tr("pwInvalid"), true); return; }
+            if (!session.add(name, original, cat)) { warn("pwError"); return; }
             // Keep the encrypted copy even if the ordinary record changed or the disk write failed.
             const int removed = manager.removeProtectedSource(sourceId, original);
             sourceId = 0;
@@ -184,12 +273,95 @@ struct PasswordDialog {
             WipeString<wchar_t> wipeWide{typed};
             auto value = WinUtils::wstringToUtf8(typed);
             WipeString<char> wipe{value};
-            if (!ClipboardManager::PasswordSession::valid(name, value)) { style.feedback(tr("pwInvalid"), true); return; }
-            if (!session.add(name, value)) { warn("pwError"); return; }
+            if (!ClipboardManager::PasswordSession::valid(name, value) ||
+                !ClipboardManager::PasswordSession::validCategory(cat, value)) { style.feedback(tr("pwInvalid"), true); return; }
+            if (!session.add(name, value, cat)) { warn("pwError"); return; }
         }
         manager.refreshPasswordProtection();
         SetDlgItemTextW(window, IDC_PW_SEARCH, L"");
         mode(false);
+    }
+
+    void runImport() {
+        core::FileDialogRequest req;
+        req.mode = core::FileDialogMode::OpenFile;
+        req.ownerHwnd = window;
+        req.title = trOr("pwImportTitle", L"选择要导入的密码文件 (CSV / JSON)", L"Select Password File to Import (CSV / JSON)");
+        req.filters = {
+            {trOr("pwImportFilterAll", L"密码导入文件 (*.csv;*.json;*.txt)", L"Password Files (*.csv;*.json;*.txt)"), L"*.csv;*.json;*.txt"},
+            {L"CSV (*.csv)", L"*.csv"},
+            {L"JSON (*.json)", L"*.json"},
+            {trOr("pwImportFilterAny", L"所有文件 (*.*)", L"All Files (*.*)"), L"*.*"},
+        };
+        const auto pick = core::OutOfProcessFileDialog::pickOpenFile(req);
+        if (!pick.accepted || pick.selectedPath.empty()) return;
+
+        ClipboardManager::PasswordSession::ImportPreview preview;
+        std::string parseErr;
+        if (!session.previewImportFile(pick.selectedPath, preview, parseErr)) {
+            const std::wstring msg = isZh()
+                ? (L"解析导入文件失败：" + WinUtils::utf8ToWstring(parseErr) + L"\n支持 Tools3000 JSON、Bitwarden JSON/CSV、Chrome/Edge CSV、通用 CSV 及无表头 2/3 列文件（上限 4 MiB）。")
+                : (L"Failed to parse import file: " + WinUtils::utf8ToWstring(parseErr));
+            MessageBoxW(window, msg.c_str(), tr("filterPassword").c_str(), MB_ICONWARNING | MB_OK);
+            return;
+        }
+
+        std::wstring defaultCatW;
+        if (selectedFilterKey_ != kFilterAllKey && selectedFilterKey_ != kFilterNoneKey) {
+            defaultCatW = selectedFilterKey_;
+        }
+        std::wstring confirmMsg;
+        if (isZh()) {
+            confirmMsg = L"文件：" + pick.selectedPath.filename().wstring() +
+                         L"\n识别格式：" + WinUtils::utf8ToWstring(preview.formatLabel) +
+                         L"\n可导入：" + std::to_wstring(preview.validCount) + L" 条" +
+                         L"\n跳过异常：" + std::to_wstring(preview.skippedCount) + L" 条";
+            if (!defaultCatW.empty()) {
+                confirmMsg += L"\n无分类条目将自动归入：「" + defaultCatW + L"」";
+            }
+            if (!preview.skippedReasons.empty()) {
+                confirmMsg += L"\n\n跳过原因（不含明文密码）：";
+                for (const auto& r : preview.skippedReasons) confirmMsg += L"\n- " + WinUtils::utf8ToWstring(r);
+            }
+            if (!preview.previewLabels.empty()) {
+                confirmMsg += L"\n\n前 " + std::to_wstring(preview.previewLabels.size()) + L" 条预览（仅显示描述）：";
+                for (const auto& l : preview.previewLabels) confirmMsg += L"\n• " + WinUtils::utf8ToWstring(l);
+            }
+            confirmMsg += L"\n\n确认导入？导入完成后建议及时删除原明文文件。";
+        } else {
+            confirmMsg = L"File: " + pick.selectedPath.filename().wstring() +
+                         L"\nFormat: " + WinUtils::utf8ToWstring(preview.formatLabel) +
+                         L"\nValid: " + std::to_wstring(preview.validCount) +
+                         L"\nSkipped: " + std::to_wstring(preview.skippedCount);
+            if (!defaultCatW.empty()) confirmMsg += L"\nDefault category for uncategorized: " + defaultCatW;
+            confirmMsg += L"\n\nProceed with import? Delete the plaintext file afterwards.";
+        }
+        if (preview.validCount == 0) {
+            MessageBoxW(window, confirmMsg.c_str(), tr("filterPassword").c_str(), MB_ICONINFORMATION | MB_OK);
+            return;
+        }
+        if (MessageBoxW(window, confirmMsg.c_str(), tr("filterPassword").c_str(),
+                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1) != IDYES || !unlocked()) {
+            return;
+        }
+
+        ClipboardManager::PasswordSession::ImportResult result;
+        std::string importErr;
+        if (!session.importFromFile(pick.selectedPath, WinUtils::wstringToUtf8(defaultCatW), result, importErr)) {
+            warn("pwError");
+            return;
+        }
+        manager.refreshPasswordProtection();
+        refresh();
+        const std::wstring summary = isZh()
+            ? (L"导入完成：新增 " + std::to_wstring(result.added) +
+               L" 条，重复 " + std::to_wstring(result.duplicates) +
+               L" 条，跳过 " + std::to_wstring(result.invalid) + L" 条；请记得删除原明文文件。")
+            : (L"Imported " + std::to_wstring(result.added) +
+               L", duplicates " + std::to_wstring(result.duplicates) +
+               L", skipped " + std::to_wstring(result.invalid) + L". Delete the plaintext file.");
+        style.feedback(summary);
+        core::EventBus::instance().publish(core::ShowToastEvent{summary});
     }
 
     void complete(State result) {
@@ -225,6 +397,9 @@ struct PasswordDialog {
         case Action::Save:
             save();
             break;
+        case Action::Import:
+            runImport();
+            break;
         case Action::Copy:
             if (closing || !session.copy(row)) {
                 warn("pwError");
@@ -250,7 +425,7 @@ struct PasswordDialog {
 
     void request(Action action) {
         if (pending != Action::None || !live()) return;
-        if (action != Action::Save) {
+        if (action != Action::Save && action != Action::Import) {
             const auto selection = SendMessageW(child(IDC_PW_LIST), LB_GETCURSEL, 0, 0);
             if (selection == LB_ERR) return;
             row = static_cast<size_t>(SendMessageW(child(IDC_PW_LIST), LB_GETITEMDATA, selection, 0));
@@ -307,7 +482,15 @@ struct PasswordDialog {
         }
         if (pending != Action::None || !live()) return;
         if (id == IDC_PW_SEARCH && code == EN_CHANGE && !editing) refresh();
+        if (id == IDC_PW_CAT_FILTER && code == CBN_SELCHANGE && !editing) {
+            const auto sel = SendMessageW(child(IDC_PW_CAT_FILTER), CB_GETCURSEL, 0, 0);
+            if (sel >= 0 && static_cast<size_t>(sel) < filterKeys_.size()) {
+                selectedFilterKey_ = filterKeys_[static_cast<size_t>(sel)];
+                refresh();
+            }
+        }
         if (id == IDC_PW_LIST && code == LBN_SELCHANGE) buttons();
+        if (id == IDC_PW_IMPORT && !editing) request(Action::Import);
         if (id == IDC_PW_NEW && !editing) mode(true);
         if (id == IDC_PW_LOCK) {
             session.lock();

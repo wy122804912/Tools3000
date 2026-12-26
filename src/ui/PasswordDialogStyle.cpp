@@ -55,7 +55,7 @@ void roundBox(HDC dc, RECT rect, int radius, COLORREF fill, COLORREF stroke = CL
     }
 }
 
-enum class Icon { Lock, Close, Search, Add, Check, Info, Copy };
+enum class Icon { Lock, Close, Search, Add, Import, Check, Info, Copy };
 void glyph(HDC dc, Icon icon, int x, int y, int size, COLORREF fg) {
     Graphics g(dc);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
@@ -83,6 +83,14 @@ void glyph(HDC dc, Icon icon, int x, int y, int size, COLORREF fg) {
     case Icon::Add:
         g.DrawLine(&pen, 5, 12, 19, 12);
         g.DrawLine(&pen, 12, 5, 12, 19);
+        break;
+    case Icon::Import:
+        g.DrawLine(&pen, 12, 16, 12, 4);
+        g.DrawLine(&pen, 7, 9, 12, 4);
+        g.DrawLine(&pen, 17, 9, 12, 4);
+        g.DrawLine(&pen, 4, 15, 4, 19);
+        g.DrawLine(&pen, 4, 19, 20, 19);
+        g.DrawLine(&pen, 20, 19, 20, 15);
         break;
     case Icon::Check:
         g.DrawLine(&pen, 4, 13, 9, 18);
@@ -146,7 +154,7 @@ void PasswordDialogStyle::attach(HWND window, bool dark, COLORREF accent, const 
     sendDialogMsg(child(IDC_PW_SECRET), EM_SETPASSWORDCHAR, 0x25CF, 0);
     SetDialogDpiChangeBehavior(window_, DDC_DISABLE_ALL, DDC_DISABLE_ALL);
     SetWindowSubclass(window_, windowProc, 1, reinterpret_cast<DWORD_PTR>(this));
-    for (int id : {IDC_PW_DISMISS, IDC_PW_LOCK, IDC_PW_NEW, IDC_PW_DELETE, IDOK, IDCANCEL}) {
+    for (int id : {IDC_PW_DISMISS, IDC_PW_LOCK, IDC_PW_IMPORT, IDC_PW_NEW, IDC_PW_DELETE, IDOK, IDCANCEL}) {
         SetWindowSubclass(child(id), buttonProc, 1, 0);
     }
     const MARGINS margins{1, 1, 1, 1};
@@ -168,8 +176,9 @@ void PasswordDialogStyle::fonts() {
     small_ = font(13, FW_MEDIUM);
     bold_ = font(14, FW_SEMIBOLD);
     for (int id : {IDC_PW_SEARCH, IDC_PW_NAME, IDC_PW_SECRET, IDC_PW_LIST, IDC_PW_EMPTY,
-                   IDC_PW_NAME_LABEL, IDC_PW_SECRET_LABEL}) {
-        const bool label = id == IDC_PW_NAME_LABEL || id == IDC_PW_SECRET_LABEL;
+                   IDC_PW_NAME_LABEL, IDC_PW_SECRET_LABEL, IDC_PW_CAT_LABEL,
+                   IDC_PW_CAT_FILTER, IDC_PW_CAT_EDIT}) {
+        const bool label = id == IDC_PW_NAME_LABEL || id == IDC_PW_SECRET_LABEL || id == IDC_PW_CAT_LABEL;
         sendDialogMsg(child(id), WM_SETFONT, reinterpret_cast<WPARAM>(label ? bold_ : body_), FALSE);
     }
     sendDialogMsg(child(IDC_PW_LIST), LB_SETITEMHEIGHT, 0, dip(40));
@@ -206,7 +215,7 @@ void PasswordDialogStyle::setLocked(bool locked) {
 
 void PasswordDialogStyle::arrange(const RECT* suggested) {
     const bool list = page_ == Page::List, create = page_ == Page::Create;
-    const int w = dip(list ? 536 : 458), pad = dip(22), r = w - pad;
+    const int w = dip(list ? 568 : 472), pad = dip(22), r = w - pad;
     auto place = [&](int id, int x, int y, int width, int height) {
         SetWindowPos(child(id), nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
     };
@@ -218,9 +227,12 @@ void PasswordDialogStyle::arrange(const RECT* suggested) {
     place(IDC_PW_DISMISS, w - dip(49), dip(17), dip(32), dip(32));
     int y = dip(76);
     if (list) {
-        field(IDC_PW_SEARCH, frame_, y, r - dip(124));
-        place(IDC_PW_NEW, r - dip(114), y, dip(114), dip(40));
-        y += dip(52);
+        field(IDC_PW_SEARCH, frame_, y, r - dip(198));
+        place(IDC_PW_IMPORT, r - dip(188), y, dip(88), dip(40));
+        place(IDC_PW_NEW, r - dip(92), y, dip(92), dip(40));
+        y += dip(48);
+        place(IDC_PW_CAT_FILTER, pad, y, r - pad, dip(240));
+        y += dip(38);
         list_ = {pad, y, r, y + dip(210)};
         place(IDC_PW_LIST, pad + dip(5), y + dip(5), r - pad - dip(10), dip(200));
         place(IDC_PW_EMPTY, pad + dip(12), y + dip(95), r - pad - dip(24), dip(22));
@@ -228,7 +240,11 @@ void PasswordDialogStyle::arrange(const RECT* suggested) {
     } else {
         place(IDC_PW_NAME_LABEL, pad, y, r - pad, dip(21));
         field(IDC_PW_NAME, frame_, y + dip(26), r);
-        y = frame_.bottom;
+        y = frame_.bottom + dip(14);
+        place(IDC_PW_CAT_LABEL, pad, y, r - pad, dip(21));
+        place(IDC_PW_CAT_EDIT, pad, y + dip(26), r - pad, dip(220));
+        third_ = {pad, y + dip(26), r, y + dip(56)};
+        y = third_.bottom;
         if (create) {
             y += dip(14);
             place(IDC_PW_SECRET_LABEL, pad, y, r - pad, dip(21));
@@ -332,9 +348,14 @@ void PasswordDialogStyle::drawItem(const DRAWITEMSTRUCT& item) const {
         if (item.itemID == static_cast<UINT>(-1)) return;
         const auto length = sendDialogMsg(item.hwndItem, LB_GETTEXTLEN, item.itemID, 0);
         if (length < 0 || length > 512) return;
-        std::wstring label(length + 1, 0);
-        sendDialogMsg(item.hwndItem, LB_GETTEXT, item.itemID, reinterpret_cast<LPARAM>(label.data()));
-        label.resize(length);
+        std::wstring raw(length + 1, 0);
+        sendDialogMsg(item.hwndItem, LB_GETTEXT, item.itemID, reinterpret_cast<LPARAM>(raw.data()));
+        raw.resize(length);
+        std::wstring cat, label = raw;
+        if (const auto tab = raw.find(L'\t'); tab != std::wstring::npos) {
+            cat = raw.substr(0, tab);
+            label = raw.substr(tab + 1);
+        }
         const bool selected = (item.itemState & ODS_SELECTED) != 0;
         InflateRect(&rect, 0, -dip(1));
         if (selected) roundBox(dc, rect, dip(7), mix(bg_, accent_, dark_ ? 22 : 9));
@@ -342,6 +363,20 @@ void PasswordDialogStyle::drawItem(const DRAWITEMSTRUCT& item) const {
         if (selected) glyph(dc, Icon::Check, rect.right - dip(27), rect.top + dip(10), dip(17), accent_);
         rect.left += dip(36);
         rect.right -= dip(34);
+        if (!cat.empty()) {
+            SIZE cs{};
+            auto old = SelectObject(dc, small_);
+            GetTextExtentPoint32W(dc, cat.c_str(), static_cast<int>(cat.size()), &cs);
+            SelectObject(dc, old);
+            const int maxBadgeW = (std::max)(dip(52), static_cast<int>((rect.right - rect.left) / 3));
+            const int badgeW = (std::min)(static_cast<int>(cs.cx) + dip(16), maxBadgeW);
+            const int badgeH = dip(22);
+            const int by = rect.top + (rect.bottom - rect.top - badgeH) / 2;
+            RECT badge{rect.right - badgeW - dip(4), by, rect.right - dip(4), by + badgeH};
+            roundBox(dc, badge, dip(6), mix(bg_, accent_, dark_ ? 26 : 12), mix(bg_, accent_, dark_ ? 48 : 28), 1);
+            drawText(dc, cat, badge, small_, accent_, center | DT_CENTER);
+            rect.right = badge.left - dip(8);
+        }
         drawText(dc, label, rect, selected ? bold_ : body_, text_, center);
         return;
     }
@@ -353,9 +388,9 @@ void PasswordDialogStyle::drawItem(const DRAWITEMSTRUCT& item) const {
     GetCursorPos(&pt);
     ScreenToClient(item.hwndItem, &pt);
     const bool hovered = !disabled && PtInRect(&rect, pt);
-    auto fill = primary ? accent_ : id == IDC_PW_NEW ? mix(bg_, accent_, 12) : bg_;
+    auto fill = primary ? accent_ : (id == IDC_PW_NEW || id == IDC_PW_IMPORT) ? mix(bg_, accent_, 12) : bg_;
     auto ink = primary ? RGB(255,255,255) : id == IDC_PW_DELETE ? danger_ :
-               id == IDC_PW_NEW ? accent_ : text_;
+               (id == IDC_PW_NEW || id == IDC_PW_IMPORT) ? accent_ : text_;
     if (primary && GetRValue(fill)*299 + GetGValue(fill)*587 + GetBValue(fill)*114 > 155000)
         ink = RGB(20,24,29);
     if (disabled) { fill = hover_; ink = mix(bg_, secondary_, 72); }
@@ -369,14 +404,14 @@ void PasswordDialogStyle::drawItem(const DRAWITEMSTRUCT& item) const {
         return;
     }
     const auto title = caption(item.hwndItem);
-    if (primary || id == IDC_PW_NEW) {
+    if (primary || id == IDC_PW_NEW || id == IDC_PW_IMPORT) {
         SIZE size{};
         auto old = SelectObject(dc, bold_);
         GetTextExtentPoint32W(dc, title.c_str(), static_cast<int>(title.size()), &size);
         SelectObject(dc, old);
         const int start = (rect.right - size.cx - dip(22)) / 2;
         if (start > dip(6)) {
-            const Icon icon = !primary ? Icon::Add : page_ == Page::List ? Icon::Copy : Icon::Check;
+            const Icon icon = id == IDC_PW_IMPORT ? Icon::Import : !primary ? Icon::Add : page_ == Page::List ? Icon::Copy : Icon::Check;
             glyph(dc, icon, start, (rect.bottom - dip(16)) / 2, dip(16), ink);
             rect.left += dip(22);
         }
@@ -408,7 +443,7 @@ LRESULT CALLBACK PasswordDialogStyle::windowProc(HWND w, UINT msg, WPARAM wp, LP
     case WM_NCHITTEST: {
         POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         ScreenToClient(w, &pt);
-        if (pt.y < self.dip(64) && pt.x < self.dip(self.page_ == Page::List ? 475 : 397))
+        if (pt.y < self.dip(64) && pt.x < self.dip(self.page_ == Page::List ? 507 : 411))
             return HTCAPTION;
         return HTCLIENT;
     }

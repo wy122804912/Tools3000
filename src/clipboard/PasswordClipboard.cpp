@@ -1,5 +1,6 @@
 #include "clipboard/ClipboardManager.h"
 #include "clipboard/ClipboardRustFfi.h"
+#include "clipboard/PasswordImportParser.h"
 #include "clipboard/PasswordVault.h"
 #include "clipboard/PasswordClipboardPolicy.h"
 #include "common/PrivateClipboard.h"
@@ -62,6 +63,9 @@ size_t ClipboardManager::PasswordSession::size() const { return vault_->size(); 
 const std::string& ClipboardManager::PasswordSession::description(size_t index) const {
     return vault_->description(index);
 }
+const std::string& ClipboardManager::PasswordSession::category(size_t index) const {
+    return vault_->category(index);
+}
 
 bool ClipboardManager::PasswordSession::live() const {
     return manager_.isEnabled() && generation_ == passwordAccess().generation();
@@ -84,8 +88,62 @@ bool ClipboardManager::PasswordSession::valid(std::string_view name, std::string
     return PasswordVault::valid(name, value);
 }
 
-bool ClipboardManager::PasswordSession::add(std::string_view name, std::string_view value) {
-    return active() && vault_->add(name, value);
+bool ClipboardManager::PasswordSession::validCategory(std::string_view category, std::string_view value) {
+    return PasswordVault::validCategory(category, value);
+}
+
+bool ClipboardManager::PasswordSession::add(std::string_view name, std::string_view value, std::string_view category) {
+    return active() && vault_->add(name, value, category);
+}
+
+bool ClipboardManager::PasswordSession::previewImportFile(
+    const std::filesystem::path& filePath,
+    ImportPreview& outPreview,
+    std::string& outError) const {
+    outPreview = {};
+    PasswordImportParseResult parsed;
+    if (!parsePasswordImportFile(filePath, parsed, outError)) {
+        parsed.wipeSecrets();
+        return false;
+    }
+    outPreview.formatLabel = parsed.formatLabel;
+    outPreview.validCount = parsed.entries.size();
+    outPreview.skippedCount = parsed.skippedCount;
+    outPreview.skippedReasons = parsed.skippedReasons;
+    const size_t n = std::min<size_t>(5, parsed.entries.size());
+    for (size_t i = 0; i < n; ++i) {
+        outPreview.previewLabels.push_back(parsed.entries[i].description);
+    }
+    parsed.wipeSecrets();
+    return true;
+}
+
+bool ClipboardManager::PasswordSession::importFromFile(
+    const std::filesystem::path& filePath,
+    std::string_view defaultCategory,
+    ImportResult& outResult,
+    std::string& outError) {
+    outResult = {};
+    if (!active()) {
+        outError = "locked";
+        return false;
+    }
+    PasswordImportParseResult parsed;
+    if (!parsePasswordImportFile(filePath, parsed, outError)) {
+        parsed.wipeSecrets();
+        return false;
+    }
+    PasswordVault::ImportSummary summary;
+    const bool ok = vault_->importBatch(parsed.entries, defaultCategory, summary);
+    parsed.wipeSecrets();
+    if (!ok) {
+        outError = "commit_failed";
+        return false;
+    }
+    outResult.added = summary.added;
+    outResult.duplicates = summary.duplicates;
+    outResult.invalid = summary.invalid;
+    return true;
 }
 
 bool ClipboardManager::PasswordSession::remove(size_t index) {

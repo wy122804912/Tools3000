@@ -156,6 +156,22 @@ bool PasswordVault::valid(std::string_view label, std::string_view value) {
            label.find(value) == std::string_view::npos;
 }
 
+std::string PasswordVault::normalizeCategory(std::string_view raw) {
+    size_t start = 0;
+    while (start < raw.size() && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r' || raw[start] == '\n')) ++start;
+    size_t end = raw.size();
+    while (end > start && (raw[end - 1] == ' ' || raw[end - 1] == '\t' || raw[end - 1] == '\r' || raw[end - 1] == '\n')) --end;
+    return std::string(raw.substr(start, end - start));
+}
+
+bool PasswordVault::validCategory(std::string_view category, std::string_view value) {
+    if (category.empty()) return true;
+    return category.size() <= 64 &&
+           category.find_first_of("\t\r\n") == std::string_view::npos &&
+           validUtf8(category) &&
+           (value.empty() || category.find(value) == std::string_view::npos);
+}
+
 bool PasswordVault::load() {
     loaded_ = false;
     entries_.clear();
@@ -185,7 +201,12 @@ bool PasswordVault::load() {
     for (const auto& row : doc["entries"]) {
         if (!row.contains("description") || !row["description"].is_string() ||
             !row.contains("encrypted") || !row["encrypted"].is_string()) return false;
-        Entry e{row["description"].get<std::string>(), row["encrypted"].get<std::string>(), {}};
+        Entry e{row["description"].get<std::string>(), row["encrypted"].get<std::string>(), {}, {}};
+        if (row.contains("category")) {
+            if (!row["category"].is_string()) return false;
+            e.category = normalizeCategory(row["category"].get<std::string>());
+            if (!validCategory(e.category)) return false;
+        }
         if (!legacy_) {
             if (!row.contains("matchTag") || !row["matchTag"].is_string()) return false;
             e.tag = row["matchTag"].get<std::string>();
@@ -204,7 +225,7 @@ bool PasswordVault::commit(std::vector<Entry> entries) {
     if (!prepareTags(entries)) return false;
     auto rows = nlohmann::json::array();
     for (const auto& e : entries)
-        rows.push_back({{"description", e.description}, {"encrypted", e.encrypted}, {"matchTag", e.tag}});
+        rows.push_back({{"description", e.description}, {"encrypted", e.encrypted}, {"matchTag", e.tag}, {"category", e.category}});
     const nlohmann::json index{{"version", 1}, {"matchKey", filterKey_}, {"entries", std::move(rows)}};
     std::string bytes;
     if (!Crypto::dpapiProtectUtf8(index.dump(), bytes) || bytes.empty() || bytes.size() > kFileLimit ||
@@ -218,16 +239,87 @@ bool PasswordVault::commit(std::vector<Entry> entries) {
     return true;
 }
 
-bool PasswordVault::add(std::string_view label, std::string_view value) {
-    if (!loaded_ || !passwordAccess().active(GetTickCount64()) || !valid(label, value)) return false;
+bool PasswordVault::add(std::string_view label, std::string_view value, std::string_view category) {
+    const std::string cleanCategory = normalizeCategory(category);
+    if (!loaded_ || !passwordAccess().active(GetTickCount64()) || !valid(label, value) || !validCategory(cleanCategory, value)) return false;
     std::string encrypted;
     if (!Crypto::dpapiProtectUtf8(value, encrypted) || encrypted.empty()) return false;
     auto next = entries_;
     if (!prepareTags(next)) return false;
     auto tag = contentTag(filterKey_, value);
     if (tag.empty()) return false;
-    next.insert(next.begin(), {std::string(label), std::move(encrypted), std::move(tag)});
+    next.insert(next.begin(), {std::string(label), std::move(encrypted), std::move(tag), cleanCategory});
     return commit(std::move(next));
+}
+
+bool PasswordVault::setCategory(size_t i, std::string_view category) {
+    const std::string cleanCategory = normalizeCategory(category);
+    if (!loaded_ || i >= entries_.size() || !passwordAccess().active(GetTickCount64()) || !validCategory(cleanCategory)) return false;
+    if (!cleanCategory.empty()) {
+        std::string transient;
+        WipeString<char> wipe{transient};
+        if (!Crypto::dpapiUnprotectUtf8(entries_[i].encrypted, transient) || !validCategory(cleanCategory, transient)) {
+            return false;
+        }
+    }
+    auto next = entries_;
+    next[i].category = cleanCategory;
+    return commit(std::move(next));
+}
+
+bool PasswordVault::importBatch(const std::vector<ImportedEntry>& items, std::string_view defaultCategory, ImportSummary& outSummary) {
+    outSummary = {};
+    const std::string cleanDefault = normalizeCategory(defaultCategory);
+    if (!loaded_ || !passwordAccess().active(GetTickCount64()) || !validCategory(cleanDefault)) return false;
+    if (items.empty()) return true;
+
+    auto next = entries_;
+    if (!prepareTags(next)) return false;
+    std::unordered_set<std::string> dedupe;
+    dedupe.reserve(next.size() + items.size());
+    for (const auto& e : next) {
+        dedupe.insert(e.description + '\0' + e.tag);
+    }
+
+    constexpr size_t kMaxTotalEntries = 5000;
+    std::vector<Entry> addedEntries;
+    for (const auto& item : items) {
+        if (next.size() + addedEntries.size() >= kMaxTotalEntries) {
+            ++outSummary.invalid;
+            continue;
+        }
+        std::string cat = normalizeCategory(item.category);
+        if (cat.empty()) cat = cleanDefault;
+        if (!valid(item.description, item.secret) || !validCategory(cat, item.secret)) {
+            ++outSummary.invalid;
+            continue;
+        }
+        auto tag = contentTag(filterKey_, item.secret);
+        if (tag.empty()) {
+            ++outSummary.invalid;
+            continue;
+        }
+        std::string key = item.description + '\0' + tag;
+        if (!dedupe.insert(std::move(key)).second) {
+            ++outSummary.duplicates;
+            continue;
+        }
+        std::string encrypted;
+        if (!Crypto::dpapiProtectUtf8(item.secret, encrypted) || encrypted.empty()) {
+            ++outSummary.invalid;
+            continue;
+        }
+        addedEntries.push_back({item.description, std::move(encrypted), std::move(tag), std::move(cat)});
+        ++outSummary.added;
+    }
+
+    if (addedEntries.empty()) return true;
+    next.insert(next.begin(), std::make_move_iterator(addedEntries.begin()), std::make_move_iterator(addedEntries.end()));
+    if (!commit(std::move(next))) {
+        outSummary.added = 0;
+        return false;
+    }
+    return true;
 }
 
 bool PasswordVault::remove(size_t i) {

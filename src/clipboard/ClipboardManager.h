@@ -284,10 +284,26 @@ public:
         void lock();
         size_t size() const;
         const std::string& description(size_t index) const;
+        const std::string& category(size_t index) const;
         static bool valid(std::string_view name, std::string_view value);
-        bool add(std::string_view name, std::string_view value);
+        static bool validCategory(std::string_view category, std::string_view value = {});
+        bool add(std::string_view name, std::string_view value, std::string_view category = {});
         bool remove(size_t index);
         bool copy(size_t index);
+        struct ImportPreview {
+            std::string formatLabel;
+            size_t validCount = 0;
+            size_t skippedCount = 0;
+            std::vector<std::string> skippedReasons;
+            std::vector<std::string> previewLabels;
+        };
+        struct ImportResult {
+            size_t added = 0;
+            size_t duplicates = 0;
+            size_t invalid = 0;
+        };
+        bool previewImportFile(const std::filesystem::path& filePath, ImportPreview& outPreview, std::string& outError) const;
+        bool importFromFile(const std::filesystem::path& filePath, std::string_view defaultCategory, ImportResult& outResult, std::string& outError);
 
     private:
         ClipboardManager& manager_;

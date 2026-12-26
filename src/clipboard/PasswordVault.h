@@ -42,14 +42,30 @@ public:
     static void unbindHistory();
     static bool protectedText(std::string_view value) noexcept;
     static std::shared_lock<std::shared_mutex> guardHistoryWrite();
+    struct ImportedEntry {
+        std::string description;
+        std::string secret;
+        std::string category;
+    };
+    struct ImportSummary {
+        size_t added = 0;
+        size_t duplicates = 0;
+        size_t invalid = 0;
+    };
+
     size_t size() const { return entries_.size(); }
     const std::string& description(size_t i) const { return entries_.at(i).description; }
-    bool add(std::string_view description, std::string_view password);
+    const std::string& category(size_t i) const { return entries_.at(i).category; }
+    bool add(std::string_view description, std::string_view password, std::string_view category = {});
+    bool setCategory(size_t i, std::string_view category);
     bool remove(size_t i);
     bool use(size_t i, const std::function<bool(std::string_view)>& consumer);
+    bool importBatch(const std::vector<ImportedEntry>& items, std::string_view defaultCategory, ImportSummary& outSummary);
     static bool valid(std::string_view description, std::string_view password);
+    static std::string normalizeCategory(std::string_view raw);
+    static bool validCategory(std::string_view category, std::string_view password = {});
 private:
-    struct Entry { std::string description, encrypted, tag; };
+    struct Entry { std::string description, encrypted, tag, category; };
     void publishFilter() const;
     bool prepareTags(std::vector<Entry>& entries);
     bool legacy_ = false;

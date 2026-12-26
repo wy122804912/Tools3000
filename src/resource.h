@@ -21,5 +21,9 @@
 #define IDC_PW_LOCK 521
 #define IDC_PW_EMPTY 522
 #define IDC_PW_DISMISS 523
+#define IDC_PW_IMPORT 524
+#define IDC_PW_CAT_FILTER 525
+#define IDC_PW_CAT_LABEL 526
+#define IDC_PW_CAT_EDIT 527
 
 #endif // RESOURCE_H

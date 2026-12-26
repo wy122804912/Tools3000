@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include "clipboard/PasswordVault.h"
+#include "clipboard/PasswordImportParser.h"
 #include "ui/PasswordVerification.h"
 #include "clipboard/ClipboardManager.h"
 #include "clipboard/ClipboardRustFfi.h"
@@ -311,6 +312,139 @@ TEST_F(PasswordVaultTest, BrokenVaultBlocksTextCaptureInsteadOfLeaking) {
     ASSERT_TRUE(history.open(dir));
     EXPECT_EQ(history.add("synthetic"), 0u);
     EXPECT_TRUE(PasswordVault::protectedText("synthetic"));
+}
+
+TEST_F(PasswordVaultTest, CategoryValidationPersistenceAndLegacyCompat) {
+    EXPECT_TRUE(PasswordVault::validCategory(""));
+    EXPECT_TRUE(PasswordVault::validCategory("工作"));
+    EXPECT_FALSE(PasswordVault::validCategory("line1\nline2"));
+    EXPECT_FALSE(PasswordVault::validCategory("bad\tcat"));
+    EXPECT_FALSE(PasswordVault::validCategory(std::string(65, 'a')));
+    EXPECT_FALSE(PasswordVault::validCategory("cat-MySecret!", "MySecret!"));
+
+    PasswordVault store(dir);
+    ASSERT_TRUE(store.load());
+    allow();
+    ASSERT_TRUE(store.add("Mail", "MailPass1!", "  工作  "));
+    EXPECT_EQ(store.category(0), "工作");
+    ASSERT_TRUE(store.setCategory(0, "金融"));
+    EXPECT_EQ(store.category(0), "金融");
+    EXPECT_FALSE(store.setCategory(0, "x-MailPass1!"));
+
+    PasswordVault reopened(dir);
+    ASSERT_TRUE(reopened.load());
+    ASSERT_EQ(reopened.size(), 1u);
+    EXPECT_EQ(reopened.category(0), "金融");
+
+    // 兼容无 category 字段的旧版 passwords.dpapi
+    using Crypto = tools3000::core::backup::BackupCrypto;
+    std::string encrypted, bytes;
+    ASSERT_TRUE(Crypto::dpapiProtectUtf8("OldPass1!", encrypted));
+    const nlohmann::json row{{"description", "LegacyNoCat"}, {"encrypted", encrypted}};
+    const nlohmann::json index{{"version", 1}, {"entries", nlohmann::json::array({row})}};
+    ASSERT_TRUE(Crypto::dpapiProtectUtf8(index.dump(), bytes));
+    std::ofstream(dir / "passwords.dpapi", std::ios::binary | std::ios::trunc) << bytes;
+    PasswordVault legacy(dir);
+    ASSERT_TRUE(legacy.load());
+    ASSERT_EQ(legacy.size(), 1u);
+    EXPECT_EQ(legacy.description(0), "LegacyNoCat");
+    EXPECT_EQ(legacy.category(0), "");
+}
+
+TEST_F(PasswordVaultTest, ImportBatchDeduplicatesAndProtectsClipboard) {
+    HeadlessHistory history;
+    ASSERT_TRUE(history.open(dir));
+    PasswordVault store(dir);
+    ASSERT_TRUE(store.load());
+    allow();
+    ASSERT_TRUE(store.add("Existing", "ExistPass1!", "工作"));
+
+    const std::vector<PasswordVault::ImportedEntry> batch = {
+        {"Existing", "ExistPass1!", "工作"},
+        {"New One", "NewPass1!", ""},
+        {"New Two", "NewPass2!", "服务器"},
+        {"Bad", "BadPass!", "BadPass!"},
+    };
+    PasswordVault::ImportSummary summary;
+    ASSERT_TRUE(store.importBatch(batch, "生活", summary));
+    EXPECT_EQ(summary.added, 2u);
+    EXPECT_EQ(summary.duplicates, 1u);
+    EXPECT_EQ(summary.invalid, 1u);
+    EXPECT_EQ(store.size(), 3u);
+
+    bool foundOne = false, foundTwo = false;
+    for (size_t i = 0; i < store.size(); ++i) {
+        if (store.description(i) == "New One") {
+            EXPECT_EQ(store.category(i), "生活");
+            foundOne = true;
+        } else if (store.description(i) == "New Two") {
+            EXPECT_EQ(store.category(i), "服务器");
+            foundTwo = true;
+        }
+    }
+    EXPECT_TRUE(foundOne);
+    EXPECT_TRUE(foundTwo);
+    EXPECT_TRUE(PasswordVault::protectedText("NewPass1!"));
+    EXPECT_TRUE(PasswordVault::protectedText("NewPass2!"));
+}
+
+TEST(PasswordImportParserTest, ParsesChromeBitwardenGenericCsvAndJsonSafely) {
+    PasswordImportParseResult res;
+    std::string err;
+
+    // 1. Chrome / Edge CSV（含引号、逗号、域名回退）
+    const std::string chromeCsv =
+        "name,url,username,password\n"
+        "\"GitHub, Main\",https://github.com/login,alice@example.com,\"P@ss,word\"\"123\"\n"
+        ",https://portal.example.org/auth,bob,SimplePass!\n";
+    ASSERT_TRUE(parsePasswordImportBytes(chromeCsv, "chrome.csv", res, err)) << err;
+    EXPECT_EQ(res.formatLabel, "Chrome / Edge CSV");
+    ASSERT_EQ(res.entries.size(), 2u);
+    EXPECT_EQ(res.entries[0].description, "GitHub, Main (alice@example.com)");
+    EXPECT_EQ(res.entries[0].secret, "P@ss,word\"123");
+    EXPECT_EQ(res.entries[1].description, "portal.example.org (bob)");
+    res.wipeSecrets();
+
+    // 2. Bitwarden JSON（folderId -> folder name）
+    const std::string bwJson = R"({
+        "folders": [{"id": "f1", "name": "金融"}],
+        "items": [
+            {"folderId": "f1", "name": "MyBank", "login": {"username": "u1", "password": "BankPass!"}},
+            {"name": "Note Only"}
+        ]
+    })";
+    ASSERT_TRUE(parsePasswordImportBytes(bwJson, "bw.json", res, err)) << err;
+    EXPECT_EQ(res.formatLabel, "Bitwarden JSON");
+    ASSERT_EQ(res.entries.size(), 1u);
+    EXPECT_EQ(res.skippedCount, 1u);
+    EXPECT_EQ(res.entries[0].category, "金融");
+    EXPECT_EQ(res.entries[0].description, "MyBank (u1)");
+    res.wipeSecrets();
+
+    // 3. 中文表头 CSV + UTF-8 BOM + 脱敏跳过原因
+    const std::string leak = "NeverLeakThisSecret!";
+    const std::string zhCsv =
+        "\xEF\xBB\xBF分类,描述,密码\n"
+        "服务器,Prod SSH,SshSecret#1\n"
+        + leak + ",BadCat," + leak + "\n";
+    ASSERT_TRUE(parsePasswordImportBytes(zhCsv, "zh.csv", res, err)) << err;
+    ASSERT_EQ(res.entries.size(), 1u);
+    EXPECT_EQ(res.entries[0].category, "服务器");
+    EXPECT_EQ(res.skippedCount, 1u);
+    for (const auto& reason : res.skippedReasons) {
+        EXPECT_EQ(reason.find(leak), std::string::npos);
+    }
+    res.wipeSecrets();
+
+    // 4. 无表头 3 列 CSV 与超 4 MiB 文件拒绝
+    const std::string simple3 = "工作,VPN,VpnPass1\n";
+    ASSERT_TRUE(parsePasswordImportBytes(simple3, "s3.csv", res, err)) << err;
+    ASSERT_EQ(res.entries.size(), 1u);
+    EXPECT_EQ(res.entries[0].category, "工作");
+    res.wipeSecrets();
+
+    const std::string huge(kMaxPasswordImportBytes + 1u, 'a');
+    EXPECT_FALSE(parsePasswordImportBytes(huge, "huge.csv", res, err));
 }
 
 TEST(PasswordClipboardPolicyTest, WritesPrivacyFlagsFirstAndFailsClosed) {

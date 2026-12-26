@@ -439,6 +439,7 @@ set(UI_OBJECT_SOURCES
     src/clipboard/DriveChannel.cpp
     src/clipboard/DriveToolbox.cpp
     src/clipboard/PasswordVault.cpp
+    src/clipboard/PasswordImportParser.cpp
     src/clipboard/PasswordClipboard.cpp
     src/clipboard/ClipboardNoteSync.cpp
     src/clipboard/ClipboardPinOrderBridge.cpp

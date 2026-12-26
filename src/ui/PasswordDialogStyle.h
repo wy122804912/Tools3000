@@ -34,7 +34,7 @@ private:
     HFONT title_ = nullptr, body_ = nullptr, bold_ = nullptr, small_ = nullptr;
     HBRUSH input_ = nullptr, paper_ = nullptr;
     COLORREF bg_{}, inputBg_{}, text_{}, secondary_{}, line_{}, accent_{}, hover_{}, danger_{};
-    RECT frame_{}, second_{}, hint_{}, status_{}, list_{};
+    RECT frame_{}, second_{}, third_{}, hint_{}, status_{}, list_{};
     int footer_ = 0;
 };
 
