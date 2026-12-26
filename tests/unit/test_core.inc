@@ -1104,6 +1104,52 @@ TEST(UpdateCheckerTest, CustomPortableReleaseOnly) {
     EXPECT_TRUE(release.downloadUrl.empty());
 }
 
+TEST(UpdateCheckerTest, WebFallbackParsesLatestTagAndSha256Sums) {
+    using tools3000::core::UpdateChecker;
+
+    EXPECT_EQ(
+        UpdateChecker::parseLatestTagFromLocation(
+            "https://github.com/wy122804912/Tools3000/releases/tag/v1.7.21-custom.2"),
+        "v1.7.21-custom.2");
+    EXPECT_EQ(
+        UpdateChecker::parseLatestTagFromLocation(
+            " /wy122804912/Tools3000/releases/tag/v1.7.21-custom.10 \r\n"),
+        "v1.7.21-custom.10");
+
+    EXPECT_TRUE(UpdateChecker::parseLatestTagFromLocation(
+        "https://github.com/yuan278501381/Tools3000/releases/tag/v1.7.21-custom.2").empty());
+    EXPECT_TRUE(UpdateChecker::parseLatestTagFromLocation(
+        "https://github.com/wy122804912/Tools3000/releases/tag/v1.7.21").empty());
+    EXPECT_TRUE(UpdateChecker::parseLatestTagFromLocation(
+        "https://github.com/wy122804912/Tools3000/releases").empty());
+    EXPECT_TRUE(UpdateChecker::parseLatestTagFromLocation(
+        "https://github.com/wy122804912/Tools3000/releases/tag/v1.7.21-custom.2?from=1").empty());
+    EXPECT_TRUE(UpdateChecker::parseLatestTagFromLocation(
+        "http://github.com/wy122804912/Tools3000/releases/tag/v1.7.21-custom.2").empty());
+    EXPECT_TRUE(UpdateChecker::parseLatestTagFromLocation("").empty());
+
+    const std::string expectedSha = "425acb8f1027b8cb09eaa23c16946564dd7d065de674e2fb3b2f88223d869763";
+    const std::string upperSha = "425ACB8F1027B8CB09EAA23C16946564DD7D065DE674E2FB3B2F88223D869763";
+    const std::string target = "Tools3000-v1.7.21-custom.2-win-x64-portable.zip";
+
+    std::string sha;
+    const std::string bomAndMulti =
+        "\xEF\xBB\xBF"
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  other.zip\r\n" +
+        upperSha + "  *" + target + "\r\n";
+    ASSERT_TRUE(UpdateChecker::parseSha256SumsForAsset(bomAndMulti, target, sha));
+    EXPECT_EQ(sha, expectedSha);
+
+    ASSERT_TRUE(UpdateChecker::parseSha256SumsForAsset(expectedSha + "  " + target, target, sha));
+    EXPECT_EQ(sha, expectedSha);
+
+    EXPECT_FALSE(UpdateChecker::parseSha256SumsForAsset(expectedSha + "  wrong.zip", target, sha));
+    EXPECT_FALSE(UpdateChecker::parseSha256SumsForAsset("1234  " + target, target, sha));
+    EXPECT_FALSE(UpdateChecker::parseSha256SumsForAsset(
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  " + target, target, sha));
+    EXPECT_FALSE(UpdateChecker::parseSha256SumsForAsset("", target, sha));
+}
+
 TEST(RegionPreferencesTest, PreferenceValidationAndResolution) {
     using namespace tools3000::core::regions;
     EXPECT_TRUE(isPreference("auto"));

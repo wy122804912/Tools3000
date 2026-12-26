@@ -104,6 +104,10 @@ public:
         uint64_t size = 0;
     };
     static bool parsePortableRelease(std::string_view body, PortableRelease& out);
+    static std::string parseLatestTagFromLocation(std::string_view location);
+    static bool parseSha256SumsForAsset(std::string_view sumsBody,
+                                        std::string_view assetName,
+                                        std::string& outSha256);
     static bool verifyPortablePackage(const std::filesystem::path& path,
                                       uint64_t expectedSize, std::string_view expectedSha256);
 
@@ -373,6 +377,9 @@ private:
     int m_autoDownloadFailures = 0;
     int64_t m_nextAutoDownloadRetryUnix = 0;
     std::string m_downloadRetryVersion;
+    std::string m_cachedApiEtag;
+    PortableRelease m_cachedApiRelease;
+    bool m_hasCachedApiRelease = false;
     std::atomic<bool> m_busy{false};
     std::atomic<bool> m_inPostCheckInsights{false};
     std::atomic<bool> m_downloading{false};

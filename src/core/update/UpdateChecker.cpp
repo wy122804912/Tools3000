@@ -39,11 +39,15 @@ namespace {
 
 constexpr wchar_t ApiHost[] = L"api.github.com";
 constexpr wchar_t LatestReleasePath[] = L"/repos/wy122804912/Tools3000/releases/latest";
+constexpr wchar_t WebHost[] = L"github.com";
+constexpr wchar_t WebLatestReleasePath[] = L"/wy122804912/Tools3000/releases/latest";
 constexpr std::string_view ReleaseRoot = "https://github.com/wy122804912/Tools3000/releases/";
+constexpr std::string_view WebRepoReleasePathPrefix = "/wy122804912/Tools3000/releases/";
 constexpr std::string_view CustomRevision = "-custom.2";
 constexpr wchar_t RequestHeaders[] =
     L"Accept: application/vnd.github+json\r\n"
     L"X-GitHub-Api-Version: 2022-11-28\r\n";
+constexpr wchar_t WebRequestHeaders[] = L"Accept: text/plain,text/html,*/*\r\n";
 constexpr int RequestTimeoutMs = 8000;
 constexpr int DownloadConnectTimeoutMs = 12000;
 constexpr int DownloadReceiveTimeoutMs = 30000;
@@ -446,10 +450,30 @@ bool isSafeAssetFileName(std::string_view name) noexcept {
 struct HttpsGetOutcome {
     DWORD statusCode = 0;
     std::string body;
+    std::string etag;
+    std::string location;
+    uint64_t contentLength = 0;
     std::string error; // empty when read cleanly (even for non-200 HTTP codes)
     UtcCalendarBuckets serverBuckets{};
     bool hasServerBuckets = false;
 };
+
+bool queryWinHttpHeaderUtf8(HINTERNET request, DWORD queryFlags, std::string& outValue) {
+    outValue.clear();
+    wchar_t buf[2048]{};
+    DWORD bytes = sizeof(buf);
+    if (!WinHttpQueryHeaders(request, queryFlags, WINHTTP_HEADER_NAME_BY_INDEX,
+                             buf, &bytes, WINHTTP_NO_HEADER_INDEX) ||
+        bytes < sizeof(wchar_t)) {
+        return false;
+    }
+    const size_t chars = (std::min)(
+        static_cast<size_t>(bytes / sizeof(wchar_t)),
+        std::size(buf) - 1);
+    buf[chars] = L'\0';
+    outValue = WinUtils::wstringToUtf8(buf);
+    return !outValue.empty();
+}
 
 HttpsGetOutcome fetchHttpsJsonGet(
     const wchar_t* host,
@@ -459,7 +483,9 @@ HttpsGetOutcome fetchHttpsJsonGet(
     std::stop_token stopToken,
     std::mutex& requestMutex,
     void*& activeRequestSlot,
-    const wchar_t* userAgent = L"Tools3000/1.0 (Update Checker)") {
+    const wchar_t* userAgent = L"Tools3000/1.0 (Update Checker)",
+    const wchar_t* method = L"GET",
+    bool allowHttpsRedirects = false) {
     HttpsGetOutcome out{};
     out.error = "network";
 
@@ -472,14 +498,16 @@ HttpsGetOutcome fetchHttpsJsonGet(
 
     if (session) {
         WinHttpSetTimeouts(session, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
-        DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        DWORD policy = allowHttpsRedirects
+            ? WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+            : WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         if (WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy))) {
             connection = WinHttpConnect(session, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
         }
     }
     if (connection && !stopToken.stop_requested()) {
         request = WinHttpOpenRequest(
-            connection, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+            connection, method, path.c_str(), nullptr, WINHTTP_NO_REFERER,
             WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
     }
     if (request) {
@@ -502,6 +530,29 @@ HttpsGetOutcome fetchHttpsJsonGet(
                                 WINHTTP_NO_HEADER_INDEX);
             out.statusCode = statusCode;
 
+            queryWinHttpHeaderUtf8(request, WINHTTP_QUERY_ETAG, out.etag);
+            queryWinHttpHeaderUtf8(request, WINHTTP_QUERY_LOCATION, out.location);
+            std::string contentLenStr;
+            if (queryWinHttpHeaderUtf8(request, WINHTTP_QUERY_CONTENT_LENGTH, contentLenStr)) {
+                uint64_t parsedLen = 0;
+                bool validDigits = !contentLenStr.empty();
+                for (const char ch : contentLenStr) {
+                    if (ch < '0' || ch > '9') {
+                        validDigits = false;
+                        break;
+                    }
+                    const uint64_t digit = static_cast<uint64_t>(ch - '0');
+                    if (parsedLen > ((std::numeric_limits<uint64_t>::max)() - digit) / 10) {
+                        validDigits = false;
+                        break;
+                    }
+                    parsedLen = parsedLen * 10 + digit;
+                }
+                if (validDigits) {
+                    out.contentLength = parsedLen;
+                }
+            }
+
             wchar_t bucketHdrBuf[96]{};
             DWORD bucketHdrBytes = sizeof(bucketHdrBuf);
             if (WinHttpQueryHeaders(
@@ -520,7 +571,8 @@ HttpsGetOutcome fetchHttpsJsonGet(
                     WinUtils::wstringToUtf8(bucketHdrBuf), out.serverBuckets);
             }
 
-            if (statusCode == 200) {
+            const bool isHead = method && wcscmp(method, L"HEAD") == 0;
+            if (statusCode == 200 && !isHead) {
                 std::string body;
                 bool readOk = true;
                 while (!stopToken.stop_requested()) {
@@ -1511,6 +1563,90 @@ bool UpdateChecker::parsePortableRelease(std::string_view body, PortableRelease&
     } catch (const json::exception&) {
         return false;
     }
+}
+
+std::string UpdateChecker::parseLatestTagFromLocation(std::string_view location) {
+    while (!location.empty() && std::isspace(static_cast<unsigned char>(location.front()))) {
+        location.remove_prefix(1);
+    }
+    while (!location.empty() && std::isspace(static_cast<unsigned char>(location.back()))) {
+        location.remove_suffix(1);
+    }
+    if (location.starts_with(ReleaseRoot)) {
+        location.remove_prefix(ReleaseRoot.size());
+    } else if (location.starts_with(WebRepoReleasePathPrefix)) {
+        location.remove_prefix(WebRepoReleasePathPrefix.size());
+    } else {
+        return {};
+    }
+    if (!location.starts_with("tag/")) {
+        return {};
+    }
+    location.remove_prefix(sizeof("tag/") - 1);
+    if (location.empty()) return {};
+    for (const char ch : location) {
+        const auto u = static_cast<unsigned char>(ch);
+        if (u <= 0x20 || u == 0x7F || ch == '/' || ch == '?' || ch == '#') {
+            return {};
+        }
+    }
+    return isCustomReleaseTag(location) ? std::string(location) : std::string{};
+}
+
+bool UpdateChecker::parseSha256SumsForAsset(std::string_view sumsBody,
+                                            std::string_view assetName,
+                                            std::string& outSha256) {
+    outSha256.clear();
+    if (sumsBody.empty() || sumsBody.size() > MaxResponseBytes || assetName.empty()) {
+        return false;
+    }
+    if (sumsBody.size() >= 3 &&
+        static_cast<unsigned char>(sumsBody[0]) == 0xEF &&
+        static_cast<unsigned char>(sumsBody[1]) == 0xBB &&
+        static_cast<unsigned char>(sumsBody[2]) == 0xBF) {
+        sumsBody.remove_prefix(3);
+    }
+
+    size_t pos = 0;
+    while (pos < sumsBody.size()) {
+        size_t eol = sumsBody.find('\n', pos);
+        if (eol == std::string_view::npos) eol = sumsBody.size();
+        std::string_view line = sumsBody.substr(pos, eol - pos);
+        pos = (eol < sumsBody.size()) ? (eol + 1) : sumsBody.size();
+
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+            line.remove_suffix(1);
+        }
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+            line.remove_prefix(1);
+        }
+        if (line.empty()) continue;
+
+        size_t sep = 0;
+        while (sep < line.size() && line[sep] != ' ' && line[sep] != '\t') {
+            ++sep;
+        }
+        if (sep == 0 || sep >= line.size()) continue;
+
+        std::string_view rawHash = line.substr(0, sep);
+        std::string_view namePart = line.substr(sep);
+        while (!namePart.empty() && (namePart.front() == ' ' || namePart.front() == '\t')) {
+            namePart.remove_prefix(1);
+        }
+        if (!namePart.empty() && namePart.front() == '*') {
+            namePart.remove_prefix(1);
+        }
+        if (namePart != assetName) continue;
+
+        std::string lowerHash(rawHash);
+        std::transform(lowerHash.begin(), lowerHash.end(), lowerHash.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        if (!isSha256(lowerHash)) return false;
+        outSha256 = std::move(lowerHash);
+        return true;
+    }
+    return false;
 }
 
 bool UpdateChecker::verifyPortablePackage(const std::filesystem::path& path,
@@ -2684,45 +2820,159 @@ void UpdateChecker::workerMain(std::stop_token stopToken, bool autoDownloadIfAva
     next.error = "network";
 
     // Only this repository may supply metadata. Never switch to another feed on errors or rate limits.
-    const auto response = fetchHttpsJsonGet(ApiHost, LatestReleasePath, RequestHeaders, RequestTimeoutMs,
+    std::wstring apiHeaders(RequestHeaders);
+    std::string cachedEtag;
+    PortableRelease cachedRelease;
+    bool hasCachedRelease = false;
+    {
+        std::lock_guard stLock(m_stateMutex);
+        cachedEtag = m_cachedApiEtag;
+        cachedRelease = m_cachedApiRelease;
+        hasCachedRelease = m_hasCachedApiRelease;
+    }
+    if (!cachedEtag.empty() && hasCachedRelease) {
+        apiHeaders += L"If-None-Match: ";
+        apiHeaders += WinUtils::utf8ToWstring(cachedEtag);
+        apiHeaders += L"\r\n";
+    }
+
+    auto applyResolvedRelease = [&](const PortableRelease& release) {
+        if (!next.isPortable) {
+            next.status = "unavailable";
+            next.error = "portableOnly";
+            return;
+        }
+        next.latestVersion = release.tag;
+        next.releaseUrl = release.releaseUrl;
+        next.releaseNotes = release.notes;
+        next.hasUpdate = isNewerVersion(release.tag, next.currentVersion);
+        next.status = next.hasUpdate ? "available" : "upToDate";
+        next.error.clear();
+        if (next.hasUpdate) {
+            next.assetName = release.assetName;
+            next.downloadUrl = release.downloadUrl;
+            next.expectedSha256 = release.sha256;
+            next.assetSize = release.size;
+            const auto cached = getUpdatesDirectory() / WinUtils::utf8ToWstring(next.assetName);
+            if (verifyPortablePackage(cached, release.size, release.sha256)) {
+                next.status = "readyToInstall";
+                next.downloadedBytes = release.size;
+                next.progress = 100;
+                next.downloadedFilePath = WinUtils::wstringToUtf8(cached.wstring());
+            }
+        }
+        ConfigManager::instance().set("/update/lastSuccessUnix", unixNow());
+    };
+
+    const auto response = fetchHttpsJsonGet(ApiHost, LatestReleasePath, apiHeaders.c_str(), RequestTimeoutMs,
                                             stopToken, m_requestMutex, m_activeRequest);
     if (stopToken.stop_requested()) return;
     if (!response.error.empty()) {
         next.error = response.error;
+    } else if (response.statusCode == 304 && hasCachedRelease) {
+        LOG_INFO("UpdateChecker: GitHub API returned 304 Not Modified, reusing cached release {}",
+                 cachedRelease.tag);
+        applyResolvedRelease(cachedRelease);
     } else if (response.statusCode == 200) {
         PortableRelease release;
         if (!parsePortableRelease(response.body, release)) {
             next.error = "invalidResponse";
-        } else if (!next.isPortable) {
-            next.status = "unavailable";
-            next.error = "portableOnly";
         } else {
-            next.latestVersion = release.tag;
-            next.releaseUrl = release.releaseUrl;
-            next.releaseNotes = release.notes;
-            next.hasUpdate = isNewerVersion(release.tag, next.currentVersion);
-            next.status = next.hasUpdate ? "available" : "upToDate";
-            next.error.clear();
-            if (next.hasUpdate) {
-                next.assetName = release.assetName;
-                next.downloadUrl = release.downloadUrl;
-                next.expectedSha256 = release.sha256;
-                next.assetSize = release.size;
-                const auto cached = getUpdatesDirectory() / WinUtils::utf8ToWstring(next.assetName);
-                if (verifyPortablePackage(cached, release.size, release.sha256)) {
-                    next.status = "readyToInstall";
-                    next.downloadedBytes = release.size;
-                    next.progress = 100;
-                    next.downloadedFilePath = WinUtils::wstringToUtf8(cached.wstring());
-                }
+            {
+                std::lock_guard stLock(m_stateMutex);
+                m_cachedApiEtag = response.etag;
+                m_cachedApiRelease = release;
+                m_hasCachedApiRelease = true;
             }
-            ConfigManager::instance().set("/update/lastSuccessUnix", unixNow());
+            applyResolvedRelease(release);
         }
     } else if (response.statusCode == 404) {
         next.status = "unavailable";
         next.error = "noPublishedRelease";
     } else if (response.statusCode == 403 || response.statusCode == 429) {
-        next.error = "rateLimited";
+        LOG_WARN("UpdateChecker: GitHub API rate limited (http={}), falling back to same-repo web release check",
+                 response.statusCode);
+        const auto webLatest = fetchHttpsJsonGet(
+            WebHost, WebLatestReleasePath, WebRequestHeaders, RequestTimeoutMs,
+            stopToken, m_requestMutex, m_activeRequest,
+            L"Tools3000/1.0 (Update Checker)", L"GET", false);
+        if (stopToken.stop_requested()) return;
+
+        bool webHandled = false;
+        const bool isRedirect = webLatest.error.empty() &&
+            (webLatest.statusCode == 301 || webLatest.statusCode == 302 ||
+             webLatest.statusCode == 303 || webLatest.statusCode == 307 ||
+             webLatest.statusCode == 308);
+        if (isRedirect) {
+            std::string trimmedLoc = webLatest.location;
+            while (!trimmedLoc.empty() && trimmedLoc.back() == '/') trimmedLoc.pop_back();
+            if (trimmedLoc == "https://github.com/wy122804912/Tools3000/releases" ||
+                trimmedLoc == "/wy122804912/Tools3000/releases") {
+                next.status = "unavailable";
+                next.error = "noPublishedRelease";
+                webHandled = true;
+            } else {
+                const std::string tag = parseLatestTagFromLocation(webLatest.location);
+                if (!tag.empty()) {
+                    PortableRelease webRelease;
+                    webRelease.tag = tag;
+                    webRelease.releaseUrl = std::string(ReleaseRoot) + "tag/" + tag;
+                    if (!isNewerVersion(tag, next.currentVersion)) {
+                        applyResolvedRelease(webRelease);
+                        webHandled = true;
+                    } else {
+#if defined(_M_ARM64) || defined(__aarch64__)
+                        constexpr bool arm64 = true;
+#else
+                        constexpr bool arm64 = false;
+#endif
+                        const std::string assetName = buildStandardReleaseAssetName(tag, true, arm64);
+                        const std::string downloadUrl =
+                            std::string(ReleaseRoot) + "download/" + tag + "/" + assetName;
+                        if (isTrustedReleaseDownloadUrl(downloadUrl)) {
+                            const std::wstring sumsPath =
+                                L"/wy122804912/Tools3000/releases/download/" +
+                                WinUtils::utf8ToWstring(tag) + L"/SHA256SUMS.txt";
+                            const auto sumsResp = fetchHttpsJsonGet(
+                                WebHost, sumsPath, WebRequestHeaders, RequestTimeoutMs,
+                                stopToken, m_requestMutex, m_activeRequest,
+                                L"Tools3000/1.0 (Update Checker)", L"GET", true);
+                            if (stopToken.stop_requested()) return;
+
+                            std::string sha256;
+                            if (sumsResp.error.empty() && sumsResp.statusCode == 200 &&
+                                parseSha256SumsForAsset(sumsResp.body, assetName, sha256)) {
+                                const std::wstring assetPath =
+                                    L"/wy122804912/Tools3000/releases/download/" +
+                                    WinUtils::utf8ToWstring(tag) + L"/" +
+                                    WinUtils::utf8ToWstring(assetName);
+                                const auto headResp = fetchHttpsJsonGet(
+                                    WebHost, assetPath, WebRequestHeaders, RequestTimeoutMs,
+                                    stopToken, m_requestMutex, m_activeRequest,
+                                    L"Tools3000/1.0 (Update Checker)", L"HEAD", true);
+                                if (stopToken.stop_requested()) return;
+
+                                if (headResp.error.empty() && headResp.statusCode == 200 &&
+                                    headResp.contentLength > 0 &&
+                                    headResp.contentLength <= MaxInstallerBytes) {
+                                    webRelease.assetName = assetName;
+                                    webRelease.downloadUrl = downloadUrl;
+                                    webRelease.sha256 = sha256;
+                                    webRelease.size = headResp.contentLength;
+                                    applyResolvedRelease(webRelease);
+                                    webHandled = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!webHandled) {
+            LOG_WARN("UpdateChecker: same-repo web fallback failed (http={}, err={})",
+                     webLatest.statusCode, webLatest.error);
+            next.error = "rateLimited";
+        }
     } else {
         next.error = "http" + std::to_string(response.statusCode);
     }
