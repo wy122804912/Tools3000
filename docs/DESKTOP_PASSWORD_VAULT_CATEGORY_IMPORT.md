@@ -28,7 +28,7 @@
 - **去重与脱敏**：
   - 按 `(description, matchTag)` 去重；重复计入 `duplicates`，非法计入 `invalid`；
   - 跳过原因最多记录 3 条且**严禁包含任何密码明文**；
-  - 导入预览仅展示格式、数量、脱敏跳过原因与前 5 条**仅描述**预览；
+  - 导入预览展示格式、数量、脱敏跳过原因与前 5 条中的描述和分类，隐藏项不展示；
   - 零新增不写盘；有新增时一次性原子 `commit` 并刷新 `publishFilter()` 剪贴板防泄露索引。
 
 ## 3. UI、进程外文件选择器与规范合规
@@ -56,3 +56,14 @@
 - 修改：`src/ui/PasswordDialogStyle.cpp`
 - 修改：`src/ui/PasswordDialog.cpp`
 - 修改：`tests/unit/test_password_vault.cpp`
+
+## 手机导入字段
+
+密码库 → 导入，选择 UTF-8 CSV 或 JSON。通用 CSV 例子（虚构数据）：
+
+```csv
+分类,描述,账号,密码,置顶,隐藏
+工作,测试站点,demo,example-only,是,否
+```
+
+支持 pinned / favorite / fav / 置顶 / 收藏，以及 hidden / archived / 隐藏。CSV 的 1、true、yes、y、是表示启用。隐藏优先于置顶，隐藏项只在「已隐藏」中显示，普通列表中置顶项排在前面。导入时已有重复记录保持原状态。加密的 .t3kvault 文件请用「备份与恢复 → 从文件恢复」。

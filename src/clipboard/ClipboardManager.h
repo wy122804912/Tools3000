@@ -302,6 +302,15 @@ public:
             size_t duplicates = 0;
             size_t invalid = 0;
         };
+        bool pinned(size_t index) const;
+        bool hidden(size_t index) const;
+        bool configureBackup(const std::filesystem::path& dir, std::string_view password, std::string& error);
+        bool backupNow(std::string& error);
+        bool disableBackup();
+        bool backupEnabled() const;
+        std::filesystem::path backupDirectory() const;
+        bool restoreBackup(const std::filesystem::path& file, std::string_view password, ImportResult& summary, std::string& error);
+        const std::string& backupError() const;
         bool previewImportFile(const std::filesystem::path& filePath, ImportPreview& outPreview, std::string& outError) const;
         bool importFromFile(const std::filesystem::path& filePath, std::string_view defaultCategory, ImportResult& outResult, std::string& outError);
 

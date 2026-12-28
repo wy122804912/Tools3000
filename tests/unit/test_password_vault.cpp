@@ -93,6 +93,91 @@ protected:
     }
 };
 
+
+TEST_F(PasswordVaultTest, LocalArchiveRoundTripRotationAndOfflineFailure) {
+    namespace fs = std::filesystem;
+    const auto sync = dir / "sync";
+    const auto other = dir / "other";
+    ASSERT_TRUE(fs::create_directory(sync));
+    const std::string master = "Test-only-测试😀-123";
+    const std::string secret = "synthetic-😀-secret";
+    PasswordVault source(dir);
+    ASSERT_TRUE(source.load());
+    std::string error;
+    EXPECT_FALSE(source.configureBackup(sync, master, error));
+    allow();
+    ASSERT_TRUE(source.add("Desktop test", secret, "工作"));
+    EXPECT_FALSE(source.configureBackup(sync, "short", error));
+    EXPECT_FALSE(source.configureBackup(sync, std::string(12, ' '), error));
+    EXPECT_FALSE(source.backupEnabled());
+    ASSERT_TRUE(source.configureBackup(sync, master, error)) << error;
+    ASSERT_EQ(source.backupDirectory(), sync);
+    const auto first = fs::directory_iterator(sync)->path();
+    std::ifstream in(first, std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(in)), {});
+    in.close();
+    ASSERT_GT(bytes.size(), 53u);
+    EXPECT_EQ(bytes.find(master), std::string::npos);
+    EXPECT_EQ(bytes.find(secret), std::string::npos);
+    EXPECT_EQ(bytes.find("Desktop test"), std::string::npos);
+    PasswordVault target(other);
+    ASSERT_TRUE(target.load());
+    PasswordVault::ImportSummary result;
+    EXPECT_FALSE(target.restoreBackup(first, "incorrect-password", result, error));
+    EXPECT_EQ(target.size(), 0u);
+    bytes.back() ^= 1;
+    const auto broken = sync / "broken.t3kvault";
+    std::ofstream(broken, std::ios::binary).write(bytes.data(), bytes.size());
+    EXPECT_FALSE(target.restoreBackup(broken, master, result, error));
+    EXPECT_EQ(target.size(), 0u);
+    ASSERT_TRUE(target.restoreBackup(first, master, result, error)) << error;
+    ASSERT_EQ(result.added, 1u);
+    EXPECT_EQ(target.category(0), "工作");
+    EXPECT_TRUE(target.use(0, [&](auto value){ return value == secret; }));
+    ASSERT_TRUE(target.restoreBackup(first, master, result, error));
+    EXPECT_EQ(result.duplicates, 1u);
+    EXPECT_EQ(target.size(), 1u);
+    // Synthetic Android JVM fixture, matching the Windows sample in PortableVaultFormatTest.
+    std::vector<uint8_t> fixture;
+    ASSERT_TRUE(tools3000::core::backup::BackupCrypto::base64Decode(
+        "VDNLVkFVTFQBuap3ZmDS3CsvfnEf/U/ugQhMykXdL+K/EeOh79r4UmzetMyQlx6g6+U8oPNP5K9DENW+BsYPuy96yOW0vPHL"
+        "PH55tbQLNmw57lX+UkgLw3pEveBYNFShyT+4bkBrZ85dsB/A3AGrIBrW/iDq+X62E8Jnd64DvLZGxbNfVmzXdoO/Tc6Jrv4M"
+        "6D+BZBXfZbPtOWbB3qVFDgpp8vRz8Tr8yXOMgUNATRZTPYOmOJoJ7ufu6fVYITLn58YnzJEuGf0yOizrvtmyKkYKX+2Q0aOZ"
+        "uMe762iA/hHLJ2TRYnfJ7BeKLpgJKUFXKSOiwJaTSJMDhyIbK3d1fKgCheaZINrlDnfVLyg5AT1Oj+T2yGaFLjiWTQR4ZBmR"
+        "ig7849Y=", fixture));
+    const auto android = dir / "android.t3kvault";
+    std::ofstream(android, std::ios::binary).write(reinterpret_cast<const char*>(fixture.data()), fixture.size());
+    ASSERT_TRUE(target.restoreBackup(android, master, result, error)) << error;
+    ASSERT_EQ(result.added, 1u);
+    EXPECT_EQ(target.description(0), "跨端兼容");
+    EXPECT_EQ(target.category(0), "工作");
+    EXPECT_TRUE(target.use(0, [&](auto value){ return value == secret; }));
+    fs::remove(android);
+    PasswordVault reopened(dir);
+    ASSERT_TRUE(reopened.load());
+    ASSERT_TRUE(reopened.backupEnabled());
+    ASSERT_TRUE(reopened.setCategory(0, "生活"));
+    ASSERT_TRUE(reopened.remove(0));
+    EXPECT_EQ(std::distance(fs::directory_iterator(sync), fs::directory_iterator()), 4);
+    for (int i = 0; i < 31; ++i) ASSERT_TRUE(reopened.backupNow(error)) << error;
+    EXPECT_EQ(std::distance(fs::directory_iterator(sync), fs::directory_iterator()), 31);
+    EXPECT_TRUE(fs::exists(broken));
+    EXPECT_FALSE(fs::exists(first));
+    fs::rename(sync, dir / "offline");
+    ASSERT_TRUE(reopened.add("Local", "local-only-secret"));
+    EXPECT_FALSE(reopened.backupError().empty());
+    EXPECT_EQ(reopened.size(), 1u);
+    passwordAccess().lock();
+    EXPECT_FALSE(reopened.backupNow(error));
+    EXPECT_FALSE(reopened.disableBackup());
+    allow();
+    ASSERT_TRUE(reopened.disableBackup());
+    EXPECT_FALSE(reopened.backupEnabled());
+    fs::remove_all(dir / "offline");
+    fs::remove_all(other);
+    fs::remove(dir / "vault_archive.id");
+}
+
 TEST_F(PasswordVaultTest, EncryptedReopenAndReadOnlyLabelsWhileLocked) {
     PasswordVault store(dir);
     ASSERT_TRUE(store.load());
@@ -386,6 +471,58 @@ TEST_F(PasswordVaultTest, ImportBatchDeduplicatesAndProtectsClipboard) {
     EXPECT_TRUE(foundTwo);
     EXPECT_TRUE(PasswordVault::protectedText("NewPass1!"));
     EXPECT_TRUE(PasswordVault::protectedText("NewPass2!"));
+}
+
+TEST_F(PasswordVaultTest, AndroidImportFormatsRetainFlagsAndCategories) {
+    PasswordImportParseResult parsed;
+    std::string err;
+    auto parse = [&](const std::string& text, const char* file, size_t count) {
+        parsed.wipeSecrets();
+        return parsePasswordImportBytes(text, file, parsed, err) && parsed.entries.size() == count;
+    };
+    ASSERT_TRUE(parse(R"({"entries":[{"name":"web","title":"other","password":"example-a","favorite":true}]})", "tools.json", 1)) << err;
+    EXPECT_EQ(parsed.entries[0].description, "web");
+    EXPECT_TRUE(parsed.entries[0].pinned);
+    ASSERT_TRUE(parse(R"([{"描述":"site","账号":123,"口令":"example-b","隐藏":true,"置顶":true}])", "array.json", 1));
+    EXPECT_EQ(parsed.entries[0].description, "site (123)");
+    EXPECT_TRUE(parsed.entries[0].hidden);
+    EXPECT_FALSE(parsed.entries[0].pinned);
+    ASSERT_TRUE(parse(R"({"items":[{"name":"web","login":{"password":"example-c"},"favorite":true}]})", "bw.json", 1));
+    EXPECT_TRUE(parsed.entries[0].pinned);
+    ASSERT_TRUE(parse("name,login_password,favorite\nweb,example-d,1", "bw.csv", 1));
+    EXPECT_TRUE(parsed.entries[0].pinned);
+    ASSERT_TRUE(parse("web,example-e", "simple.csv", 1));
+    EXPECT_FALSE(parsed.entries[0].hidden);
+    ASSERT_TRUE(parse("分类,标题,密码,收藏,隐藏\r\n工作,邮件,\"example,f\",是,0\r\n生活,云盘,example-g,Y,yes", "vault.csv", 2));
+    allow();
+    PasswordVault vault(dir);
+    ASSERT_TRUE(vault.load());
+    PasswordVault::ImportSummary result;
+    ASSERT_TRUE(vault.importBatch(parsed.entries, "", result));
+    EXPECT_EQ(result.added, 2u);
+    PasswordVault reopened(dir);
+    ASSERT_TRUE(reopened.load());
+    ASSERT_EQ(reopened.size(), 2u);
+    EXPECT_EQ(reopened.category(0), "工作");
+    EXPECT_TRUE(reopened.pinned(0));
+    EXPECT_FALSE(reopened.hidden(0));
+    EXPECT_TRUE(reopened.hidden(1));
+    EXPECT_FALSE(reopened.pinned(1));
+    EXPECT_TRUE(reopened.use(0, [](auto s) { return s == "example,f"; }));
+    const auto folder = dir / "archive";
+    ASSERT_TRUE(std::filesystem::create_directory(folder));
+    const std::string key = "synthetic-test-only";
+    ASSERT_TRUE(reopened.configureBackup(folder, key, err)) << err;
+    PasswordVault target(dir / "restored");
+    ASSERT_TRUE(target.load());
+    ASSERT_TRUE(target.restoreBackup(std::filesystem::directory_iterator(folder)->path(), key, result, err)) << err;
+    ASSERT_EQ(target.size(), 2u);
+    EXPECT_TRUE(target.pinned(0));
+    EXPECT_TRUE(target.hidden(1));
+    ASSERT_TRUE(reopened.disableBackup());
+    std::filesystem::remove_all(folder);
+    std::filesystem::remove_all(dir / "restored");
+    std::filesystem::remove(dir / "vault_archive.id");
 }
 
 TEST(PasswordImportParserTest, ParsesChromeBitwardenGenericCsvAndJsonSafely) {

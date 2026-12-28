@@ -150,25 +150,39 @@ const std::vector<std::string_view>& urlAliases() {
     return k;
 }
 
+bool importFlag(std::string_view raw) {
+    const auto v = toLowerAscii(trimAscii(raw));
+    return v == "1" || v == "true" || v == "yes" || v == "y" || v == "是";
+}
+
+bool jsonFlag(const Json& obj, std::initializer_list<const char*> names) {
+    for (auto name : names) {
+        const auto it = obj.find(name);
+        if (it == obj.end()) continue;
+        if (it->is_boolean()) return it->get<bool>();
+        if (it->is_string()) return importFlag(it->get_ref<const std::string&>());
+        if (it->is_number_integer()) return *it == 1;
+    }
+    return false;
+}
+
 std::string firstJsonString(const Json& obj, const std::vector<std::string_view>& keys) {
     if (!obj.is_object()) return {};
     for (std::string_view k : keys) {
         auto it = obj.find(std::string(k));
-        if (it != obj.end() && it->is_string()) {
+        if (it == obj.end() || it->is_null()) continue;
+        if (it->is_string()) {
             const auto& s = it->get_ref<const std::string&>();
             if (!s.empty()) return s;
+        } else if (it->is_number_integer() || it->is_boolean()) {
+            return it->dump();
         }
     }
     return {};
 }
 
 std::string jsonStringOrEmpty(const Json& obj, const char* key) {
-    if (!obj.is_object()) return {};
-    auto it = obj.find(key);
-    if (it != obj.end() && it->is_string()) {
-        return it->get<std::string>();
-    }
-    return {};
+    return firstJsonString(obj, {key});
 }
 
 void recordSkip(PasswordImportParseResult& result, const std::string& label, const std::string& reason) {
@@ -183,7 +197,7 @@ void tryAddCandidate(
     const std::string& label,
     std::string_view descRaw,
     std::string&& secret,
-    std::string_view categoryRaw) {
+    std::string_view categoryRaw, bool pinned = false, bool hidden = false) {
     WipeString<char> wipe{secret};
     if (result.entries.size() >= kMaxPasswordImportEntries) {
         recordSkip(result, label, "exceeds 5000 entry limit");
@@ -210,6 +224,8 @@ void tryAddCandidate(
     PasswordVault::ImportedEntry entry;
     entry.description = desc;
     entry.category = cat;
+    entry.hidden = hidden;
+    entry.pinned = pinned && !hidden;
     entry.secret = std::move(secret);
     result.entries.push_back(std::move(entry));
 }
@@ -233,11 +249,12 @@ bool parseJsonImport(std::string_view text, PasswordImportParseResult& outResult
                 }
                 std::string secret = firstJsonString(arr[i], secretAliases());
                 WipeString<char> wipe{secret};
-                const std::string title = firstJsonString(arr[i], descAliases());
+                const std::string title = firstJsonString(arr[i], {"description", "name", "title", "label", "描述", "标题", "名称", "账号用途", "备注"});
                 const std::string user = firstJsonString(arr[i], usernameAliases());
                 const std::string desc = combineDescription(title, "", user);
                 const std::string cat = firstJsonString(arr[i], categoryAliases());
-                tryAddCandidate(outResult, label, desc, std::move(secret), cat);
+                tryAddCandidate(outResult, label, desc, std::move(secret), cat,
+                            jsonFlag(arr[i], {"pinned", "favorite", "置顶"}), jsonFlag(arr[i], {"hidden", "archived", "隐藏"}));
             }
         } else if (root.contains("items") && root["items"].is_array()) {
             outResult.formatLabel = "Bitwarden JSON";
@@ -270,7 +287,8 @@ bool parseJsonImport(std::string_view text, PasswordImportParseResult& outResult
                 const std::string folderId = jsonStringOrEmpty(item, "folderId");
                 std::string cat;
                 if (auto it = folders.find(folderId); it != folders.end()) cat = it->second;
-                tryAddCandidate(outResult, label, desc, std::move(secret), cat);
+                tryAddCandidate(outResult, label, desc, std::move(secret), cat,
+                            jsonFlag(item, {"pinned", "favorite", "置顶"}), jsonFlag(item, {"hidden", "archived", "隐藏"}));
             }
         } else {
             outError = "unsupported_json_schema";
@@ -291,7 +309,8 @@ bool parseJsonImport(std::string_view text, PasswordImportParseResult& outResult
             const std::string url = firstJsonString(root[i], urlAliases());
             const std::string desc = combineDescription(title, url, user);
             const std::string cat = firstJsonString(root[i], categoryAliases());
-            tryAddCandidate(outResult, label, desc, std::move(secret), cat);
+            tryAddCandidate(outResult, label, desc, std::move(secret), cat,
+                            jsonFlag(root[i], {"pinned", "favorite", "置顶"}), jsonFlag(root[i], {"hidden", "archived", "隐藏"}));
         }
     } else {
         outError = "invalid_json_root";
@@ -424,6 +443,7 @@ bool parseCsvImport(std::string_view text, PasswordImportParseResult& outResult,
     if (isBitwardenCsv) {
         outResult.formatLabel = "Bitwarden CSV";
         const int idxFolder = findExactColumn(header, "folder");
+        const int idxFavorite = findExactColumn(header, "favorite");
         const int idxName = findExactColumn(header, "name");
         const int idxUser = findExactColumn(header, "login_username");
         const int idxPass = findExactColumn(header, "login_password");
@@ -434,7 +454,8 @@ bool parseCsvImport(std::string_view text, PasswordImportParseResult& outResult,
                 cellAt(rows[i], idxName),
                 cellAt(rows[i], idxUri),
                 cellAt(rows[i], idxUser));
-            tryAddCandidate(outResult, "Line " + std::to_string(i + 1), desc, std::move(secret), cellAt(rows[i], idxFolder));
+            tryAddCandidate(outResult, "Line " + std::to_string(i + 1), desc, std::move(secret), cellAt(rows[i], idxFolder),
+                            importFlag(cellAt(rows[i], idxFavorite)));
         }
     } else if (isChromeEdgeCsv) {
         outResult.formatLabel = "Chrome / Edge CSV";
@@ -455,6 +476,8 @@ bool parseCsvImport(std::string_view text, PasswordImportParseResult& outResult,
         outResult.formatLabel = "Generic CSV";
         const int idxPass = findColumnIndex(header, secretAliases());
         const int idxDesc = findColumnIndex(header, descAliases());
+        const int idxPin = findColumnIndex(header, {"pinned", "favorite", "fav", "置顶", "收藏"});
+        const int idxHide = findColumnIndex(header, {"hidden", "archived", "隐藏"});
         const int idxUser = findColumnIndex(header, usernameAliases());
         const int idxUrl = findColumnIndex(header, urlAliases());
         const int idxCat = findColumnIndex(header, categoryAliases());
@@ -464,7 +487,8 @@ bool parseCsvImport(std::string_view text, PasswordImportParseResult& outResult,
                 cellAt(rows[i], idxDesc),
                 cellAt(rows[i], idxUrl),
                 cellAt(rows[i], idxUser));
-            tryAddCandidate(outResult, "Line " + std::to_string(i + 1), desc, std::move(secret), cellAt(rows[i], idxCat));
+            tryAddCandidate(outResult, "Line " + std::to_string(i + 1), desc, std::move(secret), cellAt(rows[i], idxCat),
+                            importFlag(cellAt(rows[i], idxPin)), importFlag(cellAt(rows[i], idxHide)));
         }
     } else {
         const size_t colCount = rows[0].size();

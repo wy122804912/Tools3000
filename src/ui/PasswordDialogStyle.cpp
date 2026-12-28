@@ -152,9 +152,11 @@ void PasswordDialogStyle::attach(HWND window, bool dark, COLORREF accent, const 
     input_ = CreateSolidBrush(inputBg_);
     paper_ = CreateSolidBrush(bg_);
     sendDialogMsg(child(IDC_PW_SECRET), EM_SETPASSWORDCHAR, 0x25CF, 0);
+    sendDialogMsg(child(IDC_PW_CONFIRM), EM_SETPASSWORDCHAR, 0x25CF, 0);
     SetDialogDpiChangeBehavior(window_, DDC_DISABLE_ALL, DDC_DISABLE_ALL);
     SetWindowSubclass(window_, windowProc, 1, reinterpret_cast<DWORD_PTR>(this));
-    for (int id : {IDC_PW_DISMISS, IDC_PW_LOCK, IDC_PW_IMPORT, IDC_PW_NEW, IDC_PW_DELETE, IDOK, IDCANCEL}) {
+    for (int id : {IDC_PW_DISMISS, IDC_PW_LOCK, IDC_PW_IMPORT, IDC_PW_NEW, IDC_PW_DELETE, IDOK, IDCANCEL,
+                   IDC_PW_ARCHIVE, IDC_PW_BACKUP_NOW, IDC_PW_DISABLE_BACKUP, IDC_PW_RESTORE, IDC_PW_BROWSE}) {
         SetWindowSubclass(child(id), buttonProc, 1, 0);
     }
     const MARGINS margins{1, 1, 1, 1};
@@ -175,7 +177,7 @@ void PasswordDialogStyle::fonts() {
     body_ = font(14, FW_MEDIUM);
     small_ = font(13, FW_MEDIUM);
     bold_ = font(14, FW_SEMIBOLD);
-    for (int id : {IDC_PW_SEARCH, IDC_PW_NAME, IDC_PW_SECRET, IDC_PW_LIST, IDC_PW_EMPTY,
+    for (int id : {IDC_PW_SEARCH, IDC_PW_NAME, IDC_PW_SECRET, IDC_PW_CONFIRM, IDC_PW_LIST, IDC_PW_EMPTY,
                    IDC_PW_NAME_LABEL, IDC_PW_SECRET_LABEL, IDC_PW_CAT_LABEL,
                    IDC_PW_CAT_FILTER, IDC_PW_CAT_EDIT}) {
         const bool label = id == IDC_PW_NAME_LABEL || id == IDC_PW_SECRET_LABEL || id == IDC_PW_CAT_LABEL;
@@ -215,7 +217,8 @@ void PasswordDialogStyle::setLocked(bool locked) {
 
 void PasswordDialogStyle::arrange(const RECT* suggested) {
     const bool list = page_ == Page::List, create = page_ == Page::Create;
-    const int w = dip(list ? 568 : 472), pad = dip(22), r = w - pad;
+    const bool archive = page_ == Page::Backup || page_ == Page::Restore;
+    const int w = dip(list || archive ? 568 : 472), pad = dip(22), r = w - pad;
     auto place = [&](int id, int x, int y, int width, int height) {
         SetWindowPos(child(id), nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
     };
@@ -231,12 +234,33 @@ void PasswordDialogStyle::arrange(const RECT* suggested) {
         place(IDC_PW_IMPORT, r - dip(188), y, dip(88), dip(40));
         place(IDC_PW_NEW, r - dip(92), y, dip(92), dip(40));
         y += dip(48);
-        place(IDC_PW_CAT_FILTER, pad, y, r - pad, dip(240));
+        place(IDC_PW_CAT_FILTER, pad, y, r - pad - dip(168), dip(240));
+        place(IDC_PW_ARCHIVE, r - dip(158), y, dip(158), dip(30));
         y += dip(38);
         list_ = {pad, y, r, y + dip(210)};
         place(IDC_PW_LIST, pad + dip(5), y + dip(5), r - pad - dip(10), dip(200));
         place(IDC_PW_EMPTY, pad + dip(12), y + dip(95), r - pad - dip(24), dip(22));
         y = list_.bottom;
+    } else if (archive) {
+        if (page_ == Page::Backup) {
+            place(IDC_PW_BACKUP_NOW, pad, y, dip(154), dip(36));
+            place(IDC_PW_DISABLE_BACKUP, pad + dip(162), y, dip(174), dip(36));
+            place(IDC_PW_RESTORE, r - dip(180), y, dip(180), dip(36));
+            y += dip(50);
+        }
+        place(IDC_PW_NAME_LABEL, pad, y, r - pad, dip(21));
+        field(IDC_PW_NAME, frame_, y + dip(26), r - dip(110));
+        place(IDC_PW_BROWSE, r - dip(100), y + dip(26), dip(100), dip(40));
+        y = frame_.bottom + dip(14);
+        place(IDC_PW_SECRET_LABEL, pad, y, r - pad, dip(21));
+        field(IDC_PW_SECRET, second_, y + dip(26), r);
+        y = second_.bottom;
+        if (page_ == Page::Backup) {
+            y += dip(14);
+            place(IDC_PW_CAT_LABEL, pad, y, r - pad, dip(21));
+            field(IDC_PW_CONFIRM, third_, y + dip(26), r);
+            y = third_.bottom;
+        }
     } else {
         place(IDC_PW_NAME_LABEL, pad, y, r - pad, dip(21));
         field(IDC_PW_NAME, frame_, y + dip(26), r);
@@ -269,10 +293,11 @@ void PasswordDialogStyle::arrange(const RECT* suggested) {
         place(IDC_PW_DELETE, r - dip(274), buttonY, dip(98), dip(36));
         place(IDOK, r - dip(166), buttonY, dip(166), dip(36));
     } else {
-        place(IDCANCEL, r - dip(222), buttonY, dip(104), dip(36));
-        place(IDOK, r - dip(108), buttonY, dip(108), dip(36));
+        const int submit = dip(archive ? 152 : 108);
+        place(IDCANCEL, r - submit - dip(114), buttonY, dip(104), dip(36));
+        place(IDOK, r - submit, buttonY, submit, dip(36));
     }
-    if (!error_) status_ = {pad, buttonY, r - dip(232), buttonY + dip(36)};
+    if (!error_) status_ = {pad, buttonY, r - dip(archive ? 276 : 232), buttonY + dip(36)};
     RECT old{};
     GetWindowRect(window_, &old);
     if (suggested) old = *suggested;
@@ -316,7 +341,8 @@ void PasswordDialogStyle::paint(HDC dc) const {
         roundBox(dc, box, dip(9), inputBg_, focused ? accent_ : line_, focused ? dip(2) : dip(1));
     };
     field(list ? IDC_PW_SEARCH : IDC_PW_NAME, frame_);
-    if (page_ == Page::Create) field(IDC_PW_SECRET, second_);
+    if (page_ == Page::Create || page_ == Page::Backup || page_ == Page::Restore) field(IDC_PW_SECRET, second_);
+    if (page_ == Page::Backup) field(IDC_PW_CONFIRM, third_);
     if (list) {
         glyph(dc, Icon::Search, frame_.left + dip(12), frame_.top + dip(12), dip(16), secondary_);
         roundBox(dc, list_, dip(10), bg_, GetFocus() == child(IDC_PW_LIST) ? accent_ : line_);
@@ -388,9 +414,11 @@ void PasswordDialogStyle::drawItem(const DRAWITEMSTRUCT& item) const {
     GetCursorPos(&pt);
     ScreenToClient(item.hwndItem, &pt);
     const bool hovered = !disabled && PtInRect(&rect, pt);
-    auto fill = primary ? accent_ : (id == IDC_PW_NEW || id == IDC_PW_IMPORT) ? mix(bg_, accent_, 12) : bg_;
-    auto ink = primary ? RGB(255,255,255) : id == IDC_PW_DELETE ? danger_ :
-               (id == IDC_PW_NEW || id == IDC_PW_IMPORT) ? accent_ : text_;
+    const bool action = id == IDC_PW_NEW || id == IDC_PW_IMPORT || id == IDC_PW_ARCHIVE ||
+                        id == IDC_PW_BACKUP_NOW || id == IDC_PW_RESTORE || id == IDC_PW_BROWSE;
+    auto fill = primary ? accent_ : action ? mix(bg_, accent_, 12) : bg_;
+    auto ink = primary ? RGB(255,255,255) : (id == IDC_PW_DELETE || id == IDC_PW_DISABLE_BACKUP) ? danger_ :
+               action ? accent_ : text_;
     if (primary && GetRValue(fill)*299 + GetGValue(fill)*587 + GetBValue(fill)*114 > 155000)
         ink = RGB(20,24,29);
     if (disabled) { fill = hover_; ink = mix(bg_, secondary_, 72); }
@@ -451,8 +479,11 @@ LRESULT CALLBACK PasswordDialogStyle::windowProc(HWND w, UINT msg, WPARAM wp, LP
         POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         if (PtInRect(&self.frame_, pt))
             SetFocus(self.child(self.page_ == Page::List ? IDC_PW_SEARCH : IDC_PW_NAME));
-        else if (self.page_ == Page::Create && PtInRect(&self.second_, pt))
+        else if ((self.page_ == Page::Create || self.page_ == Page::Backup || self.page_ == Page::Restore) &&
+                 PtInRect(&self.second_, pt))
             SetFocus(self.child(IDC_PW_SECRET));
+        else if (self.page_ == Page::Backup && PtInRect(&self.third_, pt))
+            SetFocus(self.child(IDC_PW_CONFIRM));
         break;
     }
     case WM_ERASEBKGND: return TRUE;
@@ -492,7 +523,7 @@ LRESULT CALLBACK PasswordDialogStyle::windowProc(HWND w, UINT msg, WPARAM wp, LP
     case WM_CTLCOLORLISTBOX: {
         const auto dc = reinterpret_cast<HDC>(wp);
         const int control = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
-        const bool edit = control == IDC_PW_NAME || control == IDC_PW_SECRET || control == IDC_PW_SEARCH;
+        const bool edit = control == IDC_PW_NAME || control == IDC_PW_SECRET || control == IDC_PW_CONFIRM || control == IDC_PW_SEARCH;
         SetTextColor(dc, control == IDC_PW_EMPTY ? self.secondary_ : self.text_);
         SetBkColor(dc, edit ? self.inputBg_ : self.bg_);
         return reinterpret_cast<LRESULT>(edit ? self.input_ : self.paper_);

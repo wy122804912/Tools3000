@@ -46,6 +46,8 @@ public:
         std::string description;
         std::string secret;
         std::string category;
+        bool pinned = false;
+        bool hidden = false;
     };
     struct ImportSummary {
         size_t added = 0;
@@ -56,18 +58,33 @@ public:
     size_t size() const { return entries_.size(); }
     const std::string& description(size_t i) const { return entries_.at(i).description; }
     const std::string& category(size_t i) const { return entries_.at(i).category; }
+    bool pinned(size_t i) const { return entries_.at(i).pinned; }
+    bool hidden(size_t i) const { return entries_.at(i).hidden; }
+    bool configureBackup(const std::filesystem::path& dir, std::string_view password, std::string& error);
+    bool backupNow(std::string& error);
+    bool disableBackup();
+    bool backupEnabled() const;
+    std::filesystem::path backupDirectory() const;
+    bool restoreBackup(const std::filesystem::path& file, std::string_view password, ImportSummary& summary, std::string& error);
+    const std::string& backupError() const;
     bool add(std::string_view description, std::string_view password, std::string_view category = {});
     bool setCategory(size_t i, std::string_view category);
     bool remove(size_t i);
     bool use(size_t i, const std::function<bool(std::string_view)>& consumer);
-    bool importBatch(const std::vector<ImportedEntry>& items, std::string_view defaultCategory, ImportSummary& outSummary);
+    bool importBatch(const std::vector<ImportedEntry>& items, std::string_view defaultCategory, ImportSummary& outSummary, bool strict = false);
     static bool valid(std::string_view description, std::string_view password);
     static std::string normalizeCategory(std::string_view raw);
     static bool validCategory(std::string_view category, std::string_view password = {});
 private:
-    struct Entry { std::string description, encrypted, tag, category; };
+    struct Entry {
+        std::string description, encrypted, tag, category;
+        bool pinned = false;
+        bool hidden = false;
+    };
     void publishFilter() const;
     bool prepareTags(std::vector<Entry>& entries);
+    std::string backupError_;
+    bool writeBackup(const std::filesystem::path* target, std::string_view password, std::string& error);
     bool legacy_ = false;
     std::string filterKey_;
     bool commit(std::vector<Entry> entries);

@@ -4,11 +4,19 @@
 
 namespace tools3000::ui {
 
+// Controls added at runtime to the vault dialog only.
+inline constexpr int IDC_PW_ARCHIVE = 701;
+inline constexpr int IDC_PW_BACKUP_NOW = 702;
+inline constexpr int IDC_PW_DISABLE_BACKUP = 703;
+inline constexpr int IDC_PW_RESTORE = 704;
+inline constexpr int IDC_PW_BROWSE = 705;
+inline constexpr int IDC_PW_CONFIRM = 706;
+
 // Native edit controls handle IME, caret, keyboard navigation and password masking.
 // The surrounding chrome uses the clipboard popup's surface, radius and accent tokens.
 class PasswordDialogStyle final {
 public:
-    enum class Page { List, Create, Transfer };
+    enum class Page { List, Create, Transfer, Backup, Restore };
     ~PasswordDialogStyle();
     void attach(HWND window, bool dark, COLORREF accent, const wchar_t* family);
     void layout(Page page);

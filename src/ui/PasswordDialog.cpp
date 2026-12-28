@@ -25,9 +25,14 @@ using core::WinUtils;
 
 HWND activeDialog = nullptr;
 constexpr UINT_PTR kPoll = 1;
-enum class Action { None, Save, Copy, Delete, Import };
-constexpr const wchar_t* kFilterAllKey = L"__t3k_all__";
-constexpr const wchar_t* kFilterNoneKey = L"__t3k_none__";
+enum class Action { None, Save, Copy, Delete, Import, Archive };
+constexpr const wchar_t* kFilterAllKey = L"\tall";
+constexpr const wchar_t* kFilterNoneKey = L"\tnone";
+constexpr const wchar_t* kFilterHiddenKey = L"\thidden";
+constexpr const wchar_t* kFilterPinnedKey = L"\tpinned";
+
+// Category validation forbids tabs, so filter keys never shadow imported categories.
+bool isCategory(const std::wstring& key) { return !key.empty() && key.front() != L'\t'; }
 
 struct PasswordDialog {
     ClipboardManager& manager = ClipboardManager::instance();
@@ -36,6 +41,8 @@ struct PasswordDialog {
     uint64_t sourceId, updatedAt;
     HWND window = nullptr;
     bool editing = false, wasUnlocked = false, polling = false, closing = false;
+    bool archive = false, restoring = false;
+    std::filesystem::path archivePath;
     Action pending = Action::None;
     size_t row = 0;
     std::vector<std::wstring> filterKeys_;
@@ -71,8 +78,10 @@ struct PasswordDialog {
         return text;
     }
     void wipeEdit() {
-        SetDlgItemTextW(window, IDC_PW_SECRET, L"");
-        SendDlgItemMessageW(window, IDC_PW_SECRET, EM_EMPTYUNDOBUFFER, 0, 0);
+        for (int id : {IDC_PW_SECRET, IDC_PW_CONFIRM}) {
+            SetDlgItemTextW(window, id, L"");
+            SendDlgItemMessageW(window, id, EM_EMPTYUNDOBUFFER, 0, 0);
+        }
     }
     bool live() const {
         return !closing && session.live();
@@ -88,7 +97,7 @@ struct PasswordDialog {
     void buttons() {
         const bool idle = pending == Action::None;
         const bool hasRow = SendDlgItemMessageW(window, IDC_PW_LIST, LB_GETCURSEL, 0, 0) != LB_ERR;
-        for (int id : {IDC_PW_SEARCH, IDC_PW_CAT_FILTER, IDC_PW_LIST, IDC_PW_IMPORT, IDC_PW_NEW, IDC_PW_NAME, IDC_PW_CAT_EDIT, IDC_PW_SECRET})
+        for (int id : {IDC_PW_SEARCH, IDC_PW_CAT_FILTER, IDC_PW_LIST, IDC_PW_ARCHIVE, IDC_PW_IMPORT, IDC_PW_NEW, IDC_PW_NAME, IDC_PW_CAT_EDIT, IDC_PW_SECRET})
             EnableWindow(child(id), idle);
         EnableWindow(child(IDC_PW_DELETE), idle && hasRow);
         EnableWindow(child(IDOK), idle && (editing || hasRow));
@@ -104,7 +113,7 @@ struct PasswordDialog {
             SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s.c_str()));
         };
         for (size_t i = 0; i < session.size(); ++i) {
-            addOpt(WinUtils::utf8ToWstring(session.category(i)));
+            if (!session.hidden(i)) addOpt(WinUtils::utf8ToWstring(session.category(i)));
         }
         if (isZh()) {
             for (const wchar_t* p : {L"工作", L"生活", L"金融", L"社交", L"服务器", L"游戏"}) addOpt(p);
@@ -116,8 +125,10 @@ struct PasswordDialog {
     void refreshCategoryFilter() {
         HWND combo = child(IDC_PW_CAT_FILTER);
         std::map<std::wstring, size_t> counts;
-        size_t uncategorized = 0;
+        size_t uncategorized = 0, hidden = 0, pinned = 0;
         for (size_t i = 0; i < session.size(); ++i) {
+            if (session.hidden(i)) { ++hidden; continue; }
+            if (session.pinned(i)) ++pinned;
             auto cat = WinUtils::utf8ToWstring(session.category(i));
             if (cat.empty()) ++uncategorized;
             else ++counts[cat];
@@ -129,7 +140,9 @@ struct PasswordDialog {
             SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
         };
         const std::wstring allPrefix = trOr("pwCatAll", L"全部分类", L"All Categories");
-        addFilter(kFilterAllKey, allPrefix + L" (" + std::to_wstring(session.size()) + L")");
+        addFilter(kFilterAllKey, allPrefix + L" (" + std::to_wstring(session.size() - hidden) + L")");
+        if (pinned) addFilter(kFilterPinnedKey, trOr("pwPinned", L"已置顶", L"Pinned") + L" (" + std::to_wstring(pinned) + L")");
+        if (hidden) addFilter(kFilterHiddenKey, trOr("pwHidden", L"已隐藏", L"Hidden") + L" (" + std::to_wstring(hidden) + L")");
         for (const auto& [cat, cnt] : counts) {
             addFilter(cat, cat + L" (" + std::to_wstring(cnt) + L")");
         }
@@ -150,11 +163,15 @@ struct PasswordDialog {
         HWND list = child(IDC_PW_LIST);
         SendMessageW(list, WM_SETREDRAW, FALSE, 0);
         SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        size_t pinnedRows = 0;
         for (size_t i = 0; i < session.size(); ++i) {
+            if (session.hidden(i) != (selectedFilterKey_ == kFilterHiddenKey)) continue;
+            const bool pinned = session.pinned(i);
+            if (selectedFilterKey_ == kFilterPinnedKey && !pinned) continue;
             auto name = WinUtils::utf8ToWstring(session.description(i));
             auto cat = WinUtils::utf8ToWstring(session.category(i));
             if (selectedFilterKey_ == kFilterNoneKey && !cat.empty()) continue;
-            if (selectedFilterKey_ != kFilterAllKey && selectedFilterKey_ != kFilterNoneKey && cat != selectedFilterKey_) continue;
+            if (isCategory(selectedFilterKey_) && cat != selectedFilterKey_) continue;
             if (!query.empty()) {
                 const bool matchName = FindNLSStringEx(LOCALE_NAME_USER_DEFAULT, FIND_FROMSTART | NORM_IGNORECASE,
                     name.c_str(), -1, query.c_str(), -1, nullptr, nullptr, nullptr, 0) >= 0;
@@ -162,8 +179,10 @@ struct PasswordDialog {
                     cat.c_str(), -1, query.c_str(), -1, nullptr, nullptr, nullptr, 0) >= 0;
                 if (!matchName && !matchCat) continue;
             }
-            const std::wstring itemText = cat + L"\t" + name;
-            auto idx = SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(itemText.c_str()));
+            const std::wstring itemText = cat + L"\t" + (pinned ? L"★ " : L"") + name;
+            auto idx = SendMessageW(list, pinned ? LB_INSERTSTRING : LB_ADDSTRING,
+                                    pinned ? pinnedRows : 0, reinterpret_cast<LPARAM>(itemText.c_str()));
+            if (idx >= 0 && pinned) ++pinnedRows;
             if (idx >= 0) SendMessageW(list, LB_SETITEMDATA, idx, i);
         }
         const bool empty = SendMessageW(list, LB_GETCOUNT, 0, 0) == 0;
@@ -175,18 +194,28 @@ struct PasswordDialog {
         buttons();
     }
     void mode(bool edit) {
+        if (archive) {
+            archive = restoring = false;
+            archivePath.clear();
+            for (int id : {IDC_PW_BACKUP_NOW, IDC_PW_DISABLE_BACKUP, IDC_PW_RESTORE, IDC_PW_CONFIRM, IDC_PW_BROWSE})
+                ShowWindow(child(id), SW_HIDE);
+            SendDlgItemMessageW(window, IDC_PW_NAME, EM_SETREADONLY, FALSE, 0);
+            label(IDC_PW_NAME_LABEL, "pwName");
+            label(IDC_PW_SECRET_LABEL, "pwSecret");
+            SetDlgItemTextW(window, IDC_PW_CAT_LABEL, trOr("pwCategory", L"分类（可选）", L"Category (optional)").c_str());
+        }
         editing = edit;
         wipeEdit();
         SetDlgItemTextW(window, IDC_PW_NAME, L"");
         if (edit) {
             std::wstring seedCat;
-            if (selectedFilterKey_ != kFilterAllKey && selectedFilterKey_ != kFilterNoneKey) {
+            if (isCategory(selectedFilterKey_)) {
                 seedCat = selectedFilterKey_;
             }
             SetDlgItemTextW(window, IDC_PW_CAT_EDIT, seedCat.c_str());
             populateCategoryEditor();
         }
-        for (int id : {IDC_PW_SEARCH, IDC_PW_CAT_FILTER, IDC_PW_LIST, IDC_PW_EMPTY, IDC_PW_IMPORT, IDC_PW_NEW, IDC_PW_DELETE, IDC_PW_LOCK})
+        for (int id : {IDC_PW_SEARCH, IDC_PW_CAT_FILTER, IDC_PW_LIST, IDC_PW_EMPTY, IDC_PW_ARCHIVE, IDC_PW_IMPORT, IDC_PW_NEW, IDC_PW_DELETE, IDC_PW_LOCK})
             ShowWindow(child(id), edit ? SW_HIDE : SW_SHOW);
         for (int id : {IDC_PW_NAME_LABEL, IDC_PW_NAME, IDC_PW_CAT_LABEL, IDC_PW_CAT_EDIT})
             ShowWindow(child(id), edit ? SW_SHOW : SW_HIDE);
@@ -201,14 +230,165 @@ struct PasswordDialog {
         status();
         using Page = PasswordDialogStyle::Page;
         style.layout(sourceId ? Page::Transfer : edit ? Page::Create : Page::List);
-        if (!edit) refresh();
+        if (!edit) {
+            refresh();
+            showBackupIssue();
+        }
         else buttons();
         SetFocus(child(edit ? IDC_PW_NAME : IDC_PW_SEARCH));
+    }
+
+    bool createArchiveControls() {
+        const auto make = [&](int id, const wchar_t* cls, DWORD flags, const wchar_t* text) {
+            return CreateWindowExW(0, cls, text, WS_CHILD | WS_TABSTOP | flags,
+                0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                GetModuleHandleW(nullptr), nullptr) != nullptr;
+        };
+        return make(IDC_PW_ARCHIVE, L"Button", BS_OWNERDRAW, core::UiI18n::trWCstr(L"备份与恢复", L"Backup and restore")) &&
+               make(IDC_PW_BROWSE, L"Button", BS_OWNERDRAW, core::UiI18n::trWCstr(L"选择…", L"Browse…")) &&
+               make(IDC_PW_BACKUP_NOW, L"Button", BS_OWNERDRAW, core::UiI18n::trWCstr(L"立即备份", L"Back up now")) &&
+               make(IDC_PW_DISABLE_BACKUP, L"Button", BS_OWNERDRAW, core::UiI18n::trWCstr(L"停用自动备份", L"Disable backups")) &&
+               make(IDC_PW_RESTORE, L"Button", BS_OWNERDRAW, core::UiI18n::trWCstr(L"从文件恢复", L"Restore from file")) &&
+               make(IDC_PW_CONFIRM, L"Edit", ES_PASSWORD | ES_AUTOHSCROLL, L"");
+    }
+
+    void showBackupIssue() {
+        if (!session.backupError().empty()) {
+            style.feedback(core::UiI18n::trWCstr(L"密码库已保存，自动备份失败。请在「备份与恢复」中重试。", L"Vault saved. Automatic backup failed. Retry from Backup and restore."), true);
+        }
+    }
+
+    void archivePage(bool restore) {
+        if (!unlocked()) { mode(false); return; }
+        archive = editing = true;
+        restoring = restore;
+        wipeEdit();
+        const bool enabled = session.backupEnabled();
+        archivePath = restore ? std::filesystem::path{} : session.backupDirectory();
+        for (int id : {IDC_PW_SEARCH, IDC_PW_CAT_FILTER, IDC_PW_LIST, IDC_PW_EMPTY, IDC_PW_ARCHIVE,
+                       IDC_PW_IMPORT, IDC_PW_NEW, IDC_PW_DELETE, IDC_PW_LOCK, IDC_PW_CAT_EDIT})
+            ShowWindow(child(id), SW_HIDE);
+        for (int id : {IDC_PW_BACKUP_NOW, IDC_PW_DISABLE_BACKUP, IDC_PW_RESTORE, IDC_PW_CAT_LABEL, IDC_PW_CONFIRM})
+            ShowWindow(child(id), restore ? SW_HIDE : SW_SHOW);
+        for (int id : {IDC_PW_NAME_LABEL, IDC_PW_NAME, IDC_PW_BROWSE, IDC_PW_SECRET_LABEL, IDC_PW_SECRET, IDCANCEL})
+            ShowWindow(child(id), SW_SHOW);
+        EnableWindow(child(IDC_PW_BACKUP_NOW), enabled);
+        EnableWindow(child(IDC_PW_DISABLE_BACKUP), enabled);
+        EnableWindow(child(IDOK), TRUE);
+        SendDlgItemMessageW(window, IDC_PW_NAME, EM_SETREADONLY, TRUE, 0);
+        SetDlgItemTextW(window, IDC_PW_NAME, archivePath.c_str());
+        SetWindowTextW(window, restore ? (core::UiI18n::trWCstr(L"恢复密码库", L"Restore vault")) :
+            enabled ? (core::UiI18n::trWCstr(L"自动备份已开启", L"Automatic backups on")) : (core::UiI18n::trWCstr(L"自动备份未开启", L"Automatic backups off")));
+        SetDlgItemTextW(window, IDC_PW_NAME_LABEL, restore ? (core::UiI18n::trWCstr(L"加密备份文件", L"Encrypted backup file")) :
+            (core::UiI18n::trWCstr(L"备份目录（可选择 Google Drive 同步目录）", L"Backup folder (e.g. a synced Google Drive folder)")));
+        SetDlgItemTextW(window, IDC_PW_SECRET_LABEL, restore ? (core::UiI18n::trWCstr(L"备份时设置的主密码", L"Backup master password")) :
+            (core::UiI18n::trWCstr(L"设置主密码（至少 12 个字符）", L"Set master password (at least 12 characters)")));
+        SetDlgItemTextW(window, IDC_PW_CAT_LABEL, core::UiI18n::trWCstr(L"再次输入主密码", L"Confirm master password"));
+        SetDlgItemTextW(window, IDC_PW_HINT, restore
+            ? (core::UiI18n::trWCstr(L"支持手机和电脑生成的 .t3kvault 文件。恢复会合并去重，保留现有记录。", L"Choose a phone or desktop .t3kvault file. Restore merges records and skips duplicates."))
+            : (core::UiI18n::trWCstr(L"密码变更后自动加密备份，每台设备保留最近 30 份。旧备份仍需原主密码，忘记后无法找回。请将主密码另存于安全处。", L"Changes trigger encrypted backups. Keep 30 per device. Old backups need their original passwords. Lost passwords cannot be recovered. Store yours safely.")));
+        SetDlgItemTextW(window, IDCANCEL, core::UiI18n::trWCstr(L"返回", L"Go back to vault"));
+        SetDlgItemTextW(window, IDOK, restore ? (core::UiI18n::trWCstr(L"合并恢复", L"Merge")) :
+            (core::UiI18n::trWCstr(L"保存并备份", L"Save and back up")));
+        status();
+        style.layout(restore ? PasswordDialogStyle::Page::Restore : PasswordDialogStyle::Page::Backup);
+        if (!restore) showBackupIssue();
+        SetFocus(child(archivePath.empty() ? IDC_PW_BROWSE : IDC_PW_SECRET));
+    }
+
+    void chooseArchivePath() {
+        core::FileDialogRequest req;
+        req.mode = restoring ? core::FileDialogMode::OpenFile : core::FileDialogMode::PickFolder;
+        req.ownerHwnd = window;
+        req.title = read(IDC_PW_NAME_LABEL);
+        req.initialDirectory = session.backupDirectory();
+        if (restoring) req.filters = {{L"Tools3000 (*.t3kvault)", L"*.t3kvault"}};
+        const auto pick = core::OutOfProcessFileDialog::show(req);
+        if (!archive || !unlocked() || !pick.accepted || pick.selectedPath.empty()) return;
+        archivePath = pick.selectedPath;
+        // Manual backups always use the saved settings, never an unsaved location.
+        if (!restoring)
+            EnableWindow(child(IDC_PW_BACKUP_NOW), session.backupEnabled() && archivePath == session.backupDirectory());
+        SetDlgItemTextW(window, IDC_PW_NAME, archivePath.c_str());
+        SetFocus(child(IDC_PW_SECRET));
+    }
+
+    void archiveCommand(int id) {
+        if (!unlocked()) { mode(false); return; }
+        if (id == IDC_PW_BROWSE) { chooseArchivePath(); return; }
+        if (id == IDC_PW_RESTORE && !restoring) { archivePage(true); chooseArchivePath(); return; }
+        const auto confirm = [&](const wchar_t* message) {
+            return MessageBoxW(window, message, tr("filterPassword").c_str(),
+                               MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES && archive && unlocked();
+        };
+        std::string error;
+        const auto failure = [&]() {
+            style.feedback(isZh() && !error.empty() ? WinUtils::utf8ToWstring(error) :
+                core::UiI18n::trWCstr(L"操作失败，请检查主密码、文件及目录权限。", L"Failed. Check the password, file and folder permissions."), true);
+        };
+        if (id == IDC_PW_DISABLE_BACKUP && !restoring) {
+            if (!confirm(core::UiI18n::trWCstr(L"停用自动备份？已保存的备份文件会保留。", L"Disable automatic backups? Existing backups will be kept."))) return;
+            if (!session.disableBackup()) { failure(); return; }
+            archivePage(false);
+            return;
+        }
+        if (id == IDC_PW_BACKUP_NOW && !restoring) {
+            if (!session.backupNow(error)) { failure(); return; }
+            archivePage(false);
+            style.feedback(core::UiI18n::trWCstr(L"已备份到设置的目录", L"Backup saved"));
+            return;
+        }
+        if (id != IDOK) return;
+        if (archivePath.empty()) { chooseArchivePath(); return; }
+        auto typed = read(IDC_PW_SECRET);
+        WipeString<wchar_t> wipeWide{typed};
+        if (typed.empty()) {
+            style.feedback(core::UiI18n::trWCstr(L"请输入主密码。", L"Enter your master password."), true);
+            return;
+        }
+        if (!restoring) {
+            auto repeated = read(IDC_PW_CONFIRM);
+            WipeString<wchar_t> wipeRepeat{repeated};
+            if (typed != repeated) {
+                style.feedback(core::UiI18n::trWCstr(L"两次输入的主密码不一致。", L"Passwords do not match."), true);
+                SetFocus(child(IDC_PW_CONFIRM));
+                return;
+            }
+        }
+        auto password = WinUtils::wstringToUtf8(typed);
+        WipeString<char> wipe{password};
+        if (restoring) {
+            if (!confirm(core::UiI18n::trWCstr(L"合并时不覆盖现有记录。新条目将保留置顶和隐藏状态。确认恢复？", L"Merge without overwriting existing records? New entries keep their pinned and hidden status."))) return;
+            ClipboardManager::PasswordSession::ImportResult result;
+            if (!session.restoreBackup(archivePath, password, result, error)) { failure(); return; }
+            manager.refreshPasswordProtection();
+            selectedFilterKey_ = kFilterAllKey;
+            SetDlgItemTextW(window, IDC_PW_SEARCH, L"");
+            mode(false);
+            const auto message = core::UiI18n::trFmtW(
+                L"恢复新增 {0} 条，重复 {1} 条，跳过 {2} 条", L"Restored {0}, duplicates {1}, skipped {2}",
+                {std::to_wstring(result.added), std::to_wstring(result.duplicates), std::to_wstring(result.invalid)});
+            core::EventBus::instance().publish(core::ShowToastEvent{message});
+        } else {
+            if (session.backupEnabled() && !confirm(core::UiI18n::trWCstr(L"更新自动备份目录和主密码？已有备份仍需原主密码才能恢复。", L"Update the backup folder and master password? Older backups still need their original passwords."))) return;
+            if (!session.configureBackup(archivePath, password, error)) { failure(); return; }
+            archivePage(false);
+            style.feedback(core::UiI18n::trWCstr(L"已保存设置并完成备份", L"Settings and backup saved"));
+        }
     }
 
     void init() {
         activeDialog = window;
         core::KeyboardHook::setPrivateInputWindow(window);
+        if (!createArchiveControls()) {
+            warn("pwError");
+            EndDialog(window, IDCANCEL);
+            return;
+        }
+        // Keep the folder picker and confirmation in the form's keyboard order.
+        constexpr UINT reorder = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        SetWindowPos(child(IDC_PW_BROWSE), child(IDC_PW_NAME), 0, 0, 0, 0, reorder);
+        SetWindowPos(child(IDC_PW_CONFIRM), child(IDC_PW_SECRET), 0, 0, 0, 0, reorder);
         const bool dark = core::NativeThemePalette::isEffectiveDarkMode();
         const auto rgb = core::NativeThemePalette::getEffectiveAccentColorRGB();
         const auto accent = core::ConfigManager::instance().get<std::string>("/general/accentColor", "blue");
@@ -231,6 +411,7 @@ struct PasswordDialog {
         SendDlgItemMessageW(window, IDC_PW_NAME, EM_SETLIMITTEXT, 120, 0);
         SendDlgItemMessageW(window, IDC_PW_CAT_EDIT, CB_LIMITTEXT, 64, 0);
         SendDlgItemMessageW(window, IDC_PW_SECRET, EM_SETLIMITTEXT, 32767, 0);
+        SendDlgItemMessageW(window, IDC_PW_CONFIRM, EM_SETLIMITTEXT, 32767, 0);
         SendDlgItemMessageW(window, IDC_PW_SEARCH, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(trOr("pwSearchCat", L"搜索描述或分类", L"Search description or category").c_str()));
         SendDlgItemMessageW(window, IDC_PW_NAME, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(tr("pwPlaceholder").c_str()));
         SetDlgItemTextW(window, IDC_PW_IMPORT, trOr("pwImport", L"导入", L"Import").c_str());
@@ -241,7 +422,15 @@ struct PasswordDialog {
         label(IDC_PW_EMPTY, "pwEmpty");
         label(IDC_PW_NAME_LABEL, "pwName");
         label(IDC_PW_SECRET_LABEL, "pwSecret");
-        if (!session.load() || !SetTimer(window, kPoll, 250, nullptr)) {
+        if (!session.load()) {
+            MessageBoxW(window, core::UiI18n::trWCstr(
+                L"无法打开密码库。若已重装系统，请保留原目录，在全新便携目录运行程序，打开密码库，选择「备份与恢复」并从加密备份恢复。",
+                L"Cannot open the vault. If Windows was reinstalled, keep the original folder intact. Run a fresh portable copy in a new folder, open the vault and use Backup and restore to load an encrypted backup."),
+                tr("filterPassword").c_str(), MB_ICONWARNING | MB_OK);
+            EndDialog(window, IDCANCEL);
+            return;
+        }
+        if (!SetTimer(window, kPoll, 250, nullptr)) {
             warn("pwError");
             EndDialog(window, IDCANCEL);
             return;
@@ -307,7 +496,7 @@ struct PasswordDialog {
         }
 
         std::wstring defaultCatW;
-        if (selectedFilterKey_ != kFilterAllKey && selectedFilterKey_ != kFilterNoneKey) {
+        if (isCategory(selectedFilterKey_)) {
             defaultCatW = selectedFilterKey_;
         }
         std::wstring confirmMsg;
@@ -324,7 +513,7 @@ struct PasswordDialog {
                 for (const auto& r : preview.skippedReasons) confirmMsg += L"\n- " + WinUtils::utf8ToWstring(r);
             }
             if (!preview.previewLabels.empty()) {
-                confirmMsg += L"\n\n前 " + std::to_wstring(preview.previewLabels.size()) + L" 条预览（仅显示描述）：";
+                confirmMsg += L"\n\n前 " + std::to_wstring(preview.previewLabels.size()) + L" 条预览（描述与分类，隐藏项不展示）：";
                 for (const auto& l : preview.previewLabels) confirmMsg += L"\n• " + WinUtils::utf8ToWstring(l);
             }
             confirmMsg += L"\n\n确认导入？导入完成后建议及时删除原明文文件。";
@@ -361,6 +550,7 @@ struct PasswordDialog {
                L", duplicates " + std::to_wstring(result.duplicates) +
                L", skipped " + std::to_wstring(result.invalid) + L". Delete the plaintext file.");
         style.feedback(summary);
+        showBackupIssue();
         core::EventBus::instance().publish(core::ShowToastEvent{summary});
     }
 
@@ -397,6 +587,9 @@ struct PasswordDialog {
         case Action::Save:
             save();
             break;
+        case Action::Archive:
+            archivePage(false);
+            break;
         case Action::Import:
             runImport();
             break;
@@ -415,6 +608,7 @@ struct PasswordDialog {
                 else {
                     manager.refreshPasswordProtection();
                     refresh();
+                    showBackupIssue();
                 }
             }
             break;
@@ -425,7 +619,7 @@ struct PasswordDialog {
 
     void request(Action action) {
         if (pending != Action::None || !live()) return;
-        if (action != Action::Save && action != Action::Import) {
+        if (action == Action::Copy || action == Action::Delete) {
             const auto selection = SendMessageW(child(IDC_PW_LIST), LB_GETCURSEL, 0, 0);
             if (selection == LB_ERR) return;
             row = static_cast<size_t>(SendMessageW(child(IDC_PW_LIST), LB_GETITEMDATA, selection, 0));
@@ -444,7 +638,8 @@ struct PasswordDialog {
             }
         }
         pending = action;
-        if (unlocked()) { complete(State::Verified); return; }
+        // A cached copy grant must not authorize a fresh master password and bulk export.
+        if (action != Action::Archive && unlocked()) { complete(State::Verified); return; }
         style.feedback(tr("pwWaiting"));
         buttons();
         const auto result = verification.begin();
@@ -455,7 +650,10 @@ struct PasswordDialog {
         if (polling || closing) return;
         if (!live()) { EndDialog(window, IDCANCEL); return; }
         if (pending == Action::None) {
-            if (wasUnlocked && !unlocked()) { status(); buttons(); }
+            if (wasUnlocked && !unlocked()) {
+                if (archive) mode(false);
+                else { status(); buttons(); }
+            }
             return;
         }
         // Both WinRT and CredUI can pump nested messages on this thread.
@@ -476,11 +674,17 @@ struct PasswordDialog {
     void command(int id, int code) {
         if (id == IDC_PW_DISMISS) { closing = true; EndDialog(window, IDCANCEL); return; }
         if (id == IDCANCEL) {
-            if (editing && !sourceId && pending == Action::None) mode(false);
+            if (restoring && unlocked()) archivePage(false);
+            else if (editing && !sourceId && pending == Action::None) mode(false);
             else { closing = true; EndDialog(window, IDCANCEL); }
             return;
         }
         if (pending != Action::None || !live()) return;
+        if (archive) {
+            if (code == BN_CLICKED) archiveCommand(id);
+            return;
+        }
+        if (id == IDC_PW_ARCHIVE && !editing) { request(Action::Archive); return; }
         if (id == IDC_PW_SEARCH && code == EN_CHANGE && !editing) refresh();
         if (id == IDC_PW_CAT_FILTER && code == CBN_SELCHANGE && !editing) {
             const auto sel = SendMessageW(child(IDC_PW_CAT_FILTER), CB_GETCURSEL, 0, 0);

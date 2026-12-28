@@ -202,6 +202,10 @@ bool PasswordVault::load() {
         if (!row.contains("description") || !row["description"].is_string() ||
             !row.contains("encrypted") || !row["encrypted"].is_string()) return false;
         Entry e{row["description"].get<std::string>(), row["encrypted"].get<std::string>(), {}, {}};
+        if ((row.contains("hidden") && !row["hidden"].is_boolean()) ||
+            (row.contains("pinned") && !row["pinned"].is_boolean())) return false;
+        e.hidden = row.value("hidden", false);
+        e.pinned = !e.hidden && row.value("pinned", false);
         if (row.contains("category")) {
             if (!row["category"].is_string()) return false;
             e.category = normalizeCategory(row["category"].get<std::string>());
@@ -225,7 +229,8 @@ bool PasswordVault::commit(std::vector<Entry> entries) {
     if (!prepareTags(entries)) return false;
     auto rows = nlohmann::json::array();
     for (const auto& e : entries)
-        rows.push_back({{"description", e.description}, {"encrypted", e.encrypted}, {"matchTag", e.tag}, {"category", e.category}});
+        rows.push_back({{"description", e.description}, {"encrypted", e.encrypted}, {"matchTag", e.tag}, {"category", e.category},
+                        {"pinned", e.pinned}, {"hidden", e.hidden}});
     const nlohmann::json index{{"version", 1}, {"matchKey", filterKey_}, {"entries", std::move(rows)}};
     std::string bytes;
     if (!Crypto::dpapiProtectUtf8(index.dump(), bytes) || bytes.empty() || bytes.size() > kFileLimit ||
@@ -236,6 +241,14 @@ bool PasswordVault::commit(std::vector<Entry> entries) {
     entries_ = std::move(entries);
     legacy_ = false;
     publishFilter();
+    guard.unlock();
+    // A failed secondary write must never roll back a successful local edit.
+    backupError_.clear();
+    try {
+        if (backupEnabled()) backupNow(backupError_);
+    } catch (...) {
+        backupError_ = "自动备份失败，请检查备份目录后重新备份。";
+    }
     return true;
 }
 
@@ -267,7 +280,7 @@ bool PasswordVault::setCategory(size_t i, std::string_view category) {
     return commit(std::move(next));
 }
 
-bool PasswordVault::importBatch(const std::vector<ImportedEntry>& items, std::string_view defaultCategory, ImportSummary& outSummary) {
+bool PasswordVault::importBatch(const std::vector<ImportedEntry>& items, std::string_view defaultCategory, ImportSummary& outSummary, bool strict) {
     outSummary = {};
     const std::string cleanDefault = normalizeCategory(defaultCategory);
     if (!loaded_ || !passwordAccess().active(GetTickCount64()) || !validCategory(cleanDefault)) return false;
@@ -284,10 +297,6 @@ bool PasswordVault::importBatch(const std::vector<ImportedEntry>& items, std::st
     constexpr size_t kMaxTotalEntries = 5000;
     std::vector<Entry> addedEntries;
     for (const auto& item : items) {
-        if (next.size() + addedEntries.size() >= kMaxTotalEntries) {
-            ++outSummary.invalid;
-            continue;
-        }
         std::string cat = normalizeCategory(item.category);
         if (cat.empty()) cat = cleanDefault;
         if (!valid(item.description, item.secret) || !validCategory(cat, item.secret)) {
@@ -304,15 +313,24 @@ bool PasswordVault::importBatch(const std::vector<ImportedEntry>& items, std::st
             ++outSummary.duplicates;
             continue;
         }
+        if (next.size() + addedEntries.size() >= kMaxTotalEntries) {
+            ++outSummary.invalid;
+            continue;
+        }
         std::string encrypted;
         if (!Crypto::dpapiProtectUtf8(item.secret, encrypted) || encrypted.empty()) {
             ++outSummary.invalid;
             continue;
         }
-        addedEntries.push_back({item.description, std::move(encrypted), std::move(tag), std::move(cat)});
+        addedEntries.push_back({item.description, std::move(encrypted), std::move(tag), std::move(cat),
+                                item.pinned && !item.hidden, item.hidden});
         ++outSummary.added;
     }
 
+    if (strict && outSummary.invalid) {
+        outSummary.added = 0;
+        return false;
+    }
     if (addedEntries.empty()) return true;
     next.insert(next.begin(), std::make_move_iterator(addedEntries.begin()), std::make_move_iterator(addedEntries.end()));
     if (!commit(std::move(next))) {

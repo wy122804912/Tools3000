@@ -96,6 +96,30 @@ bool ClipboardManager::PasswordSession::add(std::string_view name, std::string_v
     return active() && vault_->add(name, value, category);
 }
 
+bool ClipboardManager::PasswordSession::pinned(size_t i) const { return vault_->pinned(i); }
+bool ClipboardManager::PasswordSession::hidden(size_t i) const { return vault_->hidden(i); }
+
+bool ClipboardManager::PasswordSession::configureBackup(const std::filesystem::path& dir, std::string_view password, std::string& error) {
+    return active() && vault_->configureBackup(dir, password, error);
+}
+bool ClipboardManager::PasswordSession::backupNow(std::string& error) {
+    return active() && vault_->backupNow(error);
+}
+bool ClipboardManager::PasswordSession::disableBackup() { return active() && vault_->disableBackup(); }
+bool ClipboardManager::PasswordSession::backupEnabled() const { return vault_->backupEnabled(); }
+std::filesystem::path ClipboardManager::PasswordSession::backupDirectory() const {
+    return active() ? vault_->backupDirectory() : std::filesystem::path{};
+}
+const std::string& ClipboardManager::PasswordSession::backupError() const { return vault_->backupError(); }
+bool ClipboardManager::PasswordSession::restoreBackup(const std::filesystem::path& file, std::string_view password,
+                                                       ImportResult& result, std::string& error) {
+    result = {};
+    PasswordVault::ImportSummary summary;
+    if (!active() || !vault_->restoreBackup(file, password, summary, error)) return false;
+    result = {summary.added, summary.duplicates, summary.invalid};
+    return true;
+}
+
 bool ClipboardManager::PasswordSession::previewImportFile(
     const std::filesystem::path& filePath,
     ImportPreview& outPreview,
@@ -112,7 +136,10 @@ bool ClipboardManager::PasswordSession::previewImportFile(
     outPreview.skippedReasons = parsed.skippedReasons;
     const size_t n = std::min<size_t>(5, parsed.entries.size());
     for (size_t i = 0; i < n; ++i) {
-        outPreview.previewLabels.push_back(parsed.entries[i].description);
+        const auto& entry = parsed.entries[i];
+        if (entry.hidden) continue;
+        outPreview.previewLabels.push_back(entry.category.empty() ? entry.description :
+                                           "[" + entry.category + "] " + entry.description);
     }
     parsed.wipeSecrets();
     return true;
