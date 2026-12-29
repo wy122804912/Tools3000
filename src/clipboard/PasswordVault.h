@@ -68,6 +68,8 @@ public:
     bool restoreBackup(const std::filesystem::path& file, std::string_view password, ImportSummary& summary, std::string& error);
     const std::string& backupError() const;
     bool add(std::string_view description, std::string_view password, std::string_view category = {});
+    bool togglePin(size_t i);
+    bool toggleHidden(size_t i);
     bool setCategory(size_t i, std::string_view category);
     bool remove(size_t i);
     bool use(size_t i, const std::function<bool(std::string_view)>& consumer);

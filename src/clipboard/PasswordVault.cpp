@@ -265,6 +265,22 @@ bool PasswordVault::add(std::string_view label, std::string_view value, std::str
     return commit(std::move(next));
 }
 
+bool PasswordVault::togglePin(size_t i) {
+    if (!loaded_ || i >= entries_.size() || !passwordAccess().active(GetTickCount64())) return false;
+    auto next = entries_;
+    next[i].pinned = !next[i].pinned;
+    next[i].hidden = false;
+    return commit(std::move(next));
+}
+
+bool PasswordVault::toggleHidden(size_t i) {
+    if (!loaded_ || i >= entries_.size() || !passwordAccess().active(GetTickCount64())) return false;
+    auto next = entries_;
+    next[i].hidden = !next[i].hidden;
+    next[i].pinned = false;
+    return commit(std::move(next));
+}
+
 bool PasswordVault::setCategory(size_t i, std::string_view category) {
     const std::string cleanCategory = normalizeCategory(category);
     if (!loaded_ || i >= entries_.size() || !passwordAccess().active(GetTickCount64()) || !validCategory(cleanCategory)) return false;

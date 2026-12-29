@@ -155,7 +155,7 @@ void PasswordDialogStyle::attach(HWND window, bool dark, COLORREF accent, const 
     sendDialogMsg(child(IDC_PW_CONFIRM), EM_SETPASSWORDCHAR, 0x25CF, 0);
     SetDialogDpiChangeBehavior(window_, DDC_DISABLE_ALL, DDC_DISABLE_ALL);
     SetWindowSubclass(window_, windowProc, 1, reinterpret_cast<DWORD_PTR>(this));
-    for (int id : {IDC_PW_DISMISS, IDC_PW_LOCK, IDC_PW_IMPORT, IDC_PW_NEW, IDC_PW_DELETE, IDOK, IDCANCEL,
+    for (int id : {IDC_PW_DISMISS, IDC_PW_LOCK, IDC_PW_PIN, IDC_PW_HIDE, IDC_PW_IMPORT, IDC_PW_NEW, IDC_PW_DELETE, IDOK, IDCANCEL,
                    IDC_PW_ARCHIVE, IDC_PW_BACKUP_NOW, IDC_PW_DISABLE_BACKUP, IDC_PW_RESTORE, IDC_PW_BROWSE}) {
         SetWindowSubclass(child(id), buttonProc, 1, 0);
     }
@@ -289,9 +289,11 @@ void PasswordDialogStyle::arrange(const RECT* suggested) {
     const int buttonY = footer_ + dip(14);
     const int h = buttonY + dip(36) + dip(16);
     if (list) {
-        place(IDC_PW_LOCK, pad, buttonY, dip(124), dip(36));
-        place(IDC_PW_DELETE, r - dip(274), buttonY, dip(98), dip(36));
-        place(IDOK, r - dip(166), buttonY, dip(166), dip(36));
+        place(IDC_PW_LOCK, pad, buttonY, dip(104), dip(36));
+        place(IDC_PW_PIN, pad + dip(112), buttonY, dip(86), dip(36));
+        place(IDC_PW_HIDE, pad + dip(206), buttonY, dip(86), dip(36));
+        place(IDC_PW_DELETE, r - dip(224), buttonY, dip(80), dip(36));
+        place(IDOK, r - dip(136), buttonY, dip(136), dip(36));
     } else {
         const int submit = dip(archive ? 152 : 108);
         place(IDCANCEL, r - submit - dip(114), buttonY, dip(104), dip(36));
@@ -414,7 +416,7 @@ void PasswordDialogStyle::drawItem(const DRAWITEMSTRUCT& item) const {
     GetCursorPos(&pt);
     ScreenToClient(item.hwndItem, &pt);
     const bool hovered = !disabled && PtInRect(&rect, pt);
-    const bool action = id == IDC_PW_NEW || id == IDC_PW_IMPORT || id == IDC_PW_ARCHIVE ||
+    const bool action = id == IDC_PW_PIN || id == IDC_PW_HIDE || id == IDC_PW_NEW || id == IDC_PW_IMPORT || id == IDC_PW_ARCHIVE ||
                         id == IDC_PW_BACKUP_NOW || id == IDC_PW_RESTORE || id == IDC_PW_BROWSE;
     auto fill = primary ? accent_ : action ? mix(bg_, accent_, 12) : bg_;
     auto ink = primary ? RGB(255,255,255) : (id == IDC_PW_DELETE || id == IDC_PW_DISABLE_BACKUP) ? danger_ :

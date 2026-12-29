@@ -303,6 +303,8 @@ public:
             size_t invalid = 0;
         };
         bool pinned(size_t index) const;
+        bool togglePin(size_t index);
+        bool toggleHidden(size_t index);
         bool hidden(size_t index) const;
         bool configureBackup(const std::filesystem::path& dir, std::string_view password, std::string& error);
         bool backupNow(std::string& error);

@@ -473,6 +473,60 @@ TEST_F(PasswordVaultTest, ImportBatchDeduplicatesAndProtectsClipboard) {
     EXPECT_TRUE(PasswordVault::protectedText("NewPass2!"));
 }
 
+TEST_F(PasswordVaultTest, ManualPinHidePersistAndBackUpWithoutChangingSecrets) {
+    PasswordVault vault(dir);
+    ASSERT_TRUE(vault.load());
+    allow();
+    ASSERT_TRUE(vault.add("first", "fixture-a", "工作"));
+    ASSERT_TRUE(vault.add("second", "fixture-b"));
+    EXPECT_FALSE(vault.toggleHidden(2));
+    ASSERT_TRUE(vault.togglePin(1));
+    EXPECT_TRUE(vault.pinned(1));
+    EXPECT_FALSE(vault.pinned(0));
+    ASSERT_TRUE(vault.togglePin(1));
+    EXPECT_FALSE(vault.pinned(1));
+    ASSERT_TRUE(vault.togglePin(1));
+    passwordAccess().lock();
+    EXPECT_FALSE(vault.togglePin(1));
+    EXPECT_FALSE(vault.toggleHidden(1));
+    allow();
+    PasswordVault reopened(dir);
+    ASSERT_TRUE(reopened.load());
+    ASSERT_TRUE(reopened.pinned(1));
+    ASSERT_TRUE(reopened.toggleHidden(1));
+    EXPECT_TRUE(reopened.hidden(1));
+    EXPECT_FALSE(reopened.pinned(1));
+    ASSERT_TRUE(reopened.toggleHidden(1));
+    EXPECT_FALSE(reopened.hidden(1));
+    EXPECT_FALSE(reopened.pinned(1));
+    ASSERT_TRUE(reopened.toggleHidden(1));
+    const auto archive = dir / "snapshots";
+    ASSERT_TRUE(std::filesystem::create_directory(archive));
+    std::string error;
+    const std::string key = "test-vault-switch";
+    ASSERT_TRUE(reopened.configureBackup(archive, key, error)) << error;
+    ASSERT_TRUE(reopened.togglePin(1));
+    EXPECT_FALSE(reopened.hidden(1));
+    EXPECT_TRUE(reopened.pinned(1));
+    ASSERT_TRUE(reopened.toggleHidden(0));
+    std::vector<std::filesystem::path> files;
+    for (const auto& f : std::filesystem::directory_iterator(archive)) files.push_back(f.path());
+    ASSERT_EQ(files.size(), 3u);
+    PasswordVault restored(dir / "restored");
+    ASSERT_TRUE(restored.load());
+    PasswordVault::ImportSummary result;
+    ASSERT_TRUE(restored.restoreBackup(*(std::max_element)(files.begin(), files.end()), key, result, error)) << error;
+    ASSERT_EQ(restored.size(), 2u);
+    EXPECT_TRUE(restored.hidden(0));
+    EXPECT_TRUE(restored.pinned(1));
+    EXPECT_EQ(restored.category(1), "工作");
+    EXPECT_TRUE(restored.use(1, [](auto text){ return text == "fixture-a"; }));
+    ASSERT_TRUE(reopened.disableBackup());
+    std::filesystem::remove_all(archive);
+    std::filesystem::remove_all(dir / "restored");
+    std::filesystem::remove(dir / "vault_archive.id");
+}
+
 TEST_F(PasswordVaultTest, AndroidImportFormatsRetainFlagsAndCategories) {
     PasswordImportParseResult parsed;
     std::string err;

@@ -11,6 +11,8 @@ inline constexpr int IDC_PW_DISABLE_BACKUP = 703;
 inline constexpr int IDC_PW_RESTORE = 704;
 inline constexpr int IDC_PW_BROWSE = 705;
 inline constexpr int IDC_PW_CONFIRM = 706;
+inline constexpr int IDC_PW_PIN = 707;
+inline constexpr int IDC_PW_HIDE = 708;
 
 // Native edit controls handle IME, caret, keyboard navigation and password masking.
 // The surrounding chrome uses the clipboard popup's surface, radius and accent tokens.

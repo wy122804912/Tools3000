@@ -173,6 +173,14 @@ bool ClipboardManager::PasswordSession::importFromFile(
     return true;
 }
 
+bool ClipboardManager::PasswordSession::togglePin(size_t index) {
+    return active() && vault_->togglePin(index);
+}
+
+bool ClipboardManager::PasswordSession::toggleHidden(size_t index) {
+    return active() && vault_->toggleHidden(index);
+}
+
 bool ClipboardManager::PasswordSession::remove(size_t index) {
     return active() && vault_->remove(index);
 }

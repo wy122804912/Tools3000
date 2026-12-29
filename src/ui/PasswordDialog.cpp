@@ -25,7 +25,7 @@ using core::WinUtils;
 
 HWND activeDialog = nullptr;
 constexpr UINT_PTR kPoll = 1;
-enum class Action { None, Save, Copy, Delete, Import, Archive };
+enum class Action { None, Save, Copy, Delete, Pin, Hide, Import, Archive };
 constexpr const wchar_t* kFilterAllKey = L"\tall";
 constexpr const wchar_t* kFilterNoneKey = L"\tnone";
 constexpr const wchar_t* kFilterHiddenKey = L"\thidden";
@@ -96,7 +96,16 @@ struct PasswordDialog {
     }
     void buttons() {
         const bool idle = pending == Action::None;
-        const bool hasRow = SendDlgItemMessageW(window, IDC_PW_LIST, LB_GETCURSEL, 0, 0) != LB_ERR;
+        const auto sel = SendDlgItemMessageW(window, IDC_PW_LIST, LB_GETCURSEL, 0, 0);
+        const auto index = sel == LB_ERR ? session.size() :
+            static_cast<size_t>(SendDlgItemMessageW(window, IDC_PW_LIST, LB_GETITEMDATA, sel, 0));
+        const bool hasRow = index < session.size();
+        EnableWindow(child(IDC_PW_PIN), idle && hasRow);
+        EnableWindow(child(IDC_PW_HIDE), idle && hasRow);
+        SetDlgItemTextW(window, IDC_PW_PIN, (hasRow && session.pinned(index)
+            ? trOr("pwUnpin", L"取消置顶", L"Unpin") : trOr("pwPin", L"置顶", L"Pin")).c_str());
+        SetDlgItemTextW(window, IDC_PW_HIDE, (hasRow && session.hidden(index)
+            ? trOr("pwUnhide", L"取消隐藏", L"Unhide") : trOr("pwHide", L"隐藏", L"Hide")).c_str());
         for (int id : {IDC_PW_SEARCH, IDC_PW_CAT_FILTER, IDC_PW_LIST, IDC_PW_ARCHIVE, IDC_PW_IMPORT, IDC_PW_NEW, IDC_PW_NAME, IDC_PW_CAT_EDIT, IDC_PW_SECRET})
             EnableWindow(child(id), idle);
         EnableWindow(child(IDC_PW_DELETE), idle && hasRow);
@@ -215,7 +224,7 @@ struct PasswordDialog {
             SetDlgItemTextW(window, IDC_PW_CAT_EDIT, seedCat.c_str());
             populateCategoryEditor();
         }
-        for (int id : {IDC_PW_SEARCH, IDC_PW_CAT_FILTER, IDC_PW_LIST, IDC_PW_EMPTY, IDC_PW_ARCHIVE, IDC_PW_IMPORT, IDC_PW_NEW, IDC_PW_DELETE, IDC_PW_LOCK})
+        for (int id : {IDC_PW_SEARCH, IDC_PW_CAT_FILTER, IDC_PW_LIST, IDC_PW_EMPTY, IDC_PW_ARCHIVE, IDC_PW_IMPORT, IDC_PW_NEW, IDC_PW_PIN, IDC_PW_HIDE, IDC_PW_DELETE, IDC_PW_LOCK})
             ShowWindow(child(id), edit ? SW_HIDE : SW_SHOW);
         for (int id : {IDC_PW_NAME_LABEL, IDC_PW_NAME, IDC_PW_CAT_LABEL, IDC_PW_CAT_EDIT})
             ShowWindow(child(id), edit ? SW_SHOW : SW_HIDE);
@@ -238,13 +247,15 @@ struct PasswordDialog {
         SetFocus(child(edit ? IDC_PW_NAME : IDC_PW_SEARCH));
     }
 
-    bool createArchiveControls() {
+    bool createExtraControls() {
         const auto make = [&](int id, const wchar_t* cls, DWORD flags, const wchar_t* text) {
             return CreateWindowExW(0, cls, text, WS_CHILD | WS_TABSTOP | flags,
                 0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
                 GetModuleHandleW(nullptr), nullptr) != nullptr;
         };
-        return make(IDC_PW_ARCHIVE, L"Button", BS_OWNERDRAW, core::UiI18n::trWCstr(L"备份与恢复", L"Backup and restore")) &&
+        return make(IDC_PW_PIN, L"Button", BS_OWNERDRAW, L"") &&
+               make(IDC_PW_HIDE, L"Button", BS_OWNERDRAW, L"") &&
+               make(IDC_PW_ARCHIVE, L"Button", BS_OWNERDRAW, core::UiI18n::trWCstr(L"备份与恢复", L"Backup and restore")) &&
                make(IDC_PW_BROWSE, L"Button", BS_OWNERDRAW, core::UiI18n::trWCstr(L"选择…", L"Browse…")) &&
                make(IDC_PW_BACKUP_NOW, L"Button", BS_OWNERDRAW, core::UiI18n::trWCstr(L"立即备份", L"Back up now")) &&
                make(IDC_PW_DISABLE_BACKUP, L"Button", BS_OWNERDRAW, core::UiI18n::trWCstr(L"停用自动备份", L"Disable backups")) &&
@@ -266,7 +277,7 @@ struct PasswordDialog {
         const bool enabled = session.backupEnabled();
         archivePath = restore ? std::filesystem::path{} : session.backupDirectory();
         for (int id : {IDC_PW_SEARCH, IDC_PW_CAT_FILTER, IDC_PW_LIST, IDC_PW_EMPTY, IDC_PW_ARCHIVE,
-                       IDC_PW_IMPORT, IDC_PW_NEW, IDC_PW_DELETE, IDC_PW_LOCK, IDC_PW_CAT_EDIT})
+                       IDC_PW_IMPORT, IDC_PW_NEW, IDC_PW_PIN, IDC_PW_HIDE, IDC_PW_DELETE, IDC_PW_LOCK, IDC_PW_CAT_EDIT})
             ShowWindow(child(id), SW_HIDE);
         for (int id : {IDC_PW_BACKUP_NOW, IDC_PW_DISABLE_BACKUP, IDC_PW_RESTORE, IDC_PW_CAT_LABEL, IDC_PW_CONFIRM})
             ShowWindow(child(id), restore ? SW_HIDE : SW_SHOW);
@@ -380,13 +391,15 @@ struct PasswordDialog {
     void init() {
         activeDialog = window;
         core::KeyboardHook::setPrivateInputWindow(window);
-        if (!createArchiveControls()) {
+        if (!createExtraControls()) {
             warn("pwError");
             EndDialog(window, IDCANCEL);
             return;
         }
         // Keep the folder picker and confirmation in the form's keyboard order.
         constexpr UINT reorder = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        SetWindowPos(child(IDC_PW_PIN), child(IDC_PW_LIST), 0, 0, 0, 0, reorder);
+        SetWindowPos(child(IDC_PW_HIDE), child(IDC_PW_PIN), 0, 0, 0, 0, reorder);
         SetWindowPos(child(IDC_PW_BROWSE), child(IDC_PW_NAME), 0, 0, 0, 0, reorder);
         SetWindowPos(child(IDC_PW_CONFIRM), child(IDC_PW_SECRET), 0, 0, 0, 0, reorder);
         const bool dark = core::NativeThemePalette::isEffectiveDarkMode();
@@ -601,6 +614,24 @@ struct PasswordDialog {
             EndDialog(window, IDOK);
             core::EventBus::instance().publish(core::ShowToastEvent{tr("pwCopied")});
             break;
+        case Action::Pin:
+        case Action::Hide: {
+            const bool ok = action == Action::Pin ? session.togglePin(row) : session.toggleHidden(row);
+            if (!ok) { warn("pwError"); break; }
+            refresh();
+            // Sorted and filtered list positions are not vault indices.
+            const auto list = child(IDC_PW_LIST);
+            const auto count = SendMessageW(list, LB_GETCOUNT, 0, 0);
+            for (LRESULT pos = 0; pos < count; ++pos) {
+                if (static_cast<size_t>(SendMessageW(list, LB_GETITEMDATA, pos, 0)) == row) {
+                    SendMessageW(list, LB_SETCURSEL, pos, 0);
+                    break;
+                }
+            }
+            buttons();
+            showBackupIssue();
+            break;
+        }
         case Action::Delete:
             if (MessageBoxW(window, tr("pwDeleteConfirm").c_str(), tr("filterPassword").c_str(),
                             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES && unlocked()) {
@@ -619,7 +650,7 @@ struct PasswordDialog {
 
     void request(Action action) {
         if (pending != Action::None || !live()) return;
-        if (action == Action::Copy || action == Action::Delete) {
+        if (action == Action::Copy || action == Action::Delete || action == Action::Pin || action == Action::Hide) {
             const auto selection = SendMessageW(child(IDC_PW_LIST), LB_GETCURSEL, 0, 0);
             if (selection == LB_ERR) return;
             row = static_cast<size_t>(SendMessageW(child(IDC_PW_LIST), LB_GETITEMDATA, selection, 0));
@@ -701,6 +732,8 @@ struct PasswordDialog {
             status();
             buttons();
         }
+        if (id == IDC_PW_PIN && !editing && code == BN_CLICKED) request(Action::Pin);
+        if (id == IDC_PW_HIDE && !editing && code == BN_CLICKED) request(Action::Hide);
         if (id == IDC_PW_DELETE && !editing) request(Action::Delete);
         if (id == IDOK || (id == IDC_PW_LIST && code == LBN_DBLCLK && !editing))
             request(editing ? Action::Save : Action::Copy);
