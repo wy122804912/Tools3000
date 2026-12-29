@@ -265,6 +265,31 @@ bool PasswordVault::add(std::string_view label, std::string_view value, std::str
     return commit(std::move(next));
 }
 
+bool PasswordVault::updateMetadata(size_t i, std::string_view description, std::string_view category) {
+    if (!loaded_ || i >= entries_.size() || !passwordAccess().active(GetTickCount64())) return false;
+    const auto& original = entries_[i];
+    const auto label = description == original.description ? original.description : normalizeCategory(description);
+    const auto cleanCategory = normalizeCategory(category);
+    if (label == original.description && cleanCategory == original.category) return true;
+    // Use the same validation and duplicate key as batch import. Never send the secret to the UI.
+    {
+        std::string secret;
+        WipeString<char> wipe{secret};
+        if (!Crypto::dpapiUnprotectUtf8(original.encrypted, secret) ||
+            !valid(label, secret) || !validCategory(cleanCategory, secret)) return false;
+    }
+    auto next = entries_;
+    if (label != original.description) {
+        if (!prepareTags(next)) return false;
+        for (const auto& entry : next) {
+            if (entry.description == label && entry.tag == next[i].tag) return false;
+        }
+    }
+    next[i].description = label;
+    next[i].category = cleanCategory;
+    return commit(std::move(next));
+}
+
 bool PasswordVault::togglePin(size_t i) {
     if (!loaded_ || i >= entries_.size() || !passwordAccess().active(GetTickCount64())) return false;
     auto next = entries_;
@@ -282,18 +307,7 @@ bool PasswordVault::toggleHidden(size_t i) {
 }
 
 bool PasswordVault::setCategory(size_t i, std::string_view category) {
-    const std::string cleanCategory = normalizeCategory(category);
-    if (!loaded_ || i >= entries_.size() || !passwordAccess().active(GetTickCount64()) || !validCategory(cleanCategory)) return false;
-    if (!cleanCategory.empty()) {
-        std::string transient;
-        WipeString<char> wipe{transient};
-        if (!Crypto::dpapiUnprotectUtf8(entries_[i].encrypted, transient) || !validCategory(cleanCategory, transient)) {
-            return false;
-        }
-    }
-    auto next = entries_;
-    next[i].category = cleanCategory;
-    return commit(std::move(next));
+    return i < entries_.size() && updateMetadata(i, entries_[i].description, category);
 }
 
 bool PasswordVault::importBatch(const std::vector<ImportedEntry>& items, std::string_view defaultCategory, ImportSummary& outSummary, bool strict) {

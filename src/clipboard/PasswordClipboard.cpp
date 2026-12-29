@@ -173,6 +173,10 @@ bool ClipboardManager::PasswordSession::importFromFile(
     return true;
 }
 
+bool ClipboardManager::PasswordSession::updateMetadata(size_t index, std::string_view description, std::string_view category) {
+    return active() && vault_->updateMetadata(index, description, category);
+}
+
 bool ClipboardManager::PasswordSession::togglePin(size_t index) {
     return active() && vault_->togglePin(index);
 }

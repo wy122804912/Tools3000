@@ -290,6 +290,7 @@ TEST_F(PasswordVaultTest, DialogSessionKeepsOnlyLabelsVisibleAndRejectsStaleVeri
     ASSERT_EQ(session.size(), 1u);
     EXPECT_EQ(session.description(0), "Synthetic");
     EXPECT_FALSE(session.active());
+    EXPECT_FALSE(session.updateMetadata(0, "Locked", ""));
     EXPECT_FALSE(session.remove(0));
     EXPECT_FALSE(session.copy(0));
     history.manager.lockPasswords();
@@ -471,6 +472,63 @@ TEST_F(PasswordVaultTest, ImportBatchDeduplicatesAndProtectsClipboard) {
     EXPECT_TRUE(foundTwo);
     EXPECT_TRUE(PasswordVault::protectedText("NewPass1!"));
     EXPECT_TRUE(PasswordVault::protectedText("NewPass2!"));
+}
+
+TEST_F(PasswordVaultTest, EditMetadataIsAtomicAndPreservesSecretsAndFlags) {
+    PasswordVault vault(dir);
+    ASSERT_TRUE(vault.load());
+    allow();
+    ASSERT_TRUE(vault.add("Other", "fixture-a"));
+    ASSERT_TRUE(vault.add("Original", "fixture-a", "工作"));
+    ASSERT_TRUE(vault.toggleHidden(0));
+    ASSERT_TRUE(vault.togglePin(1));
+    passwordAccess().lock();
+    EXPECT_FALSE(vault.updateMetadata(0, "Locked", "生活"));
+    allow();
+    const auto folder = dir / "snapshots";
+    ASSERT_TRUE(std::filesystem::create_directory(folder));
+    const std::string key = "test-metadata-only";
+    std::string error;
+    ASSERT_TRUE(vault.configureBackup(folder, key, error)) << error;
+    EXPECT_FALSE(vault.updateMetadata(2, "Invalid", ""));
+    EXPECT_FALSE(vault.updateMetadata(0, "  ", ""));
+    EXPECT_FALSE(vault.updateMetadata(0, "fixture-a shown", "生活"));
+    EXPECT_FALSE(vault.updateMetadata(0, "New", "category fixture-a"));
+    EXPECT_FALSE(vault.updateMetadata(0, "New", std::string(65, 'x')));
+    EXPECT_FALSE(vault.updateMetadata(0, std::string(513, 'x'), ""));
+    EXPECT_FALSE(vault.updateMetadata(0, "Other", "生活"));
+    EXPECT_EQ(vault.description(0), "Original");
+    EXPECT_EQ(vault.category(0), "工作");
+    ASSERT_TRUE(vault.updateMetadata(0, "Original", "工作"));
+    ASSERT_TRUE(vault.updateMetadata(0, " 新描述 ", " 项目甲 "));
+    std::vector<std::filesystem::path> files;
+    for (const auto& f : std::filesystem::directory_iterator(folder)) files.push_back(f.path());
+    ASSERT_EQ(files.size(), 2u);
+    PasswordVault restored(dir / "restored");
+    ASSERT_TRUE(restored.load());
+    PasswordVault::ImportSummary result;
+    ASSERT_TRUE(restored.restoreBackup(*(std::max_element)(files.begin(), files.end()), key, result, error)) << error;
+    ASSERT_EQ(restored.size(), 2u);
+    EXPECT_EQ(restored.description(0), "新描述");
+    EXPECT_EQ(restored.category(0), "项目甲");
+    EXPECT_TRUE(restored.hidden(0));
+    ASSERT_TRUE(vault.disableBackup());
+    ASSERT_TRUE(vault.updateMetadata(0, "新描述", ""));
+    ASSERT_TRUE(vault.updateMetadata(1, "置顶修改", "工作"));
+    PasswordVault reopened(dir);
+    ASSERT_TRUE(reopened.load());
+    ASSERT_EQ(reopened.size(), 2u);
+    EXPECT_EQ(reopened.description(0), "新描述");
+    EXPECT_TRUE(reopened.category(0).empty());
+    EXPECT_TRUE(reopened.hidden(0));
+    EXPECT_TRUE(reopened.pinned(1));
+    EXPECT_EQ(reopened.category(1), "工作");
+    EXPECT_TRUE(reopened.use(0, [](auto v){ return v == "fixture-a"; }));
+    ASSERT_TRUE(reopened.add("Different", "fixture-b"));
+    EXPECT_TRUE(reopened.updateMetadata(0, "新描述", "工作"));
+    std::filesystem::remove_all(folder);
+    std::filesystem::remove_all(dir / "restored");
+    std::filesystem::remove(dir / "vault_archive.id");
 }
 
 TEST_F(PasswordVaultTest, ManualPinHidePersistAndBackUpWithoutChangingSecrets) {

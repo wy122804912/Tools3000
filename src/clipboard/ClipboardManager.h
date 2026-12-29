@@ -303,6 +303,7 @@ public:
             size_t invalid = 0;
         };
         bool pinned(size_t index) const;
+        bool updateMetadata(size_t index, std::string_view description, std::string_view category);
         bool togglePin(size_t index);
         bool toggleHidden(size_t index);
         bool hidden(size_t index) const;

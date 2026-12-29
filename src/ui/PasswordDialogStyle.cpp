@@ -156,7 +156,7 @@ void PasswordDialogStyle::attach(HWND window, bool dark, COLORREF accent, const 
     SetDialogDpiChangeBehavior(window_, DDC_DISABLE_ALL, DDC_DISABLE_ALL);
     SetWindowSubclass(window_, windowProc, 1, reinterpret_cast<DWORD_PTR>(this));
     for (int id : {IDC_PW_DISMISS, IDC_PW_LOCK, IDC_PW_PIN, IDC_PW_HIDE, IDC_PW_IMPORT, IDC_PW_NEW, IDC_PW_DELETE, IDOK, IDCANCEL,
-                   IDC_PW_ARCHIVE, IDC_PW_BACKUP_NOW, IDC_PW_DISABLE_BACKUP, IDC_PW_RESTORE, IDC_PW_BROWSE}) {
+                   IDC_PW_EDIT_ENTRY, IDC_PW_ARCHIVE, IDC_PW_BACKUP_NOW, IDC_PW_DISABLE_BACKUP, IDC_PW_RESTORE, IDC_PW_BROWSE}) {
         SetWindowSubclass(child(id), buttonProc, 1, 0);
     }
     const MARGINS margins{1, 1, 1, 1};
@@ -234,7 +234,8 @@ void PasswordDialogStyle::arrange(const RECT* suggested) {
         place(IDC_PW_IMPORT, r - dip(188), y, dip(88), dip(40));
         place(IDC_PW_NEW, r - dip(92), y, dip(92), dip(40));
         y += dip(48);
-        place(IDC_PW_CAT_FILTER, pad, y, r - pad - dip(168), dip(240));
+        place(IDC_PW_CAT_FILTER, pad, y, r - pad - dip(306), dip(240));
+        place(IDC_PW_EDIT_ENTRY, r - dip(296), y, dip(128), dip(30));
         place(IDC_PW_ARCHIVE, r - dip(158), y, dip(158), dip(30));
         y += dip(38);
         list_ = {pad, y, r, y + dip(210)};
@@ -416,7 +417,7 @@ void PasswordDialogStyle::drawItem(const DRAWITEMSTRUCT& item) const {
     GetCursorPos(&pt);
     ScreenToClient(item.hwndItem, &pt);
     const bool hovered = !disabled && PtInRect(&rect, pt);
-    const bool action = id == IDC_PW_PIN || id == IDC_PW_HIDE || id == IDC_PW_NEW || id == IDC_PW_IMPORT || id == IDC_PW_ARCHIVE ||
+    const bool action = id == IDC_PW_EDIT_ENTRY || id == IDC_PW_PIN || id == IDC_PW_HIDE || id == IDC_PW_NEW || id == IDC_PW_IMPORT || id == IDC_PW_ARCHIVE ||
                         id == IDC_PW_BACKUP_NOW || id == IDC_PW_RESTORE || id == IDC_PW_BROWSE;
     auto fill = primary ? accent_ : action ? mix(bg_, accent_, 12) : bg_;
     auto ink = primary ? RGB(255,255,255) : (id == IDC_PW_DELETE || id == IDC_PW_DISABLE_BACKUP) ? danger_ :
