@@ -371,9 +371,22 @@ bool PasswordVault::importBatch(const std::vector<ImportedEntry>& items, std::st
 }
 
 bool PasswordVault::remove(size_t i) {
-    if (!loaded_ || i >= entries_.size()) return false;
-    auto next = entries_;
-    next.erase(next.begin() + i);
+    return removeMany({i});
+}
+
+bool PasswordVault::removeMany(const std::vector<size_t>& indices) {
+    if (!loaded_ || !passwordAccess().active(GetTickCount64()) ||
+        indices.empty() || indices.size() > entries_.size()) return false;
+    std::vector<bool> removed(entries_.size());
+    for (size_t index : indices) {
+        if (index >= entries_.size() || removed[index]) return false;
+        removed[index] = true;
+    }
+    std::vector<Entry> next;
+    next.reserve(entries_.size() - indices.size());
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        if (!removed[i]) next.push_back(entries_[i]);
+    }
     return commit(std::move(next));
 }
 

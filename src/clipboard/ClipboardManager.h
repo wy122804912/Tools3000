@@ -289,6 +289,7 @@ public:
         static bool validCategory(std::string_view category, std::string_view value = {});
         bool add(std::string_view name, std::string_view value, std::string_view category = {});
         bool remove(size_t index);
+        bool removeMany(const std::vector<size_t>& indices);
         bool copy(size_t index);
         struct ImportPreview {
             std::string formatLabel;

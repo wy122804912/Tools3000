@@ -186,7 +186,11 @@ bool ClipboardManager::PasswordSession::toggleHidden(size_t index) {
 }
 
 bool ClipboardManager::PasswordSession::remove(size_t index) {
-    return active() && vault_->remove(index);
+    return removeMany({index});
+}
+
+bool ClipboardManager::PasswordSession::removeMany(const std::vector<size_t>& indices) {
+    return active() && vault_->removeMany(indices);
 }
 
 bool ClipboardManager::PasswordSession::copy(size_t index) {

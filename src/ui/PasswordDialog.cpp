@@ -46,6 +46,7 @@ struct PasswordDialog {
     std::filesystem::path archivePath;
     Action pending = Action::None;
     size_t row = 0;
+    std::vector<size_t> pendingDelete;
     std::vector<std::wstring> filterKeys_;
     std::wstring selectedFilterKey_ = kFilterAllKey;
     password_auth::Verification verification;
@@ -95,11 +96,33 @@ struct PasswordDialog {
         style.setLocked(!wasUnlocked);
         style.feedback(tr(wasUnlocked ? "pwUnlocked" : "pwLocked"));
     }
+    std::vector<size_t> selectedRows() const {
+        const auto list = child(IDC_PW_LIST);
+        const auto count = SendMessageW(list, LB_GETSELCOUNT, 0, 0);
+        if (count <= 0 || static_cast<size_t>(count) > session.size()) return {};
+        std::vector<int> positions(static_cast<size_t>(count));
+        if (SendMessageW(list, LB_GETSELITEMS, count, reinterpret_cast<LPARAM>(positions.data())) != count)
+            return {};
+        std::vector<size_t> rows;
+        rows.reserve(positions.size());
+        for (int pos : positions) {
+            const auto index = static_cast<size_t>(SendMessageW(list, LB_GETITEMDATA, pos, 0));
+            if (index >= session.size()) return {};
+            rows.push_back(index);
+        }
+        return rows;
+    }
     void buttons() {
         const bool idle = pending == Action::None;
-        const auto sel = SendDlgItemMessageW(window, IDC_PW_LIST, LB_GETCURSEL, 0, 0);
-        const auto index = sel == LB_ERR ? session.size() :
-            static_cast<size_t>(SendDlgItemMessageW(window, IDC_PW_LIST, LB_GETITEMDATA, sel, 0));
+        const auto count = SendMessageW(child(IDC_PW_LIST), LB_GETSELCOUNT, 0, 0);
+        const auto rows = count == 1 ? selectedRows() : std::vector<size_t>{};
+        const auto index = rows.empty() ? session.size() : rows.front();
+        if (!editing) {
+            const auto caption = count > 1
+                ? trOr("pwSelectedCount", L"已选 ", L"Selected: ") + std::to_wstring(count)
+                : tr("pwUse");
+            SetDlgItemTextW(window, IDOK, caption.c_str());
+        }
         const bool hasRow = index < session.size();
         EnableWindow(child(IDC_PW_EDIT_ENTRY), idle && hasRow);
         EnableWindow(child(IDC_PW_PIN), idle && hasRow);
@@ -110,7 +133,7 @@ struct PasswordDialog {
             ? trOr("pwUnhide", L"取消隐藏", L"Unhide") : trOr("pwHide", L"隐藏", L"Hide")).c_str());
         for (int id : {IDC_PW_SEARCH, IDC_PW_CAT_FILTER, IDC_PW_LIST, IDC_PW_ARCHIVE, IDC_PW_IMPORT, IDC_PW_NEW, IDC_PW_NAME, IDC_PW_CAT_EDIT, IDC_PW_SECRET})
             EnableWindow(child(id), idle);
-        EnableWindow(child(IDC_PW_DELETE), idle && hasRow);
+        EnableWindow(child(IDC_PW_DELETE), idle && count > 0);
         EnableWindow(child(IDOK), idle && (editing || hasRow));
         EnableWindow(child(IDC_PW_LOCK), idle && unlocked());
     }
@@ -168,7 +191,13 @@ struct PasswordDialog {
         selectedFilterKey_ = filterKeys_[selIdx];
         SendMessageW(combo, CB_SETCURSEL, selIdx, 0);
     }
-    void refresh() {
+    static void selectOnly(HWND list, int pos) {
+        SendMessageW(list, LB_SETSEL, FALSE, -1);
+        SendMessageW(list, LB_SETSEL, TRUE, pos);
+        SendMessageW(list, LB_SETCARETINDEX, pos, FALSE);
+        SendMessageW(list, LB_SETANCHORINDEX, pos, 0);
+    }
+    void refresh(bool selectFirst = true) {
         refreshCategoryFilter();
         const auto query = read(IDC_PW_SEARCH);
         HWND list = child(IDC_PW_LIST);
@@ -197,7 +226,7 @@ struct PasswordDialog {
             if (idx >= 0) SendMessageW(list, LB_SETITEMDATA, idx, i);
         }
         const bool empty = SendMessageW(list, LB_GETCOUNT, 0, 0) == 0;
-        if (!empty) SendMessageW(list, LB_SETCURSEL, 0, 0);
+        if (!empty && selectFirst) selectOnly(list, 0);
         SendMessageW(list, WM_SETREDRAW, TRUE, 0);
         ShowWindow(list, empty || editing ? SW_HIDE : SW_SHOW);
         ShowWindow(child(IDC_PW_EMPTY), empty && !editing ? SW_SHOW : SW_HIDE);
@@ -210,7 +239,7 @@ struct PasswordDialog {
         const auto count = SendMessageW(list, LB_GETCOUNT, 0, 0);
         for (LRESULT pos = 0; pos < count; ++pos) {
             if (static_cast<size_t>(SendMessageW(list, LB_GETITEMDATA, pos, 0)) == row) {
-                SendMessageW(list, LB_SETCURSEL, pos, 0);
+                selectOnly(list, static_cast<int>(pos));
                 return true;
             }
         }
@@ -248,7 +277,11 @@ struct PasswordDialog {
             ShowWindow(child(id), edit ? SW_SHOW : SW_HIDE);
         for (int id : {IDC_PW_SECRET_LABEL, IDC_PW_SECRET})
             ShowWindow(child(id), edit && !editEntry && !sourceId ? SW_SHOW : SW_HIDE);
-        label(IDC_PW_HINT, sourceId ? "pwTransferHint" : "pwHint");
+        auto hint = tr(sourceId ? "pwTransferHint" : "pwHint");
+        if (!edit) hint += L"\n" + trOr("pwMultiHint",
+            L"Ctrl + 单击多选，Shift + 单击连选，列表中按 Ctrl+A 全选当前筛选结果。",
+            L"Ctrl+click to select multiple entries, Shift+click for a range, Ctrl+A for all filtered entries.");
+        SetDlgItemTextW(window, IDC_PW_HINT, hint.c_str());
         label(IDOK, edit ? "pwSave" : "pwUse");
         label(IDCANCEL, edit ? "pwCancel" : "pwClose");
         label(IDC_PW_DISMISS, "pwClose");
@@ -618,6 +651,8 @@ struct PasswordDialog {
 
     void complete(State result) {
         const auto action = pending;
+        auto deleting = std::move(pendingDelete);
+        pendingDelete.clear();
         pending = Action::None;
         verification.cancel();
         if (!live()) return;
@@ -676,17 +711,24 @@ struct PasswordDialog {
             showBackupIssue();
             break;
         }
-        case Action::Delete:
-            if (MessageBoxW(window, tr("pwDeleteConfirm").c_str(), tr("filterPassword").c_str(),
-                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES && unlocked()) {
-                if (!session.remove(row)) warn("pwError");
+        case Action::Delete: {
+            if (deleting.empty() || selectedRows() != deleting) break;
+            const auto prompt = deleting.size() == 1 ? tr("pwDeleteConfirm") :
+                trOr("pwBatchDeleteConfirm", L"确认删除所选密码条目？此操作无法撤销。",
+                     L"Delete the selected password entries? This cannot be undone.") +
+                L"\n\n" + trOr("pwSelectedCount", L"已选 ", L"Selected: ") + std::to_wstring(deleting.size());
+            if (MessageBoxW(window, prompt.c_str(), tr("filterPassword").c_str(),
+                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES &&
+                live() && unlocked() && selectedRows() == deleting) {
+                if (!session.removeMany(deleting)) warn("pwError");
                 else {
                     manager.refreshPasswordProtection();
-                    refresh();
+                    refresh(false);
                     showBackupIssue();
                 }
             }
             break;
+        }
         default:
             break;
         }
@@ -695,10 +737,11 @@ struct PasswordDialog {
     void request(Action action) {
         if (pending != Action::None || !live()) return;
         if (action == Action::Copy || action == Action::Delete || action == Action::EditEntry || action == Action::Pin || action == Action::Hide) {
-            const auto selection = SendMessageW(child(IDC_PW_LIST), LB_GETCURSEL, 0, 0);
-            if (selection == LB_ERR) return;
-            row = static_cast<size_t>(SendMessageW(child(IDC_PW_LIST), LB_GETITEMDATA, selection, 0));
-            if (row >= session.size()) return;
+            auto rows = selectedRows();
+            if (rows.empty()) return;
+            if (action == Action::Delete) pendingDelete = std::move(rows);
+            else if (rows.size() == 1) row = rows.front();
+            else return;
         }
         if (action == Action::Save) {
             const auto description = read(IDC_PW_NAME);
@@ -796,6 +839,19 @@ struct PasswordDialog {
             }
             if (!dlg) return FALSE;
             switch (msg) {
+            case WM_VKEYTOITEM:
+                if (reinterpret_cast<HWND>(lp) != dlg->child(IDC_PW_LIST) ||
+                    dlg->editing || dlg->pending != Action::None) return -1;
+                if (LOWORD(wp) == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                    SendMessageW(dlg->child(IDC_PW_LIST), LB_SETSEL, TRUE, -1);
+                    dlg->buttons();
+                    return -2;
+                }
+                if (LOWORD(wp) == VK_DELETE) {
+                    dlg->request(Action::Delete);
+                    return -2;
+                }
+                return -1;
             case WM_SIZE:
                 if (wp != SIZE_MINIMIZED && LOWORD(lp) && HIWORD(lp))
                     WinUtils::applyUniversalRoundedCorners(hwnd, LOWORD(lp), HIWORD(lp));

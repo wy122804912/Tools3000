@@ -40,6 +40,10 @@
 - 文件选择复用 `tools3000::core::OutOfProcessFileDialog::pickOpenFile`，在短命 Worker 子进程中弹出对话框，主进程保持 0 CLR / Shell 扩展污染，符合 `Rule-H1-InprocShellLoader`。
 - 新增日志全部使用英文，符合 `check-logger.mjs`。
 
+### 桌面密码库多选删除
+
+列表中按住 Ctrl 单击可逐项选择或取消，按住 Shift 单击可连续选择。列表获得焦点后按 Ctrl+A 选中当前筛选结果，未列出的记录不参与删除。多选时仅允许对所选条目执行删除，点击「删除」或按 Delete 后核对数量并确认。整批沿用密码库验证和备份策略，一次性保存。删除成功后不自动选择下一条。
+
 ## 4. 修改文件清单
 
 - 新增：`docs/DESKTOP_PASSWORD_VAULT_CATEGORY_IMPORT.md`

@@ -376,7 +376,7 @@ void PasswordDialogStyle::drawItem(const DRAWITEMSTRUCT& item) const {
     if (id == IDC_PW_LIST) {
         if (item.itemID == static_cast<UINT>(-1)) return;
         const auto length = sendDialogMsg(item.hwndItem, LB_GETTEXTLEN, item.itemID, 0);
-        if (length < 0 || length > 512) return;
+        if (length < 0 || length > 64 + 1 + 2 + 512) return;
         std::wstring raw(length + 1, 0);
         sendDialogMsg(item.hwndItem, LB_GETTEXT, item.itemID, reinterpret_cast<LPARAM>(raw.data()));
         raw.resize(length);

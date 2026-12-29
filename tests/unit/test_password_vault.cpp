@@ -474,6 +474,47 @@ TEST_F(PasswordVaultTest, ImportBatchDeduplicatesAndProtectsClipboard) {
     EXPECT_TRUE(PasswordVault::protectedText("NewPass2!"));
 }
 
+TEST_F(PasswordVaultTest, BatchDeleteValidatesWholeSelectionAndBacksUpOnce) {
+    PasswordVault vault(dir);
+    ASSERT_TRUE(vault.load());
+    allow();
+    ASSERT_TRUE(vault.add("first", "fixture-a"));
+    ASSERT_TRUE(vault.add("second", "fixture-b", "work"));
+    ASSERT_TRUE(vault.add("third", "fixture-c"));
+    ASSERT_TRUE(vault.add("fourth", "fixture-d"));
+    ASSERT_TRUE(vault.togglePin(3));
+    ASSERT_TRUE(vault.toggleHidden(2));
+    passwordAccess().lock();
+    EXPECT_FALSE(vault.removeMany({3, 1}));
+    allow();
+    const auto folder = dir / "snapshots";
+    ASSERT_TRUE(std::filesystem::create_directory(folder));
+    std::string error;
+    ASSERT_TRUE(vault.configureBackup(folder, "batch-test-only", error)) << error;
+    EXPECT_FALSE(vault.removeMany({}));
+    EXPECT_FALSE(vault.removeMany({1, 4}));
+    EXPECT_FALSE(vault.removeMany({1, 1}));
+    ASSERT_EQ(vault.size(), 4u);
+    ASSERT_TRUE(vault.removeMany({3, 1}));
+    size_t backups = 0;
+    for (const auto& file : std::filesystem::directory_iterator(folder))
+        if (file.is_regular_file()) ++backups;
+    EXPECT_EQ(backups, 2u);
+    ASSERT_TRUE(vault.disableBackup());
+    PasswordVault reopened(dir);
+    ASSERT_TRUE(reopened.load());
+    ASSERT_EQ(reopened.size(), 2u);
+    EXPECT_EQ(reopened.description(0), "fourth");
+    EXPECT_EQ(reopened.description(1), "second");
+    EXPECT_EQ(reopened.category(1), "work");
+    EXPECT_TRUE(reopened.hidden(1));
+    EXPECT_TRUE(reopened.use(1, [](auto v){ return v == "fixture-b"; }));
+    ASSERT_TRUE(reopened.removeMany({0, 1}));
+    EXPECT_EQ(reopened.size(), 0u);
+    std::filesystem::remove_all(folder);
+    std::filesystem::remove(dir / "vault_archive.id");
+}
+
 TEST_F(PasswordVaultTest, EditMetadataIsAtomicAndPreservesSecretsAndFlags) {
     PasswordVault vault(dir);
     ASSERT_TRUE(vault.load());

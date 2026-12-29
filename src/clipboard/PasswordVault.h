@@ -73,6 +73,7 @@ public:
     bool toggleHidden(size_t i);
     bool setCategory(size_t i, std::string_view category);
     bool remove(size_t i);
+    bool removeMany(const std::vector<size_t>& indices);
     bool use(size_t i, const std::function<bool(std::string_view)>& consumer);
     bool importBatch(const std::vector<ImportedEntry>& items, std::string_view defaultCategory, ImportSummary& outSummary, bool strict = false);
     static bool valid(std::string_view description, std::string_view password);
