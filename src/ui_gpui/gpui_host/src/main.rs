@@ -1529,7 +1529,8 @@ fn main() {
         let Some(instance) = views::dev_toolbox::claim_instance() else { return; };
         Some(instance)
     } else { None };
-    let pipe_outcome = if toolbox {
+    let vault = standalone.as_deref() == Some("vault");
+    let pipe_outcome = if toolbox || vault {
         host_router::PipeConnectOutcome::NotRequested
     } else {
         try_connect_parent_pipe_detailed(&diag)
@@ -1602,6 +1603,10 @@ fn main() {
                 .detach();
             }
 
+            if vault {
+                views::vault::open(initial_dark, initial_accent, cx);
+                return;
+            }
             if toolbox {
                 views::dev_toolbox::open(initial_dark, initial_accent, cx);
                 return;

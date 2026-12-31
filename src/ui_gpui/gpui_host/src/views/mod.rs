@@ -1,5 +1,6 @@
 pub mod clipboard;
 pub mod dev_toolbox;
+pub mod vault;
 pub mod micro_guide;
 pub mod quicklook;
 pub mod search;

@@ -249,7 +249,8 @@ pub fn private_input_active() -> bool {
     dialog::private_input_active()
 }
 pub fn lock() {
-    auth::lock()
+    auth::lock();
+    dialog::close();
 }
 pub fn open() -> bool {
     dialog::show(None)
