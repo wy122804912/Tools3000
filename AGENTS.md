@@ -47,11 +47,18 @@ if ($LASTEXITCODE) { throw '回归失败' }
 
 ## Windows x64 便携包
 
-按 deploy.ps1 的七个 exe 白名单及 resources、i18n\locales、LICENSE、LICENSE-EXCEPTION.md、VERSION 在独立空暂存目录打包，增加 portable.flag。不得包含 data、日志、个人配置、凭据或旧版二进制。运行 scripts\verify-version.ps1，解压到临时目录执行探针。版本取 crates/t3k-update/src/constants.rs 的 CURRENT_APP_VERSION，压缩包名 Tools3000-v<版本>-win-x64-portable.zip。生成 SHA256SUMS.txt。自动更新需要构建时配置个人公钥并提供 SHA256SUMS.txt.sig，缺失时仅手动下载。
+按 deploy.ps1 的七个 exe 白名单及 resources、i18n\locales、LICENSE、LICENSE-EXCEPTION.md、VERSION 在独立空暂存目录打包，增加 portable.flag。不得包含 data、日志、个人配置、凭据或旧版二进制。运行 scripts\verify-version.ps1，解压到临时目录执行探针。版本取 crates/t3k-update/src/constants.rs 的 CURRENT_APP_VERSION，压缩包名 Tools3000-v<版本>-win-x64-portable.zip。个人公钥固定在 crates/t3k-update/src/personal.rs 中。签名私钥由发布机当前 Windows 账号的 DPAPI 保护，禁止复制到仓库、运行目录或发布包。签名工具仅供发布使用。将 $out 设为仅包含本次已验证 ZIP 的独立发布目录，然后执行以下命令。缺少密钥或验签失败时停止发布，不要自动换钥。
+
+~~~powershell
+cargo run --release --locked -p t3k-update --example personal_release -- sign $out
+if ($LASTEXITCODE) { throw "签名失败" }
+cargo run --release --locked -p t3k-update --example personal_release -- verify $out
+if ($LASTEXITCODE) { throw "签名或包摘要验证失败" }
+~~~
 
 ## 提交和发布
 
 - 显式暂存本次文件，审阅 `git diff --cached` 并执行 `git diff --cached --check`。不使用 `git add .`。推送后核对远端分支 SHA。
-- GitHub 操作参考全局 `$github-cli` 技能。发布目标为 `wy122804912/Tools3000`。检查自动工作流和标签，草稿绑定已推送的完整提交 SHA，上传便携 ZIP 与 SHA256SUMS.txt。超时先检查远端资产，避免覆盖或重复发布。
+- GitHub 操作参考全局 `$github-cli` 技能。发布目标为 `wy122804912/Tools3000`。检查自动工作流和标签，草稿绑定已推送的完整提交 SHA，上传便携 ZIP、SHA256SUMS.txt 和 SHA256SUMS.txt.sig。回下载三份文件到独立目录，运行上述 verify 校验。超时先检查远端资产，避免覆盖或重复发布。
 - 校验资产名、大小和摘要后再正式发布。需要应用内更新时确认 GitHub Latest 指向本版，验证匿名下载与更新器识别。不要调用上游生产发布、签名或自动安装流程。
 - 交付时说明修改范围、测试结果、未验证项、本机替换状态、提交与推送状态。发布后附 Release 链接和校验值。

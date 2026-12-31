@@ -41,10 +41,9 @@ pub fn trusted_asset(url: &str) -> bool {
 }
 /// A fork signing key is part of the build, never loaded from mutable
 /// settings, the process environment or the downloaded release itself.
-pub const PUBLIC_KEY: Option<&str> = option_env!("TOOLS3000_PERSONAL_ED25519_PUBLIC_KEY_HEX");
+const PUBLIC_KEY: &str = "8fc6a77d503abd5a6ae0bb87e88a5e2fb079f90558ab61ef486ace4a3b3668f1";
 pub fn verify_manifest(bytes: &[u8], sig: &str) -> Result<String, String> {
-    let key = PUBLIC_KEY.ok_or("missing_personal_signing_key")?;
-    crate::verify_release_manifest_with_key(bytes, sig, "", key)
+    crate::verify_release_manifest_with_key(bytes, sig, "personal-v1", PUBLIC_KEY)
         .map(|_| "personal".into())
         .map_err(str::to_owned)
 }

@@ -7377,6 +7377,7 @@ dependencies = [
  "t3k-logging",
  "t3k-system",
  "windows 0.101.0",
+ "zeroize",
 ]
 
 [[package]]

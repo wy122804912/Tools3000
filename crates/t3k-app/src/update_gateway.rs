@@ -268,8 +268,7 @@ impl UpdateCheckProvider for HttpUpdateCheckProvider {
 
         let asset_name = personal::package_name(&next.latest_version);
         let Some(dl_url) = find_asset_url(&rel_json, &asset_name).filter(|_| {
-            personal::PUBLIC_KEY.is_some()
-                && find_asset_url(&rel_json, personal::SUMS).is_some()
+            find_asset_url(&rel_json, personal::SUMS).is_some()
                 && find_asset_url(&rel_json, personal::SIGNATURE).is_some()
         }) else {
             next.verification_detail = "manualDownload".into();
