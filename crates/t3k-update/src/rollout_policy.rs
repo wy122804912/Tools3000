@@ -18,6 +18,7 @@ pub struct StrictSemVer {
     pub patch: u32,
     pub pre_channel: Option<PreReleaseChannel>,
     pub pre_number: u32,
+    pub custom_revision: u32,
     pub canonical: String,
 }
 
@@ -56,7 +57,7 @@ impl Ord for StrictSemVer {
             .then_with(|| self.minor.cmp(&other.minor))
             .then_with(|| self.patch.cmp(&other.patch))
             .then_with(|| match (self.pre_channel, other.pre_channel) {
-                (None, None) => Ordering::Equal,
+                (None, None) => self.custom_revision.cmp(&other.custom_revision),
                 (None, Some(_)) => Ordering::Greater,
                 (Some(_), None) => Ordering::Less,
                 (Some(l), Some(r)) => l
@@ -79,7 +80,7 @@ fn parse_non_neg_u32(token: &str) -> Option<u32> {
     token.parse::<u32>().ok()
 }
 
-/// 严格解析 SemVer 2.0（仅允许 `X.Y.Z` 与 `X.Y.Z-(alpha|beta|rc).N`，允许可选前导 `v`/`V`，严拒路径穿越）。
+/// 严格解析 SemVer 2.0（仅允许 `X.Y.Z` 与 `X.Y.Z-(alpha|beta|rc|custom).N`，允许可选前导 `v`/`V`，严拒路径穿越）。
 pub fn parse_strict_semver(raw: &str) -> Option<StrictSemVer> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
@@ -113,7 +114,17 @@ pub fn parse_strict_semver(raw: &str) -> Option<StrictSemVer> {
     let patch = parse_non_neg_u32(core_segments[2])?;
 
     let mut canonical = format!("{major}.{minor}.{patch}");
-    let (pre_channel, pre_number) = if let Some(pre) = pre_part {
+    // Fork revisions are stable builds ordered numerically after their base version.
+    let mut custom_revision = 0;
+    let (pre_channel, pre_number) = if let Some(revision) = pre_part.and_then(|p| p.strip_prefix("custom.")) {
+        custom_revision = parse_non_neg_u32(revision)?;
+        if custom_revision == 0 || revision.starts_with('0') {
+            return None;
+        }
+        canonical.push_str("-custom.");
+        canonical.push_str(revision);
+        (None, 0)
+    } else if let Some(pre) = pre_part {
         if pre.is_empty() || pre.contains('-') {
             return None;
         }
@@ -138,6 +149,7 @@ pub fn parse_strict_semver(raw: &str) -> Option<StrictSemVer> {
         patch,
         pre_channel,
         pre_number,
+        custom_revision,
         canonical,
     })
 }

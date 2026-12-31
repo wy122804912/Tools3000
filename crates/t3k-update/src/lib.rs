@@ -3,6 +3,7 @@
 pub mod constants;
 pub mod ed25519;
 pub mod module;
+pub mod personal;
 pub mod rollout_policy;
 pub mod star_prompt;
 pub mod telemetry;

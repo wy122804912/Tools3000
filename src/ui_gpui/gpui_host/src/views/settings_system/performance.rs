@@ -22,7 +22,7 @@ fn format_duration_zh(sec: u64) -> String {
 
 impl SettingsAppView {
     // ═══════════════════════════════════════════════════════════════════════════
-    // 6. 性能与内存治理工作台 (performance) — 紧凑遥测与单行画像 + 双模策略与阈值 + 折叠 22 项矩阵
+    // 6. 性能与内存治理工作台 (performance) — 紧凑遥测与单行画像 + 双模策略与阈值 + 折叠 23 项矩阵
     // ═══════════════════════════════════════════════════════════════════════════
     pub(in crate::views::settings_view) fn render_performance_page(
         &mut self,
@@ -309,7 +309,7 @@ impl SettingsAppView {
         let search_gpui_destroy_hint = format_duration_zh(eff_search_destroy_sec);
         let ql_gpui_destroy_hint = format_duration_zh(eff_ql_destroy_sec);
 
-        // 22 项 6 大架构层级透明治理策略模型
+        // 23 项 6 大架构层级透明治理策略模型
         struct PerfPolicyItem {
             layer: &'static str,
             mech: &'static str, // "on_demand" | "budget_cap" | "release_on_close" | "idle_reclaim" | "kernel_guard"
@@ -496,7 +496,15 @@ impl SettingsAppView {
                 param_badge: i18n::tr_zh_str("按需冷释放"),
                 nav_target: Some(("ocr", "translate", i18n::tr_zh_str("翻译设置"))),
             },
-            // 层级 5 · 剪贴板、待办与动作流 (3)
+            // 层级 5 · 剪贴板、待办、开发工具箱与动作流 (4)
+            PerfPolicyItem {
+                layer: "productivity",
+                mech: "release_on_close",
+                title: i18n::tr_zh_str("开发工具箱"),
+                desc: i18n::tr_zh_str("仅在打开时启动独立进程，关闭窗口后释放资源。"),
+                param_badge: i18n::tr_zh_str("按需冷释放"),
+                nav_target: Some(("dev_toolbox", "", i18n::tr_zh_str("开发工具箱"))),
+            },
             PerfPolicyItem {
                 layer: "productivity",
                 mech: "idle_reclaim",
@@ -1357,7 +1365,7 @@ impl SettingsAppView {
                 })),
         );
 
-        // 6 大架构层级完整 22 项策略清单（右对齐统一指标胶囊 + 带细边框跳转小胶囊）
+        // 6 大架构层级完整 23 项策略清单（右对齐统一指标胶囊 + 带细边框跳转小胶囊）
         for (layer_id, layer_title, layer_icon) in layers {
             let matched: Vec<&PerfPolicyItem> = policies
                 .iter()

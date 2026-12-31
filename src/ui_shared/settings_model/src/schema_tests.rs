@@ -3,7 +3,7 @@
     /// 自动化契约守卫：确保 0 重复 ID、0 裸 config.set 猜键名、0 禁用营销字样、25 页完整覆盖
     #[test]
     fn schema_enforces_real_rpc_contracts_zero_geek_wording_and_24_pages() {
-        assert_eq!(PAGES.len(), 25);
+        assert_eq!(PAGES.len(), 26);
         assert!(find_page_by_id("workflows").is_some());
         assert!(find_page_by_id("backup").is_some());
         assert_eq!(find_setting_by_id("gen-act-config-io").unwrap().page_id, "backup");
@@ -20,6 +20,7 @@
             "ocr.updateSettings",
             "translate.updateSettings",
             "clipboard.updateSettings",
+            "devToolbox.updateSettings",
             "gesture.updateSettings",
             "hotcorner.updateSettings",
             "textExpander.updateSettings",
@@ -927,35 +928,21 @@
     }
 
     #[test]
-    fn general_update_mirror_schema_contract_and_i18n() {
-        let def = find_setting_by_id("gen-update-mirror")
-            .expect("gen-update-mirror must exist in schema");
-        assert_eq!(def.page_id, "general");
-        assert_eq!(def.tab_id, "");
-        assert_eq!(def.level, SettingLevel::Standard);
-        assert_eq!(def.kind, ControlKind::Toggle);
-        assert_eq!(def.domain, "general");
-        assert_eq!(def.field_path, "updateMirrorEnabled");
-        assert_eq!(def.rpc_method, "general.updateSettings");
-        assert_eq!(default_value(def), json!(true));
-
-        let (method, payload) = build_domain_update_rpc(def, json!(false)).unwrap();
-        assert_eq!(method, "general.updateSettings");
-        assert_eq!(payload, json!({ "updateMirrorEnabled": false }));
-
-        let en = SettingsI18n::from_tag("en");
-        assert_eq!(
-            en.translate_zh(def.fallback_zh),
-            "Enable Official CDN Mirror for Updates"
-        );
-        assert_eq!(
-            en.translate_zh(def.desc_fallback_zh),
-            "Race Cloudflare R2 mirror against GitHub Releases for faster downloads, always verified against official SHA-256 checksums and code signatures"
-        );
-        let ja = SettingsI18n::from_tag("ja");
-        assert_ne!(ja.translate_zh(def.fallback_zh), def.fallback_zh);
-        let ar = SettingsI18n::from_tag("ar");
-        assert_ne!(ar.translate_zh(def.fallback_zh), def.fallback_zh);
+    fn fork_update_settings_expose_only_supported_channels() {
+        assert!(find_setting_by_id("gen-update-mirror").is_none());
+        assert!(find_setting_by_id("gen-privacy-ping").is_none());
+        for (id, field) in [
+            ("gen-check-updates", "checkUpdates"),
+            ("gen-auto-dl", "autoDownloadUpdates"),
+        ] {
+            let def = find_setting_by_id(id).unwrap();
+            assert_eq!(def.page_id, "general");
+            assert_eq!(def.kind, ControlKind::Toggle);
+            assert_eq!(default_value(def), json!(true));
+            let (method, payload) = build_domain_update_rpc(def, json!(false)).unwrap();
+            assert_eq!(method, "general.updateSettings");
+            assert_eq!(payload, json!({ (field): false }));
+        }
     }
 
     #[test]
@@ -1116,6 +1103,54 @@
         assert_eq!((trash_days.min_val, trash_days.max_val), (0, 30));
         let (cm, cp) = build_domain_update_rpc(trash_days, json!(14)).unwrap();
         assert_eq!((cm.as_str(), cp), ("clipboard.updateSettings", json!({ "trashRetentionDays": 14 })));
+    }
+
+    #[test]
+    fn personal_settings_send_expected_rpc_fields() {
+        for (id, method, field, value) in [
+            ("clip-clear-query-on-show", "clipboard.updateSettings", "clearQueryOnShow", json!(true)),
+            ("srch-wechat-dir", "search.saveSettings", "wechatFilesPath", json!(r"D:\WeChat Files")),
+            ("dev-enabled", "devToolbox.updateSettings", "enabled", json!(true)),
+            ("dev-tool-json", "devToolbox.updateSettings", "toolJsonEnabled", json!(false)),
+        ] {
+            let def = find_setting_by_id(id).unwrap();
+            let (rpc, patch) = build_domain_update_rpc(def, value.clone()).unwrap();
+            assert_eq!(rpc, method, "{id}");
+            assert_eq!(patch, json!({(field): value}), "{id}");
+        }
+    }
+
+    #[test]
+    fn developer_toolbox_is_opt_in_with_independent_history_and_rebindable_shortcut() {
+        let page = find_page_by_id("dev_toolbox").unwrap();
+        let mut active = default_active_plugins();
+        assert!(!is_page_visible_in_sidebar(page, &active));
+        active.insert(normalize_plugin_id("devToolbox"));
+        assert!(is_page_visible_in_sidebar(page, &active));
+        assert_eq!(default_value(find_setting_by_id("dev-enabled").unwrap()), json!(false));
+        for (suffix, value) in [
+            ("HistoryEnabled", json!(true)),
+            ("MaxDays", json!(90)),
+            ("MaxItems", json!(500)),
+            ("MaxMiB", json!(100)),
+        ] {
+            for prefix in ["json", "codec"] {
+                let field = format!("{prefix}{suffix}");
+                let def = SETTINGS_SCHEMA.iter()
+                    .find(|d| d.domain == page.id && d.field_path == field)
+                    .unwrap();
+                assert_eq!(default_value(def), value);
+                let (method, payload) = build_domain_update_rpc(def, value.clone()).unwrap();
+                assert_eq!(method, "devToolbox.updateSettings");
+                assert_eq!(payload, json!({ (field): value }));
+            }
+        }
+        let shortcut = find_setting_by_id("dev-hotkey").unwrap();
+        for binding in ["Ctrl+Alt+J", ""] {
+            let (method, payload) = build_domain_update_rpc(shortcut, json!(binding)).unwrap();
+            assert_eq!(method, "hotkey.rebind");
+            assert_eq!(payload, json!({ "name": "Open Developer Toolbox", "hotkey": binding }));
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@
 pub const UPDATE_MODULE_ID: &str = "update";
 
 /// 当前软件包语义版本号（与工作区单一事实源对齐）。
-pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT_APP_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-custom.2");
 
 /// Ed25519 清单签名方案标识。
 pub const ED25519_SIGNATURE_SCHEME: &str = "tools3000-ed25519-v1";
@@ -41,7 +41,7 @@ pub const MIRROR_PUBLIC_ORIGIN: &str = "https://dl.tools3000.org";
 
 /// GitHub 官方仓库 Release 网页前缀。
 pub const GITHUB_RELEASES_HTML_PREFIX: &str =
-    "https://github.com/yuan278501381/tools3000/releases";
+    "https://github.com/wy122804912/tools3000/releases";
 
 /// GitHub 官方仓库主页。
 pub const STAR_PROMPT_GITHUB_REPO_URL: &str = "https://github.com/yuan278501381/Tools3000";

@@ -160,6 +160,12 @@ pub fn render_batch_selection_bar(
                 .tabular_nums()
                 .child(count_lbl),
         )
+        .when(count==2&&!view.trash.trash_mode, |bar|bar.child(
+            div().id("clip-diff").cursor_pointer().text_color(pal.accent).text_size(fpx(TYPE_CAPTION))
+                .child("对比").on_click(cx.listener(|this,_,_,_|{
+                    let ids=this.items.iter().filter(|item|this.selection.selected_ids.contains(&item.id)&&matches!(item.kind.as_str(),"text"|"color")).map(|item|item.id).collect::<Vec<_>>();
+                    if ids.len()==2{emit_clipboard_action("diffItems",json!({"ids":ids}));}
+                }))))
         // 全选按钮
         .child(
             div()

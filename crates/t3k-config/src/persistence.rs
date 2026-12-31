@@ -487,6 +487,15 @@ impl PersistedConfigManager {
         Ok(changed)
     }
 
+    /// Replace the live snapshot, including removed keys, and schedule durable persistence.
+    pub fn replace_snapshot(&self, snapshot: Value) -> Result<bool, String> {
+        let changed = self.inner.store.replace_root(snapshot, WILDCARD_NOTIFICATION_KEY)?;
+        if changed {
+            self.inner.mark_dirty_and_schedule();
+        }
+        Ok(changed)
+    }
+
     /// 删除配置项并进入脏合并刷盘窗口。
     pub fn remove(&self, pointer: &str) -> Result<bool, String> {
         let changed = self.inner.store.remove(pointer)?;

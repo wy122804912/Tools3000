@@ -58,6 +58,7 @@ mod pinned_categories;
 mod pinned_editor_modal;
 mod pinned_items;
 mod pinned_launch_guard;
+mod port_locksmith;
 mod prefs_tabs;
 mod query_guards;
 mod query_pipeline;
@@ -103,7 +104,8 @@ use query_pipeline::{
  use folder_scope::{apply_folder_scope_to_query, folder_scope_display_label};
  use model::{
     add_custom_content_formats, apply_remote_settings_to_struct, can_run_as_admin_hit,
-    compose_viewport_open_payload, current_local_timestamp_compact, format_relative_dir_in_scope,
+    compose_viewport_open_payload, compose_viewport_open_payload_with_sort,
+    current_local_timestamp_compact, effective_wechat_files_dir, format_relative_dir_in_scope,
     format_size, format_thousands_u64, is_initializing_error_text, is_pinnable_image_name,
     localize_index_phase, parse_u64_field, remove_custom_content_format_entry,
     render_highlighted_text, render_snippet_highlighted_text, toggle_drive_selection,
@@ -335,6 +337,7 @@ pub struct SearchAppView {
     search_mode: &'static str, // "name" | "content" | "both"
     category: &'static str,
     content_sub_scope: Option<&'static str>, // Some("doc") | Some("code")
+    pub(super) wechat_custom_sort: Option<(String, &'static str)>,
     pinned: bool,
     window_visible: bool,
     shown_at: Instant,
@@ -1076,6 +1079,7 @@ impl SearchAppView {
             search_mode: "name",
             category: "all",
             content_sub_scope: None,
+            wechat_custom_sort: None,
             pinned: false,
             window_visible: true,
             shown_at: Instant::now(),
@@ -2170,5 +2174,58 @@ mod context_menu_layout_tests {
 
         let rtl_left_edge = solve(60.0, 160.0, 900.0, 720.0, 16, true);
         assert!((rtl_left_edge.x - CTX_MENU_EDGE_MARGIN).abs() < 0.5);
+    }
+
+    #[test]
+    fn wechat_category_order_query_and_lazy_guards() {
+        use super::query_pipeline::{compose_wechat_backend_query, query_requires_file_service};
+        // 旧版配置缺失 wechat 时自动插在 app 前面
+        let legacy = vec![
+            "all".to_string(),
+            "app".to_string(),
+            "bookmark".to_string(),
+            "doc".to_string(),
+        ];
+        let normalized = normalize_category_order(&legacy);
+        let wx_pos = normalized.iter().position(|c| c == "wechat").unwrap();
+        let app_pos = normalized.iter().position(|c| c == "app").unwrap();
+        assert_eq!(wx_pos + 1, app_pos);
+
+        // 已包含 wechat 时尊重用户自定义顺序
+        let custom = vec![
+            "all".to_string(),
+            "app".to_string(),
+            "doc".to_string(),
+            "wechat".to_string(),
+        ];
+        let custom_norm = normalize_category_order(&custom);
+        assert_eq!(&custom_norm[..4], &["all", "app", "doc", "wechat"]);
+
+        // 微信查询合成（空词、关键词、OR 分支不逃逸）
+        assert_eq!(
+            compose_wechat_backend_query("", "D:\\WeChat Files\\wxid_1\\FileStorage\\File"),
+            "\"D:\\WeChat Files\\wxid_1\\FileStorage\\File\\\" file:"
+        );
+        assert_eq!(
+            compose_wechat_backend_query("合同", "D:\\WeChat Files\\wxid_1\\FileStorage\\File"),
+            "\"D:\\WeChat Files\\wxid_1\\FileStorage\\File\\\" file: 合同"
+        );
+        assert_eq!(
+            compose_wechat_backend_query("pdf | docx", "D:\\WeChat\\File"),
+            "\"D:\\WeChat\\File\\\" file: pdf | \"D:\\WeChat\\File\\\" file: docx"
+        );
+
+        // 未配置路径时不预热、不唤醒文件服务；配置有效路径后按需唤醒
+        let mut s = SearchUserSettings::default();
+        assert!(!should_warmup_service_on_window_show(&s, "", false, "wechat", "name"));
+        assert!(!query_requires_file_service(&s, "", "", "wechat", "name", false, false));
+
+        apply_remote_settings_to_struct(
+            &mut s,
+            &json!({ "wechatFilesPath": "  D:\\WeChat Files\\wxid_1\\FileStorage\\File  " }),
+        );
+        assert_eq!(s.wechat_files_path, "D:\\WeChat Files\\wxid_1\\FileStorage\\File");
+        assert!(should_warmup_service_on_window_show(&s, "", false, "wechat", "name"));
+        assert!(query_requires_file_service(&s, "", "", "wechat", "name", false, false));
     }
 }

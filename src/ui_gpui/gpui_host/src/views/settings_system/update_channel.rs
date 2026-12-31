@@ -16,7 +16,7 @@ use gpui_kit::{
 use super::*;
 
 pub(in crate::views::settings_view) const DEFAULT_STABLE_RELEASES_LATEST_URL: &str =
-    "https://github.com/yuan278501381/Tools3000/releases/latest";
+    "https://github.com/wy122804912/Tools3000/releases/latest";
 
 pub(crate) const FLAG_ABOUT_CONFIRM_BETA_OPT_IN: &str = "about_confirm_beta_opt_in";
 pub(crate) const FLAG_GENERAL_CONFIRM_BETA_OPT_IN: &str = "general_confirm_beta_opt_in";
@@ -144,15 +144,24 @@ pub(crate) fn resolve_stable_latest_version_clean(update_state: &Value) -> Strin
         .unwrap_or_default()
 }
 
-/// 解析最新稳定版 GitHub Release 下载链接（空值自动回退官方 `/releases/latest`）
-pub(crate) fn resolve_stable_release_url(update_state: &Value) -> String {
-    update_state
-        .get("stableReleaseUrl")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+/// 个人版本只允许打开本仓库的版本页。旧配置中原版链接、路径跳转或外部 URL 全部回退到个人最新版。
+pub(super) fn personal_release_url(value: Option<&str>) -> &str {
+    let base = super::super::settings_modals::GITHUB_RELEASES_URL;
+    value.map(str::trim)
+        .filter(|s| s.strip_prefix(base).and_then(|tail| tail.strip_prefix("/tag/"))
+            .is_some_and(|tag| tag.starts_with('v') && tag.contains("-custom.") &&
+                tag.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))))
         .unwrap_or(DEFAULT_STABLE_RELEASES_LATEST_URL)
-        .to_string()
+}
+
+pub(super) fn requires_manual_download(state: &Value) -> bool {
+    state["verificationDetail"] == "manualDownload"
+        || state["manualUpgradeRecommended"] == true
+        || state["error"] == "signatureInvalid"
+}
+
+pub(crate) fn resolve_stable_release_url(update_state: &Value) -> String {
+    personal_release_url(update_state["stableReleaseUrl"].as_str()).to_string()
 }
 
 /// 构造「下载稳定版」按钮文案（存在稳定版号时附带 `vX.Y.Z`）
@@ -846,6 +855,16 @@ mod tests {
     }
 
     #[test]
+    fn personal_release_manual_download_only_targets_fork() {
+        let url = "https://github.com/wy122804912/Tools3000/releases/tag/v1.7.25-custom.3";
+        let state = json!({"verificationDetail":"manualDownload","status":"available","hasUpdate":true,"releaseUrl":url});
+        assert!(requires_manual_download(&state));
+        assert_eq!(personal_release_url(state["releaseUrl"].as_str()), url);
+        assert_eq!(personal_release_url(Some("https://github.com/wy122804912/Tools3000/releases/tag/../x")), DEFAULT_STABLE_RELEASES_LATEST_URL);
+        assert!(!requires_manual_download(&json!({"verificationDetail":"verified"})));
+    }
+
+    #[test]
     fn stable_fallback_urls_and_channel_strip_messages_format_accurately() {
         assert_eq!(
             resolve_stable_release_url(&json!({})),
@@ -859,7 +878,7 @@ mod tests {
             resolve_stable_release_url(
                 &json!({ "stableReleaseUrl": "https://github.com/yuan278501381/Tools3000/releases/tag/v1.7.21" })
             ),
-            "https://github.com/yuan278501381/Tools3000/releases/tag/v1.7.21"
+            DEFAULT_STABLE_RELEASES_LATEST_URL
         );
 
         assert_eq!(

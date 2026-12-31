@@ -1,28 +1,8 @@
-//! 更新网关真实 WinHTTP 检测、2-3 级降级回退（GitHub Releases API + HTML Redirect / Scoop）、
-//! 本地零 PII 盲分桶水位回写与 Ed25519/SHA-256 韧性续传验签落地模块 (`update_gateway.rs`)。
-
+//! Portable fork updates. Query only the personal GitHub repository.
+//! A public redirect identifies a release, never an authenticated binary.
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use serde_json::{Value, json};
-use t3k_config::ConfigStore;
-use t3k_logging::{t3k_info, t3k_warn};
-use t3k_update::trust_policy::{
-    AuthoritativeManifestState, HostAuthenticodeTier, ManifestFetchStatus, TargetAuthenticodeState,
-    UpdateTrustPolicyInput, classify_manifest_http_fetch, evaluate_update_trust_policy,
-    needs_manifest_or_signature_fetch,
-};
-use t3k_update::{
-    CURRENT_APP_VERSION, ReleaseSelectionInput, UpdateCheckProvider, UpdateStateSnapshot,
-    UtcCalendarBuckets, build_gateway_latest_request, compute_file_sha256_hex,
-    compute_utc_calendar_buckets, evaluate_halt_circuit_breaker,
-    evaluate_release_selection_policy, extract_expected_sha256_for_asset,
-    extract_gateway_policy_candidates, is_newer_strict_release_semver, is_valid_local_rollout_seed,
-    normalize_strict_release_tag, parse_strict_loopback_test_origin,
-    validate_gateway_payload_json, verify_official_release_manifest,
-    verify_release_manifest_with_key,
-};
+use std::sync::Mutex;
 
 use crate::compliance_guard::ComplianceGuard;
 use crate::http_client::{self, DownloadCancelToken, HttpRequestOptions};
@@ -32,21 +12,25 @@ use crate::rpc_domains::resilient_downloader::{
 use crate::rpc_domains::update_ops::{
     build_update_download_mirrors, is_trusted_release_download_url,
 };
-
-const DEFAULT_GATEWAY_ORIGIN: &str = "https://api.tools3000.org";
-const GITHUB_RELEASES_LATEST_API: &str =
-    "https://api.github.com/repos/yuan278501381/Tools3000/releases/latest";
-const GITHUB_RELEASES_LIST_API: &str =
-    "https://api.github.com/repos/yuan278501381/Tools3000/releases?per_page=10";
-const GITHUB_RELEASES_LATEST_HTML: &str =
-    "https://github.com/yuan278501381/Tools3000/releases/latest";
-const SCOOP_MANIFEST_URL: &str =
-    "https://raw.githubusercontent.com/yuan278501381/scoop-tools3000/main/bucket/tools3000.json";
+use serde_json::{Value, json};
+use t3k_config::ConfigStore;
+use t3k_logging::{t3k_info, t3k_warn};
+use t3k_update::trust_policy::{
+    AuthoritativeManifestState, HostAuthenticodeTier, ManifestFetchStatus, TargetAuthenticodeState,
+    UpdateTrustPolicyInput, classify_manifest_http_fetch, evaluate_update_trust_policy,
+    needs_manifest_or_signature_fetch,
+};
+use t3k_update::{
+    CURRENT_APP_VERSION, UpdateCheckProvider, UpdateStateSnapshot, compute_file_sha256_hex,
+    extract_expected_sha256_for_asset, is_newer_strict_release_semver,
+    normalize_strict_release_tag, personal,
+};
 
 pub(crate) struct HttpUpdateCheckProvider {
     config: Arc<ConfigStore>,
     compliance: Arc<ComplianceGuard>,
     data_dir: PathBuf,
+    cache: Mutex<Option<(String, Value)>>,
 }
 
 impl HttpUpdateCheckProvider {
@@ -59,284 +43,84 @@ impl HttpUpdateCheckProvider {
             config,
             compliance,
             data_dir,
+            cache: Mutex::default(),
         }
     }
 }
 
-fn generate_local_rollout_seed_hex() -> String {
-    let mut seed = [0u8; 16];
-    let now_ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x55AA_33CC_9911_77EF);
-    let pid = std::process::id() as u64;
-    let tid = std::thread::current().id();
-    let tid_hash = format!("{tid:?}")
-        .bytes()
-        .fold(0x9E37_79B9_7F4A_7C15u64, |acc, b| acc.rotate_left(5) ^ (b as u64));
-    let mut state = now_ns ^ (pid << 17) ^ tid_hash ^ 0xA076_1D64_78BD_642F;
-    for chunk in seed.as_chunks_mut::<8>().0 {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        chunk.copy_from_slice(&z.to_le_bytes());
-    }
-    let mut hex = String::with_capacity(32);
-    for b in seed {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    hex
+fn valid_etag(raw: &str) -> bool {
+    let opaque = raw.strip_prefix("W/").unwrap_or(raw);
+    raw.len() <= 256
+        && opaque.len() >= 2
+        && opaque.starts_with('"')
+        && opaque.ends_with('"')
+        && opaque[1..opaque.len() - 1]
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"')
 }
 
-pub(crate) fn ensure_local_rollout_seed(cfg: &ConfigStore) -> String {
-    if let Some(existing) = cfg
-        .get_value("/update/rolloutSeed")
-        .and_then(|v| v.as_str().map(str::to_string))
-        && is_valid_local_rollout_seed(&existing)
-    {
-        return existing;
+fn api_release(
+    response: http_client::HttpExtendedResponse,
+    cache: &mut Option<(String, Value)>,
+) -> Option<Value> {
+    if response.status_code == 304 {
+        return cache.as_ref().map(|(_, doc)| doc.clone());
     }
-    let generated = generate_local_rollout_seed_hex();
-    let _ = cfg.set_value("/update/rolloutSeed", Value::String(generated.clone()));
-    generated
-}
-
-fn resolve_gateway_origin() -> (String, bool) {
-    if let Some(raw) = std::env::var_os("TOOLS3000_UPDATE_GATEWAY_URL")
-        .and_then(|s| s.into_string().ok())
-    {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty()
-            && let Some((_, _, valid_loopback)) = parse_strict_loopback_test_origin(trimmed)
-        {
-            return (valid_loopback, true);
-        }
-    }
-    (DEFAULT_GATEWAY_ORIGIN.to_string(), false)
-}
-
-/// 解析网关响应头 `X-T3K-UTC-Buckets`（兼容 `day=...,week=...,month=...` 或 JSON）并在发送成功后回写本地水位。
-fn persist_ping_watermarks(
-    cfg: &ConfigStore,
-    current_version: &str,
-    fallback_buckets: &UtcCalendarBuckets,
-    header_val: Option<&str>,
-    sent_day: bool,
-    sent_week: bool,
-    sent_month: bool,
-) {
-    let mut day = fallback_buckets.day.clone();
-    let mut week = fallback_buckets.week.clone();
-    let mut month = fallback_buckets.month.clone();
-
-    if let Some(raw) = header_val.map(str::trim).filter(|s| !s.is_empty()) {
-        if raw.starts_with('{')
-            && let Ok(v) = serde_json::from_str::<Value>(raw)
-        {
-            if let Some(d) = v.get("day").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                day = d.to_string();
-            }
-            if let Some(w) = v.get("week").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                week = w.to_string();
-            }
-            if let Some(m) = v.get("month").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                month = m.to_string();
-            }
-        } else {
-            for part in raw.split([',', ';', ' ']) {
-                let Some((k, v)) = part.trim().split_once('=') else {
-                    continue;
-                };
-                let val = v.trim();
-                if val.is_empty() {
-                    continue;
-                }
-                match k.trim().to_ascii_lowercase().as_str() {
-                    "day" | "d" => day = val.to_string(),
-                    "week" | "w" => week = val.to_string(),
-                    "month" | "m" => month = val.to_string(),
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    if sent_day && !day.is_empty() {
-        let _ = cfg.set_value("/update/lastPingDay", json!(day));
-        let _ = cfg.set_value("/update/lastPingDayVersion", json!(current_version));
-    }
-    if sent_week && !week.is_empty() {
-        let _ = cfg.set_value("/update/lastPingWeek", json!(week));
-    }
-    if sent_month && !month.is_empty() {
-        let _ = cfg.set_value("/update/lastPingMonth", json!(month));
-    }
-}
-
-/// 根据版本号合成标准 GitHub Release 元数据对象（供 HTML 302 Redirect / Scoop 3 级零限流回退使用）。
-fn synthesize_release_json_from_tag(raw_tag: &str) -> Option<Value> {
-    let norm = normalize_strict_release_tag(raw_tag);
-    if norm.is_empty() {
+    if response.status_code != 200 {
         return None;
     }
-    let tag_v = if norm.starts_with('v') {
-        norm.clone()
-    } else {
-        format!("v{norm}")
-    };
-    let ver = tag_v.trim_start_matches('v');
-    let base = format!("https://github.com/yuan278501381/Tools3000/releases/download/{tag_v}");
-    let arch = if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        "x64"
-    };
-    let setup_name = format!("Tools3000-{tag_v}-Setup-{arch}.exe");
-    let portable_name = format!("Tools3000-{tag_v}-Portable-{arch}.zip");
-    Some(json!({
-        "tag_name": tag_v,
-        "name": format!("Tools3000 {ver}"),
-        "html_url": format!("https://github.com/yuan278501381/Tools3000/releases/tag/{tag_v}"),
-        "prerelease": ver.contains('-'),
-        "assets": [
-            {
-                "name": setup_name,
-                "browser_download_url": format!("{base}/{setup_name}"),
-            },
-            {
-                "name": portable_name,
-                "browser_download_url": format!("{base}/{portable_name}"),
-            },
-            {
-                "name": "SHA256SUMS.txt",
-                "browser_download_url": format!("{base}/SHA256SUMS.txt"),
-            },
-            {
-                "name": "SHA256SUMS.txt.sig",
-                "browser_download_url": format!("{base}/SHA256SUMS.txt.sig"),
-            },
-        ]
-    }))
-}
-
-/// 2 级降级：直连 GitHub Releases API；3 级零限流降级：HTML `releases/latest` 302 Redirect -> Scoop manifest。
-fn fallback_fetch_release_tier2_tier3(
-    receive_beta: bool,
-    opts: &HttpRequestOptions,
-) -> Option<(String, Value, &'static str)> {
-    // 2 级：GitHub Releases API
-    let api_url = if receive_beta {
-        GITHUB_RELEASES_LIST_API
-    } else {
-        GITHUB_RELEASES_LATEST_API
-    };
-    if let Ok(resp) = http_client::http_request_with_options(
-        "GET",
-        api_url,
-        &[
-            ("Accept", "application/vnd.github+json"),
-            ("X-GitHub-Api-Version", "2022-11-28"),
-        ],
-        None,
-        opts,
-    ) && (200..300).contains(&resp.status_code)
-        && let Ok(val) = serde_json::from_slice::<Value>(&resp.body)
+    let doc: Value = serde_json::from_slice(&response.body).ok()?;
+    let tag = doc["tag_name"].as_str()?;
+    if !personal::valid_tag(tag)
+        || doc["draft"] != false
+        || doc["prerelease"] != false
+        || doc["html_url"] != format!("{}/tag/{tag}", personal::RELEASES)
+        || !doc["assets"].is_array()
     {
-        let chosen = if receive_beta {
-            val.as_array().and_then(|arr| {
-                let mut best: Option<(String, Value)> = None;
-                for item in arr {
-                    if item.get("draft").and_then(Value::as_bool).unwrap_or(false) {
-                        continue;
-                    }
-                    let tag = item
-                        .get("tag_name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let norm = normalize_strict_release_tag(tag);
-                    if norm.is_empty() {
-                        continue;
-                    }
-                    if best
-                        .as_ref()
-                        .is_none_or(|(b_ver, _)| is_newer_strict_release_semver(&norm, b_ver))
-                    {
-                        best = Some((norm, item.clone()));
-                    }
-                }
-                best
-            })
-        } else {
-            val.get("tag_name")
-                .and_then(Value::as_str)
-                .map(normalize_strict_release_tag)
-                .filter(|t| !t.is_empty())
-                .map(|t| (t, val))
-        };
-        if let Some((ver, rel)) = chosen {
-            return Some((ver, rel, "github_api_tier2"));
-        }
+        return None;
     }
-
-    // 3 级 A：GitHub HTML `/releases/latest` 302 Location（0 API 限流）
-    if let Ok(ext) = http_client::http_request_extended(
+    *cache = response
+        .headers
+        .get("etag")
+        .filter(|v| valid_etag(v))
+        .map(|v| (v.clone(), doc.clone()));
+    Some(doc)
+}
+fn latest(opts: &HttpRequestOptions, cache: &mut Option<(String, Value)>) -> Option<Value> {
+    let mut headers = vec![("Accept", "application/vnd.github+json")];
+    if let Some((etag, _)) = cache.as_ref() {
+        headers.push(("If-None-Match", etag.as_str()))
+    }
+    if let Ok(reply) = http_client::http_request_extended(
         "GET",
-        GITHUB_RELEASES_LATEST_HTML,
-        &[],
+        personal::API,
+        &headers,
         None,
         opts,
         false,
-        &[],
-    ) && (300..400).contains(&ext.status_code)
-        && !ext.location.trim().is_empty()
-        && let Some((_, tag_part)) = ext.location.rsplit_once("/releases/tag/")
+        &["ETag"],
+    ) && let Some(doc) = api_release(reply, cache)
     {
-        let raw_tag = tag_part.split(['?', '#']).next().unwrap_or(tag_part);
-        if let Some(synth) = synthesize_release_json_from_tag(raw_tag) {
-            let norm = normalize_strict_release_tag(raw_tag);
-            if !norm.is_empty() {
-                return Some((norm, synth, "github_redirect_tier3"));
-            }
-        }
+        return Some(doc);
     }
-
-    // 3 级 B：Scoop 清单零限流回退
-    if let Ok(resp) = http_client::http_request_with_options(
-        "GET",
-        SCOOP_MANIFEST_URL,
-        &[("Accept", "application/json")],
-        None,
-        opts,
-    ) && (200..300).contains(&resp.status_code)
-        && let Ok(doc) = serde_json::from_slice::<Value>(&resp.body)
-        && let Some(ver) = doc.get("version").and_then(Value::as_str)
-        && let Some(synth) = synthesize_release_json_from_tag(ver)
-    {
-        let norm = normalize_strict_release_tag(ver);
-        if !norm.is_empty() {
-            return Some((norm, synth, "scoop_manifest_tier3"));
-        }
+    let response =
+        http_client::http_request_extended("GET", personal::HTML, &[], None, opts, false, &[])
+            .ok()?;
+    if !matches!(response.status_code, 301 | 302 | 303 | 307 | 308) {
+        return None;
     }
-
-    None
+    let tag = personal::tag_from_location(&response.location)?;
+    Some(json!({"tag_name":tag,"html_url":format!("{}/tag/{tag}",personal::RELEASES),"assets":[]}))
 }
-
-fn verify_update_manifest_bytes(manifest_bytes: &[u8], sig_txt: &str) -> Result<String, String> {
-    let test_pub_hex = std::env::var_os("TOOLS3000_TEST_ED25519_PUBKEY_HEX")
-        .and_then(|s| s.into_string().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if let Some(ref pub_hex) = test_pub_hex {
-        verify_release_manifest_with_key(manifest_bytes, sig_txt, "", pub_hex)
-            .map(|_| "test-key".to_string())
-            .map_err(str::to_string)
-    } else {
-        verify_official_release_manifest(manifest_bytes, sig_txt).map_err(str::to_string)
-    }
+pub(crate) fn still_latest(tag: &str, proxy: Option<String>) -> bool {
+    let opts = HttpRequestOptions {
+        timeout_ms: 5000,
+        max_response_bytes: 1024 * 1024,
+        proxy_url: proxy,
+        ..Default::default()
+    };
+    latest(&opts, &mut None).is_some_and(|doc| doc["tag_name"] == tag)
 }
-
 fn fetch_manifest_state_for_release(
     sums_url: &str,
     sig_url: &str,
@@ -365,7 +149,7 @@ fn fetch_manifest_state_for_release(
                         state.ed25519_sig_present = true;
                         state.ed25519_sig_fetch_transient_failure = false;
                         if !state.sums_body.is_empty() {
-                            match verify_update_manifest_bytes(
+                            match personal::verify_manifest(
                                 state.sums_body.as_bytes(),
                                 &state.sig_body,
                             ) {
@@ -396,75 +180,27 @@ fn fetch_manifest_state_for_release(
     }
 }
 
-fn resolve_effective_current_version() -> String {
-    if let Some(raw) = std::env::var_os("TOOLS3000_TEST_CURRENT_VERSION")
-        .and_then(|s| s.into_string().ok())
-    {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    CURRENT_APP_VERSION.to_string()
-}
-
-fn select_release_asset(release_json: &Value, is_portable: bool) -> Option<(String, String)> {
-    let assets = release_json.get("assets")?.as_array()?;
-    let arch_needle = if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        "x64"
-    };
-    let mut fallback: Option<(String, String)> = None;
-    for a in assets {
-        let name = a.get("name").and_then(Value::as_str).unwrap_or("");
-        let url = a
-            .get("browser_download_url")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if name.is_empty() || url.is_empty() {
-            continue;
-        }
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".txt") || lower.ends_with(".sig") {
-            continue;
-        }
-        if !lower.contains(arch_needle) {
-            continue;
-        }
-        let matches_mode = if is_portable {
-            lower.contains("portable") && lower.ends_with(".zip")
-        } else {
-            lower.contains("setup") && lower.ends_with(".exe")
-        };
-        if matches_mode {
-            return Some((name.to_string(), url.to_string()));
-        }
-        if fallback.is_none() && (lower.ends_with(".zip") || lower.ends_with(".exe")) {
-            fallback = Some((name.to_string(), url.to_string()));
-        }
-    }
-    fallback
-}
-
-fn find_asset_url(release_json: &Value, exact_name: &str) -> Option<String> {
-    release_json
-        .get("assets")?
+fn find_asset_url(release: &Value, name: &str) -> Option<String> {
+    let tag = release["tag_name"].as_str()?;
+    let expected = personal::asset_url(tag, name);
+    let mut matching = release["assets"]
         .as_array()?
         .iter()
-        .find(|a| a.get("name").and_then(Value::as_str) == Some(exact_name))
-        .and_then(|a| a.get("browser_download_url").and_then(Value::as_str))
-        .map(str::to_string)
+        .filter(|asset| asset["name"] == name);
+    let asset = matching.next()?;
+    if matching.next().is_some()
+        || asset["browser_download_url"] != expected
+        || !personal::trusted_asset(&expected)
+    {
+        return None;
+    }
+    Some(expected)
 }
 
 impl UpdateCheckProvider for HttpUpdateCheckProvider {
     fn check(&self, force: bool, current: &UpdateStateSnapshot) -> UpdateStateSnapshot {
         let mut next = current.clone();
-        let current_version = resolve_effective_current_version();
-        next.current_version = current_version.clone();
-
-        let seed_hex = ensure_local_rollout_seed(&self.config);
-
+        let current_version = CURRENT_APP_VERSION;
         if std::env::var_os("TOOLS3000_DISABLE_UPDATE_CHECK")
             .and_then(|s| s.into_string().ok())
             .is_some_and(|v| v.trim() == "1")
@@ -480,71 +216,17 @@ impl UpdateCheckProvider for HttpUpdateCheckProvider {
             return next;
         }
 
-        let receive_beta = self.config.get_or("/general/receiveBetaUpdates", false);
-        let anonymous_ping = self.config.get_or("/general/anonymousUpdatePing", true);
+        next = UpdateStateSnapshot::default();
         let auto_download = self.config.get_or("/general/autoDownloadUpdates", true);
-        let ui_lang = self
-            .config
-            .get_or("/general/language", "zh-CN".to_string());
         let dismissed = self
             .config
             .get_or("/update/dismissedVersion", String::new());
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let today = compute_utc_calendar_buckets(now_unix);
-        let last_day = self.config.get_or("/update/lastPingDay", String::new());
-        let last_week = self.config.get_or("/update/lastPingWeek", String::new());
-        let last_month = self.config.get_or("/update/lastPingMonth", String::new());
-        let last_day_ver = self
-            .config
-            .get_or("/update/lastPingDayVersion", String::new());
-
-        let pkg_channel = if current.is_portable
-            || std::env::current_exe()
-                .ok()
-                .and_then(|p| {
-                    p.parent()
-                        .map(|d| d.join("portable.flag").is_file() || d.join(".portable").is_file())
-                })
-                .unwrap_or(false)
-        {
-            next.is_portable = true;
-            "portable"
-        } else {
-            "setup"
-        };
-
-        let spec = build_gateway_latest_request(&t3k_update::LatestRequestInput {
-            current_version: &current_version,
-            arch: if cfg!(target_arch = "aarch64") {
-                "arm64"
-            } else {
-                "x64"
-            },
-            os_class: "w11",
-            ui_lang: &ui_lang,
-            pkg_channel,
-            allow_anonymous_ping: anonymous_ping,
-            today_buckets: &today,
-            last_ping_day: &last_day,
-            last_ping_week: &last_week,
-            last_ping_month: &last_month,
-            last_ping_day_version: &last_day_ver,
-            os_primary_lang: &ui_lang,
-            receive_beta_updates: receive_beta,
+        let proxy_url = self.config.get_value("/network/proxyUrl").and_then(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
         });
-
-        let proxy_url = self
-            .config
-            .get_value("/network/proxyUrl")
-            .and_then(|v| {
-                v.as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            });
         let http_opts = HttpRequestOptions {
             timeout_ms: 8_000,
             max_response_bytes: 1024 * 1024,
@@ -552,143 +234,17 @@ impl UpdateCheckProvider for HttpUpdateCheckProvider {
             proxy_url: proxy_url.clone(),
         };
 
-        let (origin, is_test_origin) = resolve_gateway_origin();
-        let url = format!("{origin}{}", spec.query_path);
-        let mut selected_ver_and_release: Option<(String, Value)> = None;
-        let mut primary_err = String::new();
-
-        match http_client::http_request_extended(
-            "GET",
-            &url,
-            &[],
-            None,
-            &http_opts,
-            true,
-            &["X-T3K-UTC-Buckets"],
-        ) {
-            Ok(ext) if (200..300).contains(&ext.status_code) => {
-                // 网关返回 2xx 后立即回写零 PII 盲分桶水位，防同日/同周/同月重复上报
-                if anonymous_ping
-                    && (spec.count_day
-                        || spec.count_week
-                        || spec.count_month
-                        || spec.count_version_upgrade)
-                {
-                    let buckets_hdr = ext
-                        .headers
-                        .get("x-t3k-utc-buckets")
-                        .or_else(|| ext.headers.get("X-T3K-UTC-Buckets"))
-                        .map(String::as_str);
-                    persist_ping_watermarks(
-                        &self.config,
-                        &current_version,
-                        &today,
-                        buckets_hdr,
-                        spec.count_day || spec.count_version_upgrade,
-                        spec.count_week,
-                        spec.count_month,
-                    );
-                }
-
-                match String::from_utf8(ext.body) {
-                    Ok(body_text) if validate_gateway_payload_json(&body_text) => {
-                        if let Ok(doc) = serde_json::from_str::<Value>(&body_text) {
-                            let (stable, rollout, beta, extra_halted) =
-                                extract_gateway_policy_candidates(&doc);
-                            let sel = evaluate_release_selection_policy(&ReleaseSelectionInput {
-                                current_version: current_version.clone(),
-                                receive_beta_updates: receive_beta,
-                                is_manual_check: force,
-                                local_rollout_seed: seed_hex,
-                                stable,
-                                rollout,
-                                beta,
-                                extra_halted_tags: extra_halted,
-                            });
-
-                            next.rollout_active = sel.rollout_active;
-                            next.rollout_percent = sel.rollout_percent;
-                            next.rollout_halted = sel.rollout_halted;
-
-                            if !current.latest_version.is_empty() {
-                                let halt_dec = evaluate_halt_circuit_breaker(
-                                    &current.latest_version,
-                                    &sel.halted_tags,
-                                    0,
-                                    true,
-                                );
-                                if halt_dec.should_revoke_staged {
-                                    next.has_update = false;
-                                    next.status = "halted".to_string();
-                                    next.ready_to_install = false;
-                                    next.error = halt_dec.reason;
-                                    return next;
-                                }
-                            }
-
-                            if !sel.has_selection || sel.selected_tag.is_empty() {
-                                next.has_update = false;
-                                next.status = "upToDate".to_string();
-                                next.ready_to_install = false;
-                                return next;
-                            }
-
-                            let norm_tag = normalize_strict_release_tag(&sel.selected_tag);
-                            let effective_ver = if norm_tag.is_empty() {
-                                sel.selected_tag.clone()
-                            } else {
-                                norm_tag
-                            };
-                            if let Ok(rel_json) = serde_json::from_str::<Value>(&sel.selected_json) {
-                                selected_ver_and_release = Some((effective_ver, rel_json));
-                            } else {
-                                selected_ver_and_release = Some((effective_ver, json!({})));
-                            }
-                        } else {
-                            primary_err = "invalid gateway json".to_string();
-                        }
-                    }
-                    Ok(_) => primary_err = "gateway_payload_validation_failed".to_string(),
-                    Err(_) => primary_err = "invalid UTF-8 gateway payload".to_string(),
-                }
-            }
-            Ok(ext) => {
-                primary_err = format!("HTTP {}", ext.status_code);
-            }
-            Err(err) => {
-                primary_err = err;
-            }
-        }
-
-        // 1 级网关不可用时，非 loopback 测试源自动执行 2-3 级降级回退（GitHub API -> HTML 302 -> Scoop）
-        if selected_ver_and_release.is_none() && !is_test_origin {
-            t3k_warn!(
-                "[WARN] 更新网关 1 级检测失败 ({})，启动 2-3 级降级回退",
-                primary_err
-            );
-            if let Some((ver, rel_json, tier_name)) =
-                fallback_fetch_release_tier2_tier3(receive_beta, &http_opts)
-            {
-                t3k_info!(
-                    "[INFO] 更新检测经降级回退命中: tier={}, version={}",
-                    tier_name,
-                    ver
-                );
-                selected_ver_and_release = Some((ver, rel_json));
-            }
-        }
-
-        let Some((effective_ver, rel_json)) = selected_ver_and_release else {
-            next.status = "error".to_string();
-            next.ready_to_install = false;
-            next.error = if primary_err.is_empty() {
-                "update_check_failed".to_string()
-            } else {
-                primary_err
-            };
+        let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(rel_json) = latest(&http_opts, &mut guard) else {
+            next.status = "error".into();
+            next.error = "update_check_failed".into();
             return next;
         };
-
+        drop(guard);
+        let effective_ver = rel_json["tag_name"].as_str().unwrap_or_default().to_owned();
+        next.latest_version = effective_ver.clone();
+        next.release_url = format!("{}/tag/{effective_ver}", personal::RELEASES);
+        next.release_notes = rel_json["body"].as_str().unwrap_or_default().to_owned();
         if !force
             && !dismissed.is_empty()
             && normalize_strict_release_tag(&dismissed) == effective_ver
@@ -698,7 +254,7 @@ impl UpdateCheckProvider for HttpUpdateCheckProvider {
             next.ready_to_install = false;
             return next;
         }
-        if !is_newer_strict_release_semver(&effective_ver, &current_version) {
+        if !is_newer_strict_release_semver(&effective_ver, current_version) {
             next.has_update = false;
             next.status = "upToDate".to_string();
             next.ready_to_install = false;
@@ -710,12 +266,16 @@ impl UpdateCheckProvider for HttpUpdateCheckProvider {
         next.status = "available".to_string();
         next.ready_to_install = false;
 
-        if let Some((asset_name, dl_url)) =
-            select_release_asset(&rel_json, pkg_channel == "portable")
+        let asset_name = personal::package_name(&next.latest_version);
+        let Some(dl_url) = find_asset_url(&rel_json, &asset_name).filter(|_| {
+            personal::PUBLIC_KEY.is_some()
+                && find_asset_url(&rel_json, personal::SUMS).is_some()
+                && find_asset_url(&rel_json, personal::SIGNATURE).is_some()
+        }) else {
+            next.verification_detail = "manualDownload".into();
+            return next;
+        };
         {
-            if let Some(html_url) = rel_json.get("html_url").and_then(Value::as_str) {
-                next.release_url = html_url.to_string();
-            }
             next.asset_name = asset_name.clone();
             next.download_url = dl_url.clone();
             let _ = self
@@ -750,7 +310,7 @@ impl UpdateCheckProvider for HttpUpdateCheckProvider {
                         return next;
                     }
 
-                    let mirror_enabled = self.config.get_or("/general/updateMirrorEnabled", true);
+                    let mirror_enabled = false;
                     let mirrors = build_update_download_mirrors(&dl_url, mirror_enabled);
                     let dl_opts = ResilientDownloadOptions {
                         user_agent: "Tools3000/1.7 (AutoUpdateDownloader)".to_string(),
@@ -759,8 +319,13 @@ impl UpdateCheckProvider for HttpUpdateCheckProvider {
                         ..Default::default()
                     };
                     let cancel = DownloadCancelToken::new();
-                    let dl_out =
-                        download_to_part_file(&mirrors, &part_path, &dl_opts, Some(&cancel), |_| {});
+                    let dl_out = download_to_part_file(
+                        &mirrors,
+                        &part_path,
+                        &dl_opts,
+                        Some(&cancel),
+                        |_| {},
+                    );
                     if dl_out.success {
                         if needs_manifest_or_signature_fetch(&manifest_state) {
                             fetch_manifest_state_for_release(
@@ -838,5 +403,52 @@ impl UpdateCheckProvider for HttpUpdateCheckProvider {
 
         next.normalize_status();
         next
+    }
+}
+
+#[cfg(test)]
+mod personal_tests {
+    use super::*;
+    #[test]
+    fn etag_reuse_is_limited_to_validated_fork_releases() {
+        let mut cache = None;
+        let tag = "v1.7.25-custom.3";
+        let mut reply = http_client::HttpExtendedResponse {
+            status_code: 200,
+            ..Default::default()
+        };
+        reply.headers.insert("etag".into(), "W/\"sample\"".into());
+        reply.body=json!({"tag_name":tag,"html_url":format!("{}/tag/{tag}",personal::RELEASES),"draft":false,"prerelease":false,"assets":[]}).to_string().into_bytes();
+        let doc = api_release(reply, &mut cache).unwrap();
+        let cached = http_client::HttpExtendedResponse {
+            status_code: 304,
+            ..Default::default()
+        };
+        assert_eq!(api_release(cached, &mut cache), Some(doc));
+        assert!(!valid_etag("\"abc\r\nOther: xyz\""));
+        assert!(
+            api_release(
+                http_client::HttpExtendedResponse {
+                    status_code: 304,
+                    ..Default::default()
+                },
+                &mut None
+            )
+            .is_none()
+        );
+    }
+    #[test]
+    fn no_setup_mirror_or_mismatched_version() {
+        let tag = "v1.7.25-custom.3";
+        let name = personal::package_name(tag);
+        let mut doc = json!({"tag_name":tag,"assets":[{"name":name,"browser_download_url":personal::asset_url(tag,&name)}]});
+        assert!(find_asset_url(&doc, &name).is_some());
+        doc["assets"][0]["browser_download_url"] =
+            json!(personal::asset_url("v1.7.25-custom.2", &name));
+        assert!(find_asset_url(&doc, &name).is_none());
+        doc["assets"][0]["browser_download_url"] = json!(
+            "https://github.com/yuan278501381/Tools3000/releases/download/v1.7.25/Tools3000.exe"
+        );
+        assert!(find_asset_url(&doc, &name).is_none());
     }
 }

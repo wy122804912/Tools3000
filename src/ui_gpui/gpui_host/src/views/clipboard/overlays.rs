@@ -227,6 +227,9 @@ fn render_context_menu(
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .child(
                     v_flex()
+                        .id("clip-ctx-scroll")
+                        .max_h(px((view.window_height-cm.y-22.).max(row_h)))
+                        .overflow_y_scroll()
                         .w_full()
                         .gap(px(2.0))
                         .when(view.trash.trash_mode, |col| {
@@ -309,6 +312,15 @@ fn render_context_menu(
                                     this.execute_context_menu_action("copy", win, cx);
                                 })),
                             )
+                            .child(ctx_menu_row("clip-phone","smartphone","发送到手机".into(),None,false,false,pal,row_h)
+                                .on_click(cx.listener(|this,_,w,cx|this.execute_context_menu_action("sendPhone",w,cx))))
+                            .when(view.items.iter().any(|i|i.id==cm.item_id&&i.kind=="text"),|mut col|{
+                                for (key,icon,label) in [("protectText","lock","转为密码"),("maskCopy","copy","脱敏复制"),("maskPaste","clipboard","脱敏粘贴")]{
+                                    col=col.child(ctx_menu_row(key,icon,label.into(),None,false,false,pal,row_h)
+                                        .on_click(cx.listener(move|this,_,w,cx|this.execute_context_menu_action(key,w,cx))));
+                                }
+                                col
+                            })
                             .when(cm.can_pin_screen, |c| {
                                 c.child(
                                     ctx_menu_row(

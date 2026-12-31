@@ -5,9 +5,10 @@
 use std::rc::Rc;
 
 use crate::filter_bar::{FacetBarMode, FacetDimensionSpec, FacetOptionSpec, FacetTone};
+use super::super::icon_button;
 use super::*;
 
-/// 15 个内置功能模块静态目录元信息（与 C++ plugins.getAll 返回合并，离线亦可完整浏览）
+/// 16 个内置功能模块静态目录元信息（与 C++ plugins.getAll 返回合并，离线亦可完整浏览）
 struct BuiltinModuleSpec {
     id: &'static str,
     page_id: Option<&'static str>,
@@ -46,6 +47,15 @@ const BUILTIN_MODULES: &[BuiltinModuleSpec] = &[
         name_zh: "待办清单 (To Do)",
         desc_zh: "纯原生本地持久化待办应用，支持任务栏独立固定与 Microsoft To Do 无损导入",
         icon: "square-check",
+    },
+    BuiltinModuleSpec {
+        id: "dev_toolbox",
+        page_id: Some("dev_toolbox"),
+        related_pages: &[],
+        domain: "capture",
+        name_zh: "开发工具箱",
+        desc_zh: "JSON 格式化、cURL 请求、编码转换、图片、密码、Token、二维码、计算器、文本统计和分隔转换",
+        icon: "terminal",
     },
     // 域 2：输入、手势与窗口掌控
     BuiltinModuleSpec {
@@ -190,7 +200,7 @@ impl SettingsAppView {
 
         let builtin_ids: HashSet<&'static str> = BUILTIN_MODULES.iter().map(|m| m.id).collect();
 
-        // 统一 5 态模块模型（兼容内置 15 项 + 任意动态外部扩展）
+        // 统一 5 态模块模型（兼容内置 16 项 + 任意动态外部扩展）
         struct ResolvedPluginRow {
             norm_id: String,
             rpc_id: String,
@@ -597,6 +607,8 @@ impl SettingsAppView {
                                 || row.is_external;
 
                             let (st_label, st_col) = match row.state {
+                                // 开发工具箱按需启动，启用只代表入口可用。
+                                "running" if row.norm_id == "dev_toolbox" => (i18n::tr_zh_str("已启用"), pal.success),
                                 "running" => (i18n::tr_zh_str("运行中"), pal.success),
                                 "pendingRestart" => (i18n::tr_zh_str("待重启生效"), pal.warning),
                                 "failed" => (i18n::tr_zh_str("加载失败"), pal.danger),
@@ -781,6 +793,19 @@ impl SettingsAppView {
                                                 .flex_shrink_0()
                                                 .gap(px(6.0))
                                                 .items_center()
+                                                .when(row_enabled && row.norm_id == "dev_toolbox", |r| {
+                                                    r.child(
+                                                        icon_button(
+                                                            "plg-open-dev-toolbox",
+                                                            "external-link",
+                                                            i18n::tr_zh("打开开发工具箱"),
+                                                            BTN_H_COMPACT,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.open_dev_toolbox(cx);
+                                                        })),
+                                                    )
+                                                })
                                                 .when_some(row.page_id, |r, pid| {
                                                     if row_enabled {
                                                         r.child(

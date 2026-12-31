@@ -45,8 +45,9 @@ impl SettingsAppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let app_ver = self
-            .system_info
-            .get("appVersion")
+            .update_state
+            .get("currentVersion")
+            .or_else(|| self.system_info.get("appVersion"))
             .or_else(|| self.system_info.get("version"))
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
@@ -66,6 +67,11 @@ impl SettingsAppView {
             .unwrap_or(false);
 
         // 严格对齐 UpdateChecker.cpp 更新通道状态机，100% 消灭裸英文枚举
+        let updates_enabled = self
+            .update_state
+            .get("updatesEnabledForBuild")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let upd_status_raw = self
             .update_state
             .get("status")
@@ -88,13 +94,7 @@ impl SettingsAppView {
             .unwrap_or("")
             .to_string();
         let latest_ver_clean = latest_ver.trim_start_matches(['v', 'V']).to_string();
-        let release_url = self
-            .update_state
-            .get("releaseUrl")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("https://github.com/yuan278501381/tools3000/releases")
-            .to_string();
+        let release_url = update_channel::personal_release_url(self.update_state["releaseUrl"].as_str()).to_string();
         let asset_size = self.update_state.get("assetSize").and_then(Value::as_u64).unwrap_or(0);
         let downloaded_bytes = self
             .update_state
@@ -127,12 +127,7 @@ impl SettingsAppView {
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        let manual_upgrade_recommended = self
-            .update_state
-            .get("manualUpgradeRecommended")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || upd_error_raw == "signatureInvalid";
+        let manual_upgrade_recommended = update_channel::requires_manual_download(&self.update_state);
         let blocked_latest_ver = self
             .update_state
             .get("blockedLatestVersion")
@@ -141,14 +136,9 @@ impl SettingsAppView {
             .trim()
             .trim_start_matches(['v', 'V'])
             .to_string();
-        let blocked_latest_url = self
-            .update_state
-            .get("blockedLatestReleaseUrl")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&release_url)
-            .to_string();
+        let blocked_latest_url = update_channel::personal_release_url(
+            self.update_state["blockedLatestReleaseUrl"].as_str().or(Some(&release_url)),
+        ).to_string();
 
         let dismissed_flag = self
             .update_state
@@ -177,12 +167,11 @@ impl SettingsAppView {
             && !is_downloading
             && !is_dismissed;
         let is_up_to_date = upd_status_raw.eq_ignore_ascii_case("upToDate") && !is_dismissed;
-        let is_unavailable = upd_status_raw.eq_ignore_ascii_case("unavailable");
+        let is_unavailable = !updates_enabled || upd_status_raw.eq_ignore_ascii_case("unavailable");
 
         let current_is_prerelease =
             update_channel::is_current_runtime_prerelease(&self.update_state, &self.system_info);
         let latest_is_prerelease = update_channel::is_latest_update_prerelease(&self.update_state);
-        let beta_enabled = update_channel::is_beta_channel_enabled(&self.domains, &self.update_state);
         let stable_ver_clean = update_channel::resolve_stable_latest_version_clean(&self.update_state);
         let stable_release_url = update_channel::resolve_stable_release_url(&self.update_state);
         let pre_upgrade_backup_dir = self
@@ -219,6 +208,7 @@ impl SettingsAppView {
             ],
         );
 
+        let meta_subtitle = format!("{meta_subtitle} · wy122804912/Tools3000");
         let stack_open = self.ui_flags.get("about_stack_open").copied().unwrap_or(false);
         let rel_url_top = release_url.clone();
         let rel_url_manual = release_url.clone();
@@ -262,7 +252,7 @@ impl SettingsAppView {
                 .disabled(true)
                 .loading(true)
                 .loading_icon(t3k_btn_icon("loader-circle"))
-        } else if is_error && manual_upgrade_recommended {
+        } else if (is_error || is_available) && (manual_upgrade_recommended || is_unavailable) {
             std_button(
                 "about-open-rel-manual",
                 i18n::tr_zh_str("前往发布页手动下载"),
@@ -299,7 +289,7 @@ impl SettingsAppView {
                     cx,
                 );
             }))
-        } else if is_error && (has_update || !latest_ver_clean.is_empty()) {
+        } else if is_error && has_update {
             std_button("about-dl-upd", i18n::tr_zh_str("重试下载"), BTN_H_STANDARD)
                 .primary()
                 .icon(t3k_btn_icon("download"))
@@ -552,10 +542,7 @@ impl SettingsAppView {
                                             "sparkles",
                                             pal.accent_text,
                                             pal.text_secondary,
-                                            update_channel::format_available_update_strip_message(
-                                                &latest_ver_clean,
-                                                latest_is_prerelease,
-                                            ),
+                                            i18n::tr_zh_fmt_str("发现新版本 {{version}}", &[("version", &format!("v{latest_ver_clean}"))]),
                                         )
                                     } else if is_checking {
                                         (
@@ -569,11 +556,7 @@ impl SettingsAppView {
                                             "check-circle-2",
                                             pal.success,
                                             pal.text_secondary,
-                                            update_channel::format_up_to_date_strip_message(
-                                                &app_ver,
-                                                current_is_prerelease,
-                                                beta_enabled,
-                                            ),
+                                            i18n::tr_zh_str("Tools3000 已是最新版本"),
                                         )
                                     } else {
                                         (
@@ -664,7 +647,7 @@ impl SettingsAppView {
                                                                 cx.notify();
                                                             })),
                                                         )
-                                                        .when(has_update, |r2| {
+                                                        .when(has_update && !manual_upgrade_recommended && !is_unavailable, |r2| {
                                                             r2.child(
                                                                 std_button(
                                                                     "about-dl-dismissed",
@@ -714,22 +697,6 @@ impl SettingsAppView {
                                                                         "app.dismissUpdate",
                                                                         json!({}),
                                                                         i18n::tr_zh_str("已暂时忽略此版本更新提醒"),
-                                                                        "about",
-                                                                        cx,
-                                                                    );
-                                                                })),
-                                                        )
-                                                    })
-                                                    .when(is_error && !has_update && latest_ver_clean.is_empty(), |r| {
-                                                        r.child(
-                                                            std_button("about-retry-dl-err", i18n::tr_zh_str("重试下载"), BTN_H_COMPACT)
-                                                                .outline()
-                                                                .icon(t3k_btn_icon("download"))
-                                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                                    this.invoke_host_action_and_refresh(
-                                                                        "app.downloadUpdate",
-                                                                        json!({}),
-                                                                        i18n::tr_zh_str("已开始后台下载并校验新版本安装包"),
                                                                         "about",
                                                                         cx,
                                                                     );

@@ -719,7 +719,7 @@ impl ClipboardAppView {
         let (show_po, can_top, can_up, can_down) =
             context_menu_pin_order_flags(&self.items, row, self.trash.trash_mode);
         let menu_w = self.sc(236.0);
-        let menu_h = self.sc(if show_po { 340.0 } else { 252.0 });
+        let menu_h = self.sc(if show_po { 488.0 } else { 398.0 });
         let clamped_x = x.clamp(8.0, (self.window_width - menu_w - 8.0).max(8.0));
         let clamped_y = y.clamp(8.0, (self.window_height - menu_h - 8.0).max(8.0));
         self.ctx_menu = ContextMenuState {
@@ -755,6 +755,11 @@ impl ClipboardAppView {
             return;
         }
         match action {
+            "sendPhone"=>emit_clipboard_action("sendPhone",json!({"id":id})),
+            "protectText"=>if let Some(item)=self.items.iter().find(|i|i.id==id&&i.kind=="text"){
+                emit_clipboard_action("protectText",json!({"id":id,"updatedAt":item.updated_at}));
+            },
+            "maskCopy"|"maskPaste"=>emit_clipboard_action("pasteItem",json!({"id":id,"autoPaste":action=="maskPaste","redacted":true})),
             "paste" => self.activate_item_by_id(id, Some(false), None, cx),
             "pastePlain" => self.activate_item_by_id(id, Some(true), None, cx),
             "copy" => self.activate_item_by_id(id, None, Some(false), cx),

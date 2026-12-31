@@ -63,6 +63,20 @@ use super::primitives::*;
 use super::state::SettingsAppView;
 
 impl SettingsAppView {
+    pub(super) fn open_dev_toolbox(&mut self, cx: &mut Context<Self>) {
+        if !self.active_plugins.contains("dev_toolbox") {
+            self.toast_text = Some((i18n::tr_zh_str("请先启用此模块"), true));
+            cx.notify();
+            return;
+        }
+        self.invoke_host_action(
+            "devToolbox.open",
+            json!({}),
+            i18n::tr_zh_str("正在打开开发工具箱"),
+            cx,
+        );
+    }
+
     pub(super) fn trigger_schema_action(
         &mut self,
         def: &'static SettingDef,
@@ -70,6 +84,7 @@ impl SettingsAppView {
         cx: &mut Context<Self>,
     ) {
         match (def.id, secondary) {
+            ("dev-open", false) => self.open_dev_toolbox(cx),
             ("gen-act-config-io", false) => {
                 self.invoke_host_action(
                     "config.export",
@@ -276,7 +291,10 @@ impl SettingsAppView {
         let modified = is_modified(&self.domains, def);
         let dep_eval = evaluate_dependency(&self.domains, def);
         let policy_locked = self.is_def_policy_locked(def);
+        let update_locked = matches!(def.id, "gen-check-updates" | "gen-auto-dl")
+            && self.update_state.get("updatesEnabledForBuild").and_then(Value::as_bool) != Some(true);
         let dep_disabled_hint: Option<SharedString> = match evaluate_dependency_hints(&self.domains, def) {
+            _ if update_locked => Some(i18n::tr_zh_str("当前环境不可自动更新").into()),
             Some((h_zh, h_en)) if !h_zh.is_empty() || !h_en.is_empty() => {
                 Some(i18n::t_or("", h_zh, h_en))
             }
@@ -356,6 +374,19 @@ impl SettingsAppView {
                     .on_change(cx.listener(move |this, checked, _, cx| {
                         this.commit_setting(def, json!(*checked), cx);
                     }))
+                    .into_any_element()
+            }
+            ControlKind::IntStepper if def.domain == "dev_toolbox" => {
+                let input = self.ensure_setting_input(
+                    def, &resolve_setting_display_string(&val), window, cx,
+                );
+                h_flex()
+                    .gap(px(8.0))
+                    .items_center()
+                    .text_size(fpx(crate::typography::TYPE_CAPTION))
+                    .text_color(pal.text_muted)
+                    .child(ltr_isolate(&format!("{}–{}", def.min_val, def.max_val)))
+                    .child(div().w(px(88.0)).child(t3k_input(&input, BTN_H_COMPACT)))
                     .into_any_element()
             }
             ControlKind::IntStepper => {
@@ -919,7 +950,7 @@ impl SettingsAppView {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let dft = default_value(def);
                                 if let Some(inp) = this.text_inputs.get(def.id).cloned() {
-                                    let s = dft.as_str().unwrap_or("").to_string();
+                                    let s = resolve_setting_display_string(&dft);
                                     this.text_input_last_backend
                                         .insert(def.id.to_string(), s.clone());
                                     inp.update(cx, |st, cx| st.set_value(s, window, cx));

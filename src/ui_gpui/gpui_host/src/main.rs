@@ -1478,8 +1478,10 @@ fn register_shutdown_priority() {
 }
 
 fn main() {
+    if let Some(code) = views::dev_toolbox::hosts_save_helper() {
+        std::process::exit(code);
+    }
     register_shutdown_priority();
-
     // 5ms 无头零 GPU 快捷入待办模式（当 GPUI 宿主已退场归 0 MB 时供动作流/超级面板瞬时写库不拉起界面）
     if let Some(raw_json) = parse_flag_value("--quick-add-json") {
         let ok = serde_json::from_str::<Value>(&raw_json)
@@ -1522,7 +1524,16 @@ fn main() {
 
     let rx = init_command_channel();
     let standalone = parse_standalone_mode();
-    let pipe_outcome = try_connect_parent_pipe_detailed(&diag);
+    let toolbox = standalone.as_deref() == Some("dev_toolbox");
+    let _instance = if toolbox {
+        let Some(instance) = views::dev_toolbox::claim_instance() else { return; };
+        Some(instance)
+    } else { None };
+    let pipe_outcome = if toolbox {
+        host_router::PipeConnectOutcome::NotRequested
+    } else {
+        try_connect_parent_pipe_detailed(&diag)
+    };
     let boot_action = resolve_gpui_host_boot_action(
         &pipe_outcome,
         standalone.as_deref(),
@@ -1589,6 +1600,11 @@ fn main() {
                     }
                 })
                 .detach();
+            }
+
+            if toolbox {
+                views::dev_toolbox::open(initial_dark, initial_accent, cx);
+                return;
             }
 
             let wins = Rc::new(RefCell::new(OpenWindows::default()));

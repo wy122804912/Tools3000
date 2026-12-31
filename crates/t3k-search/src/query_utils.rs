@@ -388,7 +388,8 @@ pub const fn is_pipe_transient_busy_error(win32_error: u32) -> bool {
 pub fn normalize_default_search_category(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     const ALLOWED: &[&str] = &[
-        "all", "app", "file", "folder", "bookmark", "system", "doc", "image", "video", "audio",
+        "all", "wechat", "app", "file", "folder", "bookmark", "system", "content", "doc",
+        "image", "video", "audio",
         "code", "archive", "shortcut",
     ];
     if ALLOWED.contains(&lower.as_str()) {

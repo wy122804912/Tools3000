@@ -187,6 +187,12 @@ pub struct SearchSettingsSnapshot {
     pub enable_apps_and_commands: bool,
     pub ranking_profile: RankingProfile,
     pub default_category: String,
+    #[serde(default)]
+    pub wechat_files_path: String,
+    #[serde(default)]
+    pub clear_query_on_show: bool,
+    #[serde(default, flatten)]
+    pub presentation: serde_json::Map<String, Value>,
     pub default_pinned_search_id: String,
     pub max_results: usize,
     pub disabled_result_types: Vec<String>,
@@ -217,6 +223,71 @@ pub struct SearchSettingsSnapshot {
     pub memory_mode: String,
 }
 
+impl SearchSettingsSnapshot {
+    // GPUI sends small patches. Keep unrelated preferences when saving the next snapshot.
+    fn apply_presentation(&mut self, obj: &serde_json::Map<String, Value>) {
+        if let Some(path) = obj.get("wechatFilesPath").and_then(Value::as_str) {
+            let path = path.trim();
+            if path.is_empty() || (!path.contains('\0') && std::path::Path::new(path).is_absolute()) {
+                self.wechat_files_path = path.to_owned();
+            }
+        }
+        if let Some(clear) = obj.get("clearQueryOnShow").and_then(Value::as_bool) {
+            self.clear_query_on_show = clear;
+        }
+        for (key, value) in obj {
+            let valid = match key.as_str() {
+                "matchPath" | "caseSensitive" | "hideOnBlur" | "hideOnOpen"
+                | "autoScopeActiveFolder" | "keepWindowResident" | "liveRefreshEnabled"
+                | "excludeHidden" | "excludeSystem" | "excludeSystemMetadata"
+                | "explorerTypeToSearch" | "autoBypassFullscreen" | "takeoverWinS"
+                | "stopServiceOnExit" => value.is_boolean(),
+                "defaultSearchMode" | "iconStyle" | "previewShortcut" | "pinnedSortMode" => {
+                    value.is_string()
+                }
+                "enabledDrives" | "customContentFormats" | "disabledContentFormats" => {
+                    value.as_array().is_some_and(|a| a.iter().all(Value::is_string))
+                }
+                "idleTrimMinutes" | "idleStopMinutes" => value.is_u64(),
+                "uiPreferences" => {
+                    if let Some(patch) = value.as_object() {
+                        let entry = self.presentation.entry(key.clone()).or_insert_with(|| json!({}));
+                        if let Some(prefs) = entry.as_object_mut() {
+                            prefs.extend(patch.clone());
+                        }
+                    }
+                    continue;
+                }
+                _ => false,
+            };
+            if valid {
+                self.presentation.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+#[test]
+fn wechat_search_settings_merge_incremental_preferences() {
+    let mut cfg = SearchSettingsSnapshot::default();
+    let path = std::env::temp_dir().join("WeChat Files");
+    for patch in [
+        json!({"wechatFilesPath":path, "uiPreferences":{"categoryOrder":["wechat","all"]}}),
+        json!({"hideOnOpen":true, "clearQueryOnShow":true, "uiPreferences":{"density":"compact"}}),
+        json!({"wechatFilesPath":"../invalid", "hideOnOpen":null, "pipeToken":"ignored"}),
+    ] {
+        cfg.apply_presentation(patch.as_object().unwrap());
+    }
+    let saved = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(saved["wechatFilesPath"], json!(path));
+    assert_eq!(saved["hideOnOpen"], true);
+    assert_eq!(saved["clearQueryOnShow"], true);
+    assert_eq!(saved["uiPreferences"]["categoryOrder"][0], "wechat");
+    assert_eq!(saved["uiPreferences"]["density"], "compact");
+    assert!(saved.get("pipeToken").is_none());
+    assert_eq!(normalize_default_search_category("WeChat"), "wechat");
+}
+
 fn default_folder_file_order() -> String {
     "folders_first".to_string()
 }
@@ -242,6 +313,9 @@ impl Default for SearchSettingsSnapshot {
             enable_apps_and_commands: true,
             ranking_profile: RankingProfile::BalancedFrecency,
             default_category: "all".to_string(),
+            wechat_files_path: String::new(),
+            clear_query_on_show: false,
+            presentation: Default::default(),
             default_pinned_search_id: String::new(),
             max_results: 100,
             disabled_result_types: Vec::new(),
@@ -805,6 +879,7 @@ fn apply_settings_update(
     if let Some(v) = obj.get("rankingProfile").and_then(Value::as_str) {
         cfg.ranking_profile = RankingProfile::parse(v);
     }
+    cfg.apply_presentation(obj);
     if let Some(v) = obj.get("defaultCategory").and_then(Value::as_str) {
         cfg.default_category = normalize_default_search_category(v);
     }

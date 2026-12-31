@@ -49,8 +49,10 @@ static GLOBAL_LOGGER: OnceLock<ServiceLogger> = OnceLock::new();
 impl ServiceLogger {
     pub fn init(log_dir: Option<PathBuf>, console_mirror: bool) {
         let dir = log_dir.unwrap_or_else(default_log_dir);
-        let _ = fs::create_dir_all(&dir);
         let base_path = dir.join("Tools3000_Service.log");
+        if !ensure_directory_safe_no_reparse(&dir) || path_contains_reparse_point(&base_path) {
+            return;
+        }
         let current_size = fs::metadata(&base_path).map(|m| m.len()).unwrap_or(0);
         let _ = GLOBAL_LOGGER.set(Self {
             inner: Mutex::new(LogState {
@@ -151,12 +153,6 @@ pub fn resolve_service_db_path_with(
     namespace: &RuntimeNamespace,
 ) -> Option<PathBuf> {
     if is_local_system {
-        if let Some(dir) = exe_dir.and_then(detect_portable_data_dir)
-            && !path_contains_reparse_point(&dir)
-            && ensure_directory_safe_no_reparse(&dir)
-        {
-            return Some(dir.join(SERVICE_DB_FILENAME));
-        }
         // LocalSystem 默认落盘至 %ProgramData%\<ns>\Tools3000.db
         if let Ok(raw) = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_CREATE, None) } {
             let path_str = unsafe { raw.to_string().unwrap_or_default() };
@@ -199,22 +195,10 @@ pub fn resolve_service_db_path_with(
         }
     }
 
-    // 4. 可执行文件同级便携目录
-    if let Some(portable_dir) = exe_dir.and_then(detect_portable_data_dir) {
-        let _ = fs::create_dir_all(&portable_dir);
-        return Some(portable_dir.join(SERVICE_DB_FILENAME));
-    }
-
-    // 5. 默认用户 %LOCALAPPDATA%\<prefix>
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA")
-        && !local_app.trim().is_empty()
-    {
-        let dir = PathBuf::from(local_app).join(&namespace.prefix);
-        let _ = fs::create_dir_all(&dir);
-        return Some(dir.join(SERVICE_DB_FILENAME));
-    }
-
-    None
+    // 4. Desktop builds always use a portable data root, including first launch.
+    let exe_dir = exe_dir?;
+    let dir = detect_portable_data_dir(exe_dir).unwrap_or_else(|| exe_dir.join("data"));
+    ensure_directory_safe_no_reparse(&dir).then(|| dir.join(SERVICE_DB_FILENAME))
 }
 
 /// 运行期读取真实环境解析服务数据库路径。

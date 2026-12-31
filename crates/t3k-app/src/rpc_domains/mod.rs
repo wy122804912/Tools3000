@@ -161,6 +161,10 @@ pub const ASYNC_RPC_METHODS: &[&str] = &[
     "windowManager.browseExecutable",
     "windowManager.browseFolder",
     // 同源防阻塞：剪贴板历史查询与 OLE 拖放纳入异步池
+    "clipboard.setDriveSync",
+    "devToolbox.open",
+    "devToolbox.updateSettings",
+    "clipboard.setLanSync","clipboard.createLanPair","clipboard.lanSendFile","clipboard.lanSendPath","clipboard.lanSendText","clipboard.lanSendItem",
     "clipboard.queryItems",
     "clipboard.queryTrash",
     "clipboard.startOleDrag",
@@ -171,6 +175,7 @@ pub const ASYNC_RPC_METHODS: &[&str] = &[
 
 /// 向 `HostCompositionRoot` 注册全部 204 条 `main` 补齐路由 + R3 新增合规/审批/拖拽路由。
 pub fn register_all(root: &HostCompositionRoot) -> Result<(), String> {
+    crate::personal::register(root)?;
     system_ops::register(root)?;
     auto_theme_ops::register(root)?;
     update_ops::register(root)?;

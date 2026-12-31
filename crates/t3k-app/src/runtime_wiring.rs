@@ -132,6 +132,25 @@ pub struct P1RuntimeCoordinator {
     shutting_down: AtomicBool,
 }
 
+pub(crate) fn connect_persistence(
+    store: &Arc<ConfigStore>,
+    mgr: &Arc<PersistedConfigManager>,
+) {
+    let source = Arc::downgrade(store);
+    let mgr = Arc::clone(mgr);
+    store.on_change(move |key| {
+        let Some(cfg) = source.upgrade() else { return };
+        if key == WILDCARD_NOTIFICATION_KEY || !key.starts_with('/') {
+            let _ = mgr.replace_snapshot(cfg.snapshot());
+            let _ = mgr.flush();
+        } else if let Some(value) = cfg.get_value(key) {
+            let _ = mgr.set_value(key, value);
+        } else {
+            let _ = mgr.remove(key);
+        }
+    });
+}
+
 impl P1RuntimeCoordinator {
     /// 初始化 P1 运行期协调器（与 `HostCompositionRoot`、`HostSupervisor` 共享全部单一事实源状态实例）。
     #[allow(clippy::too_many_arguments)]
@@ -169,20 +188,7 @@ impl P1RuntimeCoordinator {
             let _ = config_store.replace_root(disk_snap, WILDCARD_NOTIFICATION_KEY);
             let mgr_arc = Arc::new(mgr);
 
-            let mgr_sync = Arc::clone(&mgr_arc);
-            let cfg_src = Arc::clone(&config_store);
-            let _ = config_store.on_change(move |key| {
-                if key == WILDCARD_NOTIFICATION_KEY || !key.starts_with('/') {
-                    let _ = mgr_sync
-                        .store()
-                        .replace_root(cfg_src.snapshot(), WILDCARD_NOTIFICATION_KEY);
-                    let _ = mgr_sync.flush();
-                    return;
-                }
-                if let Some(val) = cfg_src.get_value(key) {
-                    let _ = mgr_sync.set_value(key, val);
-                }
-            });
+            connect_persistence(&config_store, &mgr_arc);
             Some(mgr_arc)
         };
         sync_atomic_stats_from_config_store(&config_store, &stats);
@@ -253,7 +259,18 @@ impl P1RuntimeCoordinator {
         } else {
             data_dir.join("clipboard")
         };
-        let clipboard_mgr = Arc::new(ClipboardManager::open(clip_dir, event_bus));
+        let clipboard_mgr = Arc::new(if probe_mode {
+            ClipboardManager::open(clip_dir, event_bus)
+        } else {
+            let _ = crate::vault::bind(&clip_dir);
+            let mgr = ClipboardManager::open_filtered(
+                clip_dir,
+                event_bus,
+                Some(crate::personal::filter),
+            );
+            mgr.install_protection(crate::vault::protected_text);
+            mgr
+        });
         // 启动时立即从 config_store (/clipboard 及 /plugins/clipboard/enabled) 回灌剪贴板设置，杜绝默认值覆盖
         if let Some(clip_cfg) = config_store.get_value("/clipboard") {
             let _ = clipboard_mgr.hydrate_from_config_value(&clip_cfg);
@@ -477,7 +494,7 @@ impl P1RuntimeCoordinator {
         // 配置变更联动 R3.1 热键、工作流热键、手势触发角与视觉广播
         let c_watch = Arc::clone(&coord);
         let _ = coord.config_store.on_change(move |key| {
-            if key == WILDCARD_NOTIFICATION_KEY || key.starts_with("/features/") || key.starts_with("/ocr/") || key.starts_with("/hotkeys/") || key.starts_with("/plugins/capture") {
+            if key == WILDCARD_NOTIFICATION_KEY || key.starts_with("/features/") || key.starts_with("/ocr/") || key.starts_with("/hotkeys/") || key.starts_with("/plugins/capture") || key.starts_with("/dev_toolbox") || key.starts_with("/plugins/dev_toolbox") {
                 c_watch.sync_hotkeys_from_config();
             }
             if key == WILDCARD_NOTIFICATION_KEY || key.starts_with("/hotkeys/") || key.starts_with("/actions/") {
@@ -603,6 +620,7 @@ impl P1RuntimeCoordinator {
             return Ok(());
         }
         self.bound_hwnd.store(hwnd.0 as isize, Ordering::Release);
+        crate::personal::start(self);
 
         // 1. Shell_NotifyIconW 托盘挂载（先从 ConfigStore 回灌左键动作/主题/语种 + 多主题高 DPI 图标 + 失败 2000ms 自愈）
         self.sync_tray_settings_from_config();
@@ -1489,6 +1507,20 @@ impl P1RuntimeCoordinator {
                 HotkeyDef::from_str_def(configured).unwrap_or_default()
             }
         };
+        let weak = Arc::downgrade(self);
+        let name = crate::personal::HOTKEY;
+        hk_mgr.set_hotkey_feature_enabled(name, crate::personal::enabled(&self.config_store));
+        hk_mgr.register_hotkey(
+            name,
+            self.toolbox_hotkey(),
+            Arc::new(move || {
+                if let Some(coord) = weak.upgrade() {
+                    crate::personal::open(&coord);
+                }
+            }),
+            false,
+            false,
+        );
         for spec in &NAMED_GLOBAL_HOTKEY_CATALOG {
             let cfg_ptr = format!("/hotkeys/{}", spec.name);
             let configured = self
@@ -1532,9 +1564,22 @@ impl P1RuntimeCoordinator {
         runtime_inbound::dispatch_named_hotkey_action(self, name);
     }
 
+    fn toolbox_hotkey(&self) -> HotkeyDef {
+        let value = self.config_store
+            .get_value(&format!("/hotkeys/{}", crate::personal::HOTKEY))
+            .unwrap_or_else(|| json!("Ctrl+Alt+J"));
+        HotkeyDef::from_str_def(value.as_str().unwrap_or("")).unwrap_or_default()
+    }
+
     pub fn sync_hotkeys_from_config(&self) {
         if let Some(hk) = self.hotkey_manager() {
             hk.sync_policies_from_config(&self.config_store);
+            let name = crate::personal::HOTKEY;
+            hk.set_hotkey_feature_enabled(name, crate::personal::enabled(&self.config_store));
+            let def = self.toolbox_hotkey();
+            if hk.snapshot_entry(name).is_some_and(|s| s.def != def) {
+                let _ = hk.rebind_hotkey(name, def, false);
+            }
         }
     }
 
@@ -1975,8 +2020,16 @@ impl P1RuntimeCoordinator {
     }
 
     /// 退出 / `0x280` 关机刷盘：脱钩、恢复全部托盘最小化外部窗、刷清磁盘配置与统计、停止子域（严守 `DEMAND_START`）。
+    pub(crate) fn personal_shutdown(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
     pub fn shutdown_and_flush(&self, is_os_shutdown: bool) {
         self.shutting_down.store(true, Ordering::Release);
+        if !self.probe_mode {
+            crate::drive::stop();
+            crate::lan::stop();
+            crate::vault::lock();
+        }
         self.overlay_host_running.store(false, Ordering::Release);
         self.overlay_watcher_gen.fetch_add(1, Ordering::AcqRel);
         self.uninstall_win32_hooks(is_os_shutdown);

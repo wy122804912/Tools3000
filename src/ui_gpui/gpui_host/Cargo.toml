@@ -11,6 +11,14 @@ name = "Tools3000_GpuiHost"
 path = "src/main.rs"
 
 [dependencies]
+shlex = "2.0.1"
+base64 = "0.22.1"
+getrandom = "0.3.4"
+unicode-segmentation = "1.14"
+qrcode = { version = "0.14.1", default-features = false, features = ["image"] }
+rqrr = "0.10"
+percent-encoding = "2.3.2"
+regex = "1.13.2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # 注意：gpui-kit 1.x 中 "gpui-pre" feature 仅保留兼容性命名，实际指向官方独立 crate gpui =0.3.0 + gpui_platform =0.3.0
 gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
@@ -33,7 +41,13 @@ windows = { workspace = true, features = [
     "Win32_Storage_FileSystem",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
@@ -55,3 +69,4 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+rust_xlsxwriter = "0.107.0"

@@ -60,7 +60,32 @@ serde.workspace = true
 serde_json.workspace = true
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 png = "0.17"
+aes-gcm = "0.11.1"
+pbkdf2 = "0.13"
+sha2 = "0.11.3"
+sha1_smol = "1"
+hmac = "0.13.0"
+hex = "0.4"
+httparse = "1"
+url = "2.5"
+csv = "1.4"
+getrandom = "0.4"
+zeroize = "1.9"
+base64 = "0.22"
+windows-sys = { version = "0.61.2", features = [
+ "Win32_Foundation", "Win32_Security", "Win32_Security_Authentication_Identity",
+ "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_System_Com",
+ "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_System_Threading",
+ "Win32_System_DataExchange", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation",
+ "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs",
+ "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem",
+ "Win32_NetworkManagement_IpHelper","Win32_Networking_WinSock"
+]}
 windows = { package = "windows", version = "0.101.0", features = [
+    "Security_Credentials_UI",
+    "Win32_UI_Controls_Dialogs", "Win32_Graphics_Gdi", "Win32_System_Shutdown",
+    "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock",
+    "Win32_System_WinRT",
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Media_Multimedia",

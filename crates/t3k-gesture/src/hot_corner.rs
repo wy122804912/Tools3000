@@ -1031,7 +1031,7 @@ pub fn hotcorner_action_to_json(cfg: &HotCornerConfig) -> Value {
     if let Some(cmd) = BuiltinCommand::parse_str(stripped) {
         return json!({
             "actionType": "builtin",
-            "commandIndex": cmd as i32,
+            "commandIndex": cmd.to_cpp_index(),
             "keyStroke": "",
             "commandParam": cfg.command_param,
             "raw": raw,
@@ -1071,7 +1071,7 @@ pub fn parse_hotcorner_action_json(value: &Value) -> Option<HotCornerConfig> {
             .unwrap_or(trimmed);
         if let Some(cmd) = BuiltinCommand::parse_str(stripped) {
             return Some(HotCornerConfig {
-                action: (cmd as i32).to_string(),
+                action: cmd.to_cpp_index().to_string(),
                 command_param: String::new(),
             });
         }
@@ -1082,7 +1082,7 @@ pub fn parse_hotcorner_action_json(value: &Value) -> Option<HotCornerConfig> {
         if idx == -1 {
             return Some(HotCornerConfig::default());
         }
-        BuiltinCommand::from_index(idx)?;
+        BuiltinCommand::from_cpp_index(idx)?;
         return Some(HotCornerConfig {
             action: idx.to_string(),
             command_param: String::new(),
@@ -1105,7 +1105,7 @@ pub fn parse_hotcorner_action_json(value: &Value) -> Option<HotCornerConfig> {
                 if idx == -1 {
                     return Some(HotCornerConfig::default());
                 }
-                BuiltinCommand::from_index(idx)?;
+                BuiltinCommand::from_cpp_index(idx)?;
                 return Some(HotCornerConfig {
                     action: idx.to_string(),
                     command_param: obj
@@ -1385,5 +1385,24 @@ mod tests {
         assert!(confirmed.should_show_indicator);
         assert!(confirmed.triggered.is_some());
         assert!(confirmed.pulsed);
+    }
+}
+
+#[test]
+fn portable_corner_actions_survive_repeated_loads() {
+    for (alias, idx) in [("capture", 10), ("search", 16)] {
+        let mut value = json!({"action": alias});
+        for _ in 0..4 {
+            let cfg = parse_hotcorner_action_json(&value).unwrap();
+            assert_eq!(cfg.action, idx.to_string());
+            value = hotcorner_action_to_json(&cfg);
+            assert_eq!(value["commandIndex"], idx);
+        }
+    }
+    for idx in 0..=64 {
+        if BuiltinCommand::from_cpp_index(idx).is_some() {
+            let cfg = parse_hotcorner_action_json(&json!(idx)).unwrap();
+            assert_eq!(hotcorner_action_to_json(&cfg)["commandIndex"], idx);
+        }
     }
 }

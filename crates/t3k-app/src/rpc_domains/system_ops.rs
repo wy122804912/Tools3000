@@ -1169,6 +1169,11 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         check_and_set_pointer(&comp_plug, &cfg_plug, &sync_plug, "plugins.setEnabled", &ptr, json!(enabled))?;
         // 同步兼容历史别名键（dialogenhancer / remote）及对应域总开关，防止新旧键位脑裂
         match canonical_id {
+            "dev_toolbox" => {
+                let _ = cfg_plug.set_value("/dev_toolbox/enabled", json!(enabled));
+                sync_plug.on_config_key_changed("/dev_toolbox/enabled");
+                coord_plug.flush_persisted_config_now();
+            }
             "dialog_enhancer" => {
                 let _ = cfg_plug.set_value("/plugins/dialogenhancer/enabled", json!(enabled));
                 let _ = cfg_plug.set_value("/dialog/enabled", json!(enabled));

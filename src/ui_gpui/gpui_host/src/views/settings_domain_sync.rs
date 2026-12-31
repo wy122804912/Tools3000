@@ -38,6 +38,7 @@ pub(super) const GLOBAL_QUERY_HYDRATION_DOMAINS: &[&str] = &[
     "spotlight",
     "screenAnnotator",
     "remote",
+    "dev_toolbox",
 ];
 
 fn hydration_flag_key(canon: &str) -> String {
@@ -114,6 +115,10 @@ impl SettingsAppView {
                     self.fetch_rpc_into("_dlg_mems", "dialog.getAppMemories", json!({}), cx);
                     self.fetch_rpc_into("_dlg_black", "dialog.getBlacklist", json!({}), cx);
                 }
+            }
+            "dev_toolbox" => {
+                self.fetch_rpc_into("dev_toolbox", "devToolbox.getSettings", json!({}), cx);
+                self.fetch_rpc_into("_plugins", "plugins.getAll", json!({}), cx);
             }
             "clipboard" => {
                 self.fetch_rpc_into("clipboard", "clipboard.getSettings", json!({}), cx);
@@ -254,6 +259,7 @@ pub(super) fn normalize_sync_domain_name(raw: &str) -> Option<&'static str> {
         "translate" => Some("translate"),
         "search" => Some("search"),
         "dialog" | "dialog_enhancer" | "dialogEnhancer" => Some("dialog"),
+        "dev_toolbox" | "devToolbox" => Some("dev_toolbox"),
         "clipboard" => Some("clipboard"),
         "keycast" => Some("keycast"),
         "spotlight" => Some("spotlight"),
@@ -287,6 +293,7 @@ pub(super) fn pages_consuming_sync_domain(domain: &str) -> &'static [&'static st
         Some("translate") => &["ocr"],
         Some("search") => &["search", "hotkeys", "performance"],
         Some("dialog") => &["dialog_enhancer"],
+        Some("dev_toolbox") => &["dev_toolbox", "plugins", "hotkeys"],
         Some("clipboard") => &["clipboard"],
         Some("keycast") => &["keycast"],
         Some("spotlight") => &["spotlight"],
@@ -344,6 +351,7 @@ pub(super) fn sync_domain_cache_keys(domain: &str) -> &'static [&'static str] {
         Some("translate") => &["translate"],
         Some("search") => &["search", "_search_status"],
         Some("dialog") => &["dialog", "_dlg_favs", "_dlg_mems", "_dlg_black"],
+        Some("dev_toolbox") => &["dev_toolbox"],
         Some("clipboard") => &["clipboard", "_clip_stats"],
         Some("keycast") => &["keycast"],
         Some("spotlight") => &["spotlight"],
@@ -392,7 +400,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sync_domain_consumer_matrix_covers_all_23_domains_and_aliases() {
+    fn sync_domain_consumer_matrix_covers_all_domains_and_aliases() {
         assert_eq!(pages_consuming_sync_domain("capture"), &["capture", "hotkeys"]);
         assert_eq!(pages_consuming_sync_domain("recording"), &["capture"]);
         assert_eq!(pages_consuming_sync_domain("ocr"), &["ocr", "capture"]);
@@ -403,6 +411,8 @@ mod tests {
         );
         assert_eq!(pages_consuming_sync_domain("dialog"), &["dialog_enhancer"]);
         assert_eq!(pages_consuming_sync_domain("clipboard"), &["clipboard"]);
+        assert_eq!(pages_consuming_sync_domain("devToolbox"), &["dev_toolbox", "plugins", "hotkeys"]);
+        assert_eq!(sync_domain_cache_keys("dev_toolbox"), &["dev_toolbox"]);
         assert_eq!(pages_consuming_sync_domain("keycast"), &["keycast"]);
         assert_eq!(pages_consuming_sync_domain("spotlight"), &["spotlight"]);
         assert_eq!(pages_consuming_sync_domain("screenAnnotator"), &["spotlight"]);

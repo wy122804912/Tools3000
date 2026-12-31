@@ -1,7 +1,7 @@
 //! `t3k-app` 全域不可变工程常量（零硬编码魔术字面量，单一事实源）。
 
 /// 当前主宿主构建版本号（与工作区包版本同步）。
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const APP_VERSION: &str = t3k_update::CURRENT_APP_VERSION;
 
 /// 主宿主归属模块标识（供组合根核心 RPC 路由归属审计使用）。
 pub const HOST_CORE_OWNER_ID: &str = "host_core";

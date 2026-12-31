@@ -485,6 +485,20 @@ impl HistoryRegistry {
         Self::default()
     }
 
+    /// Only the authenticated SID of the desktop process owns the original flat CSVs.
+    /// Other accounts keep independent buckets resolved with their impersonation tokens.
+    pub fn with_portable_owner(root: PathBuf, process_sid: &str) -> Self {
+        let mut buckets = HashMap::new();
+        let owner = normalize_sid_key(process_sid);
+        if !owner.is_empty() {
+            buckets.insert(owner, Arc::new(UserHistoryBucket::new(Some(root))));
+        }
+        Self {
+            buckets: RwLock::new(buckets),
+            override_root_dir: RwLock::new(None),
+        }
+    }
+
     /// 供隔离测试注入基础目录（按 `client_sid` 创建独立子目录）。
     pub fn with_override_root(root: PathBuf) -> Self {
         Self {
@@ -694,4 +708,20 @@ pub fn parse_search_history_csv(csv: &str) -> Vec<SearchHistoryItem> {
         }
     }
     out
+}
+
+#[test]
+fn portable_csv_paths_are_only_assigned_to_the_process_sid() {
+    let dir = PathBuf::from("offline-test").join("service_user_data");
+    let reg = HistoryRegistry::with_portable_owner(dir.clone(), "S-1-5-21-100");
+    let owner = reg.bucket_for("s-1-5-21-100");
+    let paths = owner.state.lock().unwrap();
+    assert_eq!(paths.run_csv_path, Some(dir.join("Run History.csv")));
+    assert_eq!(paths.search_csv_path, Some(dir.join("Search History.csv")));
+    for other in ["S-1-5-21-200", ""] {
+        let bucket = reg.bucket_for(other);
+        assert!(!Arc::ptr_eq(&owner, &bucket));
+        let paths = bucket.state.lock().unwrap();
+        assert!(paths.run_csv_path.is_none() && paths.search_csv_path.is_none());
+    }
 }

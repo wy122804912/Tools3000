@@ -54,6 +54,7 @@ pub struct ClipboardSettings {
     pub hide_on_pin: bool,
     pub keep_open_after_drag: bool,
     pub single_click_paste: bool,
+    pub clear_query_on_show: bool,
     pub auto_focus_search_on_show: bool,
     pub list_density: String,
     pub remember_density_per_category: bool,
@@ -109,6 +110,7 @@ impl Default for ClipboardSettings {
             hide_on_pin: true,
             keep_open_after_drag: true,
             single_click_paste: false,
+            clear_query_on_show: false,
             auto_focus_search_on_show: false,
             list_density: "comfortable".to_string(),
             remember_density_per_category: false,
@@ -169,6 +171,7 @@ pub struct ReannotatedImageIngestResult {
 pub struct ClipboardManager {
     data_dir: PathBuf,
     store: Mutex<ClipboardStore>,
+    protected_text: std::sync::OnceLock<fn(&str)->bool>,
     settings: Mutex<ClipboardSettings>,
     event_bus: Arc<EventBus>,
     debounce_gate: ClipboardDebounceGate,
@@ -178,12 +181,23 @@ pub struct ClipboardManager {
 impl ClipboardManager {
     /// 打开指定数据目录（自动加载 `history.t3k` V1~V5 持久化存储）。
     pub fn open(data_dir: PathBuf, event_bus: Arc<EventBus>) -> Self {
+        Self::open_filtered(data_dir, event_bus, None)
+    }
+
+    /// Apply vault exclusions before deduplication or retention can mutate the snapshot.
+    pub fn open_filtered(
+        data_dir: PathBuf,
+        event_bus: Arc<EventBus>,
+        filter: Option<tools3000_clipboard_rs::store::PasswordFilter>,
+    ) -> Self {
         let settings = ClipboardSettings::default();
-        let mut store = ClipboardStore::open_with_dedup(data_dir.clone(), settings.dedup_enabled);
+        let mut store =
+            ClipboardStore::open_with_options(data_dir.clone(), settings.dedup_enabled, filter);
         store.set_trash_policy(settings.trash_retention_days, DEFAULT_TRASH_MAX_ITEMS);
         Self {
             data_dir,
             store: Mutex::new(store),
+            protected_text: std::sync::OnceLock::new(),
             settings: Mutex::new(settings),
             event_bus,
             debounce_gate: ClipboardDebounceGate::new(CLIPBOARD_DEBOUNCE_MS),
@@ -279,6 +293,15 @@ impl ClipboardManager {
     }
 
     /// 采集纯文本（含可选 HTML / RTF 富文本旁路文件与录制态自动入队）。
+    pub fn install_protection(&self, check: fn(&str)->bool) {
+        let _ = self.protected_text.set(check);
+    }
+    pub fn is_protected(&self,text:&str)->bool {
+        self.protected_text.get().is_some_and(|check| check(text))
+    }
+    pub fn with_store<T>(&self, op:impl FnOnce(&mut ClipboardStore)->T)->T{
+        op(&mut self.store.lock().unwrap_or_else(|p|p.into_inner()))
+    }
     pub fn ingest_text(
         &self,
         text: &str,
@@ -290,6 +313,7 @@ impl ClipboardManager {
         if !s.enabled || is_excluded_process_name(source_app, &s.excluded_apps) {
             return 0;
         }
+        if self.is_protected(text) {return 0;}
         let html_file = self.write_optional_side_blob(html_bytes, "html");
         let rtf_file = self.write_optional_side_blob(rtf_bytes, "rtf");
 
@@ -811,6 +835,7 @@ impl ClipboardManager {
     }
 
     pub fn update_item_text(&self, id: u64, new_text: &str) -> bool {
+        if self.is_protected(new_text) {return false;}
         let ok = self
             .store
             .lock()
@@ -1213,6 +1238,9 @@ impl ClipboardModule {
             .and_then(Value::as_bool)
         {
             cur.auto_focus_search_on_show = v;
+        }
+        if let Some(v)=payload.get("clearQueryOnShow").and_then(Value::as_bool){
+            cur.clear_query_on_show=v;
         }
         if let Some(v) = payload.get("showPreviewPane").and_then(Value::as_bool) {
             cur.show_preview_pane = v;

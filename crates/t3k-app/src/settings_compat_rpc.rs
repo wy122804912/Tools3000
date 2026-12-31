@@ -1428,6 +1428,7 @@ pub(crate) fn register_settings_compat_routes(root: &HostCompositionRoot) -> Res
     root.register_host_fn("plugins.getAll", move |_req| {
         const BUILTINS: &[(&str, &str, &[&str], &str, bool)] = &[
             ("capture", "截图、贴图与录屏", &["/capture/enabled"], "Tools3000_Overlay.exe", true),
+            ("dev_toolbox", "开发工具箱", &["/dev_toolbox/enabled"], "Tools3000_GpuiHost.exe", false),
             ("clipboard", "历史剪贴板", &["/clipboard/enabled"], "Tools3000.exe", true),
             ("todo", "待办清单 (To Do)", &["/todo/enabled"], "Tools3000_GpuiHost.exe", true),
             ("gesture", "鼠标手势与触发角", &["/gesture/enabled"], "Tools3000.exe", true),
@@ -1923,7 +1924,7 @@ pub(crate) mod tests {
         assert!(p_resp.ok);
         let plugins = p_resp.data.unwrap();
         let arr = plugins.as_array().expect("plugins.getAll must return JSON array");
-        assert_eq!(arr.len(), 15);
+        assert_eq!(arr.len(), 16);
         assert!(arr.iter().any(|p| p["id"] == "capture" && p["enabled"] == true));
         let wm_plug = arr.iter().find(|p| p["id"] == "window_manager").unwrap();
         assert_eq!(wm_plug["fileName"], json!("Tools3000_Overlay.exe"));

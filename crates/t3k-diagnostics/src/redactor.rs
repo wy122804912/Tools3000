@@ -145,7 +145,8 @@ fn is_four_part_version_token(
     if version_key_re.is_match(&prefix_low) {
         return true;
     }
-    if prefix_low.trim_end().ends_with("tools3000") || prefix_low.trim_end().ends_with("tools3000:") {
+    if prefix_low.trim_end().ends_with("tools3000") || prefix_low.trim_end().ends_with("tools3000:")
+    {
         return true;
     }
 
@@ -165,6 +166,12 @@ fn is_four_part_version_token(
 
 /// 对任意文本执行 10 维确定性本地隐私脱敏。
 pub fn redact_sensitive_text(input: &str) -> RedactionReport {
+    redact_text(input, false)
+}
+pub fn redact_clipboard_text(input: &str) -> RedactionReport {
+    redact_text(input, true)
+}
+fn redact_text(input: &str, partial_phone: bool) -> RedactionReport {
     if input.is_empty() {
         return RedactionReport::default();
     }
@@ -250,7 +257,11 @@ pub fn redact_sensitive_text(input: &str) -> RedactionReport {
     loop {
         let before = total;
         apply_regex_replace(&mut text, &mut total, &set.cn_phone, |c| {
-            format!("{}[REDACTED_PHONE]{}", &c[1], &c[3])
+            if partial_phone && c[2].is_ascii() && c[2].len() == 11 {
+                format!("{}{}****{}{}", &c[1], &c[2][..3], &c[2][7..], &c[3])
+            } else {
+                format!("{}[REDACTED_PHONE]{}", &c[1], &c[3])
+            }
         });
         if total == before {
             break;
@@ -272,4 +283,16 @@ pub fn redact_sensitive_text(input: &str) -> RedactionReport {
         redacted_text: text,
         total_replacements: total,
     }
+}
+
+#[test]
+fn clipboard_phone_retains_only_outer_digits() {
+    assert_eq!(
+        redact_clipboard_text("13812345678").redacted_text,
+        "138****5678"
+    );
+    assert_eq!(
+        redact_sensitive_text("13812345678").redacted_text,
+        "[REDACTED_PHONE]"
+    );
 }

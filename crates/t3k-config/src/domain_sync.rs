@@ -42,6 +42,7 @@ pub const DOMAIN_PREFIX_TABLE: &[(&str, &str)] = &[
     ("remote", "remote"),
     ("remote_boost", "remote"),
     ("plugins", "plugins"),
+    ("dev_toolbox", "dev_toolbox"),
     ("backup", "backup"),
     ("workflows", "workflows"),
     ("superPanel", "workflows"),

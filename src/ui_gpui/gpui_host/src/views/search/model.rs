@@ -601,6 +601,7 @@ pub struct SearchUserSettings {
     pub disabled_result_types: Vec<String>,
     pub web_search: WebSearchConfig,
     pub default_category: String,
+    pub wechat_files_path: String,
     pub default_pinned_search_id: String,
     pub pinyin_enabled: bool,
     pub match_path: bool,
@@ -660,6 +661,7 @@ impl Default for SearchUserSettings {
             disabled_result_types: Vec::new(),
             web_search: WebSearchConfig::default(),
             default_category: "all".into(),
+            wechat_files_path: String::new(),
             default_pinned_search_id: String::new(),
             pinyin_enabled: true,
             match_path: false,
@@ -736,6 +738,7 @@ pub(super) struct RemoteSearchSyncSnapshot {
     max_results: u64,
     default_search_mode: String,
     default_category: String,
+    wechat_files_path: String,
     default_pinned_search_id: String,
     pinned_searches: Vec<PinnedSearchItem>,
     active_mode: &'static str,
@@ -784,6 +787,7 @@ impl RemoteSearchSyncSnapshot {
             max_results: s.max_results,
             default_search_mode: s.default_search_mode.clone(),
             default_category: s.default_category.clone(),
+            wechat_files_path: s.wechat_files_path.clone(),
             default_pinned_search_id: s.default_pinned_search_id.clone(),
             pinned_searches: s.pinned_searches.clone(),
             active_mode,
@@ -823,6 +827,7 @@ impl RemoteSearchSyncSnapshot {
             || self.custom_excluded_file_patterns != next.custom_excluded_file_patterns
             || self.max_results != next.max_results
             || self.default_search_mode != next.default_search_mode
+            || self.wechat_files_path != next.wechat_files_path
             || self.active_mode != next.active_mode
             || self.active_category != next.active_category
             || self.ranking_profile != next.ranking_profile
@@ -897,6 +902,9 @@ pub(super) fn apply_remote_settings_to_struct(s: &mut SearchUserSettings, val: &
     } else {
         false
     };
+    if let Some(wp) = val.get("wechatFilesPath").and_then(Value::as_str) {
+        s.wechat_files_path = wp.trim().to_string();
+    }
     let has_top_level_default_pinned = if let Some(pid) = val.get("defaultPinnedSearchId").and_then(Value::as_str) {
         s.default_pinned_search_id = pid.trim().to_string();
         true
@@ -1241,10 +1249,30 @@ pub(super) fn apply_remote_settings_to_struct(s: &mut SearchUserSettings, val: &
     }
 }
 
+pub(super) fn effective_wechat_files_dir(settings: &SearchUserSettings) -> Option<String> {
+    normalize_folder_scope_path(&settings.wechat_files_path)
+}
+
 pub(super) fn compose_viewport_open_payload(
     settings: &SearchUserSettings,
     query_seq: u64,
     backend_query: &str,
+) -> Value {
+    compose_viewport_open_payload_with_sort(
+        settings,
+        query_seq,
+        backend_query,
+        &settings.sort_field,
+        settings.sort_direction,
+    )
+}
+
+pub(super) fn compose_viewport_open_payload_with_sort(
+    settings: &SearchUserSettings,
+    query_seq: u64,
+    backend_query: &str,
+    sort_field: &str,
+    sort_direction: &str,
 ) -> Value {
     let mut excludes: Vec<String> = Vec::new();
     if settings.exclude_git_and_modules {
@@ -1286,8 +1314,8 @@ pub(super) fn compose_viewport_open_payload(
         "enableAppsAndCommands": settings.enable_apps_and_commands,
         "includeBookmarks": settings.include_bookmarks,
         "maxResults": settings.max_results,
-        "sortField": settings.sort_field,
-        "sortDirection": settings.sort_direction,
+        "sortField": sort_field,
+        "sortDirection": sort_direction,
         "pageSize": VIEWPORT_PAGE_SIZE,
     });
     if !settings.enabled_drives.is_empty() {
@@ -1395,6 +1423,13 @@ pub(super) const SEARCH_CATEGORIES: &[CategorySpec] = &[
         icon: "sparkles",
         prefix: "",
         placeholder_hint: ("搜索文件、应用、书签或网页…", "Search files, apps, bookmarks, or the web..."),
+    },
+    CategorySpec {
+        id: "wechat",
+        label: "微信",
+        icon: "message-square-text",
+        prefix: "",
+        placeholder_hint: ("", ""),
     },
     CategorySpec {
         id: "app",

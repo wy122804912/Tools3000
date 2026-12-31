@@ -161,6 +161,7 @@ impl Render for SearchAppView {
         let results_len = self.total_row_count();
         let is_empty_home = self.query.trim().is_empty()
             && self.folder_scope.is_none()
+            && self.category != "wechat"
             && results_len == 0
             && !self.searching
             && !self.service_initializing
@@ -1302,7 +1303,15 @@ impl Render for SearchAppView {
                         } else if is_empty_home {
                             self.render_empty_home_stage(pal, cx).into_any_element()
                         } else if results_len == 0 {
-                            let empty_title = if self.service_initializing {
+                            let wechat_unconfigured = self.category == "wechat"
+                                && effective_wechat_files_dir(&self.settings).is_none();
+                            let empty_title = if wechat_unconfigured {
+                                i18n::t_or(
+                                    "",
+                                    "未配置微信文件目录 — 请在设置 → 全局快速搜索中手动配置路径",
+                                    "WeChat files directory is not configured — configure it in Settings → Search",
+                                )
+                            } else if self.service_initializing {
                                 i18n::t_or(
                                     "",
                                     "正在唤醒文件索引…",
@@ -1320,7 +1329,8 @@ impl Render for SearchAppView {
                                 )
                             };
                             let show_wakeup_hint = self.service_initializing;
-                            let show_content_cta = !self.searching
+                            let show_content_cta = !wechat_unconfigured
+                                && !self.searching
                                 && !self.service_initializing
                                 && !self.query.trim().is_empty()
                                 && self.calc_result.is_none()
@@ -1330,7 +1340,8 @@ impl Render for SearchAppView {
                                     self.search_mode,
                                 )
                                 && !is_local_only_prefix_query(&self.query, self.category);
-                            let show_web_cta = self.settings.web_search.enabled
+                            let show_web_cta = !wechat_unconfigured
+                                && self.settings.web_search.enabled
                                 && !self.searching
                                 && !self.query.trim().is_empty()
                                 && self.calc_result.is_none();

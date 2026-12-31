@@ -78,7 +78,7 @@ impl Default for UpdateStateSnapshot {
             status: "idle".to_string(),
             has_update: false,
             ready_to_install: false,
-            is_portable: false,
+            is_portable: true,
             current_version: CURRENT_APP_VERSION.to_string(),
             latest_version: String::new(),
             release_url: String::new(),

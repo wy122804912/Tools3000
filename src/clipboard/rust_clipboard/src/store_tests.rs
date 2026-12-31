@@ -9,6 +9,31 @@ fn make_temp_dir(tag: &str) -> PathBuf {
 }
 
 #[test]
+fn search_percent_anchors_fields_and_keeps_contains_and_trash() {
+    let dir = make_temp_dir("percent");
+    {
+        let mut store = ClipboardStore::open(dir.clone());
+        store.set_trash_policy(7, 100);
+        let id = store.add_item(0, "ABC中间\n尾部", "", 0, 0, "", "Code.exe", 0, 50, 30, "", "");
+        assert!(store.set_item_note(id, "订单备注"));
+        store.add_item(0, "xabc100%z", "", 0, 0, "", "Editor", 0, 50, 30, "", "");
+        for (query, count) in [
+            ("abc", 2), ("abc%", 1), ("%abc%", 2), ("中间%", 0),
+            ("%尾部", 1), ("abc%间%尾部", 1), ("abc%%尾部", 1),
+            ("订单% abc% %EXE", 1), ("订单%尾部", 0), (r"100\%", 1),
+            ("x%z", 1), ("%", 2), ("%abc", 0), ("abc%abc%", 0),
+        ] {
+            let data = store.query_json(query, "all", "", 20, 0);
+            assert!(data.contains(&format!("\"matched\":{count},")), "{query}: {data}");
+        }
+        assert!(store.delete_item(id));
+        assert!(store.query_trash_json("abc% %备注", 0, 20).contains("\"matched\":1"));
+        assert!(store.query_trash_json("中间%", 0, 20).contains("\"matched\":0"));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn persists_across_restart_deduplicates_and_protects_pinned_items() {
     let dir = make_temp_dir("persist");
 

@@ -10,6 +10,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub mod actions;
+mod dev_preview;
 pub mod detail_pane;
 pub mod drop_target_safety;
 pub mod header_bars;
@@ -396,6 +397,7 @@ pub struct ClipboardAppView {
     pub note_input: Entity<InputState>,
     pub detail_editor: Entity<TextareaState>,
     pub detail_viewer: Entity<TextareaState>,
+    dev_result: Option<(u64, u64, String)>,
     pub detail_viewer_synced_id: u64,
     pub detail_viewer_synced_text: String,
     pub last_synced_lang_tag: String,
@@ -587,6 +589,7 @@ impl ClipboardAppView {
             note_input,
             detail_editor,
             detail_viewer,
+            dev_result: None,
             detail_viewer_synced_id: 0,
             detail_viewer_synced_text: String::new(),
             last_synced_lang_tag: "zh-CN".to_string(),
@@ -1095,6 +1098,10 @@ impl Render for ClipboardAppView {
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or(item.preview.as_str());
+            let raw_text = self.dev_result.as_ref()
+                .filter(|(id, stamp, _)| *id == item.id && *stamp == item.updated_at)
+                .map(|(_, _, s)| s.as_str())
+                .unwrap_or(raw_text);
             if self.detail_viewer_synced_id != item.id
                 || self.detail_viewer_synced_text != raw_text
             {

@@ -180,6 +180,7 @@ pub fn render_detail_pane(
         .min_w_0()
         .min_h_0()
         .child(render_detail_header(view, item, pal, cx))
+        .child(developer_bar(view, item, pal, cx))
         .child(if flex_text_body {
             // 文本预览/编辑态使用纯弹性 flex_1().min_h_0() 吃满可用高度，消灭硬编码 window_height 误差
             v_flex()
@@ -1200,4 +1201,177 @@ fn render_detail_footer(
                 }))
             })
         })
+}
+
+fn developer_bar(
+    view: &ClipboardAppView,
+    item: &ClipboardItemDto,
+    pal: ClipPalette,
+    cx: &mut Context<ClipboardAppView>,
+) -> AnyElement {
+    let mut row = h_dir()
+        .flex_wrap()
+        .gap(spx(4.))
+        .px(spx(8.))
+        .py(spx(3.))
+        .items_center();
+    let show_result = view
+        .dev_result
+        .as_ref()
+        .is_some_and(|(id, stamp, _)| *id == item.id && *stamp == item.updated_at);
+    let mut buttons = Vec::new();
+    if item.kind == "image" {
+        buttons.push(("image", "Base64", "image"));
+    } else if item.kind == "text" && !view.detail_is_editing {
+        if show_result {
+            buttons.push(("original", "原文", "undo"));
+            buttons.push(("copy", "复制结果", "copy"));
+        } else {
+            buttons.push(("format", "解析 / 格式化", "code"));
+            if item
+                .text
+                .as_deref()
+                .unwrap_or(&item.preview)
+                .trim_start()
+                .starts_with(['{', '[', '"'])
+            {
+                buttons.push(("minify", "压缩", "minimize"));
+                buttons.push(("fields", "字段路径", "list"));
+            }
+            buttons.push(("encode", "URL 编码", "link"));
+            buttons.push(("decode", "解码", "link"));
+            buttons.push(("escape", "转义", "code"));
+            buttons.push(("unescape", "反转义", "code"));
+        }
+    } else {
+        return div().into_any_element();
+    }
+    for (act, name, icon) in buttons {
+        row = row.child(
+            detail_action_pill(
+                format!("clip-dev-{act}"),
+                icon,
+                name,
+                false,
+                false,
+                false,
+                pal,
+                view.sc(24.),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.transform_detail(act, cx))),
+        );
+    }
+    row.into_any_element()
+}
+impl ClipboardAppView {
+    fn transform_detail(&mut self, action: &'static str, cx: &mut Context<Self>) {
+        if action == "original" {
+            self.dev_result = None;
+            cx.notify();
+            return;
+        }
+        let Some(item) = self.detail_item.as_ref() else {
+            return;
+        };
+        let id = item.id;
+        let stamp = item.updated_at;
+        if action == "copy" {
+            if let Some((i, s, result)) = &self.dev_result
+                && *i == id
+                && *s == stamp
+            {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(result.clone()));
+                self.show_toast("已复制结果".into(), cx);
+            }
+            return;
+        }
+        let file = item.image_file.clone();
+        let base = self.blobs_dir.clone();
+        let text = item.text.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if action == "image" {
+                        use base64::Engine;
+                        use std::os::windows::fs::MetadataExt;
+                        if file.is_empty()
+                            || !file.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+                            })
+                        {
+                            return None;
+                        }
+                        let path = base.join(file);
+                        let meta = std::fs::symlink_metadata(&path).ok()?;
+                        if !meta.is_file()
+                            || meta.file_attributes() & 0x400 != 0
+                            || meta.len() > 10 * 1024 * 1024
+                        {
+                            return None;
+                        }
+                        let data = std::fs::read(path).ok()?;
+                        image::guess_format(&data).ok()?;
+                        return Some(base64::engine::general_purpose::STANDARD.encode(data));
+                    }
+                    let text = text?;
+                    use super::dev_preview as dev;
+                    if text.len() > dev::MAX_PREVIEW_PARSE_BYTES {
+                        return None;
+                    }
+                    match action {
+                        "encode" | "decode" => dev::url_transform(&text, action == "decode"),
+                        "escape" => Some(dev::escape_text(&text)),
+                        "unescape" => Some(dev::unescape_text(&text)),
+                        "minify" | "format" if text.trim_start().starts_with(['{', '[']) => {
+                            use crate::views::dev_toolbox::engine::{Options, Request, run};
+                            run(&Request {
+                                input: text,
+                                options: Options {
+                                    pretty: action == "format",
+                                    ..Default::default()
+                                },
+                                bytes: vec![],
+                                delimiter: String::new(),
+                            })
+                            .ok()
+                            .map(|v| v.output)
+                        }
+                        "minify" => dev::minify_json_text(&text),
+                        "fields" => dev::analyze(&text)
+                            .filter(|v| !v.json_paths.is_empty())
+                            .map(|v| {
+                                v.json_paths
+                                    .iter()
+                                    .map(|x| format!("{}    {}", x.path, x.value_preview))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            }),
+                        _ => dev::analyze(&text).map(|v| v.formatted_text),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if !view
+                    .detail_item
+                    .as_ref()
+                    .is_some_and(|x| x.id == id && x.updated_at == stamp)
+                {
+                    return;
+                }
+                if let Some(value) = result {
+                    if action == "image" {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(value));
+                        view.show_toast("已复制图片 Base64".into(), cx)
+                    } else {
+                        view.dev_result = Some((id, stamp, value));
+                        cx.notify();
+                    }
+                } else {
+                    view.show_toast("无法转换，请检查格式或内容大小".into(), cx)
+                }
+            });
+        })
+        .detach();
+    }
 }

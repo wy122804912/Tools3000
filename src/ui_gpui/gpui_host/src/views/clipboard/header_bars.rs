@@ -642,6 +642,9 @@ pub fn render_top_bar(
                         .gap(px(plan.btn_gap))
                         .items_center()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(header_icon_btn("clip-vault","lock",false,false,pal,btn_sz)
+                            .tooltip(|w,cx| Tooltip::new("密码库").build(w,cx))
+                            .on_click(cx.listener(|_,_,_,_|emit_clipboard_action("openVault",json!({})))))
                         // 清空历史二段确认
                         .when(has_clearable, |row| {
                             if view.clear_history_confirm {

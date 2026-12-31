@@ -162,7 +162,7 @@ impl ModalBackdropDismissGuard {
     }
 }
 
-const GITHUB_RELEASES_URL: &str = "https://github.com/yuan278501381/Tools3000/releases";
+pub(super) const GITHUB_RELEASES_URL: &str = "https://github.com/wy122804912/Tools3000/releases";
 const GITHUB_ISSUES_URL: &str = "https://github.com/yuan278501381/Tools3000/issues";
 
 /// 解析分号/逗号（中英文）分隔的多个进程名并去重规范化

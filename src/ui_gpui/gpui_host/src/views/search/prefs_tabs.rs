@@ -2231,7 +2231,7 @@ mod tests {
             .collect();
         assert_eq!(
             first_seven,
-            vec!["all", "app", "file", "folder", "bookmark", "system", "content"]
+            vec!["all", "wechat", "app", "file", "folder", "bookmark", "system"]
         );
     }
 }

@@ -914,6 +914,9 @@ impl KeyboardHookEngine {
     /// 3. 物理修饰键 8-bit 跟踪 + `1500ms` 软释放窗 + `150ms` 陈旧自愈；
     /// 4. 钩子热键高优优先匹配（支持左右侧别、全屏放行标记与双击修饰键）。
     pub fn dispatch_event(&self, event: KeyboardHookEvent) -> KeyboardDispatchOutcome {
+        if PRIVATE_INPUT.get().is_some_and(|active| active()) {
+            return KeyboardDispatchOutcome::ReentryGuardedPassThrough;
+        }
         let synth_class = classify_keyboard_extra_info(event.extra_info);
         if synth_class == KeyboardSyntheticClass::InternalShortCircuit {
             return KeyboardDispatchOutcome::ShortCircuitedInternal;
@@ -1349,3 +1352,6 @@ mod tests {
         }
     }
 }
+
+static PRIVATE_INPUT: std::sync::OnceLock<fn()->bool> = std::sync::OnceLock::new();
+pub fn install_private_input_guard(active:fn()->bool){let _=PRIVATE_INPUT.set(active);}

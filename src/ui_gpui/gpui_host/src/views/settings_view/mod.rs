@@ -1125,8 +1125,9 @@ impl Render for SettingsAppView {
             i18n::t_or_str("sidebar.modifiedOnly", "仅看已修改", "Modified Only")
         };
         let host_ver = self
-            .system_info
-            .get("appVersion")
+            .update_state
+            .get("currentVersion")
+            .or_else(|| self.system_info.get("appVersion"))
             .or_else(|| self.system_info.get("version"))
             .and_then(Value::as_str)
             .map(str::trim)

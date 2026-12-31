@@ -208,9 +208,9 @@ fn dispatch_hot_corner_action(coord: &Arc<P1RuntimeCoordinator>, cfg: HotCornerC
     }
     let norm = raw.strip_prefix("builtin:").unwrap_or(raw).trim();
     let hk_opt = match norm.to_ascii_lowercase().as_str() {
-        "capture" | "screenshot" => Some("Screenshot"),
+        "10" | "capture" | "screenshot" => Some("Screenshot"),
         "record" | "recording" => Some("Record"),
-        "search" => Some("Toggle Search"),
+        "16" | "search" => Some("Toggle Search"),
         "clipboard" => Some("Toggle Clipboard"),
         "todo" => Some("Open To Do"),
         "translate" | "translator" => Some("Open Translator"),
@@ -226,7 +226,11 @@ fn dispatch_hot_corner_action(coord: &Arc<P1RuntimeCoordinator>, cfg: HotCornerC
     }
     let bus = Arc::clone(coord.actions_bus());
     let br = Arc::clone(coord.bridge());
-    let cmd = norm.to_string();
+    let cmd = norm.parse::<i32>().ok()
+        .and_then(t3k_gesture::BuiltinCommand::from_cpp_index)
+        .and_then(t3k_gesture::BuiltinCommand::to_actions_bus_code)
+        .unwrap_or(norm)
+        .to_string();
     let param = cfg.command_param;
     thread::spawn(move || {
         input_exec::execute_builtin_command_code(&cmd, &param, &bus, &br);

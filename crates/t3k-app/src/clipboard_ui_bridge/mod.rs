@@ -449,6 +449,7 @@ fn build_clipboard_settings_payload(coord: &P1RuntimeCoordinator) -> Value {
         "hideOnPin": s.hide_on_pin,
         "keepOpenAfterDrag": s.keep_open_after_drag,
         "singleClickPaste": s.single_click_paste,
+        "clearQueryOnShow": s.clear_query_on_show,
         "autoFocusSearchOnShow": s.auto_focus_search_on_show,
         "listDensity": s.list_density,
         "rememberDensityPerCategory": s.remember_density_per_category,
@@ -536,7 +537,7 @@ fn read_configured_ui_scale(coord: &P1RuntimeCoordinator) -> f32 {
         .unwrap_or(1.0)
 }
 
-fn build_clipboard_appearance_payload(coord: &P1RuntimeCoordinator) -> Value {
+pub(crate) fn build_clipboard_appearance_payload(coord: &P1RuntimeCoordinator) -> Value {
     let cfg = coord.config_store();
     let theme = cfg
         .get_value("/general/theme")
@@ -945,6 +946,7 @@ pub fn show_clipboard_window_with_sync(
     let valid_fg = normalize_valid_target_hwnd(fg_hwnd, None);
     let epoch = CLIPBOARD_SHOW_EPOCH.fetch_add(1, Ordering::AcqRel);
     notify_popup_show_epoch_hint(epoch);
+    let clear_query=coord.clipboard_mgr().get_settings().clear_query_on_show;
 
     let (pinned, maximized, trash_mode, last_query, last_kind, last_group_id) =
         if let Ok(mut g) = bridge_ui_state().lock() {
@@ -954,6 +956,7 @@ pub fn show_clipboard_window_with_sync(
             g.pending_reveal_since_ms = now_ms;
             g.show_time_ms = now_ms;
             g.current_show_epoch = epoch;
+            if clear_query {g.last_query.clear();}
             g.in_size_move = false;
             if let Some(vh) = valid_fg {
                 g.previous_foreground_hwnd = vh.0 as isize;
@@ -1149,6 +1152,7 @@ pub fn show_clipboard_window_with_sync(
             "rect": { "left": left, "top": top, "right": right, "bottom": bottom },
             "dpi": dpi,
             "preserveFocus": preserve_focus,
+            "clearQueryOnShow": clear_query,
             "autoFocusSearch": should_auto_focus_search_on_show(s.auto_focus_search_on_show, preserve_focus),
             "pinned": pinned,
             "maximized": maximized,
@@ -1361,7 +1365,14 @@ fn handle_clipboard_paste_item(coord: &Arc<P1RuntimeCoordinator>, payload: &Valu
         .unwrap_or(false);
     let was_focused = state_focused || payload_was_focused || fg_is_self;
 
-    let written = write_history_item_to_os_clipboard(coord.clipboard_mgr(), &item, plain_text);
+    let written = if payload["redacted"]==true {
+        let Some(text)=item["text"].as_str()else{return};
+        if item["kind"]!="text" || coord.clipboard_mgr().is_protected(text){return}
+        let output=t3k_diagnostics::redactor::redact_clipboard_text(text).redacted_text;
+        write_text_and_rich_to_os_clipboard(coord.clipboard_mgr(),&output,None,None)
+    }else{
+        write_history_item_to_os_clipboard(coord.clipboard_mgr(), &item, plain_text)
+    };
     if !written {
         t3k_warn!("ClipboardPaste: 写入条目 id={id} 到系统剪贴板失败，跳过自动粘贴");
     }

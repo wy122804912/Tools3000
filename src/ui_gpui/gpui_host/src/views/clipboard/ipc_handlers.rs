@@ -107,6 +107,11 @@ impl ClipboardAppView {
             self.user_ui_scale = clamp_ui_scale(u);
             self.recompute_effective_ui_scale();
         }
+        if payload.clear_query_on_show {
+            self.search_debounce_gen = self.search_debounce_gen.wrapping_add(1);
+            self.search_query.clear();
+            self.search_input.update(cx, |s,cx|s.set_value("",window,cx));
+        }
         self.show_epoch = payload.show_epoch;
         win32_bridge::set_show_epoch(payload.show_epoch);
         self.reset_ephemeral_ui_state();

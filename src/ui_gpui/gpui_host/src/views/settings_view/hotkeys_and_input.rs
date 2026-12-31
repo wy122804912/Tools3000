@@ -1145,7 +1145,7 @@ impl SettingsAppView {
             st
         });
         self.text_input_placeholders.insert(def.id.to_string(), ph);
-        let sub = cx.subscribe_in(&input, window, move |this, state, ev: &InputEvent, _, cx| {
+        let sub = cx.subscribe_in(&input, window, move |this, state, ev: &InputEvent, window, cx| {
             if Self::is_capture_filename_template_setting(def.id) && matches!(ev, InputEvent::Change) {
                 let commit_val = state.read(cx).value().to_string();
                 let seq = this.bump_capture_template_debounce_seq(def.id);
@@ -1166,6 +1166,25 @@ impl SettingsAppView {
             if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                 let next = state.read(cx).value().to_string();
                 let existing = resolve_setting_display_string(&resolve_domain_value(&this.domains, def));
+                if def.kind == ControlKind::IntStepper {
+                    // 仅提交有效整数。输入未完成或越界时保留原上限，避免误触发历史清理。
+                    let valid = next.trim().parse::<i32>().ok()
+                        .filter(|n| (def.min_val..=def.max_val).contains(n));
+                    let text = valid.map(|n| n.to_string()).unwrap_or_else(|| existing.clone());
+                    if text != next {
+                        state.update(cx, |st, cx| st.set_value(text.clone(), window, cx));
+                    }
+                    if let Some(n) = valid {
+                        if text != existing {
+                            this.text_input_last_backend.insert(def.id.to_string(), text);
+                            this.commit_setting(def, json!(n), cx);
+                        }
+                    } else {
+                        this.toast_text = Some((format!("{} · {}–{}", i18n::tr_zh_str(def.fallback_zh), def.min_val, def.max_val), true));
+                        cx.notify();
+                    }
+                    return;
+                }
                 if next != existing {
                     if Self::is_capture_filename_template_setting(def.id) {
                         this.bump_capture_template_debounce_seq(def.id);

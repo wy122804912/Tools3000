@@ -19,35 +19,21 @@ use t3k_update::trust_policy::{
     needs_manifest_or_signature_fetch,
 };
 use t3k_update::{
-    BUILTIN_MODULE_CATALOG_REV, EnvInsightSnapshot, ModInsightSnapshot,
-    PrivacyPingPreviewContext, build_privacy_ping_preview,
-    classify_disk_topology, classify_dpi_scale_bucket, classify_monitor_count_bucket,
-    classify_ram_bucket, compute_file_sha256_hex, compute_utc_calendar_buckets,
-    evaluate_halt_circuit_breaker, extract_expected_sha256_for_asset,
-    extract_gateway_policy_candidates, parse_strict_loopback_test_origin,
-    resolve_initial_first_seen_unix, validate_gateway_payload_json,
-    verify_official_release_manifest, verify_release_manifest_with_key,
+    BUILTIN_MODULE_CATALOG_REV, CURRENT_APP_VERSION, EnvInsightSnapshot, ModInsightSnapshot,
+    PrivacyPingPreviewContext, build_privacy_ping_preview, classify_disk_topology,
+    classify_dpi_scale_bucket, classify_monitor_count_bucket, classify_ram_bucket,
+    compute_file_sha256_hex, compute_utc_calendar_buckets, extract_expected_sha256_for_asset,
+    is_newer_strict_release_semver, personal, resolve_initial_first_seen_unix,
 };
 
 use crate::composition::HostCompositionRoot;
 use crate::http_client::{self, DownloadCancelToken};
 
+use super::check_airgap;
 use super::resilient_downloader::{
     MirrorEndpoint, MirrorRegion, ResilientDownloadOptions, atomic_move_part_to_dest,
     download_to_part_file, extract_url_host,
 };
-use super::check_airgap;
-
-const TRUSTED_DOWNLOAD_PREFIXES: &[&str] = &[
-    "https://github.com/yuan278501381/tools3000/releases/download/",
-    "https://objects.githubusercontent.com/",
-    "https://release-assets.githubusercontent.com/",
-    "https://github-releases.githubusercontent.com/",
-    "https://api.tools3000.org/",
-    "https://ghfast.top/https://github.com/yuan278501381/tools3000/releases/download/",
-    "https://gh-proxy.com/https://github.com/yuan278501381/tools3000/releases/download/",
-    "https://mirror.ghproxy.com/https://github.com/yuan278501381/tools3000/releases/download/",
-];
 
 const ALLOWED_PREF_TOP20_REGIONS: &[&str] = &[
     "cn", "us", "tw", "hk", "jp", "kr", "de", "fr", "gb", "ru", "br", "es", "it", "pl", "tr", "vn",
@@ -61,68 +47,31 @@ fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// 严格校验更新下载 URL 是否属于官方发布资产、内置镜像或经环境变量授权的 loopback 测试源。
+/// Only the canonical fork release URLs may be passed to the downloader.
 pub(crate) fn is_trusted_release_download_url(raw_url: &str) -> bool {
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() || trimmed.contains(['\r', '\n', ' ', '"', '\'', '@']) {
-        return false;
-    }
-    let low = trimmed.to_ascii_lowercase();
-    if TRUSTED_DOWNLOAD_PREFIXES
-        .iter()
-        .any(|prefix| low.starts_with(prefix))
-    {
-        return true;
-    }
-    if let Some(test_origin_raw) = std::env::var_os("TOOLS3000_UPDATE_GATEWAY_URL")
-        .and_then(|s| s.into_string().ok())
-        && let Some((_, _, valid_origin)) = parse_strict_loopback_test_origin(test_origin_raw.trim())
-    {
-        let origin_low = valid_origin.to_ascii_lowercase();
-        if low.starts_with(&format!("{origin_low}/")) || low == origin_low {
-            return true;
-        }
-    }
-    false
+    personal::trusted_asset(raw_url)
 }
-
-/// 为官方 GitHub Release URL 生成双区域候选镜像列表（含原 URL + 可选国内加速镜像）。
 pub(crate) fn build_update_download_mirrors(
     primary_url: &str,
-    mirror_enabled: bool,
+    _mirror_enabled: bool,
 ) -> Vec<MirrorEndpoint> {
-    let mut out = Vec::new();
-    let trimmed = primary_url.trim();
-    if trimmed.is_empty() {
-        return out;
+    if !personal::trusted_asset(primary_url) {
+        return vec![];
     }
-    let low = trimmed.to_ascii_lowercase();
-    if mirror_enabled
-        && low.starts_with("https://github.com/yuan278501381/tools3000/releases/download/")
-    {
-        out.push(MirrorEndpoint::new(
-            format!("https://ghfast.top/{trimmed}"),
-            MirrorRegion::China,
-            "ghfast-mirror",
-        ));
-        out.push(MirrorEndpoint::new(
-            trimmed.to_string(),
-            MirrorRegion::Global,
-            "github-direct",
-        ));
-    } else {
-        out.push(MirrorEndpoint::new(
-            trimmed.to_string(),
-            MirrorRegion::Auto,
-            "primary",
-        ));
-    }
-    out
+    vec![MirrorEndpoint::new(
+        primary_url.to_string(),
+        MirrorRegion::Global,
+        "github-direct",
+    )]
 }
 
 /// 推导同批次发布清单 (`SHA256SUMS.txt`) 与签名 (`SHA256SUMS.txt.sig`) URL。
 fn derive_release_manifest_urls(download_url: &str) -> Option<(String, String)> {
-    let clean = download_url.split('?').next().unwrap_or(download_url).trim();
+    let clean = download_url
+        .split('?')
+        .next()
+        .unwrap_or(download_url)
+        .trim();
     let slash_idx = clean.rfind('/')?;
     let base = &clean[..=slash_idx];
     if base.is_empty() {
@@ -132,20 +81,6 @@ fn derive_release_manifest_urls(download_url: &str) -> Option<(String, String)> 
         format!("{base}SHA256SUMS.txt"),
         format!("{base}SHA256SUMS.txt.sig"),
     ))
-}
-
-fn verify_manifest_ed25519(manifest_bytes: &[u8], sig_text: &str) -> Result<String, String> {
-    let test_pub_hex = std::env::var_os("TOOLS3000_TEST_ED25519_PUBKEY_HEX")
-        .and_then(|s| s.into_string().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if let Some(ref pub_hex) = test_pub_hex {
-        verify_release_manifest_with_key(manifest_bytes, sig_text, "", pub_hex)
-            .map(|_| "test-key".to_string())
-            .map_err(str::to_string)
-    } else {
-        verify_official_release_manifest(manifest_bytes, sig_text).map_err(str::to_string)
-    }
 }
 
 fn fetch_manifest_and_sig(
@@ -177,8 +112,10 @@ fn fetch_manifest_and_sig(
                         state.ed25519_sig_present = true;
                         state.ed25519_sig_fetch_transient_failure = false;
                         if !state.sums_body.is_empty() {
-                            match verify_manifest_ed25519(state.sums_body.as_bytes(), &state.sig_body)
-                            {
+                            match personal::verify_manifest(
+                                state.sums_body.as_bytes(),
+                                &state.sig_body,
+                            ) {
                                 Ok(kid) => {
                                     state.ed25519_sig_valid = true;
                                     state.ed25519_key_id = kid;
@@ -217,23 +154,6 @@ pub(crate) fn is_path_inside_updates_dir(updates_dir: &Path, candidate: &Path) -
     canon_file.is_file() && canon_file.starts_with(&canon_dir)
 }
 
-/// 1:1 复刻 `main:UpdateChecker.cpp:buildInstallerParametersForDir`（严禁 `/CLOSEAPPLICATIONS`）。
-pub(crate) fn build_installer_parameters_for_dir(install_dir: &Path) -> String {
-    let mut params = "/SILENT /NOCLOSEAPPLICATIONS /NORESTARTAPPLICATIONS /AUTOUPDATE".to_string();
-    let mut dir_str = install_dir.display().to_string();
-    while dir_str.len() > 3 && (dir_str.ends_with('\\') || dir_str.ends_with('/')) {
-        dir_str.pop();
-    }
-    let sanitized: String = dir_str
-        .chars()
-        .filter(|&c| c != '"' && c != '\r' && c != '\n')
-        .collect();
-    if !sanitized.is_empty() {
-        params.push_str(&format!(" /DIR=\"{sanitized}\""));
-    }
-    params
-}
-
 fn escape_ps_single_quoted(raw: &str) -> String {
     raw.replace('\'', "''")
 }
@@ -249,7 +169,11 @@ pub(crate) fn build_portable_updater_script(
     let zip_esc = escape_ps_single_quoted(&zip_path.display().to_string());
     let target_esc = escape_ps_single_quoted(&target_dir.display().to_string());
     let log_esc = escape_ps_single_quoted(&log_path.display().to_string());
-    let relaunch_lit = if relaunch_after_update { "$true" } else { "$false" };
+    let relaunch_lit = if relaunch_after_update {
+        "$true"
+    } else {
+        "$false"
+    };
 
     format!(
         r#"$ErrorActionPreference = 'Stop'
@@ -275,7 +199,7 @@ foreach ($d in @('.tools3000', 'data', 'portable_data', 'config', 'logs', 'scree
     [void]$protectedTopDirs.Add($d)
 }}
 $protectedTopFiles = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($pf in @('portable.flag', 'unins000.exe', 'unins000.dat')) {{
+foreach ($pf in @('portable.flag', 'Start-Tools3000-Dev.cmd', 'unins000.exe', 'unins000.dat')) {{
     [void]$protectedTopFiles.Add($pf)
 }}
 function Test-IsProtectedTopEntry([string]$entryName, [bool]$isDir) {{
@@ -340,6 +264,7 @@ try {{
     }}
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if ((Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash -ne '__PERSONAL_ZIP_HASH__') {{ throw "Package changed after verification" }}
     [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $stageDir)
     $payloadRoot = $stageDir
     if (-not (Test-Path -LiteralPath (Join-Path $payloadRoot 'Tools3000.exe') -PathType Leaf)) {{
@@ -440,7 +365,12 @@ pub(crate) fn ensure_pre_upgrade_safety_backup(
         let mut files: Vec<PathBuf> = rd
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.is_file())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n.starts_with("pre_upgrade_config_") && n.ends_with(".json")
+                    })
+            })
             .collect();
         files.sort();
         if files.len() > 5 {
@@ -452,79 +382,35 @@ pub(crate) fn ensure_pre_upgrade_safety_backup(
     Some(dst)
 }
 
-/// 安装前 5 秒 `halted` 紧急熔断复核：若远端已紧急撤回该版本，立即阻止安装并删除 staged 包。
-fn pre_install_halted_recheck(target_version: &str, cfg: &ConfigStore, airgap: bool) -> Result<(), String> {
-    if airgap || target_version.trim().is_empty() {
-        return Ok(());
+/// Refuse stale, withdrawn, unsigned or externally modified packages.
+fn validate_staged_portable(tag: &str, path: &Path, cfg: &ConfigStore) -> Result<String, RpcError> {
+    let proxy = cfg
+        .get_value("/network/proxyUrl")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .filter(|s| !s.is_empty());
+    if !crate::update_gateway::still_latest(tag, proxy) {
+        return Err(RpcError::new(
+            "RELEASE_NOT_CURRENT",
+            "Latest personal release could not be confirmed",
+        ));
     }
-    let origin = std::env::var_os("TOOLS3000_UPDATE_GATEWAY_URL")
-        .and_then(|s| s.into_string().ok())
-        .and_then(|raw| parse_strict_loopback_test_origin(raw.trim()).map(|(_, _, v)| v))
-        .unwrap_or_else(|| GATEWAY_ORIGIN.to_string());
-    let beta = cfg.get_or("/general/receiveBetaUpdates", false);
-    let url = format!(
-        "{origin}/v1/latest?ch={}&cap=rollout1",
-        if beta { "beta" } else { "stable" }
+    let name = personal::package_name(tag);
+    let mut state = AuthoritativeManifestState::default();
+    fetch_manifest_and_sig(
+        &personal::asset_url(tag, personal::SUMS),
+        &personal::asset_url(tag, personal::SIGNATURE),
+        &name,
+        &mut state,
     );
-    let Ok(resp) = http_client::http_request("GET", &url, &[], None, 5_000, 512 * 1024) else {
-        // 离线或短暂网络抖动不误杀本地已验签包
-        return Ok(());
-    };
-    if !(200..300).contains(&resp.status_code) {
-        return Ok(());
+    let digest = compute_file_sha256_hex(path)
+        .map_err(|_| RpcError::new("INVALID_INSTALLER_PATH", "Unable to read staged ZIP"))?;
+    if !state.ed25519_sig_valid || !state.expected_sha256.eq_ignore_ascii_case(&digest) {
+        return Err(RpcError::new(
+            "SIGNATURE_INVALID",
+            "Staged ZIP could not be verified",
+        ));
     }
-    let Ok(body) = String::from_utf8(resp.body) else {
-        return Ok(());
-    };
-    if !validate_gateway_payload_json(&body) {
-        return Ok(());
-    }
-    let Ok(doc) = serde_json::from_str::<Value>(&body) else {
-        return Ok(());
-    };
-    let (_, _, _, extra_halted) = extract_gateway_policy_candidates(&doc);
-    let dec = evaluate_halt_circuit_breaker(target_version, &extra_halted, 0, true);
-    if dec.should_revoke_staged {
-        return Err(format!("release_halted_before_install: {}", dec.reason));
-    }
-    Ok(())
-}
-
-/// 通过 Win32 `ShellExecuteExW("runas")` 启动安装包（脱离父进程 Job Object 并携带 `/SILENT ... /DIR=...`）。
-#[cfg(windows)]
-fn launch_setup_installer_elevated(exe_path: &Path, params: &str) -> Result<(), String> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    use windows::core::PCWSTR;
-
-    let to_w = |s: &OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
-    let verb_w = to_w(OsStr::new("runas"));
-    let file_w = to_w(exe_path.as_os_str());
-    let params_w = to_w(OsStr::new(params));
-    let dir_w = exe_path
-        .parent()
-        .map(|p| to_w(p.as_os_str()))
-        .unwrap_or_else(|| vec![0]);
-
-    let mut sei = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC,
-        lpVerb: PCWSTR(verb_w.as_ptr()),
-        lpFile: PCWSTR(file_w.as_ptr()),
-        lpParameters: PCWSTR(params_w.as_ptr()),
-        lpDirectory: PCWSTR(dir_w.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
-    };
-    unsafe { ShellExecuteExW(&mut sei) }
-        .map_err(|e| format!("ShellExecuteExW(runas) failed: {e}"))
-}
-
-#[cfg(not(windows))]
-fn launch_setup_installer_elevated(_exe_path: &Path, _params: &str) -> Result<(), String> {
-    Err("only supported on Windows".to_string())
+    Ok(digest)
 }
 
 /// 脱离父进程 Job Object 启动便携版 PowerShell 就地更新脚本。
@@ -532,11 +418,13 @@ fn launch_portable_in_place_updater(
     zip_path: &Path,
     target_dir: &Path,
     data_dir: &Path,
+    verified_sha256: &str,
 ) -> Result<u32, String> {
     let pid = std::process::id();
     let script_path = std::env::temp_dir().join(format!("Tools3000_PortableUpdater_{pid}.ps1"));
     let log_path = data_dir.join("logs").join("portable_update.log");
-    let script = build_portable_updater_script(zip_path, target_dir, &log_path, pid, true);
+    let script = build_portable_updater_script(zip_path, target_dir, &log_path, pid, true)
+        .replace("__PERSONAL_ZIP_HASH__", verified_sha256);
     atomic_write_str(&script_path, &script)
         .map_err(|e| format!("write portable updater script failed: {e}"))?;
 
@@ -627,8 +515,13 @@ fn detect_windows_region_bucket() -> String {
             let mut buf = [0u16; 16];
             let n = unsafe { GetGeoInfoW(geo_id, GEO_ISO2, buf.as_mut_ptr(), buf.len() as i32, 0) };
             if n >= 2 {
-                let end = buf.iter().position(|&c| c == 0).unwrap_or((n as usize).min(buf.len()));
-                let iso2 = String::from_utf16_lossy(&buf[..end]).trim().to_ascii_lowercase();
+                let end = buf
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or((n as usize).min(buf.len()));
+                let iso2 = String::from_utf16_lossy(&buf[..end])
+                    .trim()
+                    .to_ascii_lowercase();
                 if ALLOWED_PREF_TOP20_REGIONS.contains(&iso2.as_str()) {
                     return iso2;
                 }
@@ -688,21 +581,20 @@ fn collect_pref_insight_fields(cfg: &ConfigStore) -> Value {
         .get_or("/translate/openaiBaseUrl", String::new())
         .trim()
         .to_ascii_lowercase();
-    let tm = if raw_prov == "ollama"
-        || base_url.contains("127.0.0.1")
-        || base_url.contains("localhost")
-    {
-        "local"
-    } else if raw_prov == "auto_free"
-        || raw_prov == "edge_free"
-        || raw_prov == "google_free"
-        || raw_prov == "index_translate"
-        || base_url.contains("index-translate.bilibili.com")
-    {
-        "free"
-    } else {
-        "byok"
-    };
+    let tm =
+        if raw_prov == "ollama" || base_url.contains("127.0.0.1") || base_url.contains("localhost")
+        {
+            "local"
+        } else if raw_prov == "auto_free"
+            || raw_prov == "edge_free"
+            || raw_prov == "google_free"
+            || raw_prov == "index_translate"
+            || base_url.contains("index-translate.bilibili.com")
+        {
+            "free"
+        } else {
+            "byok"
+        };
     let sm = match cfg
         .get_or("/search/memoryMode", "idle_trim".to_string())
         .trim()
@@ -737,7 +629,10 @@ fn collect_pref_insight_fields(cfg: &ConfigStore) -> Value {
     })
 }
 
-fn collect_real_env_snapshot(cfg: &ConfigStore, profile: &ResourceProfileSnapshot) -> EnvInsightSnapshot {
+fn collect_real_env_snapshot(
+    cfg: &ConfigStore,
+    profile: &ResourceProfileSnapshot,
+) -> EnvInsightSnapshot {
     let monitors = crate::settings_compat_rpc::enumerate_system_monitors();
     let mon_count = (monitors.len() as i32).max(1);
     let max_dpi_pct = monitors
@@ -931,7 +826,8 @@ pub(crate) fn build_full_privacy_ping_preview(
     );
     let pref_url = format!("{GATEWAY_ORIGIN}{pref_query}");
     let last_pref_month: String = cfg.get_or("/update/lastPrefPingMonth", String::new());
-    let sent_this_month = !preview.current_month.is_empty() && last_pref_month == preview.current_month;
+    let sent_this_month =
+        !preview.current_month.is_empty() && last_pref_month == preview.current_month;
     let first_seen: i64 = cfg.get_or("/app/firstSeenUnix", 0);
     let age_secs = if first_seen > 0 {
         now_unix.saturating_sub(first_seen)
@@ -1011,31 +907,41 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
 
         // 严格白名单校验下载源，杜绝任意外部 URL 劫持
         if !is_trusted_release_download_url(&dl_url) {
-            comp_dl.record_audit("app.downloadUpdate", &dl_url, "UNTRUSTED_DOWNLOAD_URL", "L2");
+            comp_dl.record_audit(
+                "app.downloadUpdate",
+                &dl_url,
+                "UNTRUSTED_DOWNLOAD_URL",
+                "L2",
+            );
             let _ = cfg_dl.set_value("/update/lastErrorUnix", json!(unix_now_secs()));
             return Err(RpcError::new(
                 "UNTRUSTED_DOWNLOAD_URL",
-                format!("untrusted release download URL rejected: {}", extract_url_host(&dl_url)),
+                format!(
+                    "untrusted release download URL rejected: {}",
+                    extract_url_host(&dl_url)
+                ),
             ));
         }
 
-        let raw_name = req
-            .payload
-            .get("assetName")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.contains(['/', '\\', ':']) && !s.contains(".."))
-            .map(str::to_string)
-            .or_else(|| (!snap.asset_name.is_empty()).then_some(snap.asset_name.clone()))
-            .unwrap_or_else(|| {
-                dl_url
-                    .rsplit('/')
-                    .next()
-                    .and_then(|seg| seg.split('?').next())
-                    .filter(|s| !s.is_empty() && !s.contains(".."))
-                    .unwrap_or("Tools3000-Update.exe")
-                    .to_string()
-            });
+        let raw_name = personal::package_name(&snap.latest_version);
+        if !personal::valid_tag(&snap.latest_version)
+            || !snap.is_portable
+            || !snap.has_update
+            || !is_newer_strict_release_semver(&snap.latest_version, CURRENT_APP_VERSION)
+            || snap.asset_name != raw_name
+            || dl_url != snap.download_url
+            || dl_url != personal::asset_url(&snap.latest_version, &raw_name)
+            || req
+                .payload
+                .get("assetName")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v != raw_name)
+        {
+            return Err(RpcError::new(
+                "INVALID_FORK_ASSET",
+                "Select a current verified personal portable release first",
+            ));
+        }
         let updates_dir = dir_dl.join("updates");
         let _ = fs::create_dir_all(&updates_dir);
         let dest = updates_dir.join(&raw_name);
@@ -1068,7 +974,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             manifest_state.sig_body = m_sig.to_string();
             manifest_state.ed25519_sig_present = true;
             if !manifest_state.sums_body.is_empty() {
-                match verify_manifest_ed25519(manifest_state.sums_body.as_bytes(), m_sig) {
+                match personal::verify_manifest(manifest_state.sums_body.as_bytes(), m_sig) {
                     Ok(kid) => {
                         manifest_state.ed25519_sig_valid = true;
                         manifest_state.ed25519_key_id = kid;
@@ -1111,9 +1017,12 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         let mirrors = build_update_download_mirrors(&dl_url, mirror_enabled);
         let dl_opts = ResilientDownloadOptions {
             user_agent: "Tools3000/1.7 (UpdateDownloader)".to_string(),
-            proxy_url: cfg_dl
-                .get_value("/network/proxyUrl")
-                .and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)),
+            proxy_url: cfg_dl.get_value("/network/proxyUrl").and_then(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            }),
             max_file_bytes: 512 * 1024 * 1024,
             ..Default::default()
         };
@@ -1272,30 +1181,24 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let snap = upd_inst.state_snapshot();
-        let airgap = comp_inst.is_airgap_mode_enabled(&cfg_inst);
-
-        // 2. 安装前 5 秒 halted 复核
-        if !dry_run
-            && let Err(halt_reason) =
-                pre_install_halted_recheck(&snap.latest_version, &cfg_inst, airgap)
+        if !snap.ready_to_install
+            || !snap.is_portable
+            || !personal::valid_tag(&snap.latest_version)
+            || !is_newer_strict_release_semver(&snap.latest_version, CURRENT_APP_VERSION)
+            || staged_path != updates_dir.join(personal::package_name(&snap.latest_version))
+            || t3k_system::fs_atomic::path_contains_reparse_point(&staged_path)
         {
-            let _ = fs::remove_file(&staged_path);
-            let _ = cfg_inst.set_value("/update/stagedInstallerPath", json!(""));
-            let mut halted_snap = snap;
-            halted_snap.has_update = false;
-            halted_snap.status = "halted".to_string();
-            halted_snap.ready_to_install = false;
-            halted_snap.rollout_halted = true;
-            halted_snap.error = halt_reason.clone();
-            upd_inst.set_state(halted_snap);
-            comp_inst.record_audit("app.installUpdate", &staged, "HALTED_REVOKED", "L2");
-            return Ok(json!({
-                "success": false,
-                "halted": true,
-                "status": "halted",
-                "error": halt_reason,
-            }));
+            return Err(RpcError::new(
+                "INVALID_INSTALLER_PATH",
+                "Only the verified personal portable ZIP may be installed",
+            ));
         }
+        let verified_sha256 = if dry_run {
+            String::new()
+        } else {
+            check_airgap(&comp_inst, &cfg_inst, "app.installUpdate", personal::API)?;
+            validate_staged_portable(&snap.latest_version, &staged_path, &cfg_inst)?
+        };
 
         // 3. 预升级保险备份
         let pre_backup = ensure_pre_upgrade_safety_backup(&dir_inst, &cfg_inst);
@@ -1322,19 +1225,13 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         }
 
         let install_dir = crate::supervisor::resolve_host_bin_dir();
-        let launcher_pid = if is_zip {
-            // 便携版 .zip：生成事务型 PowerShell 脚本并脱离 Job Object 拉起，绝不 Command::new(".zip")
-            Some(
-                launch_portable_in_place_updater(&staged_path, &install_dir, &dir_inst)
-                    .map_err(|e| RpcError::new("PORTABLE_UPDATER_FAILED", e))?,
-            )
-        } else {
-            // 安装版 .exe：构造规范参数并经 ShellExecuteExW("runas") 提权脱离 Job 拉起
-            let params = build_installer_parameters_for_dir(&install_dir);
-            launch_setup_installer_elevated(&staged_path, &params)
-                .map_err(|e| RpcError::new("INSTALLER_LAUNCH_FAILED", e))?;
-            None
-        };
+        let launcher_pid = launch_portable_in_place_updater(
+            &staged_path,
+            &install_dir,
+            &dir_inst,
+            &verified_sha256,
+        )
+        .map_err(|e| RpcError::new("PORTABLE_UPDATER_FAILED", e))?;
 
         sd_inst.request_manual_quit();
         Ok(json!({

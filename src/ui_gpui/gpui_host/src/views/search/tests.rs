@@ -162,7 +162,7 @@ mod suite {
 
     #[test]
     fn categories_and_syntax_guide_cover_full_production_specs() {
-        assert_eq!(SEARCH_CATEGORIES.len(), 14);
+        assert_eq!(SEARCH_CATEGORIES.len(), 15);
         assert_eq!(PRIMARY_CATEGORY_VISIBLE_LIMIT, 7);
         let primary_ids: Vec<&str> = SEARCH_CATEGORIES
             .iter()
@@ -171,7 +171,7 @@ mod suite {
             .collect();
         assert_eq!(
             primary_ids,
-            vec!["all", "app", "file", "folder", "bookmark", "system", "content"]
+            vec!["all", "wechat", "app", "file", "folder", "bookmark", "system"]
         );
         let sys = SEARCH_CATEGORIES.iter().find(|c| c.id == "system").unwrap();
         assert_eq!(sys.prefix, "cmd:");

@@ -103,6 +103,11 @@ impl SettingsAppView {
         let prev_page = self.active_page.clone();
         let target = if find_page_by_id(page).is_some() { page } else { "general" };
         if prev_page != target {
+            if prev_page == "backup" {
+                self.domains.remove("_drive_sync_draft");
+                self.ui_flags.remove("_drive_requested");
+                self.ui_flags.remove("_drive_loading");
+            }
             // 离开重型视图时立即卸下缩略图/图标缓存与上一页动态输入框，杜绝跨页常驻堆内存膨胀
             if prev_page == "history" {
                 self.domains.remove("_history");
@@ -276,6 +281,10 @@ impl SettingsAppView {
                 } else {
                     self.domains.remove("_history");
                 }
+            }
+            "devToolbox:settingsChanged" => {
+                self.domains.insert("dev_toolbox".into(), payload);
+                cx.notify();
             }
             "clipboard:updated" | "clipboard:settingsChanged" => {
                 self.invalidate_single_sync_domain("clipboard", cx);
@@ -950,6 +959,10 @@ impl SettingsAppView {
         );
         self.fetch_rpc_into("_onboarding_done", "config.get", json!({ "key": "/app/onboardingCompleted" }), cx);
         self.fetch_rpc_into("_stats_layout_pref", "config.get", json!({ "key": "/stats/keyboardLayout" }), cx);
+        // 全局搜索可直接编辑工具箱设置，首次打开设置中心也需要真实值。
+        if self.active_page != "dev_toolbox" {
+            self.fetch_rpc_into("dev_toolbox", "devToolbox.getSettings", json!({}), cx);
+        }
         self.fetch_rpc_into("_stats_palette_pref", "config.get", json!({ "key": "/stats/heatmapPalette" }), cx);
         self.fetch_rpc_into("_features_cfg", "config.get", json!({ "key": "/features" }), cx);
         self.fetch_rpc_into("_policy_locks", "config.get", json!({ "key": "/_policyLocks" }), cx);
@@ -992,6 +1005,10 @@ impl SettingsAppView {
             }
             "workflows" => {
                 self.fetch_rpc_into("_workflows", "workflow.getAll", json!({}), cx);
+                self.fetch_rpc_into("_hotkeys", "hotkey.getAll", json!({}), cx);
+            }
+            "dev_toolbox" => {
+                self.fetch_rpc_into("dev_toolbox", "devToolbox.getSettings", json!({}), cx);
                 self.fetch_rpc_into("_hotkeys", "hotkey.getAll", json!({}), cx);
             }
             "todo" => {

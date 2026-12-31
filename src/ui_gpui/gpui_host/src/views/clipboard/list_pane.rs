@@ -1231,6 +1231,8 @@ fn render_card_row(
         pal.card_active_bg
     } else if is_hovered {
         pal.card_hover_bg
+    } else if item.pinned && !view.trash.trash_mode && !pal.high_contrast {
+        pal.accent_soft
     } else {
         pal.card_bg
     };

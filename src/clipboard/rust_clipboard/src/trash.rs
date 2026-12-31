@@ -106,7 +106,7 @@ impl StoreInner {
         self.entries
             .iter()
             .filter(|e| {
-                e.is_trashed()
+                e.is_trashed() && !self.hidden_ids.contains(&e.id)
                     && !is_trash_entry_expired(e.deleted_at_ms, now_ms, self.trash_retention_days)
             })
             .count()
@@ -204,6 +204,7 @@ impl StoreInner {
 
     /// 单条删除：启用回收站时软删并保留原 Blob/置顶/分组/备注；关闭回收站时直接物理删除并 GC
     pub(crate) fn soft_or_hard_delete_item(&mut self, id: u64) -> (bool, Vec<u64>) {
+        if self.hidden_ids.contains(&id) { return (false, Vec::new()); }
         if self.trash_retention_days == 0 {
             let before = self.entries.len();
             let mut removed_had_blob = false;
@@ -260,7 +261,7 @@ impl StoreInner {
             let before = self.entries.len();
             let mut removed_had_blob = false;
             self.entries.retain(|e| {
-                if e.is_trashed() || !target.contains(&e.id) {
+                if e.is_trashed() || self.hidden_ids.contains(&e.id) || !target.contains(&e.id) {
                     return true;
                 }
                 let keep = skip_pinned && e.pinned;
@@ -283,7 +284,7 @@ impl StoreInner {
         let base_ms = monotonic_trash_now_ms(&self.entries, now_epoch_ms() as i64);
         let mut touched_ids: Vec<u64> = Vec::new();
         for e in &mut self.entries {
-            if e.is_trashed() || !target.contains(&e.id) {
+            if e.is_trashed() || self.hidden_ids.contains(&e.id) || !target.contains(&e.id) {
                 continue;
             }
             if skip_pinned && e.pinned {
@@ -390,15 +391,11 @@ impl StoreInner {
             }
         }
 
-        let terms: Vec<String> = query
-            .split_whitespace()
-            .map(|s| s.to_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let terms = crate::model::SearchTerm::parse(query);
         let cap = if limit == 0 { 100 } else { limit.min(MAX_TRASH_MAX_ITEMS) };
 
         let mut all_trashed: Vec<&ClipboardEntry> =
-            self.entries.iter().filter(|e| e.is_trashed()).collect();
+            self.entries.iter().filter(|e| e.is_trashed() && !self.hidden_ids.contains(&e.id)).collect();
         all_trashed.sort_by(|a, b| {
             b.deleted_at_ms
                 .cmp(&a.deleted_at_ms)
@@ -413,13 +410,13 @@ impl StoreInner {
             if !terms.is_empty()
                 && !terms
                     .iter()
-                    .all(|term| entry.search_blob_lower.contains(term.as_str()))
+                    .all(|term| term.matches_entry(entry))
             {
                 continue;
             }
             if !terms.is_empty() && !entry.note.is_empty() {
                 let nl = entry.note.to_lowercase();
-                if terms.iter().all(|t| nl.contains(t.as_str())) {
+                if terms.iter().all(|t| t.matches(&nl)) {
                     note_hits.push(entry);
                     continue;
                 }
@@ -470,7 +467,7 @@ impl StoreInner {
         // 记录当前活跃条目的 (kind, content_hash) -> 条目 ID 映射（用于智能去重合并）
         let mut active_by_hash: HashMap<(u8, String), u64> = HashMap::new();
         for e in &self.entries {
-            if !e.is_trashed() && !e.content_hash.is_empty() {
+            if !e.is_trashed() && !self.hidden_ids.contains(&e.id) && !e.content_hash.is_empty() {
                 active_by_hash
                     .entry((e.kind as u8, e.content_hash.clone()))
                     .or_insert(e.id);
@@ -481,7 +478,7 @@ impl StoreInner {
         let mut candidate_ids: Vec<(u64, u64)> = self
             .entries
             .iter()
-            .filter(|e| e.is_trashed() && target.contains(&e.id))
+            .filter(|e| e.is_trashed() && !self.hidden_ids.contains(&e.id) && target.contains(&e.id))
             .map(|e| (e.id, e.updated_ms))
             .collect();
         if candidate_ids.is_empty() {

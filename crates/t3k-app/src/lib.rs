@@ -16,6 +16,10 @@
 //! - `cli_probe`：`--probe-startup` 极速无副作用自检与 PE 静态导入表 0 重型 DLL 实锤校验。
 
 pub mod audio_bridge;
+mod personal;
+mod drive;
+pub mod lan;
+pub mod vault;
 pub mod builtin_commands_wiring;
 pub mod cli;
 pub mod cli_probe;

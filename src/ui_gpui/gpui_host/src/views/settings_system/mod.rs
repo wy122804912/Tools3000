@@ -8,7 +8,7 @@
 //   - plugins.rs     : 模块管理工作台（内置域 + 外部扩展 + 权限抽屉 + QuickLook）
 //   - hotkeys.rs     : 快捷键中心与功能内上下文快捷键
 //   - workflows.rs   : 动作流与超级面板（预设/自定义编辑器/Dry-Run 预览）
-//   - performance.rs : 性能与内存治理（遥测画像/策略阈值/22 项内存治理矩阵）
+//   - performance.rs : 性能与内存治理（遥测画像/策略阈值/23 项内存治理矩阵）
 //   - about.rs       : 关于与开源信息（版本更新/技术栈/版权致谢）
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -65,6 +65,8 @@ mod backup_page;
 mod backup_sync;
 mod contextual_hotkeys_catalog;
 mod custom_lang_banner;
+mod drive_sync;
+mod lan_sync;
 mod drop_bridge;
 mod file_manager;
 mod general;

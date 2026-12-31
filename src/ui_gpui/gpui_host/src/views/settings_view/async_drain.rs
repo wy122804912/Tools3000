@@ -371,6 +371,12 @@ impl SettingsAppView {
                 "_inpaint_status" => {
                     self.inpaint_status = v;
                 }
+                "_drive_init" | "_drive_saved" | "_drive_status" | "_drive_pick" => {
+                    self.handle_drive_sync(&k, v, window, cx);
+                }
+                "_lan_init" | "_lan_saved" | "_lan_pair" | "_lan_send_file" | "_lan_open_dir" => {
+                    self.handle_lan_sync(&k, v, window, cx);
+                }
                 "_clip_stats" => {
                     self.clipboard_stats = v;
                 }
@@ -749,6 +755,8 @@ impl SettingsAppView {
                         }
                         self.commit_setting(def, json!(p), cx);
                     }
+            } else if tag == "_refresh_dev_plugins" {
+                self.fetch_rpc_into("_plugins", "plugins.getAll", json!({}), cx);
             } else if let Some(rest) = tag.strip_prefix("_rollback:") {
                 if let Some((dom_name, fp)) = rest.split_once('|') {
                     let dom = self.domains.entry(dom_name.to_string()).or_insert_with(|| json!({}));
@@ -1301,6 +1309,10 @@ impl SettingsAppView {
                     } else {
                         if let Ok(mut g) = q_toast.lock() {
                             g.push((saved_toast, false));
+                        }
+                        if dom_name == "dev_toolbox" && field_path == "enabled"
+                            && let Ok(mut g) = q_act.lock() {
+                            g.push(("_refresh_dev_plugins".into(), json!({})));
                         }
                         if is_hotkey
                             && let Ok(mut g) = q_act.lock() {

@@ -696,6 +696,7 @@ fn run_host() -> Result<i32, String> {
             t3k_info!("电源状态跃迁: POWER_SUSPENDED={suspended}");
         })),
         on_session_locked_changed: Some(Arc::new(move |locked| {
+            if locked {t3k_app::vault::lock();}
             coord_for_ses
                 .arbitrator()
                 .set_context_bit(input_context_bits::SESSION_LOCKED, locked);

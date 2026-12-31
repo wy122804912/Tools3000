@@ -151,16 +151,32 @@ fn run_service_session(
 
     let db_path = resolve_service_db_path(
         endpoint.custom_db_dir.as_deref(),
-        is_local_system,
+        is_local_system || as_scm_service,
         &namespace,
     );
+    // Match the desktop data root. Never bind a Windows service to user-selected paths.
+    let portable_root = if as_scm_service || is_local_system {
+        None
+    } else {
+        Some(db_path.as_deref().and_then(|p| p.parent())
+            .ok_or_else(|| "Missing desktop service data directory".to_string())?)
+    };
+    ServiceLogger::init(portable_root.map(|root| root.join("logs")), debug_console);
 
     let compliance = ServiceComplianceSnapshot::probe(&namespace, db_path.as_deref());
     if compliance.service_disabled_by_policy {
         return Err("Tools3000_Service disabled by enterprise GPO policy".to_string());
     }
 
-    let state = Arc::new(ServiceRuntimeState::new(db_path, Arc::clone(&scm)));
+    let portable_history = portable_root.map(|root| root.join("service_user_data"));
+    let mut runtime = ServiceRuntimeState::new(db_path, Arc::clone(&scm));
+    if let Some(dir) = portable_history {
+        let owner_sid = proc_sid.as_deref().filter(|sid| !sid.trim().is_empty())
+            .ok_or_else(|| "Missing desktop service owner SID".to_string())?;
+        runtime.history_registry =
+            t3k_service::query::history::HistoryRegistry::with_portable_owner(dir, owner_sid);
+    }
+    let state = Arc::new(runtime);
     state.set_compliance_snapshot(compliance);
     let hw_threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -259,7 +275,6 @@ fn main() {
         RuntimeNamespace::from_env(),
         env_has_runtime_ns,
     );
-    ServiceLogger::init(None, parsed.debug_console);
 
     let is_prod_global = cfg!(feature = "prod-namespace")
         && namespace.prefix == t3k_isolation::constants::PROD_NAMESPACE_PREFIX;

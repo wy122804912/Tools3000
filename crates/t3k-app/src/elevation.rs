@@ -348,6 +348,10 @@ pub fn launch_unelevated_successor(extra_args: &[String]) -> Result<u32, Elevati
         message: format!("无法解析当前主程序路径: {e}"),
     })?;
     let final_args = build_successor_args(&[], extra_args, std::process::id(), false, true);
+    launch_medium_program(exe,final_args)
+}
+
+pub(crate) fn launch_medium_program(exe: std::path::PathBuf, final_args: Vec<String>) -> Result<u32, ElevationLaunchError> {
 
     if !is_current_process_elevated() {
         let mut cmd = std::process::Command::new(&exe);
