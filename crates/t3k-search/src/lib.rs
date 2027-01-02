@@ -28,8 +28,8 @@ pub use catalog::{
     BUILTIN_SYSTEM_COMMANDS, BookmarkEntry, BookmarkFilterConfig, DefaultSearchSafePathProber,
     EVERYTHING_FLAG_MATCH_CASE, EVERYTHING_FLAG_MATCH_PATH, EVERYTHING_FLAG_MATCH_WHOLE_WORD,
     EVERYTHING_FLAG_REGEX, FrecencyRecord, FusionOptions, InstalledAppEntry, InstantCalcResult,
-    RankingProfile, SearchCatalog, SearchSafePathProber, SystemCommandSpec,
-    TranslatedEverythingQuery, annotate_pinned_items_missing_status_safe,
+    RankingProfile, SearchCatalog, SearchSafePathProber, SearchableWorkspaceEntry,
+    SystemCommandSpec, TranslatedEverythingQuery, annotate_pinned_items_missing_status_safe,
     default_frecency_storage_path, evaluate_instant_math_or_unit, extract_command_id_from_uri,
     extract_url_host_lower, find_system_command_by_id, fuse_search_results, is_bookmark_excluded,
     is_safe_http_url, match_pinned_items_for_exact_keyword,
@@ -38,7 +38,7 @@ pub use catalog::{
     normalize_single_excluded_file_pattern, parse_chromium_bookmark_json,
     prepend_pinned_keyword_matches, sanitize_pinned_categories_json, sanitize_pinned_items_json,
     search_bookmarks, search_bookmarks_with_options, search_installed_apps, search_system_commands,
-    should_mix_launcher_in_general_query, should_yield_to_native_everything,
+    search_workspaces, should_mix_launcher_in_general_query, should_yield_to_native_everything,
     translate_external_everything_query,
 };
 pub use everything_ipc::{
@@ -1116,5 +1116,366 @@ mod tests {
 
         *dyn_transport.on_wake.lock().unwrap() = None;
         bridge.shutdown();
+    }
+
+    #[test]
+    fn w4d_2d_search_contracts_persist_26_plus_fields_exclude_drives_history_and_deferred_sync() {
+        use serde_json::{Value, json};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use t3k_extension_sdk::{FeatureModule, RpcRequest, RpcRouter};
+        use t3k_ipc::SearchPipeTransport;
+
+        struct RecordingSearchTransport {
+            online: AtomicBool,
+            wake_count: AtomicUsize,
+            sent_actions: Mutex<Vec<Value>>,
+        }
+        impl SearchPipeTransport for RecordingSearchTransport {
+            fn is_pipe_available(&self, _pipe_name: &str, _wait_ms: u32) -> bool {
+                self.online.load(Ordering::Acquire)
+            }
+            fn exchange_frame(&self, _pipe_name: &str, req: &[u8]) -> Result<Vec<u8>, String> {
+                if !self.online.load(Ordering::Acquire) {
+                    return Err("offline".to_string());
+                }
+                if let Ok(v) = serde_json::from_slice::<Value>(req) {
+                    self.sent_actions.lock().unwrap().push(v);
+                }
+                Ok(serde_json::to_vec(&json!({
+                    "status": "ready",
+                    "results": [],
+                    "indexedFiles": 42,
+                    "workingSetBytes": 4096,
+                    "uptimeSeconds": 10
+                }))
+                .unwrap())
+            }
+            fn trigger_on_demand_start(&self) -> bool {
+                self.wake_count.fetch_add(1, Ordering::AcqRel);
+                self.online.store(true, Ordering::Release);
+                true
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("t3k_srch_w4d2d_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let tr = Arc::new(RecordingSearchTransport {
+            online: AtomicBool::new(false),
+            wake_count: AtomicUsize::new(0),
+            sent_actions: Mutex::new(Vec::new()),
+        });
+        let client = Arc::new(SearchPipeClient::new(
+            "S-1-5-21-1-2-3-1001",
+            "cccccccccccccccccccccccccccccccc",
+            true,
+            tr.clone(),
+        ));
+        let module = SearchFeatureModule::with_components(
+            Arc::new(Mutex::new(SearchCatalog::new())),
+            Arc::new(UserFolderIndexWorker::new()),
+            client,
+        );
+        module.set_frecency_storage_path(dir.join("launcher_frecency.json"));
+        let mut router = RpcRouter::new();
+        module.register_rpc(&mut router).unwrap();
+
+        // 1. setIndexExcludeDrives 认 indexExcludeDrives 且缺参不清空
+        let r_set = router
+            .dispatch(&RpcRequest {
+                method: constants::RPC_SEARCH_SET_INDEX_EXCLUDE_DRIVES.to_string(),
+                trace_id: "s-ex-1".to_string(),
+                payload: json!({ "indexExcludeDrives": ["d:", "e:"] }),
+            })
+            .data
+            .unwrap();
+        assert_eq!(r_set["indexExcludeDrives"], json!(["D:", "E:"]));
+        assert_eq!(r_set["syncedToService"], json!(false));
+
+        let r_bad = router
+            .dispatch(&RpcRequest {
+                method: constants::RPC_SEARCH_SET_INDEX_EXCLUDE_DRIVES.to_string(),
+                trace_id: "s-ex-2".to_string(),
+                payload: json!({}),
+            })
+            .data
+            .unwrap();
+        assert_eq!(r_bad["success"], json!(false));
+        assert_eq!(r_bad["indexExcludeDrives"], json!(["D:", "E:"]));
+        assert_eq!(tr.wake_count.load(Ordering::Acquire), 0);
+
+        // 2. search.saveSettings 持久化 26+ 字段与 maxResults 10000 上限
+        let _ = router.dispatch(&RpcRequest {
+            method: constants::RPC_SEARCH_SAVE_SETTINGS.to_string(),
+            trace_id: "s-save-all".to_string(),
+            payload: json!({
+                "maxResults": 8500,
+                "indexedFolders": [{ "id": "f1", "path": dir.display().to_string(), "enabled": true }],
+                "disabledContentFormats": ["zip", "iso"],
+                "customContentFormats": ["rs", "toml"],
+                "contextMenuFolderSearch": true,
+                "takeoverWinS": true,
+                "previewShortcut": "Alt+Space",
+                "hideOnBlur": true,
+                "hideOnOpen": true,
+                "clearQueryOnShow": true,
+                "autoBypassFullscreen": false,
+                "autoScopeActiveFolder": true,
+                "explorerTypeToSearch": true,
+                "liveRefreshEnabled": false,
+                "defaultSearchMode": "both",
+                "matchPath": true,
+                "caseSensitive": true,
+                "iconStyle": "vector",
+                "keepWindowResident": true,
+                "memoryMode": "idle_stop",
+                "idleTrimMinutes": 15,
+                "idleStopMinutes": 90,
+                "stopServiceOnExit": true,
+                "externalApiEnabled": true,
+                "cliMcpGuardrails": { "readOnly": true, "allowWrite": false }
+            }),
+        });
+        assert_eq!(tr.wake_count.load(Ordering::Acquire), 0);
+
+        let gs = router
+            .dispatch(&RpcRequest {
+                method: constants::RPC_SEARCH_GET_SETTINGS.to_string(),
+                trace_id: "s-get-all".to_string(),
+                payload: json!({}),
+            })
+            .data
+            .unwrap();
+        assert_eq!(gs["maxResults"], json!(8500));
+        assert_eq!(gs["contextMenuFolderSearch"], json!(true));
+        assert_eq!(gs["contextMenuSearchFolder"], json!(true));
+        assert_eq!(gs["disabledContentFormats"], json!(["zip", "iso"]));
+        assert_eq!(gs["customContentFormats"], json!(["rs", "toml"]));
+        assert_eq!(gs["takeoverWinS"], json!(true));
+        assert_eq!(gs["defaultSearchMode"], json!("both"));
+        assert_eq!(gs["idleStopMinutes"], json!(90));
+        assert_eq!(gs["externalApiEnabled"], json!(true));
+
+        // 3. search.getServiceStatus 10+ 诊断字段且 0 唤醒
+        let status = router
+            .dispatch(&RpcRequest {
+                method: constants::RPC_SEARCH_GET_SERVICE_STATUS.to_string(),
+                trace_id: "s-status".to_string(),
+                payload: json!({}),
+            })
+            .data
+            .unwrap();
+        assert_eq!(status["running"], json!(false));
+        assert_eq!(status["pendingPolicySync"], json!(true));
+        assert_eq!(status["indexExcludeDrives"], json!(["D:", "E:"]));
+        assert_eq!(status["memoryMode"], json!("idle_stop"));
+        assert_eq!(tr.wake_count.load(Ordering::Acquire), 0);
+
+        // 4. 离线搜索历史持久化
+        let _ = router.dispatch(&RpcRequest {
+            method: constants::RPC_SEARCH_RECORD_SEARCH.to_string(),
+            trace_id: "s-hist".to_string(),
+            payload: json!({ "query": "cargo_toml_test" }),
+        });
+        assert!(dir.join("search_history.json").is_file());
+
+        // 5. 仅在用户显式 search.query 唤醒后补推延迟策略
+        let _ = router.dispatch(&RpcRequest {
+            method: constants::RPC_SEARCH_QUERY.to_string(),
+            trace_id: "s-wake".to_string(),
+            payload: json!({ "query": "report.txt", "explicitUserTyped": true, "autoStart": true }),
+        });
+        assert_eq!(tr.wake_count.load(Ordering::Acquire), 1);
+        let actions = tr.sent_actions.lock().unwrap();
+        assert!(actions.iter().any(|a| a["action"] == json!("updateIndexExcludeDrives")));
+        assert!(actions.iter().any(|a| a["action"] == json!("updateMemoryPolicy")));
+        drop(actions);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_hook_reentrant_update_settings_never_deadlocks() {
+        use std::sync::atomic::AtomicBool;
+        use t3k_extension_sdk::{FeatureModule, RpcRouter};
+        use t3k_ipc::SearchPipeTransport;
+
+        struct OfflineNoopTransport;
+        impl SearchPipeTransport for OfflineNoopTransport {
+            fn is_pipe_available(&self, _pipe_name: &str, _wait_ms: u32) -> bool {
+                false
+            }
+            fn exchange_frame(&self, _pipe_name: &str, _req: &[u8]) -> Result<Vec<u8>, String> {
+                Err("offline".to_string())
+            }
+            fn trigger_on_demand_start(&self) -> bool {
+                false
+            }
+        }
+
+        let pipe = Arc::new(SearchPipeClient::new(
+            "S-1-5-21-999",
+            "dddddddddddddddddddddddddddddddd",
+            true,
+            Arc::new(OfflineNoopTransport),
+        ));
+        let module = Arc::new(SearchFeatureModule::with_components(
+            Arc::new(Mutex::new(SearchCatalog::new())),
+            Arc::new(UserFolderIndexWorker::new()),
+            pipe,
+        ));
+        let mut reg_router = RpcRouter::new();
+        module.register_rpc(&mut reg_router).unwrap();
+        let shared_router = Arc::new(reg_router);
+        let reentrant = Arc::new(AtomicBool::new(false));
+        let router_cb = Arc::clone(&shared_router);
+        let flag_cb = Arc::clone(&reentrant);
+        module.set_settings_persist_hook(Arc::new(move |_snap| {
+            if flag_cb.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let r = router_cb.dispatch(&RpcRequest {
+                method: constants::RPC_SEARCH_UPDATE_SETTINGS.to_string(),
+                trace_id: "reentrant".to_string(),
+                payload: json!({ "enabled": true }),
+            });
+            assert!(r.ok);
+            flag_cb.store(false, Ordering::Release);
+        }));
+
+        let r1 = shared_router.dispatch(&RpcRequest {
+            method: constants::RPC_SEARCH_SET_INDEX_EXCLUDE_DRIVES.to_string(),
+            trace_id: "r1".to_string(),
+            payload: json!({ "indexExcludeDrives": ["z:"] }),
+        });
+        assert!(r1.ok);
+
+        let r2 = shared_router.dispatch(&RpcRequest {
+            method: constants::RPC_SEARCH_SAVE_SETTINGS.to_string(),
+            trace_id: "r2".to_string(),
+            payload: json!({ "enabled": true, "maxResults": 1200 }),
+        });
+        assert!(r2.ok);
+    }
+
+    #[test]
+    fn content_search_query_forwards_full_payload_preserves_snippets_and_excludes_local_hits() {
+        use t3k_extension_sdk::{FeatureModule, RpcRouter};
+        use t3k_ipc::SearchPipeTransport;
+
+        struct ContentCaptureTransport {
+            last_req: Mutex<Option<serde_json::Value>>,
+        }
+        impl SearchPipeTransport for ContentCaptureTransport {
+            fn is_pipe_available(&self, _pipe_name: &str, _wait_ms: u32) -> bool {
+                true
+            }
+            fn exchange_frame(&self, _pipe_name: &str, req: &[u8]) -> Result<Vec<u8>, String> {
+                let parsed: serde_json::Value = serde_json::from_slice(req).unwrap();
+                *self.last_req.lock().unwrap() = Some(parsed);
+                Ok(serde_json::to_vec(&json!({
+                    "results": [{
+                        "name": "02_外协结算PROC.sql",
+                        "path": r"C:\Work\02_外协结算PROC.sql",
+                        "isDirectory": false,
+                        "size": 90010,
+                        "creationTime": 133790000000000000u64,
+                        "lastWriteTime": 133800000000000000u64,
+                        "runCount": 2,
+                        "snippets": [
+                            { "lineNumber": 381, "lineContent": "UPDATE t", "matchOffset": 0, "matchLength": 6 },
+                            { "lineNumber": 584, "lineContent": "UPDATE t SET t.RecDates = t1.Val", "matchOffset": 0, "matchLength": 6 }
+                        ]
+                    }],
+                    "totalIndexedFiles": 873000,
+                    "elapsedMs": 142,
+                    "hasMore": true,
+                    "nextCursor": 64,
+                    "planId": 9,
+                    "totalCandidates": 1200
+                }))
+                .unwrap())
+            }
+            fn trigger_on_demand_start(&self) -> bool {
+                true
+            }
+        }
+
+        let mut cat = SearchCatalog::new();
+        cat.bookmarks.push(catalog::BookmarkEntry {
+            title: "https://mermaid.live/edit UPDATE OWOR".to_string(),
+            url: "https://mermaid.live/edit#update_owor".to_string(),
+            folder_path: "Work".to_string(),
+            browser_source: "Chrome".to_string(),
+            title_lower: "https://mermaid.live/edit update owor".to_string(),
+            url_lower: "https://mermaid.live/edit#update_owor".to_string(),
+            host_lower: "mermaid.live".to_string(),
+            folder_lower: "work".to_string(),
+        });
+        let transport = Arc::new(ContentCaptureTransport {
+            last_req: Mutex::new(None),
+        });
+        let pipe = Arc::new(SearchPipeClient::new(
+            "S-1-5-21-555",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            true,
+            transport.clone(),
+        ));
+        let module = SearchFeatureModule::with_components(
+            Arc::new(Mutex::new(cat)),
+            Arc::new(UserFolderIndexWorker::new()),
+            pipe,
+        );
+        let mut router = RpcRouter::new();
+        module.register_rpc(&mut router).unwrap();
+
+        let resp = router.dispatch(&RpcRequest {
+            method: constants::RPC_SEARCH_QUERY.to_string(),
+            trace_id: "content-regression".to_string(),
+            payload: json!({
+                "query": "update owor",
+                "searchMode": "content",
+                "progressive": true,
+                "cursor": 0,
+                "planId": 0,
+                "limit": 500,
+                "contentCustomExts": ["sql", "ch"],
+                "contentDisabledExts": ["zip"],
+                "caseSensitive": true,
+                "explicitUserTyped": true,
+                "autoStart": true,
+            }),
+        });
+        assert!(resp.ok);
+        let data = resp.data.unwrap();
+
+        // 1. 服务端必须收到完整 searchMode="content" + progressive + 扩展名过滤载荷
+        let sent = transport.last_req.lock().unwrap().clone().expect("forwarded");
+        assert_eq!(sent["searchMode"], json!("content"));
+        assert_eq!(sent["progressive"], json!(true));
+        assert_eq!(sent["cursor"], json!(0));
+        assert_eq!(sent["limit"], json!(500));
+        assert_eq!(sent["caseSensitive"], json!(true));
+        assert_eq!(sent["contentCustomExts"], json!(["sql", "ch"]));
+        assert_eq!(sent["contentDisabledExts"], json!(["zip"]));
+
+        // 2. 返回必须原样保留 snippets、size、creationTime、渐进分页元数据，且绝不混入 Chrome 书签
+        assert_eq!(data["status"], json!("ready"));
+        assert_eq!(data["hasMore"], json!(true));
+        assert_eq!(data["nextCursor"], json!(64));
+        assert_eq!(data["planId"], json!(9));
+        assert_eq!(data["totalCandidates"], json!(1200));
+        assert_eq!(data["totalIndexedFiles"], json!(873000));
+        assert_eq!(data["elapsedMs"], json!(142));
+        let rows = data["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "content mode must NOT inject local bookmarks/apps: {data}");
+        assert_eq!(rows[0]["name"], json!("02_外协结算PROC.sql"));
+        assert_eq!(rows[0]["size"], json!(90010));
+        assert_eq!(rows[0]["creationTime"], json!(133790000000000000u64));
+        let snips = rows[0]["snippets"].as_array().unwrap();
+        assert_eq!(snips.len(), 2);
+        assert_eq!(snips[0]["lineNumber"], json!(381));
+        assert_eq!(snips[1]["lineNumber"], json!(584));
+        assert_eq!(snips[1]["lineContent"], json!("UPDATE t SET t.RecDates = t1.Val"));
     }
 }

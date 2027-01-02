@@ -326,6 +326,57 @@ impl ProfileRecognitionHints {
     }
 }
 
+/// 按当前激活 Profile + 默认 Profile 扫描已启用方向手势，计算自适应 4/8 方向斜向感知掩码
+/// （1:1 复刻 `v1.7.25` `GestureEngine.cpp::computeEffectiveProfileRecognitionHints`）。
+pub fn compute_effective_profile_recognition_hints(
+    app_profile: Option<&GestureProfile>,
+    default_profile: Option<&GestureProfile>,
+    required_prefix: &str,
+    allow_bare_fallback: bool,
+) -> ProfileRecognitionHints {
+    let mut mask = 0u8;
+    let mut scan_profile = |prof: &GestureProfile, is_fallback: bool| {
+        for m in &prof.mappings {
+            if !m.enabled || m.action.action_type == crate::action::ActionType::None {
+                continue;
+            }
+            if is_fallback
+                && let Some(app) = app_profile
+                && app
+                    .find_mapping(&m.gesture_code)
+                    .is_some_and(|am| !am.enabled || am.action.action_type == crate::action::ActionType::None)
+            {
+                continue;
+            }
+            let bare_opt = if !required_prefix.is_empty() {
+                m.gesture_code
+                    .strip_prefix(required_prefix)
+                    .or_else(|| allow_bare_fallback.then_some(m.gesture_code.as_str()))
+            } else {
+                Some(m.gesture_code.as_str())
+            };
+            let Some(bare) = bare_opt else {
+                continue;
+            };
+            if bare.is_empty() || crate::shapes::is_shape_gesture_code(bare) || bare.contains('+') {
+                continue;
+            }
+            for dir in code_to_directions(bare) {
+                mask |= ProfileRecognitionHints::bit_for_diagonal(dir);
+            }
+        }
+    };
+    if let Some(app) = app_profile {
+        scan_profile(app, false);
+    }
+    if let Some(def) = default_profile {
+        scan_profile(def, true);
+    }
+    ProfileRecognitionHints {
+        active_diagonal_mask: mask,
+    }
+}
+
 /// 手势识别参数配置。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RecognizerConfig {

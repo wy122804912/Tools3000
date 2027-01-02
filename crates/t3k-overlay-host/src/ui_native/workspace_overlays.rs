@@ -3,14 +3,14 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 use crate::render::d2d::{
-    HwndRenderSurface, SharedGraphics, TextAlign, TextParaAlign, TextWeight, exp_damp_f32,
+    HwndRenderSurface, SharedGraphics, TextAlign, TextParaAlign, TextWeight, exp_damp_f32, rgba,
 };
 use crate::render::svg_path::{IconCache, LucideIcon};
 use crate::surface_host::{mark_window_hidden, mark_window_visible};
 use crate::ui_native::chrome::{
     FramelessChromeSpec, NativeCursorKind, apply_frameless_chrome, apply_native_cursor,
-    begin_native_window_move, create_frameless_popup_window, handle_frameless_chrome_message,
-    position_frameless_window, window_dpi,
+    begin_native_window_move, create_frameless_popup_window, forget_frameless_chrome,
+    handle_frameless_chrome_message, position_frameless_window, window_dpi,
 };
 use crate::ui_native::theme::{ThemeFonts, ThemePalette, with_alpha};
 use crate::ui_native::widgets::{
@@ -151,6 +151,7 @@ impl WorkspaceCaptureNativeWindow {
     pub fn destroy(&mut self) {
         self.visible = false;
         self.surface.release();
+        forget_frameless_chrome(self.hwnd);
         mark_window_hidden("workspace_capture", self.hwnd, now_ms());
         if !self.hwnd.0.is_null() && unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
             unsafe {
@@ -158,6 +159,29 @@ impl WorkspaceCaptureNativeWindow {
             }
         }
         self.hwnd = HWND::default();
+    }
+
+    pub fn refresh_theme(&mut self) {
+        if self.hwnd.0.is_null() || !unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
+            return;
+        }
+        let dark = self.state.as_ref().map(|s| s.theme.dark).unwrap_or(false);
+        let mut rc = RECT::default();
+        if unsafe { GetClientRect(self.hwnd, &mut rc).is_ok() } {
+            apply_frameless_chrome(
+                self.hwnd,
+                dark,
+                (rc.right - rc.left).max(1),
+                (rc.bottom - rc.top).max(1),
+                false,
+                8,
+            );
+        }
+        if self.visible {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
     }
 
     fn chrome_spec(&self) -> FramelessChromeSpec {
@@ -214,6 +238,7 @@ impl WorkspaceCaptureNativeWindow {
         };
         let pal = ThemePalette::for_runtime(state.theme.dark, &state.theme.accent_hex);
         let fonts = ThemeFonts::from_ui_scale(state.theme.ui_scale);
+        self.surface.set_translucent(pal.translucent_backdrop);
         let lang = state.theme.lang;
         let is_rtl = lang.is_rtl();
         let (w, h) = self.surface.logical_size();
@@ -231,8 +256,13 @@ impl WorkspaceCaptureNativeWindow {
 
         let _ = self.surface.render(gfx, eff_scale, |rt, brush, _epoch| {
             let root = RectF::new(0.0, 0.0, w, h);
+            let clear_col = if pal.translucent_backdrop {
+                rgba(0.0, 0.0, 0.0, 0.0)
+            } else {
+                pal.modal_bg
+            };
             unsafe {
-                rt.Clear(Some(&pal.modal_bg));
+                rt.Clear(Some(&clear_col));
             }
             fill_rounded_rect(rt, brush, root, 8.0, pal.modal_bg);
             stroke_rounded_rect(rt, brush, root, 8.0, 1.0, pal.border_strong);
@@ -473,6 +503,7 @@ impl WorkspaceProgressNativeWindow {
         self.visible = false;
         self.stop_timer();
         self.surface.release();
+        forget_frameless_chrome(self.hwnd);
         mark_window_hidden("workspace_progress", self.hwnd, now_ms());
         if !self.hwnd.0.is_null() && unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
             unsafe {
@@ -480,6 +511,29 @@ impl WorkspaceProgressNativeWindow {
             }
         }
         self.hwnd = HWND::default();
+    }
+
+    pub fn refresh_theme(&mut self) {
+        if self.hwnd.0.is_null() || !unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
+            return;
+        }
+        let dark = self.state.as_ref().map(|s| s.theme.dark).unwrap_or(false);
+        let mut rc = RECT::default();
+        if unsafe { GetClientRect(self.hwnd, &mut rc).is_ok() } {
+            apply_frameless_chrome(
+                self.hwnd,
+                dark,
+                (rc.right - rc.left).max(1),
+                (rc.bottom - rc.top).max(1),
+                false,
+                8,
+            );
+        }
+        if self.visible {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
     }
 
     fn start_timer(&mut self) {
@@ -539,6 +593,7 @@ impl WorkspaceProgressNativeWindow {
         };
         let pal = ThemePalette::for_runtime(state.theme.dark, &state.theme.accent_hex);
         let fonts = ThemeFonts::from_ui_scale(state.theme.ui_scale);
+        self.surface.set_translucent(pal.translucent_backdrop);
         let lang = state.theme.lang;
         let is_rtl = lang.is_rtl();
         let (w, h) = self.surface.logical_size();
@@ -547,8 +602,13 @@ impl WorkspaceProgressNativeWindow {
 
         let _ = self.surface.render(gfx, eff_scale, |rt, brush, _epoch| {
             let root = RectF::new(0.0, 0.0, w, h);
+            let clear_col = if pal.translucent_backdrop {
+                rgba(0.0, 0.0, 0.0, 0.0)
+            } else {
+                pal.card_bg
+            };
             unsafe {
-                rt.Clear(Some(&pal.card_bg));
+                rt.Clear(Some(&clear_col));
             }
             fill_rounded_rect(rt, brush, root, 8.0, pal.card_bg);
             stroke_rounded_rect(rt, brush, root, 8.0, 1.0, pal.border_strong);

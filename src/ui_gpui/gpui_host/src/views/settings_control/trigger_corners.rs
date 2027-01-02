@@ -382,6 +382,7 @@ impl SettingsAppView {
         &mut self,
         pal: GpuiPalette,
         is_narrow: bool,
+        card_container_w: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -956,7 +957,7 @@ impl SettingsAppView {
             // ── 现代真实比例空间显示器 8 热区可视化舞台 ──
             .child(self.render_hotcorner_spatial_stage(
                 pal,
-                is_narrow,
+                card_container_w,
                 hc_disabled,
                 mon_is_disabled,
                 &sel_scope,

@@ -3,7 +3,7 @@
 //! 1:1 复刻原正式版 `main:KeycastOverlay.cpp` 全部 12 种纯 D2D 矢量键帽图标 + 倾斜四窗格 Windows 徽标，
 //! 0 位图、0 Emoji，任意 DPI 与高对比度下像素级锐利。
 
-use t3k_graphics::{ColorF, PointF, RectF};
+use t3k_graphics::{ColorF, PointF, RectF, Vector2Ext};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
     D2D1_FIGURE_END_OPEN,

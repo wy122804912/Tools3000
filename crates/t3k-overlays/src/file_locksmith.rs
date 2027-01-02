@@ -23,7 +23,9 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_MORE_DATA, ERROR_SUCCESS, FILETIME, FreeLibrary,
     GetLastError, HANDLE, HMODULE, INVALID_HANDLE_VALUE,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -582,8 +584,10 @@ fn scan_via_restart_manager(
     inaccessible_count: &mut usize,
 ) -> (bool, bool) {
     let dll_w = to_wide_null("rstrtmgr.dll");
-    // SAFETY: 仅在扫描热触发时按需动态加载系统 `rstrtmgr.dll`。
-    let Ok(h_rm) = (unsafe { LoadLibraryW(PCWSTR(dll_w.as_ptr())) }) else {
+    // SAFETY: 仅在扫描热触发时按需动态加载系统 `rstrtmgr.dll`（限制 System32）。
+    let Ok(h_rm) = (unsafe {
+        LoadLibraryExW(PCWSTR(dll_w.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+    }) else {
         return (false, false);
     };
     let _mod_guard = DynamicModuleGuard(h_rm);

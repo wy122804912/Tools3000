@@ -216,6 +216,8 @@ impl FeatureModule for DialogFeatureModule {
     }
 
     fn register_rpc(&self, router: &mut RpcRouter) -> Result<(), RpcRegistrationError> {
+        self.memory
+            .publish_in_memory_hook_slot_for_current_thread();
         // 1. dialog.getConfig
         {
             let mem = Arc::clone(&self.memory);
@@ -313,6 +315,8 @@ impl FeatureModule for DialogFeatureModule {
                 });
                 if !updated.enabled {
                     tracker.set_active_monitoring(false);
+                } else if updated.auto_switch || updated.ribbon_enabled {
+                    tracker.set_active_monitoring(true);
                 }
                 Ok(json!({ "success": true }))
             })?;

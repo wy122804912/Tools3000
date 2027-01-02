@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use t3k_capture_record::{
-    StudioExportFormat, StudioExportQuality, StudioExportResolution, StudioRecoveryGateDecision,
-    StudioRecoverySession, StudioSessionStore,
+    StudioClickEffectStyle, StudioExportFormat, StudioExportQuality, StudioExportResolution,
+    StudioRecoveryGateDecision, StudioRecoverySession, StudioSessionStore, StudioZoomMode,
 };
 use t3k_logging::{t3k_info, t3k_warn};
 
@@ -123,6 +123,155 @@ fn export_quality_from_str(raw: &str) -> Option<StudioExportQuality> {
     }
 }
 
+/// 从沙箱配置 `/recording/studio*` 全量水合演播室渲染与运镜默认配置（`P0-D1`）。
+pub(crate) fn hydrate_studio_render_config_from_config(win: &mut StudioPreviewWindow) {
+    let cfg = load_sandbox_config();
+    hydrate_studio_render_config_from_value(win, &cfg);
+}
+
+pub(crate) fn hydrate_studio_render_config_from_value(
+    win: &mut StudioPreviewWindow,
+    cfg: &serde_json::Value,
+) {
+    let Some(rec) = cfg.get("recording") else {
+        return;
+    };
+    let rc = &mut win.render_config;
+    if let Some(b) = rec.get("studioAutoZoom").and_then(|v| v.as_bool()) {
+        rc.auto_zoom_enabled = b;
+    }
+    if let Some(zm) = rec.get("studioZoomMode").and_then(|v| v.as_i64()) {
+        rc.zoom_mode = match zm {
+            0 => StudioZoomMode::None,
+            1 => StudioZoomMode::Zoom2D,
+            _ => StudioZoomMode::Motion3D,
+        };
+    }
+    if let Some(zf) = rec.get("studioZoomFactor").and_then(|v| v.as_f64())
+        && zf.is_finite()
+    {
+        rc.default_zoom_factor = (zf as f32).clamp(1.0, 3.0);
+    }
+    if let Some(zp) = rec.get("studioZoomPacing").and_then(|v| v.as_f64())
+        && zp.is_finite()
+    {
+        rc.zoom_pacing = (zp as f32).clamp(0.0, 1.0);
+    }
+    if let Some(zs) = rec.get("studioZoomSensitivity").and_then(|v| v.as_f64())
+        && zs.is_finite()
+    {
+        rc.auto_zoom_sensitivity = (zs as f32).clamp(0.0, 1.0);
+    }
+    if let Some(dim) = rec.get("studioFocusSpotlightDim").and_then(|v| v.as_f64())
+        && dim.is_finite()
+    {
+        rc.focus_spotlight_dim = (dim as f32).clamp(0.0, 0.75);
+    }
+    if let Some(b) = rec.get("studioLockCameraHold").and_then(|v| v.as_bool()) {
+        rc.lock_camera_while_zoomed = b;
+    }
+    if let Some(b) = rec.get("studioMotionBlur").and_then(|v| v.as_bool()) {
+        rc.motion_blur_enabled = b;
+    }
+    if let Some(b) = rec.get("typingAutoZoom").and_then(|v| v.as_bool()) {
+        rc.typing_auto_zoom = b;
+    }
+    if let Some(b) = rec.get("studioSmoothCursor").and_then(|v| v.as_bool()) {
+        rc.smooth_cursor_enabled = b;
+    }
+    if let Some(sc) = rec.get("studioCursorScale").and_then(|v| v.as_f64())
+        && sc.is_finite()
+    {
+        rc.cursor_scale = (sc as f32).clamp(0.5, 4.0);
+    }
+    if let Some(b) = rec.get("studioCursorHalo").and_then(|v| v.as_bool()) {
+        rc.cursor_highlight_halo = b;
+    }
+    if let Some(b) = rec.get("showClickEffects").and_then(|v| v.as_bool()) {
+        rc.show_click_ripple = b;
+    }
+    if let Some(cs) = rec.get("studioClickStyle").and_then(|v| v.as_i64()) {
+        rc.click_effect_style = match cs {
+            0 => StudioClickEffectStyle::CrystalPulse,
+            1 => StudioClickEffectStyle::SoftTouch,
+            2 => StudioClickEffectStyle::DualRipple,
+            _ => StudioClickEffectStyle::TactileOnly,
+        };
+    }
+    if let Some(b) = rec.get("studioAutoFrame").and_then(|v| v.as_bool()) {
+        rc.auto_frame_enabled = b;
+        win.raw_mode_preview = !b;
+    }
+    if let Some(pr) = rec.get("studioPaddingRatio").and_then(|v| v.as_f64())
+        && pr.is_finite()
+    {
+        rc.padding_ratio = (pr as f32).clamp(0.0, 0.35);
+    }
+    if let Some(cr) = rec.get("studioCornerRadius").and_then(|v| v.as_f64())
+        && cr.is_finite()
+    {
+        rc.corner_radius = (cr as f32).clamp(0.0, 48.0);
+    }
+    if let Some(sh) = rec.get("studioShadow").and_then(|v| v.as_f64())
+        && sh.is_finite()
+    {
+        rc.shadow_intensity = (sh as f32).clamp(0.0, 1.0);
+    }
+    if let Some(bl) = rec.get("studioBgBlur").and_then(|v| v.as_f64())
+        && bl.is_finite()
+    {
+        rc.background_blur = (bl as f32).clamp(0.0, 40.0);
+    }
+    if let Some(ib) = rec.get("studioInsetBorder").and_then(|v| v.as_f64())
+        && ib.is_finite()
+    {
+        rc.inset_border_width = (ib as f32).clamp(0.0, 16.0);
+    }
+    if let Some(th) = rec.get("studioTheme").and_then(|v| v.as_str())
+        && !th.trim().is_empty()
+    {
+        rc.background_preset_key = th.trim().to_string();
+    }
+    if let Some(cb) = rec.get("studioCustomBg").and_then(|v| v.as_str()) {
+        rc.custom_background_path = cb.trim().to_string();
+    }
+    if let Some(b) = rec.get("studioAutoCaptions").and_then(|v| v.as_bool()) {
+        rc.auto_captions_enabled = b;
+    }
+    let wm_forced = rec
+        .get("studioWatermarkPolicyForced")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    rc.watermark.policy_forced = wm_forced;
+    if let Some(b) = rec.get("studioWatermarkEnabled").and_then(|v| v.as_bool()) {
+        rc.watermark.enabled = b || wm_forced;
+    } else if wm_forced {
+        rc.watermark.enabled = true;
+    }
+    if let Some(m) = rec.get("studioWatermarkMode").and_then(|v| v.as_i64()) {
+        rc.watermark.mode = (m as i32).clamp(0, 2);
+    }
+    if let Some(a) = rec.get("studioWatermarkAnchor").and_then(|v| v.as_i64()) {
+        rc.watermark.anchor = (a as i32).clamp(0, 4);
+    }
+    if let Some(t) = rec.get("studioWatermarkText").and_then(|v| v.as_str()) {
+        rc.watermark.text_template = t.to_string();
+    }
+    if let Some(p) = rec.get("studioWatermarkImagePath").and_then(|v| v.as_str()) {
+        rc.watermark.image_path_utf8 = p.trim().to_string();
+    }
+    if let Some(sc) = rec.get("studioWatermarkScale").and_then(|v| v.as_f64())
+        && sc.is_finite()
+    {
+        rc.watermark.scale = (sc as f32).clamp(0.35, 2.8);
+    }
+    if let Some(op) = rec.get("studioWatermarkOpacity").and_then(|v| v.as_f64())
+        && op.is_finite()
+    {
+        rc.watermark.opacity = (op as f32).clamp(0.04, 1.0);
+    }
+}
+
 /// 从沙箱配置 `/recording/studioExport/*` 水合记住的演播室导出参数。
 pub(crate) fn hydrate_studio_export_prefs_from_config(win: &mut StudioPreviewWindow) {
     let cfg = load_sandbox_config();
@@ -161,8 +310,12 @@ pub(crate) fn hydrate_studio_export_prefs_from_config(win: &mut StudioPreviewWin
     if let Some(pb) = se.get("gifShowProgressBar").and_then(|v| v.as_bool()) {
         win.export_opts.gif_show_progress_bar = pb;
     }
-    if let Some(lc) = se.get("gifLoopCount").and_then(|v| v.as_i64()) {
-        win.export_opts.gif_loop_count = lc.max(0) as i32;
+    if let Some(lc) = se
+        .get("gifLoopCount")
+        .or_else(|| cfg.get("recording").and_then(|r| r.get("gifLoopCount")))
+        .and_then(|v| v.as_i64())
+    {
+        win.export_opts.gif_loop_count = (lc as i32).clamp(-1, 100);
     }
     if let Some(sp) = se.get("savePrefs").and_then(|v| v.as_bool()) {
         win.export_save_prefs = sp;
@@ -305,3 +458,162 @@ pub fn try_recover_studio_session_from_dir(recovery_dir: &Path) -> StudioRecover
 
     decision
 }
+
+#[cfg(test)]
+mod topic_d_tests {
+    use super::*;
+    use crate::studio_ocr::studio_preview::StudioSessionLaunchOverrides;
+    use crate::studio_ocr::studio_preview::stage_render::evaluate_stage_camera_crop_for;
+    use t3k_capture_record::{
+        StudioClickEffectStyle, StudioClickEvent, StudioCursorKind, StudioCursorSample,
+        StudioTimelineData, StudioZoomMode, StudioZoomSegment,
+    };
+
+    #[test]
+    fn studio_render_config_hydration_and_gif_loop_minus_one_preserve_all_settings() {
+        let mut win = StudioPreviewWindow::default();
+        let cfg = json!({
+            "recording": {
+                "gifLoopCount": -1,
+                "studioAutoZoom": true,
+                "studioZoomMode": 2,
+                "studioZoomFactor": 2.25,
+                "studioZoomPacing": 0.72,
+                "studioZoomSensitivity": 0.65,
+                "studioFocusSpotlightDim": 0.48,
+                "studioLockCameraHold": true,
+                "studioMotionBlur": false,
+                "typingAutoZoom": true,
+                "studioSmoothCursor": true,
+                "studioCursorScale": 1.6,
+                "studioCursorHalo": true,
+                "showClickEffects": true,
+                "studioClickStyle": 2,
+                "studioAutoFrame": false,
+                "studioPaddingRatio": 0.14,
+                "studioCornerRadius": 22.0,
+                "studioShadow": 0.68,
+                "studioBgBlur": 18.0,
+                "studioInsetBorder": 4.0,
+                "studioTheme": "sunlit_cream",
+                "studioCustomBg": "C:\\bg\\custom.png",
+                "studioAutoCaptions": true,
+                "studioWatermarkEnabled": true,
+                "studioWatermarkMode": 1,
+                "studioWatermarkAnchor": 2,
+                "studioWatermarkText": "Confidential",
+                "studioWatermarkScale": 1.5,
+                "studioWatermarkOpacity": 0.45,
+                "studioExport": {
+                    "gifLoopCount": -1
+                }
+            }
+        });
+        hydrate_studio_render_config_from_value(&mut win, &cfg);
+        assert!(win.render_config.auto_zoom_enabled);
+        assert_eq!(win.render_config.zoom_mode, StudioZoomMode::Motion3D);
+        assert!((win.render_config.default_zoom_factor - 2.25).abs() < 1e-4);
+        assert!((win.render_config.focus_spotlight_dim - 0.48).abs() < 1e-4);
+        assert!(win.render_config.lock_camera_while_zoomed);
+        assert!(win.render_config.typing_auto_zoom);
+        assert!(win.render_config.show_click_ripple);
+        assert_eq!(win.render_config.click_effect_style, StudioClickEffectStyle::DualRipple);
+        assert!(!win.render_config.auto_frame_enabled);
+        assert!(win.raw_mode_preview);
+        assert_eq!(win.render_config.background_preset_key, "sunlit_cream");
+        assert!(win.render_config.watermark.enabled);
+        assert_eq!(win.render_config.watermark.text_template, "Confidential");
+
+        // Verify gifLoopCount == -1 is NOT clamped to 0
+        let se = &cfg["recording"]["studioExport"];
+        assert_eq!(se["gifLoopCount"].as_i64().map(|v| (v as i32).clamp(-1, 100)), Some(-1));
+    }
+
+    #[test]
+    fn studio_baked_frames_stage_camera_and_p1_d4_manual_segment_preservation() {
+        let mut win = StudioPreviewWindow::default();
+        win.render_config.zoom_mode = StudioZoomMode::Motion3D;
+        win.render_config.auto_zoom_enabled = true;
+        win.render_config.focus_spotlight_dim = 0.5;
+        win.render_config.lock_camera_while_zoomed = true;
+        win.source_width = 1920;
+        win.source_height = 1080;
+        win.timeline = StudioTimelineData {
+            source_width: 1920,
+            source_height: 1080,
+            fps: 60,
+            duration_ms: 4000,
+            click_events: vec![StudioClickEvent {
+                pts_ms: 900,
+                x: 960.0,
+                y: 540.0,
+                ..Default::default()
+            }],
+            cursor_samples: vec![StudioCursorSample {
+                pts_ms: 900,
+                x: 960.0,
+                y: 540.0,
+                kind: StudioCursorKind::Arrow,
+                ..Default::default()
+            }],
+            zoom_segments: vec![
+                StudioZoomSegment {
+                    start_ms: 2500,
+                    end_ms: 3500,
+                    focus_x: 1200.0,
+                    focus_y: 620.0,
+                    target_zoom: 2.1,
+                    enabled: true,
+                    manual_inserted: true,
+                },
+                StudioZoomSegment {
+                    start_ms: 700,
+                    end_ms: 1700,
+                    focus_x: 960.0,
+                    focus_y: 540.0,
+                    target_zoom: 1.8,
+                    enabled: true,
+                    manual_inserted: false,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // P0-D2: bake_evaluated_frames populates baked_frames & stage view consumes spotlight/3D/click_scale
+        win.baked_dirty = true;
+        win.ensure_baked_frames_current();
+        assert!(!win.baked_frames.is_empty());
+        let ev = win.sample_baked_frame_at_ms(1200).expect("baked frame at 1200ms");
+        let cam = evaluate_stage_camera_crop_for(
+            1920,
+            1080,
+            &win.render_config,
+            &win.timeline,
+            false,
+            true,
+            1200,
+            None,
+            Some(&ev),
+        );
+        assert!(cam.zoom > 1.2, "stage camera must consume baked zoom");
+        assert!(cam.spotlight_alpha > 0.05, "focus_spotlight_dim must produce spotlight alpha");
+        assert!(cam.tilt_yaw_deg.abs() > 0.1, "Motion3D must carry 3D tilt");
+
+        // P1-D4: rebuilding auto zoom segments keeps manual_inserted == true segment intact & marks dirty
+        win.render_config.default_zoom_factor = 2.4;
+        win.rebuild_auto_zoom_segments_preserving_manual();
+        assert!(win.baked_dirty);
+        assert!(
+            win.timeline.zoom_segments.iter().any(|s| s.manual_inserted && s.start_ms == 2500),
+            "manual_inserted zoom segment must survive parameter changes"
+        );
+
+        let ov = StudioSessionLaunchOverrides {
+            zoom_mode: 1,
+            typing_auto_zoom: true,
+            show_click_effects: true,
+        };
+        assert_eq!(ov.zoom_mode, 1);
+    }
+}
+

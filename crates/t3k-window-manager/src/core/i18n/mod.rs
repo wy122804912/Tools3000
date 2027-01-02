@@ -13,8 +13,7 @@ mod text_table;
 // ─────────────────────────────────────────────────────────────────────────────
 
 use crate::core::config::ZoneLayout;
-#[cfg(feature = "windows-pal")]
-use windows::Win32::Globalization::GetUserDefaultUILanguage;
+use t3k_i18n::UiLanguage;
 
 /// Canonical 16 languages supported across Tools3000 (exact order of `languages.manifest.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -59,139 +58,79 @@ impl WindowKitLanguage {
         Self::ArSA,
     ];
 
+    /// 映射至底层统一 `t3k_i18n::UiLanguage` 枚举。
+    #[inline]
+    pub const fn to_ui_language(self) -> UiLanguage {
+        match self {
+            Self::ZhCN => UiLanguage::ZhCN,
+            Self::ZhTW => UiLanguage::ZhTW,
+            Self::EnUS => UiLanguage::EnUS,
+            Self::JaJP => UiLanguage::JaJP,
+            Self::KoKR => UiLanguage::KoKR,
+            Self::RuRU => UiLanguage::RuRU,
+            Self::PtBR => UiLanguage::PtBR,
+            Self::EsES => UiLanguage::EsES,
+            Self::DeDE => UiLanguage::DeDE,
+            Self::FrFR => UiLanguage::FrFR,
+            Self::PlPL => UiLanguage::PlPL,
+            Self::TrTR => UiLanguage::TrTR,
+            Self::ViVN => UiLanguage::ViVN,
+            Self::ItIT => UiLanguage::ItIT,
+            Self::IdID => UiLanguage::IdID,
+            Self::ArSA => UiLanguage::ArSA,
+        }
+    }
+
+    /// 从统一 `t3k_i18n::UiLanguage` 转换回 `WindowKitLanguage`。
+    #[inline]
+    pub const fn from_ui_language(lang: UiLanguage) -> Self {
+        match lang {
+            UiLanguage::ZhCN => Self::ZhCN,
+            UiLanguage::ZhTW => Self::ZhTW,
+            UiLanguage::EnUS => Self::EnUS,
+            UiLanguage::JaJP => Self::JaJP,
+            UiLanguage::KoKR => Self::KoKR,
+            UiLanguage::RuRU => Self::RuRU,
+            UiLanguage::PtBR => Self::PtBR,
+            UiLanguage::EsES => Self::EsES,
+            UiLanguage::DeDE => Self::DeDE,
+            UiLanguage::FrFR => Self::FrFR,
+            UiLanguage::PlPL => Self::PlPL,
+            UiLanguage::TrTR => Self::TrTR,
+            UiLanguage::ViVN => Self::ViVN,
+            UiLanguage::ItIT => Self::ItIT,
+            UiLanguage::IdID => Self::IdID,
+            UiLanguage::ArSA => Self::ArSA,
+        }
+    }
+
     /// Resolve a user/config language tag (`"auto"`, `"system"`, `""`, or BCP-47/alias).
     /// Unknown explicit tags ALWAYS fall back to `EnUS`, never `ZhCN`.
     pub fn from_tag(raw: &str) -> Self {
-        let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case("auto")
-            || trimmed.eq_ignore_ascii_case("system")
-            || trimmed.eq_ignore_ascii_case("default")
-        {
-            return Self::detect_system();
-        }
-        Self::from_explicit_tag(trimmed)
+        Self::from_ui_language(t3k_i18n::resolve_ui_language(raw))
     }
 
     /// Resolve with a primary request override tag and a secondary config tag.
     pub fn resolve_with_fallback(primary_tag: &str, config_tag: &str) -> Self {
-        let primary = primary_tag.trim();
-        if !primary.is_empty() {
-            Self::from_tag(primary)
-        } else {
-            Self::from_tag(config_tag)
-        }
+        Self::from_ui_language(t3k_i18n::resolve_ui_language_with_fallback(
+            primary_tag,
+            config_tag,
+        ))
     }
 
     /// Pure BCP-47 / alias parser (does not call Win32; unknown tags always return `EnUS`).
     pub fn from_explicit_tag(raw: &str) -> Self {
-        let norm = raw.trim().to_ascii_lowercase().replace('_', "-");
-        if norm.is_empty() {
-            return Self::EnUS;
-        }
-        match norm.as_str() {
-            "zh-tw" | "zh-hk" | "zh-mo" | "zh-hant" | "zh-hant-tw" | "zh-hant-hk"
-            | "zh-hant-mo" | "tw" | "cht" => Self::ZhTW,
-            "zh" | "zh-cn" | "zh-sg" | "zh-hans" | "zh-hans-cn" | "zh-hans-sg" | "chs" => {
-                Self::ZhCN
-            }
-            "en" | "en-us" | "en-gb" => Self::EnUS,
-            "ja" | "ja-jp" | "jp" => Self::JaJP,
-            "ko" | "ko-kr" | "kr" => Self::KoKR,
-            "ru" | "ru-ru" => Self::RuRU,
-            "pt" | "pt-br" | "pt-pt" => Self::PtBR,
-            "es" | "es-es" | "es-419" | "es-mx" => Self::EsES,
-            "de" | "de-de" | "de-at" | "de-ch" => Self::DeDE,
-            "fr" | "fr-fr" | "fr-ca" | "fr-ch" => Self::FrFR,
-            "pl" | "pl-pl" => Self::PlPL,
-            "tr" | "tr-tr" => Self::TrTR,
-            "vi" | "vi-vn" => Self::ViVN,
-            "it" | "it-it" => Self::ItIT,
-            "id" | "id-id" | "in" | "in-id" => Self::IdID,
-            "ar" | "ar-sa" | "ar-eg" | "ar-ae" => Self::ArSA,
-            _ => {
-                if norm.starts_with("zh-hant")
-                    || norm.starts_with("zh-tw")
-                    || norm.starts_with("zh-hk")
-                    || norm.starts_with("zh-mo")
-                {
-                    Self::ZhTW
-                } else if norm.starts_with("zh-") {
-                    Self::ZhCN
-                } else if norm.starts_with("en-") {
-                    Self::EnUS
-                } else if norm.starts_with("ja-") {
-                    Self::JaJP
-                } else if norm.starts_with("ko-") {
-                    Self::KoKR
-                } else if norm.starts_with("ru-") {
-                    Self::RuRU
-                } else if norm.starts_with("pt-") {
-                    Self::PtBR
-                } else if norm.starts_with("es-") {
-                    Self::EsES
-                } else if norm.starts_with("de-") {
-                    Self::DeDE
-                } else if norm.starts_with("fr-") {
-                    Self::FrFR
-                } else if norm.starts_with("pl-") {
-                    Self::PlPL
-                } else if norm.starts_with("tr-") {
-                    Self::TrTR
-                } else if norm.starts_with("vi-") {
-                    Self::ViVN
-                } else if norm.starts_with("it-") {
-                    Self::ItIT
-                } else if norm.starts_with("id-") || norm.starts_with("in-") {
-                    Self::IdID
-                } else if norm.starts_with("ar-") {
-                    Self::ArSA
-                } else {
-                    Self::EnUS
-                }
-            }
-        }
+        Self::from_ui_language(t3k_i18n::parse_language_tag(raw))
     }
 
-    /// Detect the active Windows user UI language via `GetUserDefaultUILanguage()`.
+    /// Detect the active Windows user UI language via `t3k_i18n` (`GetUserDefaultUILanguage()`).
     pub fn detect_system() -> Self {
-        #[cfg(feature = "windows-pal")]
-        {
-            let lang_id = unsafe { GetUserDefaultUILanguage() };
-            Self::from_windows_langid(lang_id)
-        }
-        #[cfg(not(feature = "windows-pal"))]
-        {
-            Self::EnUS
-        }
+        Self::from_ui_language(t3k_i18n::detect_system_ui_language())
     }
 
     /// Pure Win32 `LANGID` mapper covering all 16 `PRIMARYLANGID`s + Chinese `SUBLANG_CHINESE_*`.
     pub const fn from_windows_langid(lang_id: u16) -> Self {
-        let primary = lang_id & 0x03FF;
-        let sub = (lang_id >> 10) & 0x003F;
-        match primary {
-            // LANG_CHINESE (0x04): 0x01=TW, 0x03=HK, 0x05=MO -> ZhTW; 0x02=CN, 0x04=SG -> ZhCN
-            0x04 => match sub {
-                0x01 | 0x03 | 0x05 => Self::ZhTW,
-                _ => Self::ZhCN,
-            },
-            0x09 => Self::EnUS, // LANG_ENGLISH
-            0x11 => Self::JaJP, // LANG_JAPANESE
-            0x12 => Self::KoKR, // LANG_KOREAN
-            0x19 => Self::RuRU, // LANG_RUSSIAN
-            0x16 => Self::PtBR, // LANG_PORTUGUESE
-            0x0A => Self::EsES, // LANG_SPANISH
-            0x07 => Self::DeDE, // LANG_GERMAN
-            0x0C => Self::FrFR, // LANG_FRENCH
-            0x15 => Self::PlPL, // LANG_POLISH
-            0x1F => Self::TrTR, // LANG_TURKISH
-            0x2A => Self::ViVN, // LANG_VIETNAMESE
-            0x10 => Self::ItIT, // LANG_ITALIAN
-            0x21 => Self::IdID, // LANG_INDONESIAN
-            0x01 => Self::ArSA, // LANG_ARABIC
-            _ => Self::EnUS,
-        }
+        Self::from_ui_language(UiLanguage::from_windows_langid(lang_id))
     }
 
     /// Alias of [`Self::from_windows_langid`] for readability.
@@ -202,24 +141,7 @@ impl WindowKitLanguage {
 
     /// Canonical BCP-47 language tag (matches `code` in `languages.manifest.json`).
     pub const fn tag(self) -> &'static str {
-        match self {
-            Self::ZhCN => "zh-CN",
-            Self::ZhTW => "zh-TW",
-            Self::EnUS => "en-US",
-            Self::JaJP => "ja-JP",
-            Self::KoKR => "ko-KR",
-            Self::RuRU => "ru-RU",
-            Self::PtBR => "pt-BR",
-            Self::EsES => "es-ES",
-            Self::DeDE => "de-DE",
-            Self::FrFR => "fr-FR",
-            Self::PlPL => "pl-PL",
-            Self::TrTR => "tr-TR",
-            Self::ViVN => "vi-VN",
-            Self::ItIT => "it-IT",
-            Self::IdID => "id-ID",
-            Self::ArSA => "ar-SA",
-        }
+        self.to_ui_language().canonical_tag()
     }
 
     /// DirectWrite locale string for script-accurate glyph selection and shaping.
@@ -229,35 +151,18 @@ impl WindowKitLanguage {
 
     /// Whether the language uses Right-to-Left layout and reading direction.
     pub const fn is_rtl(self) -> bool {
-        matches!(self, Self::ArSA)
+        self.to_ui_language().is_rtl()
     }
 
     /// Matches `forbidHanScript` in `languages.manifest.json` (true for all 13 non-ZH/JA locales).
     #[cfg(test)]
     pub const fn forbid_han_script(self) -> bool {
-        !matches!(self, Self::ZhCN | Self::ZhTW | Self::JaJP)
+        self.to_ui_language().forbid_han_script()
     }
 
     /// Preferred Windows system UI font family for this language's script.
     pub const fn preferred_font_family(self) -> &'static str {
-        match self {
-            Self::ZhCN => "Microsoft YaHei UI",
-            Self::ZhTW => "Microsoft JhengHei UI",
-            Self::JaJP => "Yu Gothic UI",
-            Self::KoKR => "Malgun Gothic",
-            Self::EnUS
-            | Self::RuRU
-            | Self::PtBR
-            | Self::EsES
-            | Self::DeDE
-            | Self::FrFR
-            | Self::PlPL
-            | Self::TrTR
-            | Self::ViVN
-            | Self::ItIT
-            | Self::IdID
-            | Self::ArSA => "Segoe UI",
-        }
+        self.to_ui_language().preferred_ui_font_family()
     }
 
     // ── Formatted / Interpolated Helpers ────────────────────────────────────

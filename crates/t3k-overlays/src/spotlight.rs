@@ -9,8 +9,9 @@
 //!    键盘活动事件与触发请求立即静默拦截，严禁唤起聚光灯、触发双击 Ctrl 或干扰截图覆盖层焦点。
 
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "full")]
 use t3k_graphics::palette::resolve_accent_color;
-use t3k_graphics::{ColorF, RectF, RectI};
+use t3k_system::{ColorF, RectF, RectI};
 
 /// 全屏暗角默认最大 GPU 纹理边长上限（Feature Level 11_0+）。
 pub const DEFAULT_MAX_TEXTURE_DIM: i32 = 16_384;
@@ -362,6 +363,7 @@ pub fn hsl_to_rgb(mut h: f32, s: f32, l: f32, alpha: f32) -> ColorF {
 }
 
 /// 解析聚光灯自定义颜色或 `"auto"`（联动全局主题强调色）。
+#[cfg(feature = "full")]
 pub fn resolve_spotlight_color(
     color_spec: &str,
     global_accent_id: &str,

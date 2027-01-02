@@ -15,6 +15,12 @@
 function Invoke-T3kE2ESpec {
     param([Parameter(Mandatory = $true)][psobject]$Session)
 
+    # b9ca6825 将 /recording/hideIndicatorInCapture 默认改为 false；本用例需验证开启“录制时隐藏控制条”的 WDA_EXCLUDEFROMCAPTURE(0x11) 契约
+    Update-T3kSessionConfig -Session $Session -Patch @{
+        recording = @{ hideIndicatorInCapture = $true }
+    } -RestartHost
+
+    try {
     $procId = [uint32]$Session.RootPid
     $artDir = Get-T3kArtifactsDir -Session $Session -SubDir "r7"
     $videosDir = $Session.RecordingsDir
@@ -154,4 +160,9 @@ function Invoke-T3kE2ESpec {
     [void][T3kE2EWin32]::PostMessageW($pinRestored, [T3kE2EWin32]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
     $null = Wait-T3kWindowGone -Session $Session -ClassName "Tools3000_PinWindow" -TimeoutMs 3000
     Write-Host "[OK] 域2/3/4 全部通过！"
+    } finally {
+        Update-T3kSessionConfig -Session $Session -Patch @{
+            recording = @{ hideIndicatorInCapture = $false }
+        } -RestartHost
+    }
 }

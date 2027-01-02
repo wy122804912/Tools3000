@@ -254,6 +254,7 @@ function validateVendoredAssets(repoRoot, extraApproved, violations) {
     const lic = String(asset.license || '').trim();
     const assetRel = String(asset.path || '').trim();
     const licFileRel = String(asset.licenseFile || '').trim();
+    const declaredSha = String(asset.sha256 || '').trim().toLowerCase();
 
     if (!lic) {
       violations.push(`[VendoredLicenseMissing] third_party 资产 '${name}' 缺失 license 字段`);
@@ -266,8 +267,10 @@ function validateVendoredAssets(repoRoot, extraApproved, violations) {
       }
     }
 
-    if (!assetRel || !fs.existsSync(path.join(repoRoot, assetRel))) {
-      violations.push(`[VendoredAssetMissing] third_party 资产 '${name}' 路径不存在: ${assetRel}`);
+    const assetAbsPath = assetRel ? path.join(repoRoot, assetRel) : '';
+    const assetExists = Boolean(assetAbsPath && fs.existsSync(assetAbsPath) && fs.statSync(assetAbsPath).isFile());
+    if (!assetExists) {
+      violations.push(`[VendoredAssetMissing] third_party 资产 '${name}' 路径不存在或非文件: ${assetRel}`);
     }
     if (!licFileRel || !fs.existsSync(path.join(repoRoot, licFileRel))) {
       violations.push(
@@ -275,12 +278,25 @@ function validateVendoredAssets(repoRoot, extraApproved, violations) {
       );
     }
 
+    if (!/^[0-9a-f]{64}$/.test(declaredSha)) {
+      violations.push(
+        `[VendoredSha256MissingOrInvalid] third_party 资产 '${name}' 缺失或格式非法 sha256 字段: '${asset.sha256 || ''}'`,
+      );
+    } else if (assetExists) {
+      const actualSha = crypto.createHash('sha256').update(fs.readFileSync(assetAbsPath)).digest('hex');
+      if (actualSha !== declaredSha) {
+        violations.push(
+          `[VendoredSha256Mismatch] third_party 资产 '${name}' (${assetRel}) 磁盘 SHA-256 校验失败: 声明=${declaredSha}, 实际=${actualSha}`,
+        );
+      }
+    }
+
     validEntries.push({
       name,
       version: String(asset.version || '0.0.0'),
       license: lic,
       path: assetRel,
-      sha256: String(asset.sha256 || ''),
+      sha256: declaredSha,
       downloadLocation: String(asset.downloadLocation || ''),
     });
   }
@@ -466,6 +482,12 @@ export function runSbomLicenseAudit(repoRoot = DEFAULT_REPO_ROOT, options = {}) 
       license: effectiveLicense,
       repository: pkg.repository || '',
     });
+  }
+
+  if (workspaceIds.size === 0 || thirdPartyCrates.length === 0 || vendoredAssets.length === 0) {
+    violations.push(
+      `[Fail-Closed] SBOM 与许可门禁扫描结果为空 (workspace=${workspaceIds.size}, thirdParty=${thirdPartyCrates.length}, vendored=${vendoredAssets.length})，禁止空扫描放行`,
+    );
   }
 
   const sbom = generateCycloneDxSbom({

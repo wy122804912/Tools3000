@@ -2,7 +2,7 @@
 // ui_native/workspace_hub_paint.rs — WorkspaceHub 纯 Direct2D 帧渲染管线
 // ─────────────────────────────────────────────────────────────────────────────
 
-use crate::render::d2d::{SharedGraphics, TextAlign, TextParaAlign, TextWeight};
+use crate::render::d2d::{SharedGraphics, TextAlign, TextParaAlign, TextWeight, rgba};
 use crate::render::svg_path::{IconCache, LucideIcon};
 use crate::ui_native::WorkspaceHubViewState;
 use crate::ui_native::text_input::NativeTextInput;
@@ -222,8 +222,13 @@ pub(crate) fn paint_workspace_hub_frame(
     let root = RectF::new(0.0, 0.0, w, h);
     let outer_r = if ctx.is_max { 0.0 } else { 10.0 };
 
+    let clear_col = if pal.translucent_backdrop {
+        rgba(0.0, 0.0, 0.0, 0.0)
+    } else {
+        pal.qs_bg
+    };
     unsafe {
-        rt.Clear(Some(&pal.qs_bg));
+        rt.Clear(Some(&clear_col));
     }
     fill_rounded_rect(rt, brush, root, outer_r, pal.qs_bg);
 

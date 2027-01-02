@@ -10,7 +10,9 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::constants::{NATIVE_COMPOSITE_KEY_SEP, SUPPORTED_LANGUAGE_COUNT};
+use crate::constants::{
+    LOW_DPI_HINTED_FONT_MAX_SCALE, NATIVE_COMPOSITE_KEY_SEP, SUPPORTED_LANGUAGE_COUNT,
+};
 use crate::custom_pack::{
     CustomLanguagePackMeta, extract_custom_pack_id, is_untranslated_identity_native_overlay_entry,
     load_custom_pack_meta_from_file, load_custom_pack_native_entries_from_file,
@@ -60,7 +62,7 @@ impl UiLanguage {
         UiLanguage::ArSA,
     ];
 
-    /// 返回规范 BCP-47 标签（与 `i18n/languages.manifest.json` 一致）。
+    /// 返回规范 BCP-47 标签（与 `i18n/languages.manifest.json` `code` 字段严格一致）。
     pub const fn canonical_tag(self) -> &'static str {
         match self {
             Self::ZhCN => "zh-CN",
@@ -79,6 +81,28 @@ impl UiLanguage {
             Self::ItIT => "it-IT",
             Self::IdID => "id-ID",
             Self::ArSA => "ar-SA",
+        }
+    }
+
+    /// 返回 UI 词典包短代码（与 `i18n/languages.manifest.json` `bundle` 字段及 `i18n/locales/*.json` 一致）。
+    pub const fn bundle_code(self) -> &'static str {
+        match self {
+            Self::ZhCN => "zh",
+            Self::ZhTW => "zh-TW",
+            Self::EnUS => "en",
+            Self::JaJP => "ja",
+            Self::KoKR => "ko",
+            Self::RuRU => "ru",
+            Self::PtBR => "pt-BR",
+            Self::EsES => "es",
+            Self::DeDE => "de",
+            Self::FrFR => "fr",
+            Self::PlPL => "pl",
+            Self::TrTR => "tr",
+            Self::ViVN => "vi",
+            Self::ItIT => "it",
+            Self::IdID => "id",
+            Self::ArSA => "ar",
         }
     }
 
@@ -132,10 +156,185 @@ impl UiLanguage {
         matches!(self, Self::ArSA)
     }
 
+    /// 判断语种是否为中文（简体或繁体）。
+    #[inline]
+    pub const fn is_chinese(self) -> bool {
+        matches!(self, Self::ZhCN | Self::ZhTW)
+    }
+
+    /// 是否禁止非汉字语境出现 CJK 汉字字符（对齐 `languages.manifest.json` `forbidHanScript`）。
+    #[inline]
+    pub const fn forbid_han_script(self) -> bool {
+        !matches!(self, Self::ZhCN | Self::ZhTW | Self::JaJP)
+    }
+
     /// 返回该语种是否为内联原值语种（`zh-CN` / `en-US` 零磁盘词典加载）。
     #[inline]
     pub const fn uses_inline_source_literals(self) -> bool {
         matches!(self, Self::ZhCN | Self::EnUS)
+    }
+
+    /// 将 Windows `LANGID`（`winnt.h` PRIMARYLANGID + SUBLANGID）精准映射为 16 官方语种（未知语言安全回退 `EnUS`）。
+    pub const fn from_windows_langid(lang_id: u16) -> Self {
+        let primary = lang_id & 0x03FF;
+        let sub = (lang_id >> 10) & 0x003F;
+        match primary {
+            0x01 => Self::ArSA, // LANG_ARABIC
+            0x04 => match sub {
+                // 繁体中文：台湾 (0x01) / 香港 (0x03) / 澳门 (0x05)
+                0x01 | 0x03 | 0x05 => Self::ZhTW,
+                _ => Self::ZhCN,
+            },
+            0x07 => Self::DeDE, // LANG_GERMAN
+            0x09 => Self::EnUS, // LANG_ENGLISH
+            0x0A => Self::EsES, // LANG_SPANISH
+            0x0C => Self::FrFR, // LANG_FRENCH
+            0x10 => Self::ItIT, // LANG_ITALIAN
+            0x11 => Self::JaJP, // LANG_JAPANESE
+            0x12 => Self::KoKR, // LANG_KOREAN
+            0x15 => Self::PlPL, // LANG_POLISH
+            0x16 => Self::PtBR, // LANG_PORTUGUESE
+            0x19 => Self::RuRU, // LANG_RUSSIAN
+            0x1F => Self::TrTR, // LANG_TURKISH
+            0x21 => Self::IdID, // LANG_INDONESIAN
+            0x2A => Self::ViVN, // LANG_VIETNAMESE
+            _ => Self::EnUS,
+        }
+    }
+
+    /// 通过 Win32 `GetUserDefaultUILanguage()` 探测当前操作系统界面语言。
+    #[inline]
+    pub fn detect_system() -> Self {
+        detect_system_ui_language()
+    }
+
+    /// 返回匹配当前语种书写系统的首选原生 Windows UI 字体族（与 `languages.manifest.json` `cjkFontFallback` 一致）。
+    pub const fn preferred_ui_font_family(self) -> &'static str {
+        match self {
+            Self::ZhCN => "Microsoft YaHei UI",
+            Self::ZhTW => "Microsoft JhengHei UI",
+            Self::JaJP => "Yu Gothic UI",
+            Self::KoKR => "Malgun Gothic",
+            Self::EnUS
+            | Self::RuRU
+            | Self::PtBR
+            | Self::EsES
+            | Self::DeDE
+            | Self::FrFR
+            | Self::PlPL
+            | Self::TrTR
+            | Self::ViVN
+            | Self::ItIT
+            | Self::IdID
+            | Self::ArSA => "Segoe UI",
+        }
+    }
+
+    /// 按语种与是否偏好 Hinting 字体（96 DPI 低分屏）返回最匹配清晰度的 Windows 字族候选序列。
+    pub const fn preferred_font_stack(self, prefer_hinted_cjk: bool) -> &'static [&'static str] {
+        if prefer_hinted_cjk {
+            match self {
+                Self::ZhCN => &[
+                    "Microsoft YaHei UI",
+                    "Segoe UI Variable Text",
+                    "Segoe UI",
+                    "Noto Sans SC",
+                    "Source Han Sans SC",
+                    "HarmonyOS Sans SC",
+                ],
+                Self::ZhTW => &[
+                    "Microsoft JhengHei UI",
+                    "Microsoft YaHei UI",
+                    "Segoe UI",
+                    "Noto Sans TC",
+                    "Noto Sans SC",
+                ],
+                _ => self.preferred_font_stack(false),
+            }
+        } else {
+            match self {
+                Self::ZhCN => &[
+                    "Noto Sans SC",
+                    "Source Han Sans SC",
+                    "HarmonyOS Sans SC",
+                    "Microsoft YaHei UI",
+                    "Segoe UI Variable Text",
+                    "Segoe UI",
+                ],
+                Self::ZhTW => &[
+                    "Noto Sans TC",
+                    "Noto Sans SC",
+                    "Microsoft JhengHei UI",
+                    "Source Han Sans SC",
+                    "Microsoft YaHei UI",
+                    "Segoe UI",
+                ],
+                Self::JaJP => &[
+                    "Yu Gothic UI",
+                    "Meiryo UI",
+                    "Noto Sans JP",
+                    "Noto Sans SC",
+                    "Segoe UI Variable Text",
+                    "Segoe UI",
+                ],
+                Self::KoKR => &[
+                    "Malgun Gothic",
+                    "Noto Sans KR",
+                    "Noto Sans SC",
+                    "Segoe UI Variable Text",
+                    "Segoe UI",
+                ],
+                Self::ArSA => &[
+                    "Segoe UI",
+                    "Tahoma",
+                    "Segoe UI Variable Text",
+                    "Arial",
+                ],
+                Self::EnUS
+                | Self::RuRU
+                | Self::PtBR
+                | Self::EsES
+                | Self::DeDE
+                | Self::FrFR
+                | Self::PlPL
+                | Self::TrTR
+                | Self::ViVN
+                | Self::ItIT
+                | Self::IdID => &[
+                    "Segoe UI Variable Text",
+                    "Segoe UI",
+                    "Noto Sans SC",
+                    "Microsoft YaHei UI",
+                ],
+            }
+        }
+    }
+
+    /// 阿语/越南语等含上下附加音标的文字适当放宽行高系数，防止连写/音标截顶或重叠。
+    #[inline]
+    pub const fn line_height_multiplier(self) -> f32 {
+        match self {
+            Self::ArSA => 1.15,
+            Self::ViVN => 1.06,
+            _ => 1.0,
+        }
+    }
+}
+
+/// 探测宿主当前 OS 默认界面语言（零 `windows` crate 依赖，仅在 Windows 下按需链接 `kernel32`）。
+pub fn detect_system_ui_language() -> UiLanguage {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        let lang_id = unsafe { GetUserDefaultUILanguage() };
+        UiLanguage::from_windows_langid(lang_id)
+    }
+    #[cfg(not(windows))]
+    {
+        UiLanguage::EnUS
     }
 }
 
@@ -152,17 +351,20 @@ pub(crate) fn normalize_tag_ascii(tag: &str) -> String {
         .collect()
 }
 
-/// 判断配置值是否表示「跟随系统语言」（`""` / `"auto"` / `"system"`）。
+/// 判断配置值是否表示「跟随系统语言」（`""` / `"auto"` / `"system"` / `"default"`）。
 pub fn is_follow_system_setting(raw: &str) -> bool {
     let lower = normalize_tag_ascii(raw);
-    lower.is_empty() || lower == "auto" || lower == "system"
+    lower.is_empty() || lower == "auto" || lower == "system" || lower == "default"
 }
 
 /// 精确匹配 16 个官方语种标签及官方别名（未知标签返回 `None`，不自动回退 `EnUS`）。
 pub fn try_parse_official_language_tag(tag: &str) -> Option<UiLanguage> {
     match normalize_tag_ascii(tag).as_str() {
-        "zh" | "zh-cn" | "zh-sg" | "zh-hans" => Some(UiLanguage::ZhCN),
-        "zh-tw" | "zh-hk" | "zh-mo" | "zh-hant" => Some(UiLanguage::ZhTW),
+        "zh" | "zh-cn" | "zh-sg" | "zh-hans" | "zh-hans-cn" | "zh-hans-sg" | "chs" => {
+            Some(UiLanguage::ZhCN)
+        }
+        "zh-tw" | "zh-hk" | "zh-mo" | "zh-hant" | "zh-hant-tw" | "zh-hant-hk" | "zh-hant-mo"
+        | "cht" => Some(UiLanguage::ZhTW),
         "en" | "en-us" | "en-gb" => Some(UiLanguage::EnUS),
         "ja" | "ja-jp" => Some(UiLanguage::JaJP),
         "ko" | "ko-kr" => Some(UiLanguage::KoKR),
@@ -197,8 +399,10 @@ pub fn parse_language_tag(tag: &str) -> UiLanguage {
                 UiLanguage::ZhCN
             }
         }
-        "ja" => UiLanguage::JaJP,
-        "ko" => UiLanguage::KoKR,
+        "tw" | "cht" => UiLanguage::ZhTW,
+        "chs" => UiLanguage::ZhCN,
+        "ja" | "jp" => UiLanguage::JaJP,
+        "ko" | "kr" => UiLanguage::KoKR,
         "ru" => UiLanguage::RuRU,
         "pt" => UiLanguage::PtBR,
         "es" => UiLanguage::EsES,
@@ -212,6 +416,96 @@ pub fn parse_language_tag(tag: &str) -> UiLanguage {
         "ar" => UiLanguage::ArSA,
         _ => UiLanguage::EnUS,
     }
+}
+
+/// 解析用户配置语言设置（支持 `"auto"`/`"system"`/`"default"`/`""` 自动跟随系统语言，否则按 16 语种解析）。
+pub fn resolve_ui_language(raw: &str) -> UiLanguage {
+    if is_follow_system_setting(raw) {
+        detect_system_ui_language()
+    } else {
+        parse_language_tag(raw)
+    }
+}
+
+/// 按主请求覆盖标签与备选配置标签解析最终生效语种。
+pub fn resolve_ui_language_with_fallback(primary_tag: &str, config_tag: &str) -> UiLanguage {
+    let primary = primary_tag.trim();
+    if !primary.is_empty() {
+        resolve_ui_language(primary)
+    } else {
+        resolve_ui_language(config_tag)
+    }
+}
+
+/// 将配置语言标签归一化为 16 语种规范 BCP-47 标签（`"zh-CN"`, `"en-US"`, ...）。
+#[inline]
+pub fn normalize_canonical_language_tag(raw: &str) -> &'static str {
+    resolve_ui_language(raw).canonical_tag()
+}
+
+/// 将配置语言标签归一化为 16 语种短代码（`"zh"`, `"zh-TW"`, `"en"`, ...）。
+#[inline]
+pub fn normalize_bundle_code(raw: &str) -> &'static str {
+    resolve_ui_language(raw).bundle_code()
+}
+
+/// 判断任意语言标签字符串是否为 RTL 书写方向（涵盖 `ar` / `ar-*` / `he` / `fa`）。
+#[inline]
+pub fn is_rtl_language_tag(raw: &str) -> bool {
+    let lower = normalize_tag_ascii(raw);
+    let primary = lower.split('-').next().unwrap_or("");
+    matches!(primary, "ar" | "he" | "iw" | "fa")
+}
+
+/// 判断在给定屏幕 DPI 缩放与用户 UI 缩放下是否应优先使用 TrueType Hinting 中文字体（`<= 1.05`）。
+#[inline]
+pub fn should_prefer_hinted_cjk_font(dpi_scale: f32, user_ui_scale: f32) -> bool {
+    let eff = dpi_scale * user_ui_scale;
+    eff.is_finite() && eff > 0.0 && eff <= LOW_DPI_HINTED_FONT_MAX_SCALE
+}
+
+fn is_valid_native_locales_dir(dir: &Path) -> bool {
+    dir.is_dir() && dir.join("zh-CN.json").is_file()
+}
+
+/// 4 级原生词典目录探测：
+/// 1) `exe_dir/resources/locales/native`
+/// 2) `exe_dir/../resources/locales/native`
+/// 3) `app_data_dir/resources/locales/native`
+/// 4) 开发态 workspace 祖先目录（依次遍历 `exe_dir`、`extra_search_seeds` 各自的祖先）`resources/locales/native`
+pub fn resolve_native_locales_dir(
+    exe_dir: Option<&Path>,
+    app_data_dir: &Path,
+    extra_search_seeds: &[&Path],
+) -> Option<PathBuf> {
+    if let Some(ed) = exe_dir {
+        let p1 = ed.join("resources").join("locales").join("native");
+        if is_valid_native_locales_dir(&p1) {
+            return Some(p1);
+        }
+        if let Some(parent) = ed.parent() {
+            let p2 = parent.join("resources").join("locales").join("native");
+            if is_valid_native_locales_dir(&p2) {
+                return Some(p2);
+            }
+        }
+    }
+
+    let p3 = app_data_dir.join("resources").join("locales").join("native");
+    if is_valid_native_locales_dir(&p3) {
+        return Some(p3);
+    }
+
+    for seed in exe_dir.into_iter().chain(extra_search_seeds.iter().copied()) {
+        for ancestor in seed.ancestors() {
+            let candidate = ancestor.join("resources").join("locales").join("native");
+            if is_valid_native_locales_dir(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
 }
 
 /// 将任意原始系统区域标签归一化为零隐私 26 桶白名单 OS 主语言粗桶。
@@ -451,6 +745,38 @@ impl I18nCatalogManager {
             });
         if !keep {
             st.active_official = None;
+        }
+    }
+
+    /// 返回用户配置的目标语言原始设置值（如 `"auto"` / `"zh-CN"` / `"custom:my_pack"`）。
+    pub fn configured_language(&self) -> String {
+        match self.state.read() {
+            Ok(g) => g.configured_setting.clone(),
+            Err(p) => p.into_inner().configured_setting.clone(),
+        }
+    }
+
+    /// 立即从磁盘重载当前配置语种及自定义语言包覆盖层（驱逐内存旧缓存）。
+    pub fn reload(&self) {
+        let cur = self.configured_language();
+        self.set_language(&cur);
+    }
+
+    /// 若当前激活的是 `"custom:<id>"` 且对应包已被删除或损坏，安全回退到 `fallback_lang` 并返回 `true`。
+    pub fn fallback_if_active_pack_missing(&self, fallback_lang: &str) -> bool {
+        let should_fallback = {
+            let guard = match self.state.read() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            extract_custom_pack_id(&guard.configured_setting).is_some()
+                && guard.active_custom.is_none()
+        };
+        if should_fallback {
+            self.set_language(fallback_lang);
+            true
+        } else {
+            false
         }
     }
 
@@ -703,5 +1029,197 @@ mod tests {
         assert_eq!(mgr.tr("保存", "Save"), "Save");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maps_windows_langid_accurately_for_all_16_languages() {
+        assert_eq!(UiLanguage::from_windows_langid(0x0401), UiLanguage::ArSA);
+        assert_eq!(UiLanguage::from_windows_langid(0x0C01), UiLanguage::ArSA);
+        assert_eq!(UiLanguage::from_windows_langid(0x0804), UiLanguage::ZhCN);
+        assert_eq!(UiLanguage::from_windows_langid(0x1004), UiLanguage::ZhCN);
+        assert_eq!(UiLanguage::from_windows_langid(0x0404), UiLanguage::ZhTW);
+        assert_eq!(UiLanguage::from_windows_langid(0x0C04), UiLanguage::ZhTW);
+        assert_eq!(UiLanguage::from_windows_langid(0x1404), UiLanguage::ZhTW);
+        assert_eq!(UiLanguage::from_windows_langid(0x0407), UiLanguage::DeDE);
+        assert_eq!(UiLanguage::from_windows_langid(0x0C07), UiLanguage::DeDE);
+        assert_eq!(UiLanguage::from_windows_langid(0x0409), UiLanguage::EnUS);
+        assert_eq!(UiLanguage::from_windows_langid(0x0809), UiLanguage::EnUS);
+        assert_eq!(UiLanguage::from_windows_langid(0x0C0A), UiLanguage::EsES);
+        assert_eq!(UiLanguage::from_windows_langid(0x080A), UiLanguage::EsES);
+        assert_eq!(UiLanguage::from_windows_langid(0x040C), UiLanguage::FrFR);
+        assert_eq!(UiLanguage::from_windows_langid(0x0C0C), UiLanguage::FrFR);
+        assert_eq!(UiLanguage::from_windows_langid(0x0410), UiLanguage::ItIT);
+        assert_eq!(UiLanguage::from_windows_langid(0x0411), UiLanguage::JaJP);
+        assert_eq!(UiLanguage::from_windows_langid(0x0412), UiLanguage::KoKR);
+        assert_eq!(UiLanguage::from_windows_langid(0x0415), UiLanguage::PlPL);
+        assert_eq!(UiLanguage::from_windows_langid(0x0416), UiLanguage::PtBR);
+        assert_eq!(UiLanguage::from_windows_langid(0x0816), UiLanguage::PtBR);
+        assert_eq!(UiLanguage::from_windows_langid(0x0419), UiLanguage::RuRU);
+        assert_eq!(UiLanguage::from_windows_langid(0x041F), UiLanguage::TrTR);
+        assert_eq!(UiLanguage::from_windows_langid(0x0421), UiLanguage::IdID);
+        assert_eq!(UiLanguage::from_windows_langid(0x042A), UiLanguage::ViVN);
+        // 未知 LANGID（如瑞典语 0x041D）安全兜底 EnUS
+        assert_eq!(UiLanguage::from_windows_langid(0x041D), UiLanguage::EnUS);
+    }
+
+    #[test]
+    fn rtl_bundle_codes_and_font_stacks_match_all_16_languages() {
+        use std::collections::HashSet;
+
+        let mut canonical_seen = HashSet::new();
+        let mut bundle_seen = HashSet::new();
+        for lang in UiLanguage::ALL {
+            assert!(canonical_seen.insert(lang.canonical_tag()));
+            assert!(bundle_seen.insert(lang.bundle_code()));
+            assert_eq!(parse_language_tag(lang.bundle_code()), lang);
+            assert_eq!(normalize_canonical_language_tag(lang.bundle_code()), lang.canonical_tag());
+            assert_eq!(normalize_bundle_code(lang.canonical_tag()), lang.bundle_code());
+            assert_eq!(lang.is_rtl(), lang == UiLanguage::ArSA);
+            assert_eq!(is_rtl_language_tag(lang.canonical_tag()), lang == UiLanguage::ArSA);
+            assert_eq!(is_rtl_language_tag(lang.bundle_code()), lang == UiLanguage::ArSA);
+            assert_eq!(
+                lang.forbid_han_script(),
+                !matches!(lang, UiLanguage::ZhCN | UiLanguage::ZhTW | UiLanguage::JaJP)
+            );
+
+            let expected_family = match lang {
+                UiLanguage::ZhCN => "Microsoft YaHei UI",
+                UiLanguage::ZhTW => "Microsoft JhengHei UI",
+                UiLanguage::JaJP => "Yu Gothic UI",
+                UiLanguage::KoKR => "Malgun Gothic",
+                _ => "Segoe UI",
+            };
+            assert_eq!(lang.preferred_ui_font_family(), expected_family);
+        }
+        assert_eq!(canonical_seen.len(), 16);
+        assert_eq!(bundle_seen.len(), 16);
+
+        // RTL 语种与行高系数
+        assert!(is_rtl_language_tag("ar-EG"));
+        assert!(is_rtl_language_tag("he-IL"));
+        assert!(is_rtl_language_tag("fa-IR"));
+        assert!(!is_rtl_language_tag("en-US"));
+        assert!((UiLanguage::ArSA.line_height_multiplier() - 1.15).abs() < f32::EPSILON);
+        assert!((UiLanguage::ViVN.line_height_multiplier() - 1.06).abs() < f32::EPSILON);
+        assert!((UiLanguage::EnUS.line_height_multiplier() - 1.0).abs() < f32::EPSILON);
+
+        // 96 DPI 清晰度字体栈分支
+        assert!(should_prefer_hinted_cjk_font(1.0, 1.0));
+        assert!(!should_prefer_hinted_cjk_font(1.25, 1.0));
+        assert_eq!(UiLanguage::ZhCN.preferred_font_stack(true)[0], "Microsoft YaHei UI");
+        assert_eq!(UiLanguage::ZhCN.preferred_font_stack(false)[0], "Noto Sans SC");
+        assert_eq!(UiLanguage::ZhTW.preferred_font_stack(true)[0], "Microsoft JhengHei UI");
+        assert_eq!(UiLanguage::ZhTW.preferred_font_stack(false)[0], "Noto Sans TC");
+        assert_eq!(UiLanguage::JaJP.preferred_font_stack(false)[0], "Yu Gothic UI");
+        assert_eq!(UiLanguage::KoKR.preferred_font_stack(false)[0], "Malgun Gothic");
+        assert_eq!(UiLanguage::ArSA.preferred_font_stack(false)[0], "Segoe UI");
+        assert_eq!(UiLanguage::EnUS.preferred_font_stack(false)[0], "Segoe UI Variable Text");
+    }
+
+    #[test]
+    fn detect_system_and_tag_aliases_are_consistent() {
+        let detected = detect_system_ui_language();
+        assert!(UiLanguage::ALL.contains(&detected));
+        assert_eq!(UiLanguage::detect_system(), detected);
+        assert_eq!(resolve_ui_language("auto"), detected);
+        assert_eq!(resolve_ui_language("system"), detected);
+        assert_eq!(resolve_ui_language(""), detected);
+        assert_eq!(resolve_ui_language_with_fallback("", "ja-JP"), UiLanguage::JaJP);
+        assert_eq!(resolve_ui_language_with_fallback("ko", "ja-JP"), UiLanguage::KoKR);
+        assert_eq!(parse_language_tag("jp"), UiLanguage::JaJP);
+        assert_eq!(parse_language_tag("kr"), UiLanguage::KoKR);
+        assert_eq!(parse_language_tag("zh_HK"), UiLanguage::ZhTW);
+        assert_eq!(parse_language_tag("chs"), UiLanguage::ZhCN);
+        assert_eq!(parse_language_tag("cht"), UiLanguage::ZhTW);
+    }
+
+    #[test]
+    fn resolves_four_tier_native_locales_dir_priority() {
+        let root = unique_dir("dirs");
+        let exe_dir = root.join("bin");
+        let app_data = root.join("appdata");
+        let ws_root = root.join("ws");
+
+        let d_ws = ws_root.join("resources").join("locales").join("native");
+        let d_app = app_data.join("resources").join("locales").join("native");
+        let d_parent = root.join("resources").join("locales").join("native");
+        let d_exe = exe_dir.join("resources").join("locales").join("native");
+
+        for d in [&d_ws, &d_app, &d_parent, &d_exe] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("zh-CN.json"), r#"{"Save":"保存"}"#).unwrap();
+        }
+
+        assert_eq!(
+            resolve_native_locales_dir(Some(&exe_dir), &app_data, &[&ws_root]),
+            Some(d_exe.clone())
+        );
+        let _ = fs::remove_dir_all(&d_exe);
+        assert_eq!(
+            resolve_native_locales_dir(Some(&exe_dir), &app_data, &[&ws_root]),
+            Some(d_parent.clone())
+        );
+        let _ = fs::remove_dir_all(&d_parent);
+        assert_eq!(
+            resolve_native_locales_dir(Some(&exe_dir), &app_data, &[&ws_root]),
+            Some(d_app.clone())
+        );
+        let _ = fs::remove_dir_all(&d_app);
+        assert_eq!(
+            resolve_native_locales_dir(Some(&exe_dir), &app_data, &[&ws_root]),
+            Some(d_ws)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reload_refreshes_active_custom_pack_and_fallback_recovers_missing_pack() {
+        let root = unique_dir("reload_fallback");
+        let custom_dir = root.join("locales");
+        fs::create_dir_all(&custom_dir).unwrap();
+        let pack_path = custom_dir.join("pirate.t3klang.json");
+        let v1 = serde_json::json!({
+            "schemaVersion": 1,
+            "meta": {
+                "id": "pirate",
+                "name": "Pirate",
+                "nativeName": "Pirate",
+                "baseLocale": "en-US",
+                "dir": "ltr"
+            },
+            "ui": { "app": { "title": "Tools3000" } },
+            "native": { "Save": "Stow v1" }
+        });
+        fs::write(&pack_path, serde_json::to_string(&v1).unwrap()).unwrap();
+
+        let mgr = I18nCatalogManager::new(None, Some(custom_dir.clone()), UiLanguage::EnUS);
+        mgr.set_language("custom:pirate");
+        assert_eq!(mgr.tr("保存", "Save"), "Stow v1");
+
+        let v2 = serde_json::json!({
+            "schemaVersion": 1,
+            "meta": {
+                "id": "pirate",
+                "name": "Pirate",
+                "nativeName": "Pirate",
+                "baseLocale": "en-US",
+                "dir": "ltr"
+            },
+            "ui": { "app": { "title": "Tools3000" } },
+            "native": { "Save": "Stow v2" }
+        });
+        fs::write(&pack_path, serde_json::to_string(&v2).unwrap()).unwrap();
+        mgr.reload();
+        assert_eq!(mgr.tr("保存", "Save"), "Stow v2");
+
+        fs::remove_file(&pack_path).unwrap();
+        mgr.reload();
+        assert!(mgr.fallback_if_active_pack_missing("zh-CN"));
+        assert_eq!(mgr.configured_language(), "zh-CN");
+        assert_eq!(mgr.effective_language(), UiLanguage::ZhCN);
+        assert_eq!(mgr.tr("保存", "Save"), "保存");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

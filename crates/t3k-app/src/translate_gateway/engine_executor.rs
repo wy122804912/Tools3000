@@ -184,6 +184,8 @@ impl WinHttpSingleEngineExecutor {
                 "E_AIRGAP_BLOCKED: outbound translation blocked by airgap mode".to_string(),
             ));
         }
+        parse_safe_endpoint_url(&req.url, true)
+            .map_err(|e| ("invalid_endpoint".to_string(), e))?;
 
         let header_refs: Vec<(&str, &str)> = req
             .headers
@@ -273,6 +275,10 @@ impl WinHttpSingleEngineExecutor {
                     "airgap_blocked".to_string(),
                     "E_AIRGAP_BLOCKED: Edge translator blocked by airgap mode".to_string(),
                 ));
+            }
+            if let Err(e) = parse_safe_endpoint_url(&page_url, true) {
+                last_err = ("invalid_endpoint".to_string(), e);
+                continue;
             }
             let opts = self.build_http_options(timeout_ms, BROWSER_USER_AGENT);
             let resp = match http_request_with_options(
@@ -859,6 +865,8 @@ impl WinHttpSingleEngineExecutor {
                 "E_AIRGAP_BLOCKED: outbound LLM translation blocked by airgap mode".to_string(),
             ));
         }
+        parse_safe_endpoint_url(&req.url, true)
+            .map_err(|e| ("invalid_endpoint".to_string(), e))?;
 
         if stream {
             let header_refs: Vec<(&str, &str)> = req
@@ -1236,68 +1244,89 @@ impl WinHttpSingleEngineExecutor {
         }
 
         let synthetic = match norm.as_str() {
-            PROVIDER_OPENAI_COMPATIBLE => TranslationProfile {
-                id: engine_id.to_string(),
-                kind: norm.clone(),
-                display_name: if settings.openai_model.trim().is_empty() {
+            PROVIDER_OPENAI_COMPATIBLE => {
+                let mut p = TranslationProfile::default();
+                p.id = engine_id.to_string();
+                p.kind = norm.clone();
+                p.display_name = if settings.openai_model.trim().is_empty() {
                     "OpenAI".to_string()
                 } else {
                     settings.openai_model.clone()
-                },
-                base_url: settings.openai_base_url.clone(),
-                model: settings.openai_model.clone(),
-                api_key: settings.openai_api_key.clone(),
-                ..Default::default()
-            },
-            PROVIDER_DEEPL => TranslationProfile {
-                id: engine_id.to_string(),
-                kind: norm.clone(),
-                display_name: "DeepL".to_string(),
-                base_url: settings.deepl_base_url.clone(),
-                api_key: settings.deepl_api_key.clone(),
-                ..Default::default()
-            },
-            PROVIDER_CLAUDE => TranslationProfile {
-                id: engine_id.to_string(),
-                kind: norm.clone(),
-                display_name: if settings.claude_model.trim().is_empty() {
+                };
+                p.base_url = settings.openai_base_url.clone();
+                p.model = settings.openai_model.clone();
+                p.api_key = settings.openai_api_key.clone();
+                p
+            }
+            PROVIDER_DEEPL => {
+                let mut p = TranslationProfile::default();
+                p.id = engine_id.to_string();
+                p.kind = norm.clone();
+                p.display_name = "DeepL".to_string();
+                p.base_url = settings.deepl_base_url.clone();
+                p.api_key = settings.deepl_api_key.clone();
+                p
+            }
+            PROVIDER_CLAUDE => {
+                let mut p = TranslationProfile::default();
+                p.id = engine_id.to_string();
+                p.kind = norm.clone();
+                p.display_name = if settings.claude_model.trim().is_empty() {
                     "Claude".to_string()
                 } else {
                     settings.claude_model.clone()
-                },
-                base_url: settings.claude_base_url.clone(),
-                model: settings.claude_model.clone(),
-                api_key: settings.claude_api_key.clone(),
-                ..Default::default()
-            },
-            PROVIDER_INDEX_TRANSLATE => TranslationProfile {
-                id: engine_id.to_string(),
-                kind: norm.clone(),
-                display_name: "Index-Translate".to_string(),
-                base_url: INDEX_TRANSLATE_BASE_URL.to_string(),
-                model: INDEX_TRANSLATE_DEFAULT_MODEL.to_string(),
-                ..Default::default()
-            },
-            _ => TranslationProfile {
-                id: engine_id.to_string(),
-                kind: norm.clone(),
-                display_name: norm.clone(),
-                ..Default::default()
-            },
+                };
+                p.base_url = settings.claude_base_url.clone();
+                p.model = settings.claude_model.clone();
+                p.api_key = settings.claude_api_key.clone();
+                p
+            }
+            PROVIDER_INDEX_TRANSLATE => {
+                let mut p = TranslationProfile::default();
+                p.id = engine_id.to_string();
+                p.kind = norm.clone();
+                p.display_name = "Index-Translate".to_string();
+                p.base_url = INDEX_TRANSLATE_BASE_URL.to_string();
+                p.model = INDEX_TRANSLATE_DEFAULT_MODEL.to_string();
+                p
+            }
+            _ => {
+                let mut p = TranslationProfile::default();
+                p.id = engine_id.to_string();
+                p.kind = norm.clone();
+                p.display_name = norm.clone();
+                p
+            }
         };
         let disp = synthetic.display_name.clone();
         (norm, synthetic, disp)
     }
 }
 
-impl SingleEngineExecutor for WinHttpSingleEngineExecutor {
-    fn translate_single(
+fn fnv1a_64_pair(a: &str, b: &str) -> String {
+    const FNV_OFFSET_1: u64 = 14_695_981_039_346_656_037;
+    const FNV_OFFSET_2: u64 = 0x517c_c1b7_2722_0a95;
+    const FNV_PRIME: u64 = 1_099_511_628_211;
+    let mut h1 = FNV_OFFSET_1;
+    let mut h2 = FNV_OFFSET_2;
+    for byte in a.as_bytes().iter().chain(b"\x1F").chain(b.as_bytes()) {
+        h1 ^= u64::from(*byte);
+        h1 = h1.wrapping_mul(FNV_PRIME);
+        h2 = h2.wrapping_mul(FNV_PRIME) ^ u64::from(*byte);
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+impl WinHttpSingleEngineExecutor {
+    /// 支持显式 `bypass_cache` 的单引擎翻译入口（连接测试与用户重译强制穿透短期缓存）。
+    pub fn translate_single_with_options(
         &self,
         engine_id: &str,
         text: &str,
         source_lang: &str,
         target_lang: &str,
         settings: &TranslationSettings,
+        bypass_cache: bool,
     ) -> SingleEngineTranslateResult {
         if text.trim().is_empty() {
             return SingleEngineTranslateResult {
@@ -1313,12 +1342,13 @@ impl SingleEngineExecutor for WinHttpSingleEngineExecutor {
         let (kind, profile, display_name) = Self::resolve_profile_and_kind(engine_id, settings);
         let timeout_ms = settings.timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
 
-        // 短期线程安全 LRU 译文缓存（按引擎+源语+目标语+提示词预设+正文，严禁绕过 Airgap 阻断，跳过 mock 覆盖与超大正文）
+        // 短期线程安全 LRU 译文缓存（按引擎+凭据指纹+源语+目标语+提示词预设+正文，严禁绕过 Airgap 阻断，跳过 mock 覆盖与超大正文）
         let airgap_active = match self.compliance.as_deref() {
             Some(c) => c.is_airgap_mode_enabled(&self.config),
             None => self.config.is_airgap_mode_enabled(),
         };
-        let cache_eligible = !airgap_active
+        let cache_eligible = !bypass_cache
+            && !airgap_active
             && text.len() <= 4096
             && self
                 .edge_origins_override
@@ -1330,9 +1360,10 @@ impl SingleEngineExecutor for WinHttpSingleEngineExecutor {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .is_none();
+        let cred_fp = fnv1a_64_pair(profile.api_key.trim(), profile.app_id.trim());
         let cache_key = if cache_eligible && kind != PROVIDER_AUTO_FREE {
             Some(format!(
-                "{engine_id}|{kind}|{}|{}|{}|{}|{}|{}|{}|{text}",
+                "{engine_id}|{kind}|{cred_fp}|{}|{}|{}|{}|{}|{}|{}|{text}",
                 profile.base_url.trim(),
                 profile.model.trim(),
                 canonicalize_language_code(source_lang),
@@ -1369,8 +1400,14 @@ impl SingleEngineExecutor for WinHttpSingleEngineExecutor {
                 };
                 let mut final_res = SingleEngineTranslateResult::default();
                 for cand in order {
-                    final_res =
-                        self.translate_single(cand, text, source_lang, target_lang, settings);
+                    final_res = self.translate_single_with_options(
+                        cand,
+                        text,
+                        source_lang,
+                        target_lang,
+                        settings,
+                        bypass_cache,
+                    );
                     if final_res.success || final_res.error_code == "airgap_blocked" {
                         break;
                     }
@@ -1436,6 +1473,26 @@ impl SingleEngineExecutor for WinHttpSingleEngineExecutor {
             self.store_cached_translation(key, &res);
         }
         res
+    }
+}
+
+impl SingleEngineExecutor for WinHttpSingleEngineExecutor {
+    fn translate_single(
+        &self,
+        engine_id: &str,
+        text: &str,
+        source_lang: &str,
+        target_lang: &str,
+        settings: &TranslationSettings,
+    ) -> SingleEngineTranslateResult {
+        self.translate_single_with_options(
+            engine_id,
+            text,
+            source_lang,
+            target_lang,
+            settings,
+            false,
+        )
     }
 }
 

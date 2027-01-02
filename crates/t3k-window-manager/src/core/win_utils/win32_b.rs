@@ -755,6 +755,7 @@ pub fn is_shell_taskbar_present() -> bool {
 
 /// 获取指定窗口 DPI（高分屏物理缩放因子）
 pub fn get_window_dpi(hwnd: HWND) -> u32 {
+    // dpi-ssot: physical Win32 window DPI for border/snap geometry
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi == 0 {
         96

@@ -11,11 +11,15 @@
 //!    与触发 `ConfigDomainSyncBridge` 脏域同步；
 //! 7. 命名空间隔离隐藏消息窗安全接收同会话第二实例转发的激活与退出指令。
 
+use std::collections::{HashMap, VecDeque};
 use std::ptr::null_mut;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use t3k_config::ConfigDomainSyncBridge;
 use t3k_hooks::HotkeyManager;
+use t3k_hooks::hotkey_manager::{HotkeyDispatchTask, HotkeyThreadDispatcher};
 use t3k_isolation::RuntimeNamespace;
 use t3k_logging::{t3k_debug, t3k_info, t3k_warn};
 use t3k_system::{
@@ -35,10 +39,11 @@ use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
 use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, KillTimer, MSG,
-    MSGFLT_ALLOW, PostQuitMessage, REGISTER_NOTIFICATION_FLAGS, RegisterClassExW,
+    MSGFLT_ALLOW, PostMessageW, PostQuitMessage, REGISTER_NOTIFICATION_FLAGS, RegisterClassExW,
     RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, TranslateMessage, UnregisterClassW,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_ENDSESSION, WM_HELP, WM_HOTKEY, WM_POWERBROADCAST, WM_QUERYENDSESSION,
@@ -49,7 +54,8 @@ use windows::core::PCWSTR;
 use crate::cli::StartupLaunchIntent;
 use crate::constants::{
     SC_CONTEXTHELP_CODE, SC_KEYMENU_CODE, SYSCOMMAND_MASK, TIMER_ID_HOTKEY_RECONCILE,
-    WM_TOOLS3000_ACTIVATE, WM_TOOLS3000_QUIT, WM_TOOLS3000_SYNC_CAPTURE_MODAL,
+    WM_TOOLS3000_ACTIVATE, WM_TOOLS3000_HOTKEY_DISPATCH, WM_TOOLS3000_QUIT,
+    WM_TOOLS3000_SYNC_CAPTURE_MODAL,
 };
 use crate::shutdown::HostShutdownController;
 use crate::single_instance::encode_wide_nul;
@@ -310,6 +316,7 @@ impl HostMessageContext {
                 }
             }
             WM_HOTKEY => {
+                invoke_wm_hotkey_health_probe(&self.hotkeys);
                 let _ = self.hotkeys.handle_wm_hotkey(wparam as i32);
                 HostMessageDispatchResult::Handled {
                     lresult: 0,
@@ -407,6 +414,12 @@ pub const PERIODIC_UPDATE_CHECK_MS: u32 = 30 * 60 * 1000;
 pub const RESUME_UPDATE_CHECK_DELAY_MS: u32 = 20_000;
 /// 启动后首次静默内存紧缩延迟（5500ms）。
 pub const INITIAL_QUIET_IDLE_TRIM_DELAY_MS: u32 = 5_500;
+/// 开机自启两段式错峰：首次后台更新探测延迟（20 秒，零抢占登录期磁盘与网络 I/O）。
+pub const AUTOSTART_STARTUP_UPDATE_DELAY_MS: u32 = 20_000;
+/// 开机自启两段式错峰：持久化贴图恢复错峰延迟（2 秒，避开登录期 DWM/多屏 DPI 竞态）。
+pub const AUTOSTART_PIN_RESTORE_DELAY_MS: u32 = 2_000;
+/// 开机自启两段式错峰：首次静默工作集紧缩延迟（25 秒，待错峰后台任务完成后统一收紧）。
+pub const AUTOSTART_QUIET_IDLE_TRIM_DELAY_MS: u32 = 25_000;
 
 /// 托盘消息扩展回调类型别名（消除 clippy::type_complexity）。
 pub type TrayMessageCallback = Arc<dyn Fn(u32, usize, isize) -> bool + Send + Sync>;
@@ -426,9 +439,233 @@ pub struct HostMessageExtensions {
     pub on_time_change: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+const DEFAULT_HOTKEY_DISPATCH_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DispatchItemState {
+    Pending,
+    Completed,
+    Cancelled,
+}
+
+struct PendingDispatchItem {
+    task: Mutex<Option<HotkeyDispatchTask>>,
+    state: Mutex<DispatchItemState>,
+    cv: Condvar,
+}
+
+struct PendingDispatchGuard<'a> {
+    item: &'a PendingDispatchItem,
+    final_state: DispatchItemState,
+}
+
+impl Drop for PendingDispatchGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.item.state.lock().unwrap_or_else(|p| p.into_inner());
+        if *st == DispatchItemState::Pending {
+            *st = self.final_state;
+        }
+        self.item.cv.notify_all();
+    }
+}
+
+/// 隐藏宿主消息窗主线程同步任务派发器（同线程直通；跨线程 `PostMessageW` + 有限超时；关闭 `notify_all` 防挂死）。
+pub struct MainThreadDispatcher {
+    hwnd: AtomicIsize,
+    owner_tid: u32,
+    shutting_down: AtomicBool,
+    timeout: Duration,
+    queue: Mutex<VecDeque<Arc<PendingDispatchItem>>>,
+}
+
+impl MainThreadDispatcher {
+    fn new(hwnd: HWND, owner_tid: u32, timeout: Duration) -> Self {
+        Self {
+            hwnd: AtomicIsize::new(hwnd.0 as isize),
+            owner_tid,
+            shutting_down: AtomicBool::new(false),
+            timeout,
+            queue: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub fn owner_tid(&self) -> u32 {
+        self.owner_tid
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    pub fn dispatch(&self, task: HotkeyDispatchTask) -> bool {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
+        let cur_tid = unsafe { GetCurrentThreadId() };
+        if self.owner_tid != 0 && cur_tid == self.owner_tid {
+            task();
+            return true;
+        }
+
+        let item = Arc::new(PendingDispatchItem {
+            task: Mutex::new(Some(task)),
+            state: Mutex::new(DispatchItemState::Pending),
+            cv: Condvar::new(),
+        });
+        let raw_hwnd = {
+            let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+            if self.shutting_down.load(Ordering::Acquire) {
+                return false;
+            }
+            let h = self.hwnd.load(Ordering::Acquire);
+            if h == 0 {
+                return false;
+            }
+            q.push_back(Arc::clone(&item));
+            h
+        };
+
+        let posted = unsafe {
+            PostMessageW(
+                Some(HWND(raw_hwnd as *mut _)),
+                WM_TOOLS3000_HOTKEY_DISPATCH,
+                WPARAM(0),
+                LPARAM(0),
+            )
+            .is_ok()
+        };
+        if !posted {
+            let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+            q.retain(|entry| !Arc::ptr_eq(entry, &item));
+            let _ = item.task.lock().unwrap_or_else(|p| p.into_inner()).take();
+            let mut st = item.state.lock().unwrap_or_else(|p| p.into_inner());
+            *st = DispatchItemState::Cancelled;
+            item.cv.notify_all();
+            return false;
+        }
+
+        let deadline = Instant::now() + self.timeout;
+        let mut st = item.state.lock().unwrap_or_else(|p| p.into_inner());
+        while *st == DispatchItemState::Pending {
+            if self.shutting_down.load(Ordering::Acquire) {
+                *st = DispatchItemState::Cancelled;
+                let _ = item.task.lock().unwrap_or_else(|p| p.into_inner()).take();
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                *st = DispatchItemState::Cancelled;
+                let _ = item.task.lock().unwrap_or_else(|p| p.into_inner()).take();
+                return false;
+            }
+            let (guard, wait_res) = item
+                .cv
+                .wait_timeout(st, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|p| p.into_inner());
+            st = guard;
+            if wait_res.timed_out() && *st == DispatchItemState::Pending {
+                *st = DispatchItemState::Cancelled;
+                let _ = item.task.lock().unwrap_or_else(|p| p.into_inner()).take();
+                return false;
+            }
+        }
+        *st == DispatchItemState::Completed
+    }
+
+    pub fn drain_pending_tasks(&self) {
+        loop {
+            let next = {
+                let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+                q.pop_front()
+            };
+            let Some(item) = next else {
+                break;
+            };
+            if self.shutting_down.load(Ordering::Acquire) {
+                let _ = item.task.lock().unwrap_or_else(|p| p.into_inner()).take();
+                let mut st = item.state.lock().unwrap_or_else(|p| p.into_inner());
+                if *st == DispatchItemState::Pending {
+                    *st = DispatchItemState::Cancelled;
+                }
+                item.cv.notify_all();
+                continue;
+            }
+            let task_opt = item.task.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some(task) = task_opt {
+                let mut guard = PendingDispatchGuard {
+                    item: &item,
+                    final_state: DispatchItemState::Cancelled,
+                };
+                task();
+                guard.final_state = DispatchItemState::Completed;
+            } else {
+                let mut st = item.state.lock().unwrap_or_else(|p| p.into_inner());
+                if *st == DispatchItemState::Pending {
+                    *st = DispatchItemState::Cancelled;
+                }
+                item.cv.notify_all();
+            }
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        self.hwnd.store(0, Ordering::Release);
+        let drained: Vec<Arc<PendingDispatchItem>> = {
+            let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+            q.drain(..).collect()
+        };
+        for item in drained {
+            let _ = item.task.lock().unwrap_or_else(|p| p.into_inner()).take();
+            let mut st = item.state.lock().unwrap_or_else(|p| p.into_inner());
+            if *st == DispatchItemState::Pending {
+                *st = DispatchItemState::Cancelled;
+            }
+            item.cv.notify_all();
+        }
+    }
+}
+
+static HOST_DISPATCHERS: OnceLock<Mutex<HashMap<isize, Arc<MainThreadDispatcher>>>> =
+    OnceLock::new();
+
+fn host_dispatchers_map() -> &'static Mutex<HashMap<isize, Arc<MainThreadDispatcher>>> {
+    HOST_DISPATCHERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_host_dispatcher(hwnd: HWND, dispatcher: Arc<MainThreadDispatcher>) {
+    if !hwnd.0.is_null()
+        && let Ok(mut g) = host_dispatchers_map().lock()
+    {
+        g.insert(hwnd.0 as isize, dispatcher);
+    }
+}
+
+fn unregister_host_dispatcher(hwnd: HWND) {
+    if !hwnd.0.is_null()
+        && let Ok(mut g) = host_dispatchers_map().lock()
+        && let Some(d) = g.remove(&(hwnd.0 as isize))
+    {
+        d.shutdown();
+    }
+}
+
+/// 获取指定 `HostMessageWindow` 句柄绑定的主线程同步派发器（供 `Win32HotkeyBackend::with_thread_dispatcher` 使用）。
+pub fn hotkey_dispatcher_for_hwnd(hwnd: HWND) -> Option<HotkeyThreadDispatcher> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let disp = host_dispatchers_map()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&(hwnd.0 as isize)).cloned())?;
+    Some(Arc::new(move |task| disp.dispatch(task)))
+}
+
 struct HostWindowInner {
     context: Arc<HostMessageContext>,
     extensions: RwLock<HostMessageExtensions>,
+    dispatcher: Arc<MainThreadDispatcher>,
 }
 
 /// 为 High-IL 隐藏宿主消息窗配置 UIPI 消息白名单，确保 Medium-IL Explorer 与二次启动实例
@@ -511,9 +748,16 @@ impl HostMessageWindow {
         // 同进程重复创建时 RegisterClassExW 可能返回 0（类已注册），继续尝试 CreateWindowExW。
         let _ = unsafe { RegisterClassExW(&wc) };
 
+        let owner_tid = unsafe { GetCurrentThreadId() };
+        let dispatcher = Arc::new(MainThreadDispatcher::new(
+            HWND(null_mut()),
+            owner_tid,
+            DEFAULT_HOTKEY_DISPATCH_TIMEOUT,
+        ));
         let inner_ptr = Arc::into_raw(Arc::new(HostWindowInner {
             context,
             extensions: RwLock::new(extensions),
+            dispatcher: Arc::clone(&dispatcher),
         }));
         let hwnd = unsafe {
             CreateWindowExW(
@@ -535,14 +779,19 @@ impl HostMessageWindow {
         let hwnd = match hwnd {
             Ok(h) if !h.0.is_null() => h,
             Ok(_) => {
+                dispatcher.shutdown();
                 unsafe { drop(Arc::from_raw(inner_ptr)) };
                 return Err("CreateWindowExW 返回空句柄".to_string());
             }
             Err(e) => {
+                dispatcher.shutdown();
                 unsafe { drop(Arc::from_raw(inner_ptr)) };
                 return Err(format!("CreateWindowExW 创建宿主消息窗失败: {e}"));
             }
         };
+
+        dispatcher.hwnd.store(hwnd.0 as isize, Ordering::Release);
+        register_host_dispatcher(hwnd, Arc::clone(&dispatcher));
 
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, inner_ptr as isize);
@@ -599,6 +848,16 @@ impl HostMessageWindow {
         self.hwnd
     }
 
+    /// 返回绑定至本隐藏宿主消息窗所属线程的同步热键派发器。
+    pub fn hotkey_dispatcher(&self) -> Option<HotkeyThreadDispatcher> {
+        if self.inner_ptr.is_null() {
+            return None;
+        }
+        let inner = unsafe { &*self.inner_ptr };
+        let disp = Arc::clone(&inner.dispatcher);
+        Some(Arc::new(move |task| disp.dispatch(task)))
+    }
+
     /// 运行期动态更新隐藏消息窗扩展回调集合（供创建窗口后立即挂载托盘/剪贴板/热键/广播）。
     pub fn set_extensions(&self, extensions: HostMessageExtensions) {
         if !self.inner_ptr.is_null() {
@@ -645,7 +904,12 @@ impl HostMessageWindow {
 
 impl Drop for HostMessageWindow {
     fn drop(&mut self) {
+        if !self.inner_ptr.is_null() {
+            let inner = unsafe { &*self.inner_ptr };
+            inner.dispatcher.shutdown();
+        }
         if !self.hwnd.0.is_null() {
+            unregister_host_dispatcher(self.hwnd);
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_ID_HOTKEY_RECONCILE);
                 let _ = KillTimer(Some(self.hwnd), TIMER_ID_FOREGROUND_GUARD);
@@ -684,6 +948,12 @@ unsafe extern "system" fn host_message_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_DESTROY {
+        let raw_inner = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const HostWindowInner;
+        if !raw_inner.is_null() {
+            let inner = unsafe { &*raw_inner };
+            inner.dispatcher.shutdown();
+        }
+        unregister_host_dispatcher(hwnd);
         unsafe { PostQuitMessage(0) };
         return LRESULT(0);
     }
@@ -695,6 +965,10 @@ unsafe extern "system" fn host_message_wnd_proc(
 
     // SAFETY: `HostMessageWindow` 在 DestroyWindow 前将 GWLP_USERDATA 清零，保证指针有效。
     let inner = unsafe { &*raw_inner };
+    if msg == WM_TOOLS3000_HOTKEY_DISPATCH {
+        inner.dispatcher.drain_pending_tasks();
+        return LRESULT(0);
+    }
     let ext_snapshot = inner.extensions.read().ok().map(|g| g.clone());
 
     if let Some(ref ext) = ext_snapshot {
@@ -729,6 +1003,7 @@ unsafe extern "system" fn host_message_wnd_proc(
         if msg == WM_HOTKEY
             && let Some(ref hk_cb) = ext.on_wm_hotkey
         {
+            invoke_wm_hotkey_health_probe(&inner.context.hotkeys);
             let _ = hk_cb(wparam.0 as i32);
             return LRESULT(0);
         }
@@ -803,6 +1078,43 @@ unsafe extern "system" fn host_message_wnd_proc(
 /// 占位辅助，保留给未来需要惰性进程级全局原子消息编号扩展。
 #[allow(dead_code)]
 static TASKBAR_CREATED_MSG: OnceLock<u32> = OnceLock::new();
+
+type WmHotkeyHealthProbeFn = Arc<dyn Fn() + Send + Sync>;
+static WM_HOTKEY_HEALTH_PROBES: OnceLock<Mutex<HashMap<usize, WmHotkeyHealthProbeFn>>> =
+    OnceLock::new();
+
+/// 注册与指定 `HotkeyManager` 绑定的 `WM_HOTKEY` 外部触发钩子健康检测回调（按指针去重隔离，不破坏既有构造字面量）。
+pub fn register_wm_hotkey_health_probe(
+    hotkeys: &Arc<HotkeyManager>,
+    cb: Arc<dyn Fn() + Send + Sync>,
+) {
+    let key = Arc::as_ptr(hotkeys) as usize;
+    let map = WM_HOTKEY_HEALTH_PROBES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut g) = map.lock() {
+        g.insert(key, cb);
+    }
+}
+
+/// 注销指定 `HotkeyManager` 关联的 `WM_HOTKEY` 健康检测回调。
+pub fn unregister_wm_hotkey_health_probe(hotkeys: &Arc<HotkeyManager>) {
+    let key = Arc::as_ptr(hotkeys) as usize;
+    if let Some(map) = WM_HOTKEY_HEALTH_PROBES.get()
+        && let Ok(mut g) = map.lock()
+    {
+        g.remove(&key);
+    }
+}
+
+#[inline]
+fn invoke_wm_hotkey_health_probe(hotkeys: &Arc<HotkeyManager>) {
+    let key = Arc::as_ptr(hotkeys) as usize;
+    let cb_opt = WM_HOTKEY_HEALTH_PROBES
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|g| g.get(&key).cloned()));
+    if let Some(cb) = cb_opt {
+        cb();
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1138,5 +1450,278 @@ mod tests {
         // 实机校验 High-IL UIPI 白名单放行（含 WM_TRAYICON / TaskbarCreated / WM_COMMAND / ACTIVATE / QUIT）
         assert_eq!(install_host_uipi_message_filters(win.hwnd()), 5);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wm_hotkey_triggers_health_probe_check_for_bound_hotkey_manager() {
+        let em = Arc::new(AtomicUsize::new(0));
+        let soft = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicUsize::new(0));
+        let term = Arc::new(AtomicUsize::new(0));
+        let ctx = build_test_ctx(em, soft, cancel, term);
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let probe_cb = Arc::clone(&probe_calls);
+        register_wm_hotkey_health_probe(
+            &ctx.hotkeys,
+            Arc::new(move || {
+                probe_cb.fetch_add(1, Ordering::AcqRel);
+            }),
+        );
+
+        let res = ctx.handle_message(WM_HOTKEY, 1, 0);
+        assert!(matches!(res, HostMessageDispatchResult::Handled { .. }));
+        assert_eq!(probe_calls.load(Ordering::Acquire), 1);
+
+        unregister_wm_hotkey_health_probe(&ctx.hotkeys);
+        let _ = ctx.handle_message(WM_HOTKEY, 1, 0);
+        assert_eq!(probe_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn main_thread_dispatcher_routes_cross_thread_calls_and_wakes_on_drop_and_timeout() {
+        use std::sync::atomic::AtomicU32;
+        use t3k_hooks::{
+            InputArbitrator, KeyboardHookEngine, SharedInputCoherence, Win32HotkeyBackend,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW};
+
+        let ns = RuntimeNamespace::from_lookup(|_| None);
+        let ctx = Arc::new(HostMessageContext {
+            shutdown: Arc::new(HostShutdownController::new()),
+            capabilities: Arc::new(RuntimeCapabilitiesHub::new_from_host()),
+            domain_sync: Arc::new(ConfigDomainSyncBridge::new()),
+            hotkeys: Arc::new(HotkeyManager::new(Arc::new(NoopHotkeyBackend))),
+            on_emergency_input_flush: None,
+            on_soft_input_flush: None,
+            on_cancel_transient_ui: None,
+            on_power_suspended_changed: None,
+            on_session_locked_changed: None,
+            has_active_input_state: None,
+            on_activate_intent: None,
+            on_fast_shutdown_detach: None,
+            on_fast_shutdown_flush: None,
+            fast_shutdown_terminate_override: None,
+        });
+
+        let win = HostMessageWindow::create(&ns, "DispatchTest", Arc::clone(&ctx))
+            .expect("create HostMessageWindow");
+        let dispatcher = hotkey_dispatcher_for_hwnd(win.hwnd()).expect("registered dispatcher");
+        let host_tid = unsafe { GetCurrentThreadId() };
+
+        // 1. 同线程直通
+        let ran_tid = Arc::new(AtomicU32::new(0));
+        let ran_tid_c = Arc::clone(&ran_tid);
+        assert!(dispatcher(Box::new(move || {
+            ran_tid_c.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+        })));
+        assert_eq!(ran_tid.load(Ordering::Acquire), host_tid);
+
+        // 2. 跨线程 Win32HotkeyBackend::with_thread_dispatcher 注册/探测/注销 0 ERROR_WINDOW_OF_OTHER_THREAD(1408)
+        let coh = Arc::new(SharedInputCoherence::new());
+        let kh = Arc::new(KeyboardHookEngine::with_arbitrator(
+            Some(coh),
+            Arc::new(InputArbitrator::default()),
+        ));
+        let backend = Arc::new(Win32HotkeyBackend::with_thread_dispatcher(
+            win.hwnd(),
+            kh,
+            Arc::clone(&dispatcher),
+        ));
+        assert_eq!(backend.owner_tid(), host_tid);
+        let bk_bg = Arc::clone(&backend);
+        let jh = std::thread::spawn(move || {
+            // 使用不易冲突的 Ctrl+Alt+Shift+F12，重点验证跨线程不触发 1408
+            let def = HotkeyDef::from_str_def("Ctrl+Alt+Shift+F12").unwrap();
+            let reg_ok = bk_bg.register_os_hotkey(9901, &def);
+            let err = bk_bg.last_os_error();
+            let _ = bk_bg.probe_external_occupied(&def);
+            bk_bg.unregister_os_hotkey(9901);
+            (reg_ok, err)
+        });
+
+        // 主线程泵消息直至后台线程完成
+        let pump_deadline = Instant::now() + Duration::from_secs(2);
+        let mut msg = MSG::default();
+        while !jh.is_finished() && Instant::now() < pump_deadline {
+            unsafe {
+                while PeekMessageW(&mut msg, Some(win.hwnd()), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (_reg_ok, err_code) = jh.join().expect("cross-thread hotkey join");
+        assert_ne!(
+            err_code, 1408,
+            "cross-thread RegisterHotKey must never fail with ERROR_WINDOW_OF_OTHER_THREAD(1408)"
+        );
+
+        // 3. Drop 必须立即置位 shutting_down 并唤醒在途 Condvar 等待方（fail-closed 返回 false）
+        let disp_drop = Arc::clone(&dispatcher);
+        let executed_after_drop = Arc::new(AtomicBool::new(false));
+        let exec_flag = Arc::clone(&executed_after_drop);
+        let waiting_thread = std::thread::spawn(move || {
+            disp_drop(Box::new(move || {
+                exec_flag.store(true, Ordering::Release);
+            }))
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        let t0 = Instant::now();
+        drop(win);
+        let res = waiting_thread.join().expect("waiting thread must wake up on Drop");
+        assert!(!res, "dispatch during Drop must fail-closed");
+        assert!(t0.elapsed() < Duration::from_millis(400), "Drop wakeup must not wait for full timeout");
+        assert!(!executed_after_drop.load(Ordering::Acquire));
+        assert!(hotkey_dispatcher_for_hwnd(HWND(null_mut())).is_none());
+
+        // 4. 有限超时 fail-closed 验证（不泵消息，短暂超时立即返回 false）
+        let disp_timeout = Arc::new(MainThreadDispatcher::new(
+            HWND(std::ptr::dangling_mut()),
+            host_tid.wrapping_add(999),
+            Duration::from_millis(40),
+        ));
+        let t_to = Instant::now();
+        let ok_to = disp_timeout.dispatch(Box::new(|| {}));
+        assert!(!ok_to);
+        assert!(t_to.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn concurrent_hotkey_manager_reconcile_rebind_pause_probe_and_drop_never_deadlocks() {
+        use std::sync::atomic::AtomicBool;
+        use t3k_hooks::{
+            InputArbitrator, KeyboardHookEngine, SharedInputCoherence, ShortcutScope,
+            Win32HotkeyBackend,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW};
+
+        let ns = RuntimeNamespace::from_lookup(|_| None);
+        let ctx = Arc::new(HostMessageContext {
+            shutdown: Arc::new(HostShutdownController::new()),
+            capabilities: Arc::new(RuntimeCapabilitiesHub::new_from_host()),
+            domain_sync: Arc::new(ConfigDomainSyncBridge::new()),
+            hotkeys: Arc::new(HotkeyManager::new(Arc::new(NoopHotkeyBackend))),
+            on_emergency_input_flush: None,
+            on_soft_input_flush: None,
+            on_cancel_transient_ui: None,
+            on_power_suspended_changed: None,
+            on_session_locked_changed: None,
+            has_active_input_state: None,
+            on_activate_intent: None,
+            on_fast_shutdown_detach: None,
+            on_fast_shutdown_flush: None,
+            fast_shutdown_terminate_override: None,
+        });
+
+        let win = HostMessageWindow::create(&ns, "ConcP0B1", Arc::clone(&ctx))
+            .expect("create HostMessageWindow");
+        let dispatcher = hotkey_dispatcher_for_hwnd(win.hwnd()).expect("registered dispatcher");
+        let coh = Arc::new(SharedInputCoherence::new());
+        let kh = Arc::new(KeyboardHookEngine::with_arbitrator(
+            Some(coh),
+            Arc::new(InputArbitrator::default()),
+        ));
+        let backend = Arc::new(Win32HotkeyBackend::with_thread_dispatcher(
+            win.hwnd(),
+            kh,
+            Arc::clone(&dispatcher),
+        ));
+        let mgr = Arc::new(HotkeyManager::new(Arc::clone(&backend) as Arc<dyn OsHotkeyBackend>));
+        let noop_cb: HookHotkeyCallback = Arc::new(|| {});
+        let _ = mgr.register_hotkey(
+            "Screenshot",
+            HotkeyDef::from_str_def("Ctrl+Alt+Shift+F10").unwrap(),
+            Arc::clone(&noop_cb),
+            false,
+            false,
+        );
+        let _ = mgr.register_hotkey(
+            "Toggle Search",
+            HotkeyDef::from_str_def("Ctrl+Alt+Shift+F11").unwrap(),
+            noop_cb,
+            false,
+            false,
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::new();
+        for tid_idx in 0..3usize {
+            let mgr_w = Arc::clone(&mgr);
+            let bk_w = Arc::clone(&backend);
+            let stop_w = Arc::clone(&stop);
+            workers.push(std::thread::spawn(move || {
+                let mut iter = 0usize;
+                while !stop_w.load(Ordering::Acquire) && iter < 24 {
+                    match (iter + tid_idx) % 4 {
+                        0 => {
+                            let _ = mgr_w.reconcile_all("p0_b1_probe", false);
+                        }
+                        1 => {
+                            let _ = mgr_w.set_paused(iter.is_multiple_of(2));
+                        }
+                        2 => {
+                            let chord = if iter.is_multiple_of(2) {
+                                "Ctrl+Alt+Shift+F9"
+                            } else {
+                                "Ctrl+Alt+Shift+F10"
+                            };
+                            let _ = mgr_w.rebind_hotkey(
+                                "Screenshot",
+                                HotkeyDef::from_str_def(chord).unwrap(),
+                                false,
+                            );
+                        }
+                        _ => {
+                            let probe_def = HotkeyDef::from_str_def("Ctrl+Alt+Shift+F12").unwrap();
+                            let _ = bk_w.probe_external_occupied(&probe_def);
+                            let _ = mgr_w.check_conflict(
+                                &probe_def,
+                                "Screenshot",
+                                ShortcutScope::Global,
+                                false,
+                            );
+                        }
+                    }
+                    assert_ne!(
+                        bk_w.last_os_error(),
+                        1408,
+                        "concurrent cross-thread dispatch must never return ERROR_WINDOW_OF_OTHER_THREAD(1408)"
+                    );
+                    iter += 1;
+                }
+            }));
+        }
+
+        // 主线程在窗口存活期间高频泵消息并穿插 handle_wm_hotkey / snapshot_all 锁操作
+        let mut msg = MSG::default();
+        let pump_until = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < pump_until
+            && workers.iter().any(|w| !w.is_finished())
+        {
+            unsafe {
+                while PeekMessageW(&mut msg, Some(win.hwnd()), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            let _ = mgr.handle_wm_hotkey(1);
+            let _ = mgr.snapshot_all();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // 在途 Drop 必须通过 shutting_down + Condvar::notify_all 立即 fail-closed 唤醒全部并发线程
+        let drop_start = Instant::now();
+        drop(win);
+        stop.store(true, Ordering::Release);
+        for w in workers {
+            w.join().expect("worker thread must join without deadlock after Drop");
+        }
+        assert!(
+            drop_start.elapsed() < Duration::from_millis(1_800),
+            "concurrent workers took too long after HostMessageWindow::drop: {:?}",
+            drop_start.elapsed()
+        );
     }
 }

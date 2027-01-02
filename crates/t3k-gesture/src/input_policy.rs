@@ -1784,7 +1784,12 @@ pub fn is_gesture_exempt_interactive_class_name(cls: &str) -> bool {
             | "Tools3000_DialogRibbon"
             | "Tools3000_DialogRibbonOverlay"
             | "Tools3000_ScreenAnnotatorCanvas"
+            | "Tools3000_ScreenAnnotatorOverlay"
             | "Tools3000_ScreenAnnotatorToolbar"
+            | "Tools3000_ScreenWindowPicker"
+            | "Tools3000_QuickLookNativeHost"
+            | "Tools3000_QuickLookVideoHost"
+            | "Tools3000_QuickLookPreviewHost"
             | "Tools3000_PinAnnotationToolbar"
             | "Tools3000_CollageEditorWindow"
     )

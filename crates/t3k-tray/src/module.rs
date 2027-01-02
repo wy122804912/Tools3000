@@ -21,11 +21,15 @@ pub type TrayActionHandler = Arc<dyn Fn(&str, &Value) -> Result<Value, String> +
 /// 托盘多域聚合快照外部提供器（依赖倒置，供宿主组合根注入 8 域原子聚合，消除重复路由）。
 pub type TraySnapshotHandler = Arc<dyn Fn(&str) -> Value + Send + Sync>;
 
+/// 托盘设置持久化外部钩子（依赖倒置，供宿主将 `tray.updateSettings` 写回 `/general/tray*`）。
+pub type TraySettingsPersistHandler = Arc<dyn Fn(&TraySettings) -> Result<(), String> + Send + Sync>;
+
 /// 系统托盘功能模块（归属 `FaultDomain::CoreHost`，冷启极轻 `ActivationPolicy::EagerTiny`）。
 pub struct TrayModule {
     controller: Arc<TrayIconController>,
     action_handler: Arc<Mutex<Option<TrayActionHandler>>>,
     snapshot_handler: Arc<Mutex<Option<TraySnapshotHandler>>>,
+    settings_persist_handler: Arc<Mutex<Option<TraySettingsPersistHandler>>>,
     last_actions: Arc<Mutex<Vec<String>>>,
 }
 
@@ -44,6 +48,7 @@ impl TrayModule {
             controller,
             action_handler: Arc::new(Mutex::new(None)),
             snapshot_handler: Arc::new(Mutex::new(None)),
+            settings_persist_handler: Arc::new(Mutex::new(None)),
             last_actions: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -62,6 +67,13 @@ impl TrayModule {
     pub fn set_snapshot_handler(&self, handler: TraySnapshotHandler) {
         *self
             .snapshot_handler
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(handler);
+    }
+
+    pub fn set_settings_persist_handler(&self, handler: TraySettingsPersistHandler) {
+        *self
+            .settings_persist_handler
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(handler);
     }
@@ -166,7 +178,13 @@ impl FeatureModule for TrayModule {
                 0
             };
 
-            if action == "pauseGesture" {
+            let handler = handler_slot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+
+            // 仅在无外部宿主动作处理器时由模块本地直接取反，防止与宿主 `Pause Gestures` 分发器双重取反相互抵消
+            if action == "pauseGesture" && handler.is_none() {
                 let next = !ctrl.is_gesture_paused();
                 ctrl.set_gesture_paused(next);
             }
@@ -176,10 +194,6 @@ impl FeatureModule for TrayModule {
                 log.push(action.to_string());
             }
 
-            let handler = handler_slot
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
             if let Some(cb) = handler {
                 let custom = cb(action, &req.payload)
                     .map_err(|e| RpcError::new("TRAY_ACTION_FAILED", e))?;
@@ -187,6 +201,7 @@ impl FeatureModule for TrayModule {
                     "success": true,
                     "action": action,
                     "tooltipClearDelayMs": tooltip_delay_ms,
+                    "gesturePaused": ctrl.is_gesture_paused(),
                     "result": custom,
                 }));
             }
@@ -234,6 +249,7 @@ impl FeatureModule for TrayModule {
         })?;
 
         let ctrl = Arc::clone(&self.controller);
+        let persist_slot = Arc::clone(&self.settings_persist_handler);
         router.register_fn(MODULE_ID, "tray.updateSettings", move |req| {
             if !req.payload.is_object() {
                 return Err(RpcError::new("INVALID_PARAMS", "settings object required"));
@@ -245,9 +261,11 @@ impl FeatureModule for TrayModule {
             if let Some(v) = req.payload.get("leftClickFeature").and_then(Value::as_str) {
                 next.left_click_feature = TrayLeftClickFeature::parse_or_default(v);
             }
+            let mut icon_theme_changed = false;
             if let Some(v) = req.payload.get("iconTheme").and_then(Value::as_str) {
                 let trimmed = v.trim();
                 if matches!(trimmed, "system" | "light" | "dark" | "color") {
+                    icon_theme_changed = next.icon_theme != trimmed;
                     next.icon_theme = trimmed.to_string();
                 }
             }
@@ -258,7 +276,17 @@ impl FeatureModule for TrayModule {
             {
                 next.tooltip_clear_delay_ms = (v as u32).clamp(0, 500);
             }
+            if let Some(cb) = persist_slot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                cb(&next).map_err(|e| RpcError::new("TRAY_SETTINGS_PERSIST_FAILED", e))?;
+            }
             ctrl.update_settings(next.clone());
+            if icon_theme_changed || req.payload.get("iconTheme").is_some() {
+                ctrl.refresh_theme_icon(&next.icon_theme);
+            }
             Ok(json!({
                 "success": true,
                 "settings": Self::settings_to_json(&next),
@@ -319,5 +347,99 @@ impl FeatureModule for TrayModule {
         self.controller.destroy();
         t3k_info!("[Tray] 系统托盘模块已优雅停用");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use t3k_extension_sdk::RpcRequest;
+
+    #[derive(Default)]
+    struct NoopTrayBackend;
+
+    impl TrayShellBackend for NoopTrayBackend {
+        fn register_taskbar_created_message(&self) -> u32 { 0 }
+        fn add_icon(&self, _spec: &crate::win32_icon::TrayIconSpec) -> Result<(), u32> { Ok(()) }
+        fn modify_icon(&self, _spec: &crate::win32_icon::TrayIconSpec) -> Result<(), u32> { Ok(()) }
+        fn delete_icon(&self, _hwnd: usize, _uid: u32) -> Result<(), u32> { Ok(()) }
+        fn show_balloon(
+            &self,
+            _hwnd: usize,
+            _uid: u32,
+            _title: &str,
+            _message: &str,
+            _icon: TrayNotificationIcon,
+            _timeout_ms: u32,
+        ) -> Result<(), u32> {
+            Ok(())
+        }
+        fn query_icon_rect(&self, _hwnd: usize, _uid: u32) -> Option<crate::placement::ScreenRect> {
+            None
+        }
+    }
+
+    #[test]
+    fn pause_gesture_avoids_double_negation_when_action_handler_attached() {
+        let ctrl = Arc::new(TrayIconController::with_backend(Arc::new(NoopTrayBackend)));
+        let mod_tray = TrayModule::with_controller(Arc::clone(&ctrl));
+        let ctrl_cb = Arc::clone(&ctrl);
+        mod_tray.set_action_handler(Arc::new(move |action, _payload| {
+            assert_eq!(action, "pauseGesture");
+            let next = !ctrl_cb.is_gesture_paused();
+            ctrl_cb.set_gesture_paused(next);
+            Ok(json!({ "paused": next }))
+        }));
+
+        let mut router = RpcRouter::new();
+        mod_tray.register_rpc(&mut router).expect("register rpc");
+
+        let resp = router.dispatch(&RpcRequest {
+            method: "tray.action".to_string(),
+            trace_id: "t-pg-1".to_string(),
+            payload: json!({ "action": "pauseGesture" }),
+        });
+        assert!(resp.ok, "{resp:?}");
+        assert!(ctrl.is_gesture_paused(), "must pause on first click without double negation");
+        assert_eq!(resp.data.as_ref().and_then(|v| v.get("gesturePaused")).and_then(Value::as_bool), Some(true));
+
+        let resp2 = router.dispatch(&RpcRequest {
+            method: "tray.action".to_string(),
+            trace_id: "t-pg-2".to_string(),
+            payload: json!({ "action": "pauseGesture" }),
+        });
+        assert!(resp2.ok);
+        assert!(!ctrl.is_gesture_paused(), "must unpause on second click");
+    }
+
+    #[test]
+    fn tray_update_settings_invokes_persist_hook_and_refreshes_icon_theme() {
+        let ctrl = Arc::new(TrayIconController::with_backend(Arc::new(NoopTrayBackend)));
+        let mod_tray = TrayModule::with_controller(Arc::clone(&ctrl));
+        let persisted = Arc::new(AtomicBool::new(false));
+        let persisted_ref = Arc::clone(&persisted);
+        mod_tray.set_settings_persist_handler(Arc::new(move |s| {
+            assert_eq!(s.icon_theme, "dark");
+            assert_eq!(s.left_click_action, TrayLeftClickAction::OpenSettings);
+            persisted_ref.store(true, Ordering::Release);
+            Ok(())
+        }));
+
+        let mut router = RpcRouter::new();
+        mod_tray.register_rpc(&mut router).expect("register rpc");
+
+        let resp = router.dispatch(&RpcRequest {
+            method: "tray.updateSettings".to_string(),
+            trace_id: "t-upd-1".to_string(),
+            payload: json!({
+                "leftClickAction": "open_settings",
+                "iconTheme": "dark"
+            }),
+        });
+        assert!(resp.ok, "{resp:?}");
+        assert!(persisted.load(Ordering::Acquire));
+        assert_eq!(ctrl.settings().icon_theme, "dark");
+        assert_eq!(ctrl.settings().left_click_action, TrayLeftClickAction::OpenSettings);
     }
 }

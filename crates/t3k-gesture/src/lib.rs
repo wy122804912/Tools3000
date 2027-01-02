@@ -101,7 +101,9 @@ pub use input_policy::{
     stroke_suffix_mask_bit_for_event, stroke_suffix_mask_bit_for_name, trail_outline_widen_width,
     trigger_up_for,
 };
-pub use module::{GestureFeatureModule, GestureRuntimeEnvFlags, GestureSettingsSnapshot};
+pub use module::{
+    GestureFeatureModule, GestureRuntimeEnvFlags, GestureSettingsSnapshot, QuickDisableAppStatus,
+};
 pub use pacer::{
     DisplayPacingInfo, GesturePacer, GesturePacerState, GesturePacerStats, HighRateSample,
 };
@@ -119,7 +121,8 @@ pub use recognizer::{
     PolylineCornerMetrics, ProfileRecognitionHints, RecognizedSegmentInfo, RecognizerConfig,
     ResolvedStrokeMapping, ShapeMatchCandidate, ShapeMatchDiagnostics, ShapeMatchResult,
     analyze_polyline_corners, code_to_directions, compile_direction_templates,
-    compile_gesture_shape_templates, compute_gesture_shape_similarity, directions_to_arrow_string,
+    compile_gesture_shape_templates, compute_effective_profile_recognition_hints,
+    compute_gesture_shape_similarity, directions_to_arrow_string,
     directions_to_code, expand_single_diagonal_code, is_closed_ortho_box_directions,
     match_best_compiled_direction_template, match_best_compiled_gesture_shape,
     match_best_gesture_shape, pack_directions, refine_code_with_path,

@@ -777,7 +777,6 @@ $script:T3kTransientClosableClasses = @(
     "Tools3000_ScrollCaptureDock",
     "Tools3000_ScrollStatusBanner",
     "Tools3000_CollageEditor",
-    "Tools3000_ToastOverlay",
     "Tools3000_QuickTranslatePopup",
     "Tools3000_SelectionTranslateBadge",
     "Tools3000_TransientResultOverlay",
@@ -796,7 +795,8 @@ $script:T3kPersistentEscDismissClasses = @(
 
 # 接受 WM_CLOSE 后通过 SW_HIDE 复用的常驻工作台单例（不可按 HWND Destroy 检查，须按可见性检查归零）
 $script:T3kPersistentCloseHideClasses = @(
-    "Tools3000_OcrResultWindow"
+    "Tools3000_OcrResultWindow",
+    "Tools3000_ToastOverlay"
 )
 
 $script:T3kPersistentAutoFadeClasses = @(

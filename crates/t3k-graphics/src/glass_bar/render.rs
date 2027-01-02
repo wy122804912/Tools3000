@@ -14,7 +14,7 @@ use windows_numerics::Vector2;
 use crate::palette::{
     CaptureHudRimTokens, SurfaceMaterial, ThemePalette, should_use_frosted_backdrop,
 };
-use crate::types::{ColorF, PointF, RectF, SizeF};
+use crate::types::{ColorF, D2dTypeExt, PointF, RectF, SizeF};
 
 use super::{
     ButtonPillState, GlassBackdropContext, GlassPanelStyle, compute_backdrop_brush_transform,
@@ -154,7 +154,8 @@ pub fn draw_glass_panel(
         if plan.use_live_backdrop_brush
             && let Some(ctx) = backdrop
         {
-            let bmp_size: SizeF = ctx.blurred_bitmap.GetSize().into();
+            let d2d_bmp_size = ctx.blurred_bitmap.GetSize();
+            let bmp_size = SizeF::new(d2d_bmp_size.width, d2d_bmp_size.height);
             if bmp_size.width > 1.0 && bmp_size.height > 1.0 {
                 let inv_w = 1.0 / ctx.canvas_size.width;
                 let inv_h = 1.0 / ctx.canvas_size.height;
@@ -658,7 +659,10 @@ pub fn draw_separator(
 #[inline]
 pub const fn d2d_ellipse(center: PointF, rx: f32, ry: f32) -> D2D1_ELLIPSE {
     D2D1_ELLIPSE {
-        point: center.to_vector2(),
+        point: Vector2 {
+            x: center.x,
+            y: center.y,
+        },
         radiusX: rx,
         radiusY: ry,
     }

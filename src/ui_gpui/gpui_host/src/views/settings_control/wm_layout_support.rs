@@ -28,6 +28,21 @@ pub(in crate::views::settings_view) fn friendly_snap_layout_name(raw_name: &str,
     }
 }
 
+/// 兼容读取窗口管理显示器名称（优先 `name` -> `friendlyName` -> `displayName` -> `deviceName` -> `id`，自动跳过空白字符串）
+pub(super) fn resolve_wm_monitor_display_name(monitor: &Value, fallback: &str) -> String {
+    ["name", "friendlyName", "displayName", "deviceName", "id"]
+        .into_iter()
+        .find_map(|key| {
+            monitor
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| fallback.to_string())
+}
+
 /// 生成人类可读的屏幕/桌面生效范围摘要（彻底隐藏底层 `DISPLAY#...#{GUID}` 硬件长串与 `template_*` ID）
 pub(super) fn friendly_wm_scope_summary(
     monitors: &[Value],
@@ -36,16 +51,13 @@ pub(super) fn friendly_wm_scope_summary(
     sel_vd_id: &str,
     per_vd_enabled: bool,
 ) -> String {
+    let fallback_primary = i18n::tr_zh_str("主显示器");
     let mon_label = monitors
         .iter()
         .find(|m| m.get("id").and_then(Value::as_str) == Some(sel_mon_id))
         .or_else(|| monitors.first())
         .map(|m| {
-            let name = m
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| i18n::tr_zh_str("主显示器"));
+            let name = resolve_wm_monitor_display_name(m, &fallback_primary);
             let prim = m.get("isPrimary").and_then(Value::as_bool).unwrap_or(false);
             let mw = m.get("width").and_then(Value::as_u64).unwrap_or(0);
             let mh = m.get("height").and_then(Value::as_u64).unwrap_or(0);
@@ -859,5 +871,33 @@ mod tests {
         // 删除首个 A -> 无前置布局，回退到后面的 B
         let (_, _, fallback) = remove_snap_layout_state(&raw, &bindings, "lay_a");
         assert_eq!(fallback, "lay_b");
+    }
+
+    #[test]
+    fn resolve_wm_monitor_display_name_falls_back_through_all_aliases() {
+        assert_eq!(
+            resolve_wm_monitor_display_name(&json!({"name": "DELL U2723QE", "friendlyName": "F", "displayName": "D", "deviceName": "\\\\.\\DISPLAY1", "id": "m1"}), "Fallback"),
+            "DELL U2723QE"
+        );
+        assert_eq!(
+            resolve_wm_monitor_display_name(&json!({"name": "   ", "friendlyName": "LG UltraFine", "deviceName": "\\\\.\\DISPLAY1", "id": "m1"}), "Fallback"),
+            "LG UltraFine"
+        );
+        assert_eq!(
+            resolve_wm_monitor_display_name(&json!({"displayName": "Display 2", "deviceName": "\\\\.\\DISPLAY2", "id": "m2"}), "Fallback"),
+            "Display 2"
+        );
+        assert_eq!(
+            resolve_wm_monitor_display_name(&json!({"deviceName": "\\\\.\\DISPLAY3", "id": "m3"}), "Fallback"),
+            "\\\\.\\DISPLAY3"
+        );
+        assert_eq!(
+            resolve_wm_monitor_display_name(&json!({"id": "mon_4"}), "Fallback"),
+            "mon_4"
+        );
+        assert_eq!(
+            resolve_wm_monitor_display_name(&json!({}), "Fallback"),
+            "Fallback"
+        );
     }
 }

@@ -8,7 +8,7 @@
 //! - Issue `#164` 电影放大态 `Alt + 左键` 瞬态激光画圈与 2.5s 驻留 + 350ms 淡出桥接。
 
 use serde::{Deserialize, Serialize};
-use t3k_graphics::{ColorF, RectF, RectI};
+use t3k_system::{ColorF, RectF, RectI};
 
 use crate::cinema_zoom::CinemaZoomEngine;
 

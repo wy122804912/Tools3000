@@ -113,10 +113,7 @@ pub fn sha256_hex_lower(data: &[u8]) -> String {
 pub fn hmac_sha256_bytes(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts any key length");
     mac.update(data);
-    let bytes = mac.finalize().into_bytes();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&bytes);
-    out
+    mac.finalize().into_bytes().into()
 }
 
 pub fn hmac_sha256_hex_lower(key: &[u8], data: &[u8]) -> String {
@@ -220,18 +217,97 @@ pub fn redact_sensitive_text(input: &str, extra_secrets: &[&str]) -> String {
         out = redact_kv_segments(&out, prefix, &[' ', '\r', '\n', '"', '\'', ',', ';', '}']);
     }
 
-    // 4. 脱敏 JSON 明文键值
-    for json_key in [
-        "\"apiKey\":\"",
-        "\"apikey\":\"",
-        "\"api_key\":\"",
-        "\"secret\":\"",
-        "\"secretKey\":\"",
-        "\"token\":\"",
-    ] {
-        out = redact_kv_segments(&out, json_key, &['"']);
+    // 4. 脱敏 JSON 明文键值（容忍冒号前后任意空白，如 `"apiKey" : "..."`）
+    out = redact_json_secret_fields(
+        &out,
+        &[
+            "apiKey",
+            "apikey",
+            "api_key",
+            "secret",
+            "secretKey",
+            "secret_key",
+            "token",
+            "accessToken",
+            "access_token",
+            "appSecret",
+            "app_secret",
+            "password",
+        ],
+    );
+
+    out
+}
+
+fn redact_json_secret_fields(text: &str, keys: &[&str]) -> String {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+
+    while i < n {
+        if bytes[i] == b'"' {
+            let key_start = i + 1;
+            let mut key_end = key_start;
+            while key_end < n && key_end - key_start <= 32 && bytes[key_end] != b'"' {
+                if bytes[key_end] == b'\\' || bytes[key_end] == b'\n' || bytes[key_end] == b'\r' {
+                    break;
+                }
+                key_end += 1;
+            }
+            if key_end < n
+                && bytes[key_end] == b'"'
+                && let Ok(key_str) = core::str::from_utf8(&bytes[key_start..key_end])
+                && keys.iter().any(|k| k.eq_ignore_ascii_case(key_str))
+            {
+                let mut idx = key_end + 1;
+                while idx < n && bytes[idx].is_ascii_whitespace() {
+                    idx += 1;
+                }
+                if idx < n && bytes[idx] == b':' {
+                    idx += 1;
+                    while idx < n && bytes[idx].is_ascii_whitespace() {
+                        idx += 1;
+                    }
+                    if idx < n && bytes[idx] == b'"' {
+                        let val_start = idx + 1;
+                        let mut val_end = val_start;
+                        let mut escaped = false;
+                        while val_end < n {
+                            let b = bytes[val_end];
+                            if escaped {
+                                escaped = false;
+                                val_end += 1;
+                                continue;
+                            }
+                            if b == b'\\' {
+                                escaped = true;
+                                val_end += 1;
+                                continue;
+                            }
+                            if b == b'"' {
+                                break;
+                            }
+                            val_end += 1;
+                        }
+                        if val_end < n && bytes[val_end] == b'"' {
+                            out.push_str(&text[cursor..val_start]);
+                            if val_end > val_start {
+                                out.push_str("[REDACTED]");
+                            }
+                            cursor = val_end;
+                            i = val_end + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
     }
 
+    out.push_str(&text[cursor..]);
     out
 }
 
@@ -321,18 +397,27 @@ pub fn parse_safe_endpoint_url(
         return Err("unsupported_scheme".to_string());
     };
 
-    let (authority, path_and_query) = match rest.find(['/', '?']) {
+    let (authority, path_and_query) = match rest.find(['/', '?', '#']) {
         Some(idx) => {
-            if rest.as_bytes()[idx] == b'?' {
-                (&rest[..idx], format!("/{}", &rest[idx..]))
+            let delim = rest.as_bytes()[idx];
+            if delim == b'#' {
+                (&rest[..idx], "/".to_string())
+            } else if delim == b'?' {
+                let tail = rest[idx..].split('#').next().unwrap_or(&rest[idx..]);
+                (&rest[..idx], format!("/{tail}"))
             } else {
-                (&rest[..idx], rest[idx..].to_string())
+                let tail = rest[idx..].split('#').next().unwrap_or(&rest[idx..]);
+                (&rest[..idx], tail.to_string())
             }
         }
         None => (rest, "/".to_string()),
     };
 
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.bytes().any(|b| b.is_ascii_whitespace())
+    {
         return Err("invalid_authority_or_userinfo".to_string());
     }
 
@@ -343,7 +428,11 @@ pub fn parse_safe_endpoint_url(
         let host = authority[..=end_b].to_ascii_lowercase();
         let tail = &authority[end_b + 1..];
         let port = if let Some(p_str) = tail.strip_prefix(':') {
-            Some(p_str.parse::<u16>().map_err(|_| "invalid_port".to_string())?)
+            let p = p_str.parse::<u16>().map_err(|_| "invalid_port".to_string())?;
+            if p == 0 {
+                return Err("invalid_port".to_string());
+            }
+            Some(p)
         } else if tail.is_empty() {
             None
         } else {
@@ -354,12 +443,15 @@ pub fn parse_safe_endpoint_url(
         let port = p_str
             .parse::<u16>()
             .map_err(|_| "invalid_port".to_string())?;
+        if port == 0 {
+            return Err("invalid_port".to_string());
+        }
         (h.to_ascii_lowercase(), Some(port))
     } else {
         (authority.to_ascii_lowercase(), None)
     };
 
-    if is_blocked_ssrf_host(&host_lower) {
+    if is_blocked_ssrf_host(&host_lower, allow_loopback_http) {
         return Err("blocked_ssrf_host".to_string());
     }
     if !is_https && (!allow_loopback_http || !is_loopback_http_url(trimmed)) {
@@ -390,15 +482,118 @@ pub fn parse_safe_endpoint_url(
     })
 }
 
-fn is_blocked_ssrf_host(host_lower: &str) -> bool {
-    host_lower.is_empty()
-        || host_lower == "0.0.0.0"
+fn is_blocked_ipv4(ip: std::net::Ipv4Addr, allow_loopback_http: bool) -> bool {
+    let octets = ip.octets();
+    if ip.is_unspecified()
+        || octets[0] == 0
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || octets[0] >= 240
+        // CGNAT / Shared Address Space 100.64.0.0/10
+        || (octets[0] == 100 && (octets[1] & 0xC0) == 64)
+    {
+        return true;
+    }
+    if ip.is_loopback() {
+        return !allow_loopback_http || ip != std::net::Ipv4Addr::LOCALHOST;
+    }
+    false
+}
+
+fn is_blocked_ipv6(ip: std::net::Ipv6Addr, allow_loopback_http: bool) -> bool {
+    if ip.is_loopback() {
+        return !allow_loopback_http;
+    }
+    let seg0 = ip.segments()[0];
+    if ip.is_unspecified()
+        || ip.is_multicast()
+        // ULA fc00::/7
+        || (seg0 & 0xfe00) == 0xfc00
+        // Link-local fe80::/10
+        || (seg0 & 0xffc0) == 0xfe80
+    {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_blocked_ipv4(v4, false);
+    }
+    if let Some(v4) = ip.to_ipv4() {
+        return is_blocked_ipv4(v4, false);
+    }
+    false
+}
+
+fn parse_non_canonical_numeric_part(part: &str) -> Option<u64> {
+    if part.is_empty() {
+        return None;
+    }
+    if let Some(hex) = part.strip_prefix("0x") {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u64::from_str_radix(hex, 16).ok();
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        if !part.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return None;
+        }
+        return u64::from_str_radix(&part[1..], 8).ok();
+    }
+    if !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u64>().ok()
+}
+
+fn is_non_canonical_numeric_ip(host_lower: &str) -> bool {
+    let trimmed = host_lower.trim_end_matches('.');
+    if trimmed.is_empty() {
+        return true;
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if !(1..=4).contains(&parts.len()) {
+        return false;
+    }
+    parts
+        .iter()
+        .all(|p| parse_non_canonical_numeric_part(p).is_some())
+}
+
+fn is_blocked_ssrf_host(host_lower: &str, allow_loopback_http: bool) -> bool {
+    if host_lower.is_empty()
+        || host_lower.contains('%')
         || host_lower == "metadata.google.internal"
         || host_lower == "metadata"
-        || host_lower == "169.254.169.254"
-        || host_lower.starts_with("169.254.")
-        || host_lower.starts_with("fe80:")
-        || host_lower.starts_with("[fe80:")
+    {
+        return true;
+    }
+    if host_lower == "localhost" {
+        return !allow_loopback_http;
+    }
+    if host_lower.ends_with(".localhost") {
+        return true;
+    }
+
+    if host_lower.starts_with('[') && host_lower.ends_with(']') {
+        let inner = &host_lower[1..host_lower.len() - 1];
+        return match inner.parse::<std::net::Ipv6Addr>() {
+            Ok(v6) => is_blocked_ipv6(v6, allow_loopback_http),
+            Err(_) => true,
+        };
+    }
+
+    if host_lower.parse::<std::net::Ipv6Addr>().is_ok() {
+        return true;
+    }
+
+    if let Ok(v4) = host_lower.parse::<std::net::Ipv4Addr>() {
+        return is_blocked_ipv4(v4, allow_loopback_http);
+    }
+
+    // 拦截八进制/十六进制/单整数/缺段缩写等非标准数字 IP 绕过（如 0177.0.0.1 / 0x7f000001 / 2130706433 / 127.1）
+    is_non_canonical_numeric_ip(host_lower)
 }
 
 /// 将长文本按段落/句子/空白边界切分为不超过 `max_chars` Unicode 字符的安全分块。
@@ -620,6 +815,76 @@ pub fn to_human_language_name(canonical_lang: &str) -> String {
         "id" => "Indonesian".to_string(),
         "ar" => "Arabic".to_string(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod common_security_tests {
+    use super::*;
+
+    #[test]
+    fn parse_safe_endpoint_url_blocks_ssrf_fragments_and_remote_plaintext_http() {
+        assert!(parse_safe_endpoint_url("https://api.openai.com/v1/chat/completions", true).is_ok());
+        assert!(parse_safe_endpoint_url("http://127.0.0.1:11434/api/chat", true).is_ok());
+        assert!(parse_safe_endpoint_url("http://localhost:8080/v1", true).is_ok());
+        assert!(parse_safe_endpoint_url("http://[::1]:8080/v1", true).is_ok());
+
+        for bad in [
+            "http://api.openai.com/v1/chat/completions",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254#@api.openai.com",
+            "https://metadata.google.internal#ok",
+            "https://[::ffff:169.254.169.254]/v1",
+            "https://[::ffff:127.0.0.1]/v1",
+            "https://[::ffff:10.0.0.1]/v1",
+            "https://[::ffff:7f00:1]/v1",
+            "https://[fc00::1]/v1",
+            "https://[fd12:3456::1]/v1",
+            "https://[fe80::1]/v1",
+            "https://[fe90::1]/v1",
+            "https://10.0.0.1/v1",
+            "https://172.16.0.1/v1",
+            "https://192.168.1.1/v1",
+            "https://100.64.0.1/v1",
+            "https://0177.0.0.1/v1",
+            "https://0x7f000001/v1",
+            "https://2130706433/v1",
+            "https://127.1/v1",
+            "https://127.0.0.2/v1",
+            "https://0.0.0.0/v1",
+            "https://[::]/v1",
+            "https://user:pass@api.openai.com/v1",
+            "https://api.openai.com:0/v1",
+            r"https://169.254.169.254\latest",
+            "ftp://api.openai.com/file",
+        ] {
+            assert!(
+                parse_safe_endpoint_url(bad, true).is_err(),
+                "expected parse_safe_endpoint_url to reject '{bad}'"
+            );
+        }
+
+        // allow_loopback_http = false 时必须拦截全部环回端点
+        for loopback in [
+            "http://127.0.0.1:11434/api/chat",
+            "https://127.0.0.1:11434/api/chat",
+            "https://localhost/v1",
+            "https://[::1]/v1",
+        ] {
+            assert!(
+                parse_safe_endpoint_url(loopback, false).is_err(),
+                "expected allow_loopback_http=false to reject '{loopback}'"
+            );
+        }
+
+        // JSON 冒号空白脱敏回归校验
+        let redacted = redact_sensitive_text(
+            r#"{"apiKey" : "sk-custom-secret-123", "secretKey" : "top-secret-456"}"#,
+            &[],
+        );
+        assert!(!redacted.contains("sk-custom-secret-123"));
+        assert!(!redacted.contains("top-secret-456"));
+        assert!(redacted.contains("[REDACTED]"));
     }
 }
 

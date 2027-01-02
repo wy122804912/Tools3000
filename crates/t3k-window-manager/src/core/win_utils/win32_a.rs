@@ -382,6 +382,7 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
 
         let mut dpi_x = 96u32;
         let mut dpi_y = 96u32;
+        // dpi-ssot: physical monitor DPI enumeration for MonitorInfo
         let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
         if dpi_x == 0 {
             dpi_x = 96;

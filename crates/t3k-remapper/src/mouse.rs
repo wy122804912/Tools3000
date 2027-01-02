@@ -183,6 +183,8 @@ pub struct MouseRemapRule {
     pub device_filter: String,
     pub target_type: MouseTargetType,
     pub target_value: String,
+    #[serde(default)]
+    pub command_param: String,
 }
 
 impl Default for MouseRemapRule {
@@ -201,6 +203,7 @@ impl Default for MouseRemapRule {
             device_filter: String::new(),
             target_type: MouseTargetType::Disabled,
             target_value: String::new(),
+            command_param: String::new(),
         }
     }
 }
@@ -1055,10 +1058,42 @@ impl MouseRemapperController {
     }
 
     pub fn update_settings_json(&self, params: &Value) -> Value {
-        if !params.is_object() {
+        let Some(obj) = params.as_object() else {
             return json!({ "success": false, "error": "invalid_params" });
+        };
+        let mut next = {
+            let guard = self.machine.lock().unwrap_or_else(|p| p.into_inner());
+            guard.settings().clone()
+        };
+        if let Some(v) = obj.get("enabled").and_then(Value::as_bool) {
+            next.enabled = v;
         }
-        let next = settings_from_json(params);
+        if let Some(v) = obj.get("suppressMiddleAutoScroll").and_then(Value::as_bool) {
+            next.suppress_middle_auto_scroll = v;
+        }
+        if let Some(apps_val) = obj.get("suppressMiddleAutoScrollApps") {
+            if apps_val.is_null() {
+                next.suppress_middle_auto_scroll_apps.clear();
+            } else if let Some(arr) = apps_val.as_array() {
+                let mut list = Vec::new();
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        let norm = normalize_exe_base_lower(s);
+                        if !norm.is_empty() && !list.contains(&norm) {
+                            list.push(norm);
+                        }
+                    }
+                }
+                next.suppress_middle_auto_scroll_apps = list;
+            }
+        }
+        if let Some(rules_val) = obj.get("rules") {
+            if rules_val.is_null() {
+                next.rules.clear();
+            } else if rules_val.is_array() {
+                next.rules = settings_from_json(params).rules;
+            }
+        }
         let enabled = next.enabled;
         {
             let mut guard = self.machine.lock().unwrap_or_else(|p| p.into_inner());
@@ -1248,6 +1283,13 @@ pub fn settings_from_json(raw: &Value) -> MouseRemapperSettings {
                     .to_string(),
                 target_type,
                 target_value,
+                command_param: ro
+                    .get("commandParam")
+                    .or_else(|| ro.get("command_param"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
             });
         }
     }
@@ -1283,6 +1325,7 @@ pub fn settings_to_json(settings: &MouseRemapperSettings) -> Value {
                 "deviceFilter": r.device_filter,
                 "targetType": r.target_type.as_str(),
                 "targetValue": r.target_value,
+                "commandParam": r.command_param,
             })
         })
         .collect();
@@ -1347,5 +1390,39 @@ fn enumerate_raw_input_mice_win32() -> Vec<MouseDeviceInfo> {
             }
         }
         devices
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_remapper_update_settings_is_incremental_and_preserves_command_param() {
+        let ctrl = MouseRemapperController::default();
+        let initial = ctrl.update_settings_json(&json!({
+            "enabled": true,
+            "suppressMiddleAutoScroll": true,
+            "suppressMiddleAutoScrollApps": ["chrome.exe"],
+            "rules": [{
+                "id": "r1",
+                "button": "middle",
+                "triggerMode": "click",
+                "targetType": "builtin",
+                "targetValue": "OpenSuperPanel",
+                "commandParam": "panel-ctx"
+            }]
+        }));
+        assert_eq!(initial["success"], json!(true));
+        assert_eq!(initial["rules"][0]["commandParam"], json!("panel-ctx"));
+
+        // 单开关热更不得从 Default 重建，必须保留已有规则与 commandParam
+        let partial = ctrl.update_settings_json(&json!({ "enabled": false }));
+        assert_eq!(partial["enabled"], json!(false));
+        assert_eq!(partial["suppressMiddleAutoScroll"], json!(true));
+        assert_eq!(partial["suppressMiddleAutoScrollApps"], json!(["chrome.exe"]));
+        assert_eq!(partial["rules"].as_array().unwrap().len(), 1);
+        assert_eq!(partial["rules"][0]["targetValue"], json!("OpenSuperPanel"));
+        assert_eq!(partial["rules"][0]["commandParam"], json!("panel-ctx"));
     }
 }

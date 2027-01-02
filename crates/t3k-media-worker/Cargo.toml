@@ -1,8 +1,8 @@
 [package]
 name = "t3k-media-worker"
 version.workspace = true
-edition = "2024"
-rust-version = "1.95"
+edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 description = "Tools3000 方案 A+ 域 4 独立高危隔离媒体/AI/Shell 工作进程（Tools3000_Worker.exe，支持 9 大隔离模式）"
@@ -30,14 +30,14 @@ t3k-ocr = { path = "../t3k-ocr", default-features = false, features = ["worker-o
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 gif = "0.13"
 image-webp = "0.2"
-png = "0.17"
+png.workspace = true
 resvg = "0.49.0"
 ttf-parser = "0.25.1"
 usvg = "0.49.0"
 serde.workspace = true
 serde_json.workspace = true
 windows-core.workspace = true
-windows = { package = "windows", version = "0.101.0", features = [
+windows = { workspace = true, features = [
     "Data_Pdf",
     "Foundation",
     "Graphics_Imaging",

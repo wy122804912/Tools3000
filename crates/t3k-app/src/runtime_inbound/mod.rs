@@ -73,7 +73,7 @@ impl InputStreamRingHost {
     pub(crate) fn create(ns_prefix: &str, pid: u32) -> Result<Self, String> {
         let name = input_stream_shm_name(ns_prefix, pid, 1);
         let total = input_stream_shm_total_bytes(DEFAULT_INPUT_STREAM_CAPACITY);
-        let mut mapping = SharedMemoryMapping::create_named_rw(&name, total)?;
+        let mut mapping = SharedMemoryMapping::create_named_rw_exclusive(&name, total)?;
         let ptr = mapping
             .as_mut_ptr()
             .and_then(NonNull::new)
@@ -100,7 +100,7 @@ impl InputStreamRingHost {
             return;
         }
         let view = unsafe { &*(ctx as *const InputStreamRingView) };
-        view.push_overwrite(t3k_ipc::InputStreamSlot {
+        let _ = view.try_push(t3k_ipc::InputStreamSlot {
             seq: timestamp_ms as u64,
             event_kind,
             vk_or_button,
@@ -172,6 +172,9 @@ impl OsHotkeyBackend for SwitchableOsHotkeyBackend {
     }
     fn unregister_os_hotkey(&self, id: i32) {
         self.current().unregister_os_hotkey(id);
+    }
+    fn last_os_error(&self) -> u32 {
+        self.current().last_os_error()
     }
     fn probe_external_occupied(&self, def: &HotkeyDef) -> bool {
         self.current().probe_external_occupied(def)
@@ -368,6 +371,7 @@ pub(crate) fn handle_resident_inbound(
             || (target == "clipboard"
                 && (method == "hoverPreviewHide" || action_hint == "hoverPreviewHide"))
         {
+            crate::clipboard_ui_bridge::set_active_hover_preview_image_id(0);
             if coord
                 .registry()
                 .resident_pid(ResidentRole::OverlayHost)
@@ -422,15 +426,7 @@ pub(crate) fn handle_resident_inbound(
     }
     if method == "keycast.stateChanged" || (target == "keycast" && method == "stateChanged") {
         if let Some(en) = env.payload.get("enabled").and_then(Value::as_bool) {
-            let _ = coord.config_store().set_value("/keycast/enabled", json!(en));
-            let _ = coord.config_store().set_value("/plugins/keycast/enabled", json!(en));
-            if coord.registry().resident_pid(ResidentRole::GpuiHost).is_some() {
-                let _ = coord.registry().send_resident_envelope(
-                    ResidentRole::GpuiHost,
-                    &HostEnvelope::event("keycast", "keycast:stateChanged", json!({ "enabled": en })),
-                    OutboundPriority::Normal,
-                );
-            }
+            crate::keycast_bridge::handle_keycast_state_changed_from_overlay(coord, en);
         }
         return;
     }
@@ -453,15 +449,24 @@ pub(crate) fn handle_resident_inbound(
         return;
     }
 
-    if (method == "spotlight.stateChanged" || (target == "spotlight" && method == "stateChanged"))
-        && env
+    if method == "spotlight.stateChanged" || (target == "spotlight" && method == "stateChanged") {
+        if let Some(zoom_active) = env.payload.get("cinemaZoomActive").and_then(Value::as_bool) {
+            coord
+                .arbitrator()
+                .set_context_bit(input_context_bits::CINEMA_ZOOM_ACTIVE, zoom_active);
+        }
+        if env
             .payload
             .get("cinemaZoomEnded")
             .and_then(Value::as_bool)
             == Some(true)
-    {
-        t3k_info!("[CinemaZoom] Session ended and reset to 1.0x cleanly");
-        flush_global_logger();
+        {
+            coord
+                .arbitrator()
+                .set_context_bit(input_context_bits::CINEMA_ZOOM_ACTIVE, false);
+            t3k_info!("[CinemaZoom] Session ended and reset to 1.0x cleanly");
+            flush_global_logger();
+        }
         return;
     }
 
@@ -546,11 +551,7 @@ pub(crate) fn handle_resident_inbound(
         let _ = coord
             .config_store()
             .set_value("/capture/watermarkEnabled", json!(next));
-        if coord.config_store().get_value("/capture/watermark").is_some() {
-            let _ = coord
-                .config_store()
-                .set_value("/capture/watermark/enabled", json!(next));
-        }
+        let _ = coord.config_store().remove("/capture/watermark/enabled");
         coord.flush_persisted_config_now();
         let _ = coord.registry().send_resident_envelope(
             ResidentRole::OverlayHost,
@@ -634,33 +635,21 @@ pub(crate) fn handle_resident_inbound(
     if target == "windowManager"
         && matches!(
             method,
-            "editorResult" | "workspaceCaptured" | "dialogJump" | "openManager"
+            "editorResult"
+                | "workspaceCaptured"
+                | "dialogJump"
+                | "quickSwitchBounds"
+                | "openManager"
+                | "runtimeState"
+                | "alwaysOnTopResult"
         )
     {
-        if method == "openManager" {
-            let _ = coord.registry().ensure_resident(
-                ResidentRole::GpuiHost,
-                Some(Arc::clone(coord.bridge())),
-                None,
-                false,
-                now,
-            );
-            let _ = coord.registry().send_resident_envelope(
-                ResidentRole::GpuiHost,
-                &HostEnvelope::cmd(
-                    "settings",
-                    "navigate",
-                    json!({ "page": "window_manager" }),
-                ),
-                OutboundPriority::ControlHigh,
-            );
-        } else if coord.registry().resident_pid(ResidentRole::GpuiHost).is_some() {
-            let _ = coord.registry().send_resident_envelope(
-                ResidentRole::GpuiHost,
-                &HostEnvelope::event("windowManager", method, env.payload.clone()),
-                OutboundPriority::ControlHigh,
-            );
-        }
+        crate::window_manager_ctrl::handle_overlay_window_manager_event(
+            coord,
+            method,
+            &env.payload,
+            now,
+        );
         return;
     }
 
@@ -927,19 +916,22 @@ fn handle_overlay_delegate_worker(coord: &Arc<P1RuntimeCoordinator>, env: &HostE
 
     let reg = Arc::clone(coord.registry());
     let data_dir = coord.data_dir().to_path_buf();
-    if mode == WorkerMode::Ocr
-        && let Some(obj) = job_payload.as_object_mut()
-    {
-        let model_dir = data_dir.join("models").join("ocr").display().to_string();
-        obj.entry("modelDir".to_string())
-            .or_insert_with(|| json!(model_dir));
-        obj.entry("language".to_string())
-            .or_insert_with(|| json!("auto"));
-    }
     let rpc_id = env.id;
     let target = env.target.clone();
     let method = env.method.clone();
     let trace_id = env.trace_id.clone();
+
+    if mode == WorkerMode::Ocr {
+        ocr_bridge::spawn_overlay_ocr_delegation(
+            coord,
+            rpc_id,
+            target,
+            method,
+            trace_id,
+            job_payload,
+        );
+        return;
+    }
 
     if mode == WorkerMode::RecordEncode {
         recording_inbound::handle_record_encode_worker_delegation(
@@ -1020,14 +1012,16 @@ pub(crate) fn create_duplex_named_pipe_server(
     };
 
     const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
     const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
     const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
     const PIPE_WAIT: u32 = 0x0000_0000;
+    const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
     let h = unsafe {
         CreateNamedPipeW(
             wide_name.as_ptr(),
-            PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
             256 * 1024,
             256 * 1024,
@@ -1065,10 +1059,39 @@ pub(crate) fn accept_duplex_named_pipe(h: windows::Win32::Foundation::HANDLE) ->
     Ok(unsafe { std::fs::File::from_raw_handle(h.0) })
 }
 
+pub(crate) const SELECTION_COPY_POLL_STEP_MS: u64 = 15;
+pub(crate) const SELECTION_COPY_MAX_WAIT_MS: u64 = 600;
+#[cfg(test)]
+pub(crate) const SELECTION_COPY_MAX_POLL_ITERS: usize =
+    (SELECTION_COPY_MAX_WAIT_MS / SELECTION_COPY_POLL_STEP_MS) as usize;
+
+/// 按固定步进与最大时间预算轮询剪贴板序列号变化（支持早到早退与无选区零泄漏）。
+pub(crate) fn poll_selection_clipboard_with_budget<FCheck, FRead>(
+    seq_before: u32,
+    poll_step: std::time::Duration,
+    max_wait: std::time::Duration,
+    mut current_seq: FCheck,
+    mut read_text: FRead,
+) -> (bool, String, usize)
+where
+    FCheck: FnMut() -> u32,
+    FRead: FnMut() -> Option<String>,
+{
+    let step_ms = poll_step.as_millis().max(1);
+    let max_iters = max_wait.as_millis().div_ceil(step_ms).max(1) as usize;
+    for iter in 1..=max_iters {
+        thread::sleep(poll_step);
+        if current_seq() != seq_before {
+            return (true, read_text().unwrap_or_default(), iter);
+        }
+    }
+    (false, String::new(), max_iters)
+}
+
 /// 无损抓取当前选区文本：
 /// 1. 优先通过 Win32 原生编辑控件 (`EM_GETSEL` + `WM_GETTEXT`) 直接零污染读取；
 /// 2. 回退 `Ctrl+C` 抓取前先完整备份剪贴板（文本 / PNG 图片 / `CF_HDROP` 文件 / 空剪贴板），
-///    抓取结束后原样无损恢复（原剪贴板为空则清空），彻底杜绝破坏用户剪贴板图片或文件！
+///    在 `600ms` 慢拷贝自适应窗口内以 `15ms` 步进早到早退读取，抓取结束后原样无损恢复！
 pub(crate) fn capture_selection_text_nondestructive(coord: &P1RuntimeCoordinator) -> String {
     if let Some(direct) = selection_translate::try_read_native_edit_selection_direct()
         && !direct.trim().is_empty()
@@ -1156,17 +1179,21 @@ pub(crate) fn capture_selection_text_nondestructive(coord: &P1RuntimeCoordinator
         );
     }
 
-    let mut captured = String::new();
-    for _ in 0..14 {
-        thread::sleep(std::time::Duration::from_millis(15));
-        if unsafe { GetClipboardSequenceNumber() } != seq_before {
+    let bound_hwnd = coord.bound_hwnd_raw() as usize;
+    let (_seq_changed, captured, _polls) = poll_selection_clipboard_with_budget(
+        seq_before,
+        std::time::Duration::from_millis(SELECTION_COPY_POLL_STEP_MS),
+        std::time::Duration::from_millis(SELECTION_COPY_MAX_WAIT_MS),
+        || unsafe { GetClipboardSequenceNumber() },
+        || {
             let mut s = ScopedClipboardSession::new_win32();
-            if s.open(coord.bound_hwnd_raw() as usize, 3, 10, None) {
-                captured = read_clipboard_unicode_text_locked().unwrap_or_default();
+            if s.open(bound_hwnd, 3, 10, None) {
+                read_clipboard_unicode_text_locked()
+            } else {
+                None
             }
-            break;
-        }
-    }
+        },
+    );
 
     if unsafe { GetClipboardSequenceNumber() } != seq_before {
         match backup {
@@ -1259,7 +1286,7 @@ pub(crate) fn trigger_selection_translate_action(
                         );
                     }
                 }
-                "QuickTranslateZhConvert" | "zh_convert" => {
+                "QuickTranslateZhConvert" | "Convert Chinese Script" | "zh_convert" => {
                     let profile_raw = coord_bg
                         .config_store()
                         .get_value("/translate/zhConvertProfile")
@@ -1414,6 +1441,7 @@ pub(crate) fn overlay_hotkey_requires_foreground(name: &str) -> bool {
 }
 
 /// 分发 P3 `OverlayHost` 模态/非模态热键前的统一进程常驻与 `AllowSetForegroundWindow` 前台授权对齐入口。
+#[cfg(test)]
 pub(crate) fn prepare_overlay_hotkey_resident(
     registry: &crate::managed_registry::ManagedChildRegistry,
     bridge: Option<Arc<t3k_ipc::MessageBridge>>,
@@ -1421,25 +1449,48 @@ pub(crate) fn prepare_overlay_hotkey_resident(
     now_ms: u64,
 ) -> bool {
     let requires_fg = overlay_hotkey_requires_foreground(hotkey_name);
+    let _ = prepare_overlay_hotkey_resident_checked(registry, bridge, hotkey_name, now_ms);
+    requires_fg
+}
+
+pub(crate) fn prepare_overlay_hotkey_resident_checked(
+    registry: &crate::managed_registry::ManagedChildRegistry,
+    bridge: Option<Arc<t3k_ipc::MessageBridge>>,
+    hotkey_name: &str,
+    now_ms: u64,
+) -> Result<bool, String> {
+    let requires_fg = overlay_hotkey_requires_foreground(hotkey_name);
     let preserve_focus = !requires_fg;
     if requires_fg && registry.resident_pid(ResidentRole::OverlayHost).is_some() {
         let _ = registry.grant_foreground_if_needed(ResidentRole::OverlayHost, false);
     }
-    let _ = registry.ensure_resident(
-        ResidentRole::OverlayHost,
-        bridge,
-        None,
-        preserve_focus,
-        now_ms,
-    );
+    registry
+        .ensure_resident(
+            ResidentRole::OverlayHost,
+            bridge,
+            None,
+            preserve_focus,
+            now_ms,
+        )
+        .map_err(|e| format!("OverlayHost ensure_resident failed for {hotkey_name}: {e}"))?;
     if requires_fg {
         let _ = registry.grant_foreground_if_needed(ResidentRole::OverlayHost, false);
     }
-    requires_fg
+    Ok(requires_fg)
 }
 
 /// 全局具名热键 + 动态 `"Workflow: <id>"` 触发路由（严格按 P2/P3/P5 隔离域分发）。
 pub(crate) fn dispatch_named_hotkey_action(coord: &Arc<P1RuntimeCoordinator>, name: &str) {
+    if let Err(err) = try_dispatch_named_hotkey_action(coord, name) {
+        t3k_warn!("[DIAG] dispatch_named_hotkey_action failed name={name}: {err}");
+    }
+}
+
+/// 可返回失败明细的具名热键动作分发入口（供 `tray.action` 透传真值失败）。
+pub(crate) fn try_dispatch_named_hotkey_action(
+    coord: &Arc<P1RuntimeCoordinator>,
+    name: &str,
+) -> Result<(), String> {
     let now_ms = monotonic_ms();
     t3k_info!("[DIAG] dispatch_named_hotkey_action name={}", name);
     match name {
@@ -1459,25 +1510,22 @@ pub(crate) fn dispatch_named_hotkey_action(coord: &Arc<P1RuntimeCoordinator>, na
             } else {
                 None
             };
+            // P2-PERF-4: 优先 0ms 呼出 GPUI 搜索窗，SCM 搜索服务延后异步唤醒且严格保留 DEMAND_START 契约
             let _ = coord.check_and_recover_hung_resident(ResidentRole::GpuiHost, now_ms);
-            let _ = coord.registry().ensure_resident(
-                ResidentRole::SearchService,
-                None,
-                Some(SearchLifecycleTrigger::ExplicitUserQuery),
-                true,
-                now_ms,
-            );
-            let _ = coord.registry().ensure_resident(
-                ResidentRole::GpuiHost,
-                Some(Arc::clone(coord.bridge())),
-                Some(SearchLifecycleTrigger::ExplicitUserQuery),
-                false,
-                now_ms,
-            );
+            coord
+                .registry()
+                .ensure_resident(
+                    ResidentRole::GpuiHost,
+                    Some(Arc::clone(coord.bridge())),
+                    Some(SearchLifecycleTrigger::ExplicitUserQuery),
+                    false,
+                    now_ms,
+                )
+                .map_err(|e| format!("GpuiHost ensure_resident failed: {e}"))?;
             let _ = coord
                 .registry()
                 .grant_foreground_if_needed(ResidentRole::GpuiHost, false);
-            let _ = coord.registry().send_resident_envelope(
+            let sent = coord.registry().send_resident_envelope(
                 ResidentRole::GpuiHost,
                 &HostEnvelope::cmd(
                     "search",
@@ -1490,6 +1538,12 @@ pub(crate) fn dispatch_named_hotkey_action(coord: &Arc<P1RuntimeCoordinator>, na
                 ),
                 OutboundPriority::ControlHigh,
             );
+            if !sent {
+                return Err(format!("send_resident_envelope failed for '{name}'"));
+            }
+            let _ = coord
+                .registry()
+                .ensure_search_service_async(SearchLifecycleTrigger::ExplicitUserQuery, now_ms);
         }
         "Toggle Clipboard" => {
             clipboard_toggle::handle_clipboard_hotkey_toggle(coord);
@@ -1500,6 +1554,9 @@ pub(crate) fn dispatch_named_hotkey_action(coord: &Arc<P1RuntimeCoordinator>, na
                 trace_id: String::new(),
                 payload: json!({}),
             });
+            if !resp.ok {
+                return Err("clipboard.pasteQueueNext failed".to_string());
+            }
             push_paste_queue_overlay_sync(coord, resp.data);
         }
         "Toggle Paste Queue Recording" => {
@@ -1508,6 +1565,9 @@ pub(crate) fn dispatch_named_hotkey_action(coord: &Arc<P1RuntimeCoordinator>, na
                 trace_id: String::new(),
                 payload: json!({}),
             });
+            if !resp.ok {
+                return Err("clipboard.togglePasteQueueRecording failed".to_string());
+            }
             push_paste_queue_overlay_sync(coord, resp.data);
         }
         "Paste Queue Auto-Fill Tab" => {
@@ -1516,27 +1576,56 @@ pub(crate) fn dispatch_named_hotkey_action(coord: &Arc<P1RuntimeCoordinator>, na
                 trace_id: String::new(),
                 payload: json!({}),
             });
+            if !resp.ok {
+                return Err("clipboard.pasteQueueAutoFillTab failed".to_string());
+            }
             push_paste_queue_overlay_sync(coord, resp.data);
         }
-        "Open To Do" | "Quick Add Todo" | "Open Translator" | "Super Panel" => {
-            let _ = coord.registry().ensure_resident(
+        "Super Panel" => {
+            let show_payload = superpanel_ctx::capture_and_recommend_superpanel_payload(coord, name);
+            coord
+                .registry()
+                .ensure_resident(
+                    ResidentRole::GpuiHost,
+                    Some(Arc::clone(coord.bridge())),
+                    None,
+                    false,
+                    now_ms,
+                )
+                .map_err(|e| format!("GpuiHost ensure_resident failed: {e}"))?;
+            let sent = coord.registry().send_resident_envelope(
                 ResidentRole::GpuiHost,
-                Some(Arc::clone(coord.bridge())),
-                None,
-                false,
-                now_ms,
+                &HostEnvelope::cmd("superpanel", "show", show_payload),
+                OutboundPriority::ControlHigh,
             );
+            if !sent {
+                return Err(format!("send_resident_envelope failed for '{name}'"));
+            }
+        }
+        "Open To Do" | "Quick Add Todo" | "Open Translator" => {
+            coord
+                .registry()
+                .ensure_resident(
+                    ResidentRole::GpuiHost,
+                    Some(Arc::clone(coord.bridge())),
+                    None,
+                    false,
+                    now_ms,
+                )
+                .map_err(|e| format!("GpuiHost ensure_resident failed: {e}"))?;
             let (target, method) = match name {
                 "Open To Do" => ("todo", "show"),
                 "Quick Add Todo" => ("todo", "quickAdd"),
-                "Open Translator" => ("translator", "show"),
-                _ => ("superpanel", "show"),
+                _ => ("translator", "show"),
             };
-            let _ = coord.registry().send_resident_envelope(
+            let sent = coord.registry().send_resident_envelope(
                 ResidentRole::GpuiHost,
                 &HostEnvelope::cmd(target, method, json!({ "source": name })),
                 OutboundPriority::ControlHigh,
             );
+            if !sent {
+                return Err(format!("send_resident_envelope failed for '{name}'"));
+            }
         }
         "Pause Gestures" => {
             let next = !coord.tray().is_gesture_paused();
@@ -1546,7 +1635,10 @@ pub(crate) fn dispatch_named_hotkey_action(coord: &Arc<P1RuntimeCoordinator>, na
                 .arbitrator()
                 .set_context_bit(input_context_bits::PAUSED, next);
         }
-        "Translate Selection" | "Translate In-Place" | "QuickTranslateZhConvert" => {
+        "Translate Selection"
+        | "Translate In-Place"
+        | "QuickTranslateZhConvert"
+        | "Convert Chinese Script" => {
             trigger_selection_translate_action(coord, name);
         }
         "Toggle Keycast" | "Keycast Toggle" => {
@@ -1573,12 +1665,23 @@ pub(crate) fn dispatch_named_hotkey_action(coord: &Arc<P1RuntimeCoordinator>, na
             }
         }
         _ => {
-            let _requires_fg = prepare_overlay_hotkey_resident(
+            if matches!(name, "Pin Paste" | "Pin From Clipboard")
+                && crate::clipboard_ui_bridge::try_consume_contextual_clipboard_pin_paste(coord)
+            {
+                coord.compliance().record_audit(
+                    "hotkey.triggered",
+                    name,
+                    "dispatched_clipboard_context_pin",
+                    "L0",
+                );
+                return Ok(());
+            }
+            let _requires_fg = prepare_overlay_hotkey_resident_checked(
                 coord.registry(),
                 Some(Arc::clone(coord.bridge())),
                 name,
                 now_ms,
-            );
+            )?;
             if matches!(
                 name,
                 "Toggle Spotlight"
@@ -1603,23 +1706,43 @@ pub(crate) fn dispatch_named_hotkey_action(coord: &Arc<P1RuntimeCoordinator>, na
                 {
                     obj.insert("annotatorSettings".to_string(), an);
                 }
+                if matches!(name, "Pin Paste" | "Pin From Clipboard") {
+                    let pin_hk = coord
+                        .config_store()
+                        .get_value("/hotkeys/Pin Paste")
+                        .or_else(|| coord.config_store().get_value("/hotkeys/pinPaste"))
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_else(|| "F3".to_string());
+                    let uses_shift = pin_hk
+                        .split('+')
+                        .any(|tok| tok.trim().eq_ignore_ascii_case("shift"));
+                    obj.insert("hotkeyUsesShift".to_string(), json!(uses_shift));
+                }
             }
-            let _ = coord.registry().send_resident_envelope(
+            let sent = coord.registry().send_resident_envelope(
                 ResidentRole::OverlayHost,
                 &HostEnvelope::cmd("overlay", "hotkeyAction", action_payload),
                 OutboundPriority::ControlHigh,
             );
+            if !sent {
+                return Err(format!("send_resident_envelope failed for OverlayHost hotkey '{name}'"));
+            }
         }
     }
     coord
         .compliance()
         .record_audit("hotkey.triggered", name, "dispatched", "L0");
+    Ok(())
 }
 
 pub(crate) mod capture_sync;
 pub(crate) mod clipboard_toggle;
+pub(crate) mod dialog_sync;
 pub(crate) mod input_bridges;
+pub(crate) mod lua_bridge;
+pub(crate) mod ocr_bridge;
 pub(crate) mod recording_inbound;
+pub(crate) mod superpanel_ctx;
 
 mod hot_corner;
 pub(crate) use hot_corner::{
@@ -1629,7 +1752,7 @@ pub(crate) use hot_corner::{
 
 pub(crate) mod selection_translate;
 pub(crate) use selection_translate::{
-    publish_visual_snapshot_and_broadcast, push_window_manager_config_to_overlay,
+    publish_visual_snapshot_and_broadcast,
     sync_overlay_tool_settings_from_config, wire_selection_translate_slot,
     wire_triple_space_translate_slot,
 };

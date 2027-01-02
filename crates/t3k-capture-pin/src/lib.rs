@@ -11,17 +11,22 @@
 //!   F3 查 `MarkupSidecarStore` 离线还原无水印可编辑图层与 `FeatureModule` 注册。
 
 pub mod constants;
+#[cfg(feature = "full")]
 pub mod fold_saliency;
+#[cfg(feature = "full")]
 pub mod gif_decoder;
 pub mod input_policy;
 pub mod manager;
+pub mod paste_policy;
 pub mod policy;
 
+#[cfg(feature = "full")]
 pub use fold_saliency::{
     IntegralImage, PinFoldCropPlan, PinFoldSaliencyOptions, PinFoldSaliencyResult,
     PinFoldThumbnailMode, PinFoldThumbnailPolicy, compute_smart_fold_crop_plan,
     sobel_3x3_magnitude,
 };
+#[cfg(feature = "full")]
 pub use gif_decoder::{
     DecodedGifAnimation, GifDecodeLimits, GifPlaybackScheduler, PinGifDecoder,
     normalize_gif_delay_ms,
@@ -38,8 +43,21 @@ pub use input_policy::{
 pub use manager::{
     CapturePinModule, ClosedPinSnapshot, CreatedPinInfo, GROUP_PALETTE_HEXES, LoadedPinSession,
     PinAlignKind, PinGridItemInput, PinGroupCustomMeta, PinGroupManager, PinLosslessImageSlot,
-    PinManager, PinMemoryGovernor, PinRecycleBin, PinSessionDocument, PinSessionRecord,
-    PinSessionStore, PinWindow, compute_adaptive_pin_grid_tile_layout, make_solid_pin_image,
+    PinManager, PinMemoryGovernor, PinRecycleBin, PinSessionDocument, PinSessionRawEntry,
+    PinSessionRecord, PinSessionStore, PinWindow, compute_adaptive_pin_grid_tile_layout,
+    make_solid_pin_image,
+};
+pub use t3k_system::RectI as PinRectI;
+pub use paste_policy::{
+    PIN_PASTE_DEFAULT_SESSION_TIMEOUT_MS, PIN_PASTE_MIN_SESSION_TIMEOUT_MS,
+    PIN_TEXT_CARD_MAX_DISPLAY_CHARS, PIN_TEXT_CARD_MAX_DISPLAY_LINES, ParsedPinColor,
+    PinPasteSessionState, PinPasteSlotMeta, PinPasteStepDecision, PinTextPrimaryScript,
+    SUPPORTED_PIN_DROP_IMAGE_EXTENSIONS, compute_pin_content_fingerprint,
+    compute_pin_image_fingerprint, compute_pin_text_fingerprint, detect_pin_text_primary_script,
+    is_arabic_char, is_cjk_ideograph_char, is_cyrillic_char, is_hangul_char,
+    is_high_legibility_mono_token, is_japanese_kana_char, is_supported_pin_drop_image_extension,
+    is_thai_char, normalize_pin_card_display_text, parse_pin_color_string, rgb_to_hsl_int,
+    should_use_monospace_for_pin_note, trim_clipboard_source_text,
 };
 pub use policy::{
     PinAutoFitPolicy, PinAutoFitResult, PinBorderStyle, PinBorderVisualFlags, PinCascadeTracker,
@@ -47,32 +65,47 @@ pub use policy::{
     PinFoldPeekSide, PinHistorySnapshot, PinHoverFocusInput, PinMiddleClickAction,
     PinReeditCanvasGeometry, PinResolvedAnchor, PinSnapPolicy, PinSpawnCalculator, PinSpawnInput,
     PinSpawnOrigin, PinToolbarTriggerMode, PinWheelAccumulator, PinZoomAnchorMode,
-    PinZoomAnchorSession, PinZoomPolicy, PinZoomStepResult, apply_grayscale_bgra,
-    apply_image_transforms_bgra, apply_invert_bgra, compute_fold_peek_placement,
+    PinZoomAnchorSession, PinZoomPolicy, PinZoomStepResult,
+    compute_fold_peek_placement,
     compute_note_caption_placement, compute_note_popup_smart_placement,
     compute_pin_context_menu_root_pos, compute_pin_context_menu_submenu_pos,
     compute_pin_context_menu_submenu_pos_dir, compute_pin_post_reedit_rect,
-    compute_pin_reedit_canvas_geometry, flip_image_axis, has_exceeded_pin_drag_threshold,
+    compute_pin_reedit_canvas_geometry, has_exceeded_pin_drag_threshold,
     opacity_from_slider_x, requires_pin_drag_start_threshold, resolve_pin_escape_action,
-    rotate_image_orthogonal, should_auto_focus_on_hover, slider_x_from_opacity,
+    should_auto_focus_on_hover, slider_x_from_opacity,
     toggle_pin_borderless_pure_state,
+};
+#[cfg(feature = "full")]
+pub use policy::{
+    apply_grayscale_bgra, apply_image_transforms_bgra, apply_invert_bgra, flip_image_axis,
+    rotate_image_orthogonal,
 };
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(feature = "full")]
     use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[cfg(feature = "full")]
     use gif::{Encoder as GifEncoder, Frame as GifFrame, Repeat};
+    #[cfg(feature = "full")]
     use serde_json::json;
+    #[cfg(feature = "full")]
     use t3k_capture_markup::{
         MarkupColor, MarkupElement, MarkupRasterizer, MarkupSidecarStore, MarkupTool, PointI,
     };
+    #[cfg(not(feature = "full"))]
+    use t3k_capture_markup::PointI;
+    #[cfg(feature = "full")]
     use t3k_config::ConfigStore;
+    #[cfg(feature = "full")]
     use t3k_extension_sdk::{FaultDomain, ModuleRegistry, RpcRequest};
-    use t3k_graphics::{ImageBuf, PixelFormat, RectI};
+    use t3k_system::RectI;
+    #[cfg(feature = "full")]
+    use t3k_system::{ImageBuf, PixelFormat};
 
     use super::*;
 
@@ -88,6 +121,7 @@ mod tests {
         dir
     }
 
+    #[cfg(feature = "full")]
     fn build_synthetic_gif(w: u16, h: u16, frame_count: usize, delay_cs: u16) -> Vec<u8> {
         let mut out = Vec::new();
         {
@@ -226,6 +260,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn pure_rust_sobel_and_integral_saliency_fold_crop_without_opencv() {
         // 1. 极端纵长图（200 x 900），仅在 y=560..660 放高对比度内容带，其余为纯白留白
@@ -282,6 +317,7 @@ mod tests {
         assert_eq!(res_full.plan.src_rect, RectI::new(0, 0, 240, 180));
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn gif_decoder_enforces_300_frames_and_64mib_hard_limits_and_schedules_delays() {
         // 1. 超过 300 帧的动图必须被严格截断在 300 帧
@@ -320,6 +356,7 @@ mod tests {
         assert_eq!(sched.current_frame(), 1);
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn pin_manager_groups_grid_recycle_bin_session_memory_governor_sidecar_and_rpc() {
         let dir = unique_temp_dir("pin_mgr");
@@ -455,6 +492,7 @@ mod tests {
         assert_eq!(narrow_hud, "125%");
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn pin_fold_saliency_wide_banner_corner_fallback_and_unfold_zero_drift() {
         // 1. 极端宽条图（600 x 120），显著内容带位于右侧 x=420..540
@@ -507,6 +545,7 @@ mod tests {
         assert!(wa.contains_rect(unfold_moved));
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn gif_decoder_disposal_semantics_and_malformed_header_rejection() {
         // 1. 非法签名直接报错不 panic
@@ -538,6 +577,7 @@ mod tests {
         assert_eq!(&anim.frames[1].row(2)[2 * 4..2 * 4 + 4], &[0, 255, 0, 255]);
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn pin_recycle_bin_limits_multimonitor_clamp_rotate_flip_and_alignment() {
         // 1. 安全文件名路径穿越拦截 + 拔除副屏后的坐标钳位
@@ -607,6 +647,7 @@ mod tests {
         assert_eq!(list[0].rect.left, list[1].rect.left);
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn image_filters_smart_placements_and_opacity_slider_math() {
         // 1. 灰度 / 反色 / 组合变换保留 Alpha
@@ -976,5 +1017,77 @@ mod tests {
         assert_eq!(gm.group_accent_hex(2), "#10B981");
         assert!(gm.reset_group_meta(2));
         assert!(!gm.has_group_customization(2));
+    }
+
+    #[test]
+    fn session_store_save_entries_preserves_extended_metadata_and_clears_orphans() {
+        let dir = unique_temp_dir("session_entries");
+        let store = PinSessionStore::new(dir.clone());
+        assert!(!store.has_persisted_session());
+
+        let img = make_solid_pin_image(12, 8, [10, 20, 30, 255]).unwrap();
+        let rec = PinSessionRecord {
+            id: "101".to_string(),
+            rect: RectI::from_xywh(120, 140, 12, 8),
+            orig_width: 12,
+            orig_height: 8,
+            scale: 1.25,
+            opacity: 0.85,
+            group_id: 2,
+            collapsed: true,
+            always_on_top: false,
+            click_through: true,
+            show_shadow: true,
+            show_border: false,
+            inverted: true,
+            grayscale: true,
+            note: "persist-note".to_string(),
+            source_text: "src".to_string(),
+            dpi: 144,
+            locked: true,
+            sidecar_key: "sc_101".to_string(),
+            clipboard_item_id: 88,
+            content_hash: "hash101".to_string(),
+            rotation_deg: 90,
+            flip_h: true,
+            flip_v: false,
+            translate_mode: "bilingual".to_string(),
+            translate_target_lang: "ja-JP".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            store.save_session_entries(&[(rec, img)], 2, false).unwrap(),
+            1
+        );
+        assert!(store.has_persisted_session());
+
+        let mon = RectI::new(0, 0, 1920, 1040);
+        let loaded = store
+            .load_session(&[mon], mon)
+            .unwrap()
+            .expect("loaded session");
+        assert_eq!(loaded.document.active_group_filter, 2);
+        assert_eq!(loaded.items.len(), 1);
+        let (r, loaded_img) = &loaded.items[0];
+        assert_eq!(r.id, "101");
+        assert_eq!(r.dpi, 144);
+        assert!(r.locked);
+        assert!(r.collapsed);
+        assert_eq!(r.note, "persist-note");
+        assert_eq!(r.sidecar_key, "sc_101");
+        assert_eq!(r.clipboard_item_id, 88);
+        assert_eq!(r.content_hash, "hash101");
+        assert_eq!(r.rotation_deg, 90);
+        assert!(r.flip_h);
+        assert_eq!(r.translate_mode, "bilingual");
+        assert_eq!(r.translate_target_lang, "ja-JP");
+        assert_eq!((loaded_img.width(), loaded_img.height()), (12, 8));
+
+        store.clear_session().unwrap();
+        let reloaded = store.load_session(&[mon], mon).unwrap().expect("empty doc");
+        assert!(reloaded.items.is_empty());
+        assert!(!dir.join("pin_101_v1.png").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

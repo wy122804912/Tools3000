@@ -4,8 +4,19 @@
 //! 当启用 `ui` 特性时，提供与 `t3k_graphics::{ImageBuf, RectF, RectI, PointF}` 的零摩擦互转。
 
 use core::fmt;
+#[cfg(any(feature = "ui", feature = "worker-ort"))]
+use std::cell::RefCell;
 
+#[cfg(any(feature = "ui", feature = "worker-ort"))]
+use fast_image_resize::images::{Image as FirImage, ImageRef as FirImageRef};
+#[cfg(any(feature = "ui", feature = "worker-ort"))]
+use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use serde::{Deserialize, Serialize};
+
+#[cfg(any(feature = "ui", feature = "worker-ort"))]
+thread_local! {
+    static OCR_THREAD_RESIZER: RefCell<Resizer> = RefCell::new(Resizer::new());
+}
 
 /// OCR 图像维度安全上限（防止畸形载荷触发 OOM）。
 pub const MAX_OCR_IMAGE_DIM: u32 = 32_768;
@@ -422,7 +433,7 @@ impl OcrImage {
         }
     }
 
-    /// 区域平均降采样（放大时自动转双线性插值）。
+    /// 区域平均降采样（放大时自动转双线性插值；`ui`/`worker-ort` 下启用 SIMD 加速，纯 `client` 下零外部依赖纯 Rust 实现）。
     pub fn resize_area(&self, dst_w: u32, dst_h: u32) -> Option<Self> {
         if dst_w == 0 || dst_h == 0 || dst_w > MAX_OCR_IMAGE_DIM || dst_h > MAX_OCR_IMAGE_DIM {
             return None;
@@ -433,53 +444,17 @@ impl OcrImage {
         if dst_w > self.width || dst_h > self.height {
             return self.resize_bilinear(dst_w, dst_h);
         }
-
-        let mut dst = Self::new_zeroed(dst_w, dst_h, self.format)?;
-        let ch = self.channels();
-        let sw = self.width as f32;
-        let sh = self.height as f32;
-        let sx_scale = sw / (dst_w as f32);
-        let sy_scale = sh / (dst_h as f32);
-
-        for dy in 0..dst_h {
-            let sy0 = (dy as f32) * sy_scale;
-            let sy1 = ((dy + 1) as f32 * sy_scale).min(sh);
-            let iy0 = sy0.floor() as u32;
-            let iy1 = (sy1.ceil() as u32).min(self.height);
-            let drow = dst.row_mut(dy);
-
-            for dx in 0..dst_w {
-                let sx0 = (dx as f32) * sx_scale;
-                let sx1 = ((dx + 1) as f32 * sx_scale).min(sw);
-                let ix0 = sx0.floor() as u32;
-                let ix1 = (sx1.ceil() as u32).min(self.width);
-
-                let mut acc = [0.0f32; 4];
-                let mut wsum = 0.0f32;
-                for sy in iy0..iy1 {
-                    let wy = ((sy as f32 + 1.0).min(sy1) - (sy as f32).max(sy0)).max(0.0);
-                    let srow = self.row(sy);
-                    for sx in ix0..ix1 {
-                        let wx = ((sx as f32 + 1.0).min(sx1) - (sx as f32).max(sx0)).max(0.0);
-                        let w = wx * wy;
-                        wsum += w;
-                        let sp = &srow[(sx as usize) * ch..(sx as usize + 1) * ch];
-                        for c in 0..ch {
-                            acc[c] += (sp[c] as f32) * w;
-                        }
-                    }
-                }
-                let inv = if wsum > 0.0 { 1.0 / wsum } else { 0.0 };
-                let dp = &mut drow[(dx as usize) * ch..(dx as usize + 1) * ch];
-                for c in 0..ch {
-                    dp[c] = (acc[c] * inv).round().clamp(0.0, 255.0) as u8;
-                }
-            }
+        #[cfg(any(feature = "ui", feature = "worker-ort"))]
+        {
+            self.resize_with_fir(dst_w, dst_h, FilterType::Box)
         }
-        Some(dst)
+        #[cfg(not(any(feature = "ui", feature = "worker-ort")))]
+        {
+            self.resize_area_pure(dst_w, dst_h)
+        }
     }
 
-    /// 双线性插值缩放。
+    /// 双线性插值缩放（`ui`/`worker-ort` 下启用 SIMD 加速，纯 `client` 下零外部依赖纯 Rust 实现）。
     pub fn resize_bilinear(&self, dst_w: u32, dst_h: u32) -> Option<Self> {
         if dst_w == 0 || dst_h == 0 || dst_w > MAX_OCR_IMAGE_DIM || dst_h > MAX_OCR_IMAGE_DIM {
             return None;
@@ -487,41 +462,179 @@ impl OcrImage {
         if dst_w == self.width && dst_h == self.height {
             return Some(self.clone());
         }
-        let mut dst = Self::new_zeroed(dst_w, dst_h, self.format)?;
+        #[cfg(any(feature = "ui", feature = "worker-ort"))]
+        {
+            self.resize_with_fir(dst_w, dst_h, FilterType::Bilinear)
+        }
+        #[cfg(not(any(feature = "ui", feature = "worker-ort")))]
+        {
+            self.resize_bilinear_pure(dst_w, dst_h)
+        }
+    }
+
+    #[cfg(any(feature = "ui", feature = "worker-ort"))]
+    fn resize_with_fir(&self, dst_w: u32, dst_h: u32, filter: FilterType) -> Option<Self> {
+        let pixel_type = match self.format {
+            OcrPixelFormat::Gray8 => PixelType::U8,
+            OcrPixelFormat::Bgr8 => PixelType::U8x3,
+            OcrPixelFormat::Bgra8 => PixelType::U8x4,
+        };
+        let src_view = FirImageRef::new(self.width, self.height, &self.data, pixel_type).ok()?;
+        let mut dst_img = FirImage::new(dst_w, dst_h, pixel_type);
+        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter));
+        let ok = OCR_THREAD_RESIZER
+            .with(|cell| cell.borrow_mut().resize(&src_view, &mut dst_img, Some(&options)).is_ok());
+        if !ok {
+            return None;
+        }
+        Self::from_vec(dst_w, dst_h, self.format, dst_img.into_vec())
+    }
+
+    #[cfg(not(any(feature = "ui", feature = "worker-ort")))]
+    fn resize_area_pure(&self, dst_w: u32, dst_h: u32) -> Option<Self> {
+        let src_w = self.width as usize;
+        let src_h = self.height as usize;
+        let dw = dst_w as usize;
+        let dh = dst_h as usize;
         let ch = self.channels();
-        let sw = self.width as f32;
-        let sh = self.height as f32;
-        let max_x = (self.width - 1) as usize;
-        let max_y = self.height - 1;
+        if src_w == 0
+            || src_h == 0
+            || self.width > MAX_OCR_IMAGE_DIM
+            || self.height > MAX_OCR_IMAGE_DIM
+            || self.data.len() != src_w.checked_mul(ch)?.checked_mul(src_h)?
+        {
+            return None;
+        }
 
-        for dy in 0..dst_h {
-            let fy = ((dy as f32 + 0.5) * sh / (dst_h as f32) - 0.5).clamp(0.0, max_y as f32);
-            let y0 = fy.floor() as u32;
-            let y1 = (y0 + 1).min(max_y);
-            let ty = fy - (y0 as f32);
-            let r0 = self.row(y0);
-            let r1 = self.row(y1);
-            let drow = dst.row_mut(dy);
+        let mut x_meta: Vec<(usize, usize, usize)> = Vec::with_capacity(dw);
+        let mut x_weights: Vec<f32> = Vec::with_capacity(src_w + dw * 2);
+        let scale_x = (src_w as f64) / (dw as f64);
+        for dx in 0..dw {
+            let sx0 = (dx as f64) * scale_x;
+            let sx1 = ((dx + 1) as f64) * scale_x;
+            let ix0 = (sx0.floor() as usize).min(src_w - 1);
+            let ix1 = (sx1.ceil() as usize).clamp(ix0 + 1, src_w);
+            let w_start = x_weights.len();
+            let mut w_sum = 0.0f64;
+            for sx in ix0..ix1 {
+                let overlap = (sx1.min((sx + 1) as f64) - sx0.max(sx as f64)).max(0.0);
+                x_weights.push(overlap as f32);
+                w_sum += overlap;
+            }
+            if w_sum > 0.0 {
+                let inv = (1.0 / w_sum) as f32;
+                for w in &mut x_weights[w_start..] {
+                    *w *= inv;
+                }
+            }
+            x_meta.push((ix0, ix1, w_start));
+        }
 
-            for dx in 0..dst_w {
-                let fx = ((dx as f32 + 0.5) * sw / (dst_w as f32) - 0.5).clamp(0.0, max_x as f32);
-                let x0 = fx.floor() as usize;
-                let x1 = (x0 + 1).min(max_x);
-                let tx = fx - (x0 as f32);
+        let row_elems = dw.checked_mul(ch)?;
+        let out_bytes = row_elems.checked_mul(dh)?;
+        let mut out = vec![0u8; out_bytes];
+        let mut accum = vec![0.0f32; row_elems];
+        let scale_y = (src_h as f64) / (dh as f64);
+        let src_stride = src_w * ch;
 
-                let p00 = &r0[x0 * ch..(x0 + 1) * ch];
-                let p10 = &r0[x1 * ch..(x1 + 1) * ch];
-                let p01 = &r1[x0 * ch..(x0 + 1) * ch];
-                let p11 = &r1[x1 * ch..(x1 + 1) * ch];
-                let dp = &mut drow[(dx as usize) * ch..(dx as usize + 1) * ch];
+        for dy in 0..dh {
+            let sy0 = (dy as f64) * scale_y;
+            let sy1 = ((dy + 1) as f64) * scale_y;
+            let iy0 = (sy0.floor() as usize).min(src_h - 1);
+            let iy1 = (sy1.ceil() as usize).clamp(iy0 + 1, src_h);
+
+            let mut wy_sum = 0.0f64;
+            for sy in iy0..iy1 {
+                wy_sum += (sy1.min((sy + 1) as f64) - sy0.max(sy as f64)).max(0.0);
+            }
+            let inv_y = if wy_sum > 0.0 { 1.0 / wy_sum } else { 1.0 };
+
+            accum.fill(0.0);
+            for sy in iy0..iy1 {
+                let wy =
+                    ((sy1.min((sy + 1) as f64) - sy0.max(sy as f64)).max(0.0) * inv_y) as f32;
+                let srow = &self.data[sy * src_stride..(sy + 1) * src_stride];
+                for (dx, &(ix0, ix1, w_start)) in x_meta.iter().enumerate() {
+                    let dst_base = dx * ch;
+                    let weights = &x_weights[w_start..w_start + (ix1 - ix0)];
+                    for (k, sx) in (ix0..ix1).enumerate() {
+                        let w = weights[k] * wy;
+                        let src_base = sx * ch;
+                        for c in 0..ch {
+                            accum[dst_base + c] += (srow[src_base + c] as f32) * w;
+                        }
+                    }
+                }
+            }
+
+            let drow = &mut out[dy * row_elems..(dy + 1) * row_elems];
+            for (dst, &val) in drow.iter_mut().zip(accum.iter()) {
+                *dst = val.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+
+        Self::from_vec(dst_w, dst_h, self.format, out)
+    }
+
+    #[cfg(not(any(feature = "ui", feature = "worker-ort")))]
+    fn resize_bilinear_pure(&self, dst_w: u32, dst_h: u32) -> Option<Self> {
+        let src_w = self.width as usize;
+        let src_h = self.height as usize;
+        let dw = dst_w as usize;
+        let dh = dst_h as usize;
+        let ch = self.channels();
+        if src_w == 0
+            || src_h == 0
+            || self.width > MAX_OCR_IMAGE_DIM
+            || self.height > MAX_OCR_IMAGE_DIM
+            || self.data.len() != src_w.checked_mul(ch)?.checked_mul(src_h)?
+        {
+            return None;
+        }
+
+        let scale_x = (src_w as f64) / (dw as f64);
+        let scale_y = (src_h as f64) / (dh as f64);
+        let max_sx = (src_w - 1) as f64;
+        let max_sy = (src_h - 1) as f64;
+
+        let mut x_map: Vec<(usize, usize, f32)> = Vec::with_capacity(dw);
+        for dx in 0..dw {
+            let fx = (((dx as f64) + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let wx = (fx - (x0 as f64)) as f32;
+            x_map.push((x0 * ch, x1 * ch, wx));
+        }
+
+        let row_elems = dw.checked_mul(ch)?;
+        let out_bytes = row_elems.checked_mul(dh)?;
+        let mut out = vec![0u8; out_bytes];
+        let src_stride = src_w * ch;
+
+        for dy in 0..dh {
+            let fy = (((dy as f64) + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(src_h - 1);
+            let wy = (fy - (y0 as f64)) as f32;
+            let inv_wy = 1.0 - wy;
+
+            let r0 = &self.data[y0 * src_stride..(y0 + 1) * src_stride];
+            let r1 = &self.data[y1 * src_stride..(y1 + 1) * src_stride];
+            let drow = &mut out[dy * row_elems..(dy + 1) * row_elems];
+
+            for (dx, &(x0_off, x1_off, wx)) in x_map.iter().enumerate() {
+                let inv_wx = 1.0 - wx;
+                let dst_off = dx * ch;
                 for c in 0..ch {
-                    let top = (p00[c] as f32) * (1.0 - tx) + (p10[c] as f32) * tx;
-                    let bot = (p01[c] as f32) * (1.0 - tx) + (p11[c] as f32) * tx;
-                    dp[c] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
+                    let top = (r0[x0_off + c] as f32) * inv_wx + (r0[x1_off + c] as f32) * wx;
+                    let bot = (r1[x0_off + c] as f32) * inv_wx + (r1[x1_off + c] as f32) * wx;
+                    drow[dst_off + c] =
+                        (top * inv_wy + bot * wy).round().clamp(0.0, 255.0) as u8;
                 }
             }
         }
-        Some(dst)
+
+        Self::from_vec(dst_w, dst_h, self.format, out)
     }
 
     /// 常数色四周留白（等价 `cv::copyMakeBorder(..., BORDER_CONSTANT)`）。
@@ -1029,5 +1142,98 @@ mod graphics_bridge {
                 self.data.clone(),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_OCR_IMAGE_DIM, OcrImage, OcrPixelFormat};
+
+    #[test]
+    fn resize_area_and_bilinear_support_all_pixel_formats_and_bounds() {
+        for (fmt, pixel) in [
+            (OcrPixelFormat::Gray8, [77, 0, 0, 0]),
+            (OcrPixelFormat::Bgr8, [12, 128, 240, 0]),
+            (OcrPixelFormat::Bgra8, [12, 128, 240, 200]),
+        ] {
+            let solid = OcrImage::filled(8, 8, fmt, pixel).unwrap();
+            assert!(solid.resize_area(0, 4).is_none());
+            assert!(solid.resize_area(4, 0).is_none());
+            assert!(solid.resize_area(MAX_OCR_IMAGE_DIM + 1, 4).is_none());
+            assert!(solid.resize_bilinear(4, MAX_OCR_IMAGE_DIM + 1).is_none());
+
+            let same = solid.resize_area(8, 8).unwrap();
+            assert_eq!(same, solid);
+
+            let down = solid.resize_area(3, 5).unwrap();
+            assert_eq!(down.width, 3);
+            assert_eq!(down.height, 5);
+            let ch = fmt.channels();
+            for y in 0..5 {
+                for x in 0..3 {
+                    for c in 0..ch {
+                        assert!(
+                            down.pixel(x, y)[c].abs_diff(pixel[c]) <= 1,
+                            "pixel mismatch at ({x}, {y}) ch {c}: {:?} vs {:?}",
+                            down.pixel(x, y),
+                            &pixel[..ch]
+                        );
+                    }
+                }
+            }
+
+            let up = solid.resize_bilinear(13, 11).unwrap();
+            assert_eq!(up.width, 13);
+            assert_eq!(up.height, 11);
+            for y in 0..11 {
+                for x in 0..13 {
+                    for c in 0..ch {
+                        assert!(
+                            up.pixel(x, y)[c].abs_diff(pixel[c]) <= 1,
+                            "pixel mismatch at ({x}, {y}) ch {c}: {:?} vs {:?}",
+                            up.pixel(x, y),
+                            &pixel[..ch]
+                        );
+                    }
+                }
+            }
+
+            // resize_area 放大时自动转双线性
+            let up_via_area = solid.resize_area(10, 8).unwrap();
+            assert_eq!(up_via_area.width, 10);
+            assert_eq!(up_via_area.height, 8);
+        }
+    }
+
+    #[test]
+    fn resize_area_box_averages_blocks_and_bilinear_interpolates_gradient() {
+        // 4x4 Gray8: 左半 0, 右半 200 -> 2x2 area 应分别为 0 和 200; 1x1 area 应为 100
+        let mut img = OcrImage::new_zeroed(4, 4, OcrPixelFormat::Gray8).unwrap();
+        for y in 0..4 {
+            for x in 2..4 {
+                img.set_pixel(x, y, &[200]);
+            }
+        }
+        let d2 = img.resize_area(2, 2).unwrap();
+        assert_eq!(d2.pixel(0, 0), &[0]);
+        assert_eq!(d2.pixel(1, 0), &[200]);
+        assert_eq!(d2.pixel(0, 1), &[0]);
+        assert_eq!(d2.pixel(1, 1), &[200]);
+
+        let d1 = img.resize_area(1, 1).unwrap();
+        assert_eq!(d1.pixel(0, 0), &[100]);
+
+        // 2x1 Bgra8: [0, 100, 200, 255] -> [100, 200, 0, 255] 放大到 3x1 中心点应为 [50, 150, 100, 255]
+        let grad = OcrImage::from_vec(
+            2,
+            1,
+            OcrPixelFormat::Bgra8,
+            vec![0, 100, 200, 255, 100, 200, 0, 255],
+        )
+        .unwrap();
+        let up3 = grad.resize_bilinear(3, 1).unwrap();
+        assert_eq!(up3.pixel(0, 0), &[0, 100, 200, 255]);
+        assert_eq!(up3.pixel(1, 0), &[50, 150, 100, 255]);
+        assert_eq!(up3.pixel(2, 0), &[100, 200, 0, 255]);
     }
 }

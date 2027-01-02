@@ -561,6 +561,8 @@ impl SettingsAppView {
         &mut self,
         pal: GpuiPalette,
         is_narrow: bool,
+        card_container_w: f32,
+        card_metrics: crate::responsive_primitives::ContainerMetrics,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::AnyElement> {
@@ -571,7 +573,7 @@ impl SettingsAppView {
             "hotkeys" => Some(self.render_hotkeys_page(pal, is_narrow, window, cx).into_any_element()),
             "workflows" => Some(self.render_workflows_page(pal, is_narrow, window, cx).into_any_element()),
             "backup" => Some(self.render_backup_page(pal, is_narrow, window, cx).into_any_element()),
-            "stats" => Some(self.render_stats_page(pal, is_narrow, window, cx).into_any_element()),
+            "stats" => Some(self.render_stats_page(pal, is_narrow, card_container_w, card_metrics, window, cx).into_any_element()),
             "performance" => Some(self.render_performance_page(pal, is_narrow, window, cx).into_any_element()),
             "about" => Some(self.render_about_page(pal, is_narrow, window, cx).into_any_element()),
             // 效率工具 17 页（media 7 页 + control 10 页）
@@ -581,9 +583,9 @@ impl SettingsAppView {
             "ocr" => Some(self.render_ocr_workbench(pal, is_narrow, window, cx).into_any_element()),
             "clipboard" => Some(self.render_clipboard_workbench(pal, is_narrow, window, cx).into_any_element()),
             "gesture" => Some(self.render_gesture_workbench(pal, is_narrow, window, cx).into_any_element()),
-            "hotcorner" => Some(self.render_hotcorner_workbench(pal, is_narrow, window, cx).into_any_element()),
+            "hotcorner" => Some(self.render_hotcorner_workbench(pal, is_narrow, card_container_w, window, cx).into_any_element()),
             "text_expander" => Some(self.render_text_expander_workbench(pal, is_narrow, window, cx).into_any_element()),
-            "window_manager" => Some(self.render_window_manager_stage(pal, is_narrow, window, cx).into_any_element()),
+            "window_manager" => Some(self.render_window_manager_stage(pal, is_narrow, card_container_w, window, cx).into_any_element()),
             "keyboard_remapper" => Some(self.render_keyboard_remapper_workbench(pal, is_narrow, window, cx).into_any_element()),
             "search" => Some(self.render_search_workbench(pal, is_narrow, window, cx).into_any_element()),
             "dialog_enhancer" => {
@@ -597,7 +599,7 @@ impl SettingsAppView {
             }
             "file_locksmith" => Some(self.render_file_locksmith_workbench(pal, is_narrow, window, cx).into_any_element()),
             "picasa_viewer" => Some(self.render_picasa_viewer_workbench(pal, is_narrow, window, cx).into_any_element()),
-            "keycast" => Some(self.render_keycast_stage(pal, is_narrow, window, cx).into_any_element()),
+            "keycast" => Some(self.render_keycast_stage(pal, is_narrow, card_container_w, window, cx).into_any_element()),
             "spotlight" => Some(self.render_spotlight_workbench(pal, is_narrow, window, cx).into_any_element()),
             "remote_boost" => Some(self.render_remote_boost_workbench(pal, is_narrow, window, cx).into_any_element()),
             _ => None,
@@ -649,9 +651,24 @@ impl Render for SettingsAppView {
 
         let viewport_w = window.viewport_size().width;
         let viewport_h = window.viewport_size().height;
+        let vp_w_f32 = f32::from(viewport_w);
         let collapsed = self.sidebar_user_collapsed.unwrap_or(viewport_w < px(900.0));
-        let is_narrow = viewport_w < px(980.0);
-        let is_compact_titlebar = f32::from(viewport_w) < 960.0;
+        let ui_scale = crate::typography::current_ui_scale_factor();
+        let sidebar_occupied_w = if collapsed { 52.0 } else { 248.0 * ui_scale };
+        let shell_pad_x = 8.0;
+        let prelim_content_w = (vp_w_f32 - sidebar_occupied_w - shell_pad_x).min(SETTINGS_CANVAS_MAX_W);
+        let prelim_metrics = crate::responsive_primitives::ContainerMetrics::from_logical(
+            prelim_content_w.max(240.0),
+            ui_scale,
+        );
+        let is_compact_canvas = prelim_metrics.is_compact_or_narrower() || prelim_content_w < 760.0;
+        let canvas_pad_x = if is_compact_canvas { 40.0 } else { 56.0 };
+        let content_container_w = (prelim_content_w - canvas_pad_x).max(240.0);
+        let card_container_w = (content_container_w - 34.0).max(200.0);
+        let card_metrics =
+            crate::responsive_primitives::ContainerMetrics::from_logical(card_container_w, ui_scale);
+        let is_narrow = card_metrics.is_compact_or_narrower() || card_container_w < 720.0;
+        let is_compact_titlebar = vp_w_f32 < 960.0;
 
         let rtl = is_rtl();
         let pal = crate::window_shell::palette_for_main_window(self.dark, &self.accent, window);
@@ -742,7 +759,7 @@ impl Render for SettingsAppView {
         };
 
         let workbench_el = if !searching && !self.modified_only {
-            self.render_page_workbench(pal, is_narrow, window, cx)
+            self.render_page_workbench(pal, is_narrow, card_container_w, card_metrics, window, cx)
         } else {
             None
         };
@@ -777,7 +794,7 @@ impl Render for SettingsAppView {
             .min_w_0()
             .max_w(px(SETTINGS_CANVAS_MAX_W))
             .mx_auto()
-            .px(px(if is_narrow { 20.0 } else { 28.0 }))
+            .px(px(if is_compact_canvas { 20.0 } else { 28.0 }))
             .pt(px(14.0))
             .pb(px(48.0))
             .gap(px(16.0))
@@ -1224,7 +1241,7 @@ impl Render for SettingsAppView {
                                             .w_full()
                                             .max_w(px(SETTINGS_CANVAS_MAX_W))
                                             .mx_auto()
-                                            .px(px(if is_narrow { 20.0 } else { 28.0 }))
+                                            .px(px(if is_compact_canvas { 20.0 } else { 28.0 }))
                                             .pt(px(20.0))
                                             .pb(px(if !searching && !page_tabs.is_empty() { 12.0 } else { 8.0 }))
                                             .items_center()
@@ -1319,7 +1336,7 @@ impl Render for SettingsAppView {
                                                 .w_full()
                                                 .max_w(px(SETTINGS_CANVAS_MAX_W))
                                                 .mx_auto()
-                                                .px(px(if is_narrow { 20.0 } else { 28.0 }))
+                                                .px(px(if is_compact_canvas { 20.0 } else { 28.0 }))
                                                 .pb(px(4.0))
                                                 .gap(px(10.0))
                                                 .child(

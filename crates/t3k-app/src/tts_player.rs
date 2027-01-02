@@ -11,7 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use t3k_config::ConfigStore;
 use t3k_logging::t3k_warn;
-use t3k_translate::{is_loopback_http_url, percent_encode_utf8, redact_sensitive_text};
+use t3k_translate::{
+    is_loopback_http_url, parse_safe_endpoint_url, percent_encode_utf8, redact_sensitive_text,
+};
 
 use crate::compliance_guard::ComplianceGuard;
 use crate::http_client::{HttpRequestOptions, http_request_with_options};
@@ -831,6 +833,16 @@ impl TtsPlayer {
                 ..Default::default()
             };
         }
+        if let Err(err) = parse_safe_endpoint_url(&url, true) {
+            self.set_last_status("online", &err);
+            return TtsSpeakOutcome {
+                success: false,
+                mode: "online".to_string(),
+                error_code: "INVALID_ENDPOINT".to_string(),
+                error_message: err,
+                ..Default::default()
+            };
+        }
 
         self.stop();
 
@@ -854,6 +866,7 @@ impl TtsPlayer {
             ),
             proxy_url: proxy,
             max_response_bytes: 2 * 1024 * 1024,
+            ..Default::default()
         };
         let resp = match http_request_with_options("GET", &url, &[], None, &opts) {
             Ok(r) => r,
@@ -1206,5 +1219,27 @@ mod tests {
         assert_ne!(a.alias, b.alias);
         assert!(a.alias.starts_with(ONLINE_MCI_ALIAS_PREFIX));
         assert!(b.alias.starts_with(ONLINE_MCI_ALIAS_PREFIX));
+    }
+
+    #[test]
+    fn online_tts_rejects_unsafe_or_remote_plaintext_endpoints() {
+        let cfg = Arc::new(ConfigStore::new());
+        let player = TtsPlayer::new(cfg, None);
+        for bad_ep in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://remote.example.com/tts",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "ftp://127.0.0.1/tts",
+        ] {
+            let out = player.speak(&TtsRequest {
+                text: "hello".to_string(),
+                lang_hint: "en".to_string(),
+                online: true,
+                endpoint_override: Some(bad_ep.to_string()),
+                ..Default::default()
+            });
+            assert!(!out.success, "expected rejection for '{bad_ep}'");
+            assert_eq!(out.error_code, "INVALID_ENDPOINT");
+        }
     }
 }

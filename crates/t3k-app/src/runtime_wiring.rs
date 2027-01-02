@@ -1,9 +1,10 @@
 //! P1 主核运行期真实接线中枢 (`runtime_wiring.rs` — `P1RuntimeCoordinator`)。
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 
 use serde_json::json;
@@ -48,6 +49,12 @@ use super::runtime_inbound::{
 };
 pub use super::runtime_inbound::SwitchableOsHotkeyBackend;
 
+#[path = "runtime_wiring_sync.rs"]
+pub(crate) mod runtime_wiring_sync;
+
+pub(crate) type LuaExecuteHandler =
+    Arc<dyn Fn(&serde_json::Value) -> Result<serde_json::Value, t3k_extension_sdk::RpcError> + Send + Sync>;
+
 #[derive(Default)]
 pub(crate) struct HotCornerRuntimeTracker {
     pub(crate) active_zone: HotZone,
@@ -81,6 +88,7 @@ pub struct P1RuntimeCoordinator {
     resource_profile: Arc<ResourceProfileSnapshot>,
     idle_watermark_guard: QuietIdleWatermarkGuard,
     force_no_keep_warm: AtomicBool,
+    autostart_launch: AtomicBool,
     bridge: Arc<MessageBridge>,
     compliance: Arc<ComplianceGuard>,
     registry: Arc<ManagedChildRegistry>,
@@ -105,7 +113,8 @@ pub struct P1RuntimeCoordinator {
     gesture_runtime: Mutex<Option<Arc<GestureRuntime>>>,
     input_hook_thread: Mutex<Option<DedicatedInputHookThread>>,
     keycast_state: Arc<Mutex<KeycastStateMachine>>,
-    keycast_kb_tracker: Arc<Mutex<crate::keycast_bridge::KeycastKeyboardTracker>>,
+    keycast_docked: AtomicBool,
+    keycast_worker: Arc<crate::keycast_bridge::KeycastKeyboardWorker>,
     cached_fg_context: Arc<Mutex<(usize, String, String)>>,
     cached_fg_fullscreen: Arc<AtomicBool>,
     keycast_mouse_wake_enabled: Arc<AtomicBool>,
@@ -117,6 +126,10 @@ pub struct P1RuntimeCoordinator {
     update_service: RwLock<Option<Arc<t3k_update::UpdateService>>>,
     dialog_module: RwLock<Option<Arc<t3k_dialog::DialogFeatureModule>>>,
     search_module: RwLock<Option<(Arc<t3k_search::SearchFeatureModule>, String, bool)>>,
+    domain_sync: RwLock<Option<Arc<t3k_config::ConfigDomainSyncBridge>>>,
+    domain_sync_scheduler: Mutex<Option<Arc<runtime_wiring_sync::DomainSyncScheduler>>>,
+    overlays_module: RwLock<Option<Arc<t3k_overlays::OverlaysFeatureModule>>>,
+    lua_execute_handler: RwLock<Option<LuaExecuteHandler>>,
     dialog_win32_host: Mutex<Option<crate::dialog_win32_host::DialogWin32HostHandle>>,
     todo_reminder_daemon: Mutex<Option<crate::todo_reminder_daemon::TodoReminderDaemonHandle>>,
     app_volume: Arc<t3k_capture_record::AppVolumeController>,
@@ -130,6 +143,7 @@ pub struct P1RuntimeCoordinator {
     last_visual_rev: AtomicU64,
     overlay_watcher_gen: AtomicU64,
     shutting_down: AtomicBool,
+    probe_clip_dir: Mutex<Option<PathBuf>>,
 }
 
 pub(crate) fn connect_persistence(
@@ -191,6 +205,7 @@ impl P1RuntimeCoordinator {
             connect_persistence(&config_store, &mgr_arc);
             Some(mgr_arc)
         };
+        runtime_wiring_sync::sync_quicklook_unified_config(&config_store, None);
         sync_atomic_stats_from_config_store(&config_store, &stats);
 
         // 2. 合规守卫（3 层 GPO + 断网模式 + audit.jsonl + Bit 13 密码框 + UIPI 节流）
@@ -250,15 +265,26 @@ impl P1RuntimeCoordinator {
 
         // 5. 系统托盘 & 剪贴板管理器 & 输入功能控制器
         let tray = Arc::new(TrayIconController::with_win32_backend());
-        let clip_dir = if probe_mode {
-            std::env::temp_dir().join(format!(
-                "t3k_wire_clip_{}_{}",
+        let probe_clip_dir = if probe_mode {
+            static PROBE_CLIP_SEQ: AtomicU64 = AtomicU64::new(1);
+            let seq = PROBE_CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            Some(std::env::temp_dir().join(format!(
+                "t3k_wire_clip_{}_{}_{}_{}",
                 namespace.prefix,
-                std::process::id()
-            ))
+                std::process::id(),
+                nanos,
+                seq
+            )))
         } else {
-            data_dir.join("clipboard")
+            None
         };
+        let clip_dir = probe_clip_dir
+            .clone()
+            .unwrap_or_else(|| data_dir.join("clipboard"));
         let clipboard_mgr = Arc::new(if probe_mode {
             ClipboardManager::open(clip_dir, event_bus)
         } else {
@@ -328,9 +354,9 @@ impl P1RuntimeCoordinator {
         let init_kc_settings =
             crate::keycast_bridge::hydrate_keycast_settings_from_config(&config_store);
         let kc_mouse_wake_init = init_kc_settings.enabled && init_kc_settings.show_mouse;
+        let kc_kb_wake_init = init_kc_settings.enabled && init_kc_settings.show_keyboard;
         let keycast_state = Arc::new(Mutex::new(KeycastStateMachine::new(init_kc_settings)));
-        let keycast_kb_tracker =
-            Arc::new(Mutex::new(crate::keycast_bridge::KeycastKeyboardTracker::new()));
+        let keycast_worker = crate::keycast_bridge::KeycastKeyboardWorker::new(kc_kb_wake_init);
         let app_volume = Arc::new(t3k_capture_record::AppVolumeController::new());
         let audio_bridge = Arc::new(crate::audio_bridge::RecordingAudioBridge::new());
         let cfg_lang = Arc::clone(&config_store);
@@ -341,33 +367,22 @@ impl P1RuntimeCoordinator {
                 .get_value("/general/language")
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_else(|| "auto".to_string());
-            if t3k_i18n::is_follow_system_setting(&lang) {
-                #[cfg(windows)]
-                {
-                    #[link(name = "kernel32")]
-                    unsafe extern "system" { fn GetUserDefaultUILanguage() -> u16; }
-                    (unsafe { GetUserDefaultUILanguage() } & 0x03FF) == 0x0004
-                }
-                #[cfg(not(windows))]
-                { true }
+            let ui_lang = if t3k_i18n::is_follow_system_setting(&lang) {
+                t3k_i18n::detect_system_ui_language()
             } else {
-                matches!(
-                    t3k_i18n::parse_language_tag(&lang),
-                    t3k_i18n::UiLanguage::ZhCN | t3k_i18n::UiLanguage::ZhTW
-                )
-            }
+                t3k_i18n::parse_language_tag(&lang)
+            };
+            matches!(
+                ui_lang,
+                t3k_i18n::UiLanguage::ZhCN | t3k_i18n::UiLanguage::ZhTW
+            )
         });
-        let on_osd: crate::audio_bridge::AudioOsdFeedbackCallback = Arc::new(move |text| {
-            if reg_osd.resident_pid(ResidentRole::OverlayHost).is_some()
-                || reg_osd.ensure_resident(ResidentRole::OverlayHost, Some(Arc::clone(&br_osd)), None, true, monotonic_ms()).is_ok()
-            {
-                let _ = reg_osd.send_resident_envelope(
-                    ResidentRole::OverlayHost,
-                    &HostEnvelope::cmd("toast", "show", json!({ "text": text })),
-                    OutboundPriority::ControlHigh,
-                );
-            }
-        });
+        let on_osd = crate::builtin_commands_wiring::build_audio_standalone_osd_callback(
+            Arc::clone(&config_store),
+            Arc::clone(&actions_bus),
+            reg_osd,
+            br_osd,
+        );
         crate::audio_bridge::register_builtin_audio_commands_dynamic(
             &actions_bus,
             Arc::clone(&app_volume),
@@ -398,6 +413,7 @@ impl P1RuntimeCoordinator {
             resource_profile,
             idle_watermark_guard,
             force_no_keep_warm: AtomicBool::new(false),
+            autostart_launch: AtomicBool::new(false),
             bridge,
             compliance,
             registry,
@@ -421,7 +437,8 @@ impl P1RuntimeCoordinator {
             gesture_runtime: Mutex::new(None),
             input_hook_thread: Mutex::new(None),
             keycast_state,
-            keycast_kb_tracker,
+            keycast_docked: AtomicBool::new(false),
+            keycast_worker,
             cached_fg_context: Arc::new(Mutex::new((0, String::new(), String::new()))),
             cached_fg_fullscreen: Arc::new(AtomicBool::new(false)),
             keycast_mouse_wake_enabled: Arc::new(AtomicBool::new(kc_mouse_wake_init)),
@@ -433,6 +450,10 @@ impl P1RuntimeCoordinator {
             update_service: RwLock::new(None),
             dialog_module: RwLock::new(None),
             search_module: RwLock::new(None),
+            domain_sync: RwLock::new(None),
+            domain_sync_scheduler: Mutex::new(None),
+            overlays_module: RwLock::new(None),
+            lua_execute_handler: RwLock::new(None),
             dialog_win32_host: Mutex::new(None),
             todo_reminder_daemon: Mutex::new(todo_reminder_daemon),
             app_volume,
@@ -446,6 +467,7 @@ impl P1RuntimeCoordinator {
             last_visual_rev: AtomicU64::new(0),
             overlay_watcher_gen: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
+            probe_clip_dir: Mutex::new(probe_clip_dir),
         });
 
         let c_hk_cb = Arc::clone(&coord);
@@ -458,6 +480,15 @@ impl P1RuntimeCoordinator {
             Arc::clone(&coord.gesture_packet_count),
         );
         *coord.gesture_runtime.lock().unwrap_or_else(|p| p.into_inner()) = Some(gesture_rt);
+        if !probe_mode {
+            coord.keycast_worker.start(
+                Arc::clone(&coord.keycast_state),
+                Arc::clone(&coord.cached_fg_context),
+                Arc::clone(&coord.cached_fg_fullscreen),
+                Arc::clone(&coord.registry),
+                Arc::clone(&coord.bridge),
+            );
+        }
         crate::gesture_runtime::action_dispatch::attach_gesture_config_persistence(
             &coord.gesture_shared,
             &coord.config_store,
@@ -488,98 +519,14 @@ impl P1RuntimeCoordinator {
             }));
 
         coord.wire_input_arbitrator_slots();
+        runtime_inbound::input_bridges::wire_native_capture_and_remote_hooks(&coord);
         runtime_inbound::wire_hot_corner_interceptor(&coord);
         coord.publish_visual_snapshot_and_broadcast();
 
         // 配置变更联动 R3.1 热键、工作流热键、手势触发角与视觉广播
         let c_watch = Arc::clone(&coord);
         let _ = coord.config_store.on_change(move |key| {
-            if key == WILDCARD_NOTIFICATION_KEY || key.starts_with("/features/") || key.starts_with("/ocr/") || key.starts_with("/hotkeys/") || key.starts_with("/plugins/capture") || key.starts_with("/dev_toolbox") || key.starts_with("/plugins/dev_toolbox") {
-                c_watch.sync_hotkeys_from_config();
-            }
-            if key == WILDCARD_NOTIFICATION_KEY || key.starts_with("/hotkeys/") || key.starts_with("/actions/") {
-                runtime_inbound::sync_workflow_hotkeys_from_config(&c_watch);
-            }
-            if key == WILDCARD_NOTIFICATION_KEY || key.starts_with("/gesture") || key.starts_with("/hotCorner") || key.starts_with("/plugins/gesture") || key == "/search/pipeToken" {
-                c_watch.sync_gesture_keep_warm_from_config();
-                if !crate::gesture_runtime::action_dispatch::is_gesture_config_echo_suppressed() {
-                    runtime_inbound::sync_gesture_and_hotcorner_from_config(&c_watch);
-                }
-                crate::gesture_runtime::action_dispatch::sync_gesture_hook_policy_and_env_flags(
-                    &c_watch.gesture_shared,
-                    &c_watch.config_store,
-                    &c_watch.mouse_hook,
-                );
-            }
-            if key == WILDCARD_NOTIFICATION_KEY || key == "/stats" || key.starts_with("/stats/") {
-                sync_atomic_stats_from_config_store(&c_watch.config_store, &c_watch.stats);
-            }
-            if key == WILDCARD_NOTIFICATION_KEY || key == "/search/pipeToken" {
-                c_watch.sync_search_pipe_token();
-            }
-            if (key == WILDCARD_NOTIFICATION_KEY || key.starts_with("/dialog"))
-                && let Some(h) = c_watch.dialog_win32_host.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
-            {
-                h.notify_config_changed();
-            }
-            if key == WILDCARD_NOTIFICATION_KEY || key.starts_with("/spotlight") || key == "/plugins/spotlight/enabled" || key.starts_with("/screenAnnotator") || key.starts_with("/windowManager") {
-                c_watch.sync_overlay_tool_settings_from_config();
-            }
-            if key == WILDCARD_NOTIFICATION_KEY || key.starts_with("/keyboardRemapper") || key == "/plugins/keyboard_remapper/enabled" {
-                let mut patch = c_watch.config_store.get_value("/keyboardRemapper").unwrap_or_else(|| json!({}));
-                if key == "/plugins/keyboard_remapper/enabled"
-                    && let Some(en) = c_watch.config_store.get_value(key).and_then(|v| v.as_bool())
-                    && let Some(obj) = patch.as_object_mut()
-                {
-                    obj.insert("enabled".to_string(), json!(en));
-                }
-                if patch.is_object() {
-                    let _ = c_watch.kbd_remapper.update_settings_json(&patch);
-                }
-            }
-            if key == WILDCARD_NOTIFICATION_KEY || key.starts_with("/mouseRemapper") || key == "/plugins/mouse_remapper/enabled" {
-                let mut patch = c_watch.config_store.get_value("/mouseRemapper").unwrap_or_else(|| json!({}));
-                if key == "/plugins/mouse_remapper/enabled"
-                    && let Some(en) = c_watch.config_store.get_value(key).and_then(|v| v.as_bool())
-                    && let Some(obj) = patch.as_object_mut()
-                {
-                    obj.insert("enabled".to_string(), json!(en));
-                }
-                if patch.is_object() {
-                    let _ = c_watch.mouse_remapper.update_settings_json(&patch);
-                }
-            }
-            if key == WILDCARD_NOTIFICATION_KEY || key.starts_with("/textExpander") || key == "/plugins/text_expander/enabled" {
-                let mut patch = c_watch.config_store.get_value("/textExpander").unwrap_or_else(|| json!({}));
-                if key == "/plugins/text_expander/enabled"
-                    && let Some(en) = c_watch.config_store.get_value(key).and_then(|v| v.as_bool())
-                    && let Some(obj) = patch.as_object_mut()
-                {
-                    obj.insert("enabled".to_string(), json!(en));
-                }
-                if patch.is_object() {
-                    let _ = c_watch.text_expander_mgr.sync_settings_from_config(&patch);
-                }
-            }
-            if key == WILDCARD_NOTIFICATION_KEY || key.starts_with("/keycast") || key == "/plugins/keycast/enabled" {
-                crate::keycast_bridge::sync_keycast_settings_from_config(&c_watch, key);
-            }
-            if key == WILDCARD_NOTIFICATION_KEY || key.starts_with("/clipboard") || key == "/plugins/clipboard/enabled" {
-                c_watch.sync_clipboard_settings_from_config(key);
-                c_watch.sync_hotkeys_from_config();
-            }
-            if key == WILDCARD_NOTIFICATION_KEY || key == "/general" || key.starts_with("/general/") || key == "/network" || key.starts_with("/network/") {
-                c_watch.sync_tray_settings_from_config();
-                c_watch.publish_visual_snapshot_and_broadcast();
-            }
-            if should_push_resource_profile_for_config_key(key) {
-                if c_watch.registry.resident_pid(ResidentRole::GpuiHost).is_some() {
-                    c_watch.push_resource_profile_to_resident(ResidentRole::GpuiHost);
-                }
-                if c_watch.registry.resident_pid(ResidentRole::OverlayHost).is_some() {
-                    c_watch.push_resource_profile_to_resident(ResidentRole::OverlayHost);
-                }
-            }
+            runtime_wiring_sync::handle_config_store_changed(&c_watch, key);
         });
 
         // 订阅剪贴板历史变更事件：窗口可见态实时推送最新快照（严格保留用户当前搜索词/分类/分组）
@@ -653,12 +600,18 @@ impl P1RuntimeCoordinator {
                 Arc::clone(&self.bridge),
             ));
         }
-        // 预约启动后 5500ms 首次静默内存紧缩 & 30 分钟周期更新检查
+        let autostart_launch = self.autostart_launch.load(Ordering::Acquire);
+        let quiet_trim_delay = if autostart_launch {
+            crate::message_loop::AUTOSTART_QUIET_IDLE_TRIM_DELAY_MS
+        } else {
+            crate::message_loop::INITIAL_QUIET_IDLE_TRIM_DELAY_MS
+        };
+        // 预约首次静默内存紧缩（常规 5.5s / 开机自启错峰 25s）与 30 分钟周期更新检查
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
                 Some(hwnd),
                 crate::message_loop::TIMER_ID_QUIET_IDLE_TRIM,
-                crate::message_loop::INITIAL_QUIET_IDLE_TRIM_DELAY_MS,
+                quiet_trim_delay,
                 None,
             );
             let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
@@ -677,11 +630,19 @@ impl P1RuntimeCoordinator {
             t3k_warn!("AddClipboardFormatListener 注册失败");
         }
 
-        // 3. 将共享 HotkeyManager 的后端零脑裂切换至真实 Win32HotkeyBackend 并保持全部 33 热键最新绑定
-        let backend = Arc::new(Win32HotkeyBackend::new(
-            hwnd,
-            Arc::clone(&self.keyboard_hook),
-        ));
+        // 3. 将共享 HotkeyManager 的后端零脑裂切换至真实 Win32HotkeyBackend 并注入主线程同步派发器 (`P0-B1`)
+        let backend = if let Some(dispatcher) = crate::message_loop::hotkey_dispatcher_for_hwnd(hwnd) {
+            Arc::new(Win32HotkeyBackend::with_thread_dispatcher(
+                hwnd,
+                Arc::clone(&self.keyboard_hook),
+                dispatcher,
+            ))
+        } else {
+            Arc::new(Win32HotkeyBackend::new(
+                hwnd,
+                Arc::clone(&self.keyboard_hook),
+            ))
+        };
         self.hotkey_switch.swap_backend(backend);
         if self.hotkeys.snapshot_all().is_empty() {
             self.register_thirty_three_global_hotkeys(&self.hotkeys);
@@ -695,6 +656,7 @@ impl P1RuntimeCoordinator {
         self.hotkeys.sync_policies_from_config(&self.config_store);
         runtime_inbound::sync_workflow_hotkeys_from_config(self);
         runtime_inbound::sync_gesture_and_hotcorner_from_config(self);
+        crate::window_manager_ctrl::reconcile_window_manager_runtime(self);
         for snap in self.hotkeys.snapshot_all() {
             if snap.registered
                 || !snap.def.is_empty()
@@ -755,25 +717,25 @@ impl P1RuntimeCoordinator {
             }
         }
 
-        // 6. 后台延迟非阻塞触发更新检测（遵循 airgap_mode / TOOLS3000_DISABLE_UPDATE_CHECK / checkUpdates）
-        if let Some(upd) = self.update_service.read().ok().and_then(|g| g.clone()) {
-            let coord_upd = Arc::clone(self);
-            let _ = thread::Builder::new()
-                .name("t3k-startup-update".into())
-                .spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    if !coord_upd.shutting_down.load(Ordering::Acquire) {
-                        let _ = upd.check_for_updates(false);
-                        coord_upd.sync_update_badge_to_tray();
-                        coord_upd.flush_persisted_config_now();
-                    }
-                });
+        // 5b & 6. 后台两段式错峰调度：持久化贴图恢复、首次更新检测与无 UAC 自启对账
+        if !self.shutting_down.load(Ordering::Acquire) {
+            crate::autostart_manager::spawn_startup_staggered_tasks(
+                Arc::clone(self),
+                autostart_launch,
+            );
+        }
+        // 绑定 HWND 后补刷冷启动期积压的脏域同步 (`P0-G1`)
+        if let Some(ds) = self.domain_sync.read().ok().and_then(|g| g.clone()) {
+            ds.flush_pending();
         }
 
         self.compliance
             .record_audit("host.start", &self.namespace.prefix, "ok", "L0");
         Ok(())
     }
+
+    pub fn set_autostart_launch(&self, enabled: bool) { self.autostart_launch.store(enabled, Ordering::Release); }
+    pub(crate) fn clone_update_service(&self) -> Option<Arc<t3k_update::UpdateService>> { self.update_service.read().ok().and_then(|g| g.clone()) }
 
     pub fn set_update_service(&self, svc: Arc<t3k_update::UpdateService>) {
         *self.update_service.write().unwrap_or_else(|p| p.into_inner()) = Some(svc);
@@ -787,10 +749,64 @@ impl P1RuntimeCoordinator {
         *self.search_module.write().unwrap_or_else(|p| p.into_inner()) = Some((module, sid, portable));
     }
 
+    pub(crate) fn dialog_win32_host_lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<crate::dialog_win32_host::DialogWin32HostHandle>> {
+        self.dialog_win32_host.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn set_domain_sync(&self, ds: Arc<t3k_config::ConfigDomainSyncBridge>) {
+        *self.domain_sync.write().unwrap_or_else(|p| p.into_inner()) = Some(ds);
+    }
+
+    pub(crate) fn set_domain_sync_scheduler(&self, sched: Arc<runtime_wiring_sync::DomainSyncScheduler>) {
+        *self.domain_sync_scheduler.lock().unwrap_or_else(|p| p.into_inner()) = Some(sched);
+    }
+
+    pub(crate) fn notify_domain_sync(&self, key: &str) {
+        if let Some(ds) = self.domain_sync.read().ok().and_then(|g| g.clone()) {
+            ds.on_config_key_changed(key);
+        }
+    }
+
+    pub(crate) fn set_overlays_module(&self, module: Arc<t3k_overlays::OverlaysFeatureModule>) {
+        *self.overlays_module.write().unwrap_or_else(|p| p.into_inner()) = Some(module);
+    }
+
+    pub(crate) fn sync_overlays_module_from_config(&self) {
+        if let Some(m) = self.overlays_module.read().ok().and_then(|g| g.clone()) {
+            m.sync_from_config_store(&self.config_store);
+        }
+    }
+
+    pub fn set_lua_execute_handler(&self, handler: LuaExecuteHandler) {
+        *self.lua_execute_handler.write().unwrap_or_else(|p| p.into_inner()) = Some(handler);
+    }
+
+    pub(crate) fn invoke_lua_execute(
+        &self,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value, t3k_extension_sdk::RpcError> {
+        let h = self.lua_execute_handler.read().ok().and_then(|g| g.clone());
+        match h {
+            Some(cb) => cb(payload),
+            None => Err(t3k_extension_sdk::RpcError::new(
+                "LUA_RUNTIME_UNAVAILABLE",
+                "Lua execution runtime is not attached",
+            )),
+        }
+    }
+
     pub(crate) fn sync_search_pipe_token(&self) {
         if let Some((m, sid, portable)) = self.search_module.read().ok().and_then(|g| g.clone()) {
             let tok = self.config_store.get_value("/search/pipeToken").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
             m.configure_pipe_identity(sid, tok, portable);
+        }
+    }
+
+    pub(crate) fn sync_searchable_workspaces(&self, workspaces: Vec<t3k_search::SearchableWorkspaceEntry>) {
+        if let Some((m, _, _)) = self.search_module.read().ok().and_then(|g| g.clone()) {
+            m.set_searchable_workspaces(workspaces);
         }
     }
 
@@ -967,7 +983,7 @@ impl P1RuntimeCoordinator {
             role,
             reclaim_pid
         );
-        self.registry.reap_pid(reclaim_pid);
+        self.registry.terminate_hung_resident(role, reclaim_pid);
         true
     }
 
@@ -1011,6 +1027,14 @@ impl P1RuntimeCoordinator {
             .ok()
             .and_then(|g| g.as_ref().map(|rt| rt.has_active_gesture_or_trigger()))
             .unwrap_or(false)
+    }
+
+    pub(crate) fn sync_gesture_runtime_from_shared(&self) {
+        if let Ok(g) = self.gesture_runtime.lock()
+            && let Some(rt) = g.as_ref()
+        {
+            rt.sync_hook_filter_from_shared();
+        }
     }
 
     /// 电源息屏/休眠/锁屏时仅取消活跃手势与瞬态浮层（Spotlight / Annotator / Gesture Trail），
@@ -1085,7 +1109,7 @@ impl P1RuntimeCoordinator {
         let now = monotonic_ms();
         {
             let guard = self.cached_monitors.lock().unwrap_or_else(|p| p.into_inner());
-            if !guard.1.is_empty() && now.saturating_sub(guard.0) < 2000 {
+            if !guard.1.is_empty() && now.saturating_sub(guard.0) < 1500 {
                 return guard.1.clone();
             }
         }
@@ -1120,6 +1144,10 @@ impl P1RuntimeCoordinator {
         &self.clipboard_mgr
     }
 
+    pub fn stats(&self) -> &Arc<AtomicInputStats> {
+        &self.stats
+    }
+
     pub fn kbd_remapper(&self) -> &Arc<KeyboardRemapperController> {
         &self.kbd_remapper
     }
@@ -1151,7 +1179,19 @@ impl P1RuntimeCoordinator {
         self.probe_mode
     }
 
+    pub(crate) fn set_keycast_docked(&self, docked: bool) {
+        self.keycast_docked.store(docked, Ordering::Release);
+        if let Ok(guard) = self.keycast_state.lock() {
+            let s = guard.settings();
+            self.keycast_worker
+                .set_enabled((s.enabled || docked) && s.show_keyboard);
+        }
+    }
+
     pub(crate) fn sync_keycast_atomic_flags(&self, settings: &KeycastSettings) {
+        let docked = self.keycast_docked.load(Ordering::Relaxed);
+        self.keycast_worker
+            .set_enabled((settings.enabled || docked) && settings.show_keyboard);
         self.keycast_mouse_wake_enabled.store(
             settings.enabled && settings.show_mouse,
             Ordering::Release,
@@ -1259,17 +1299,13 @@ impl P1RuntimeCoordinator {
             })),
         );
 
-        // 键盘槽 9 (TextExpander)：共享 TextExpanderManager 模板展开注入 + Keycast P3 胶囊推送
+        // 键盘槽 9 (TextExpander)：Keycast 无锁 SPSC 入队 (`t3k-kc-worker`) + TextExpander 非阻塞模板展开
         let te_mgr = Arc::clone(&self.text_expander_mgr);
         let te_matcher = Arc::clone(&self.text_expander_matcher);
         let cb_te = Arc::clone(&self.clipboard_mgr);
-        let kc_arc = Arc::clone(&self.keycast_state);
-        let kc_tracker = Arc::clone(&self.keycast_kb_tracker);
+        let kc_worker = Arc::clone(&self.keycast_worker);
         let fg_kc = Arc::clone(&self.cached_fg_context);
-        let fg_fs_kc = Arc::clone(&self.cached_fg_fullscreen);
         let arb_te = Arc::clone(&self.arbitrator);
-        let reg_te = Arc::clone(&self.registry);
-        let br_te = Arc::clone(&self.bridge);
         let cfg_te = Arc::clone(&self.config_store);
         self.arbitrator.set_keyboard_slot(
             KeyboardSlotKind::TextExpander,
@@ -1285,98 +1321,18 @@ impl P1RuntimeCoordinator {
                     return false;
                 }
 
-                let (fg_exe, fg_cls) = fg_kc
-                    .lock()
-                    .map(|g| (g.1.clone(), g.2.clone()))
-                    .unwrap_or_default();
-                let fg_is_fs = fg_fs_kc.load(Ordering::Relaxed);
-                let ctx_bits = arb_te.context_bits();
-                let is_sensitive = (ctx_bits & input_context_bits::SENSITIVE_PASSWORD_FIELD) != 0;
-
-                // 1. Keycast 胶囊回显（完整 VK/AltGr/双修饰键前缀/OS连发过滤 + 全屏/隐私检测）
-                let (kc_enabled, kc_show_kb, kc_filter, kc_inc_fn) = kc_arc
-                    .lock()
-                    .map(|g| {
-                        let s = g.settings();
-                        (
-                            s.enabled || g.is_docked(),
-                            s.show_keyboard,
-                            s.filter_mode.clone(),
-                            s.include_function_keys,
-                        )
-                    })
-                    .unwrap_or((false, true, "smart_shortcuts".to_string(), false));
-
-                let resolved_kc_ev = if let Ok(mut tr) = kc_tracker.lock() {
-                    tr.process_key(
-                        ev.vk_code,
-                        ev.scan_code,
-                        ev.is_key_up,
-                        ev.is_injected,
-                        ev.live_logical_mod_mask,
-                        ev.now_tick_ms,
-                        &kc_filter,
-                        kc_inc_fn,
-                    )
-                } else {
-                    None
-                };
-
-                if !is_sensitive
-                    && kc_enabled
-                    && kc_show_kb
-                    && let Some(kc_ev) = resolved_kc_ev
-                {
-                    let kc_fg = KeycastForegroundContext {
-                        process_name: fg_exe.clone(),
-                        window_class: fg_cls.clone(),
-                        is_fullscreen_exclusive: fg_is_fs,
-                        capture_overlay_visible: (ctx_bits & input_context_bits::CAPTURE_OVERLAY)
-                            != 0,
-                        ..Default::default()
-                    };
-                    let kc_dispatch = if let Ok(mut kc) = kc_arc.lock() {
-                        let out = kc.push_key(&kc_ev, ev.now_tick_ms, &kc_fg);
-                        match out {
-                            PushKeyOutcome::Repeated { .. }
-                            | PushKeyOutcome::AppendedToRow { .. }
-                            | PushKeyOutcome::StartedNewRow { .. } => {
-                                Some(matches!(out, PushKeyOutcome::Repeated { .. }))
-                            }
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(is_repeat) = kc_dispatch {
-                        let payload = json!({
-                            "combo": kc_ev.raw_key,
-                            "tokens": kc_ev.tokens,
-                            "vk": ev.vk_code,
-                            "isRepeat": is_repeat,
-                            "preFiltered": true,
-                            "timestampMs": ev.now_tick_ms,
-                            "processName": fg_exe,
-                            "windowClass": fg_cls,
-                            "isFullscreenExclusive": fg_is_fs,
-                        });
-                        let env = HostEnvelope::cmd("keycast", "pushKey", payload);
-                        if !reg_te.send_resident_envelope(ResidentRole::OverlayHost, &env, OutboundPriority::Normal) {
-                            let (reg_bg, br_bg, ts) = (Arc::clone(&reg_te), Arc::clone(&br_te), ev.now_tick_ms);
-                            let _ = thread::Builder::new().name("t3k-kc-wake".into()).spawn(move || {
-                                if reg_bg.ensure_resident(ResidentRole::OverlayHost, Some(br_bg), None, true, ts).is_ok() {
-                                    let _ = reg_bg.send_resident_envelope(ResidentRole::OverlayHost, &env, OutboundPriority::Normal);
-                                }
-                            });
-                        }
-                    }
-                }
+                // 1. Keycast 胶囊回显（Wait-Free SPSC 零锁入队 + thread::unpark 唤醒后台线程，0 Mutex/0 json!/0 spawn）
+                kc_worker.push_hook_sample(ev, arb_te.context_bits());
 
                 if ev.is_key_up {
                     return false;
                 }
 
                 // 2. TextExpander 实时匹配与 #522 非阻塞剪贴板握手展开（委托至 input_bridges 模块）
+                let fg_exe = fg_kc
+                    .try_lock()
+                    .map(|g| g.1.clone())
+                    .unwrap_or_default();
                 runtime_inbound::input_bridges::handle_text_expander_key_event(
                     ev,
                     &fg_exe,
@@ -1385,6 +1341,74 @@ impl P1RuntimeCoordinator {
                     &cb_te,
                     &cfg_te,
                 )
+            })),
+        );
+
+        // 鼠标槽 2 (OverlayWheel)：电影级放大活跃态高优先级仲裁（严格优先于槽位 6 WindowKit AltDrag 与底层应用）
+        // - Alt+左键按住/松开：成对吞噬防误触发 AltDrag 拖窗口与底层应用菜单，并主动推入共享内存流供 P3 瞬态激光画圈；
+        // - Ctrl+滚轮：吞噬防误缩放底层浏览器/编辑器字体，并主动推入共享内存流驱动无级调倍。
+        let arb_cz = Arc::clone(&self.arbitrator);
+        let cz_alt_draw_held = Arc::new(AtomicBool::new(false));
+        self.arbitrator.set_mouse_slot(
+            MouseSlotKind::OverlayWheel,
+            input_context_bits::DEFAULT_MOUSE_BYPASS_MASK
+                | input_context_bits::CAPTURE_OVERLAY
+                | input_context_bits::ANNOTATOR,
+            Some(Arc::new(move |ev| {
+                let ctx = arb_cz.context_bits();
+                let zoom_active = (ctx & input_context_bits::CINEMA_ZOOM_ACTIVE) != 0;
+                if !zoom_active {
+                    if cz_alt_draw_held.swap(false, Ordering::AcqRel) {
+                        arb_cz.emit_stream_event(3, 0x01, ev.x, ev.y, 0, ev.timestamp_ms);
+                    }
+                    return false;
+                }
+                const WM_LBUTTONDOWN: u32 = 0x0201;
+                const WM_LBUTTONUP: u32 = 0x0202;
+                const WM_MOUSEWHEEL: u32 = 0x020A;
+                match ev.msg {
+                    WM_LBUTTONDOWN => {
+                        let mods = query_live_modifier_mask_for_mouse();
+                        let alt_only = (mods & t3k_hooks::constants::APP_MOD_MASK_ALT) != 0
+                            && (mods
+                                & (t3k_hooks::constants::APP_MOD_MASK_CTRL
+                                    | t3k_hooks::constants::APP_MOD_MASK_WIN))
+                                == 0;
+                        if alt_only {
+                            cz_alt_draw_held.store(true, Ordering::Release);
+                            arb_cz.notify_alt_combo_consumed();
+                            arb_cz.emit_stream_event(2, 0x01, ev.x, ev.y, 0, ev.timestamp_ms);
+                            return true;
+                        }
+                        false
+                    }
+                    WM_LBUTTONUP => {
+                        if cz_alt_draw_held.swap(false, Ordering::AcqRel) {
+                            arb_cz.emit_stream_event(3, 0x01, ev.x, ev.y, 0, ev.timestamp_ms);
+                            return true;
+                        }
+                        false
+                    }
+                    WM_MOUSEWHEEL => {
+                        let mods = query_live_modifier_mask_for_mouse();
+                        if (mods & t3k_hooks::constants::APP_MOD_MASK_CTRL) != 0 {
+                            let wheel_delta = ((ev.mouse_data >> 16) as i16) as i32;
+                            if wheel_delta != 0 {
+                                arb_cz.emit_stream_event(
+                                    4,
+                                    0,
+                                    ev.x,
+                                    ev.y,
+                                    wheel_delta,
+                                    ev.timestamp_ms,
+                                );
+                                return true;
+                            }
+                        }
+                        false
+                    }
+                    _ => false,
+                }
             })),
         );
 
@@ -1496,6 +1520,8 @@ impl P1RuntimeCoordinator {
         runtime_inbound::wire_triple_space_translate_slot(self);
         // 剪贴板无焦点键盘导航 (#560) + 粘贴队列 Ctrl+V/Esc 低级接管 + 无焦点悬停滚轮转发
         crate::clipboard_ui_bridge::overlay_nav::wire_clipboard_overlay_interceptors(self);
+        // 窗口管理 (WindowKit) P1 零阻塞键鼠仲裁桥接（Alt+Tab / 同应用速切 / Alt+拖拽 / 透明度滚轮 / 分屏右键与滚轮切布局）
+        crate::window_manager_ctrl::wire_window_manager_input_slots(self);
     }
 
     /// 注册全部 **33 个具名全局热键** 与扩展具名热键（`"Toggle Screen Annotator"` / `"QuickTranslateZhConvert"`），并绑定实时域调度回调。
@@ -1663,39 +1689,19 @@ impl P1RuntimeCoordinator {
     /// 同步 `/general/{trayLeftClickAction,trayLeftClickFeature,trayIconTheme,language}` 与通道标识至运行态 `TrayIconController`。
     pub fn sync_tray_settings_from_config(&self) {
         let mut settings = t3k_tray::TraySettings::default();
-        if let Some(act) = self
-            .config_store
-            .get_value("/general/trayLeftClickAction")
-            .and_then(|v| v.as_str().map(str::to_string))
-        {
+        if let Some(act) = self.config_store.get_value("/general/trayLeftClickAction").and_then(|v| v.as_str().map(str::to_string)) {
             settings.left_click_action = t3k_tray::TrayLeftClickAction::parse_or_default(&act);
         }
-        if let Some(feat) = self
-            .config_store
-            .get_value("/general/trayLeftClickFeature")
-            .and_then(|v| v.as_str().map(str::to_string))
-        {
+        if let Some(feat) = self.config_store.get_value("/general/trayLeftClickFeature").and_then(|v| v.as_str().map(str::to_string)) {
             settings.left_click_feature = t3k_tray::TrayLeftClickFeature::parse_or_default(&feat);
         }
-        let theme = self
-            .config_store
-            .get_value("/general/trayIconTheme")
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_else(|| "system".to_string());
+        let theme = self.config_store.get_value("/general/trayIconTheme").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "system".to_string());
         settings.icon_theme = theme.clone();
         self.tray.update_settings(settings);
 
-        let lang = self
-            .config_store
-            .get_value("/general/language")
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_else(|| "zh-CN".to_string());
+        let lang = self.config_store.get_value("/general/language").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "zh-CN".to_string());
         self.tray.set_language_tag(&lang);
-        let is_beta = self
-            .config_store
-            .get_value("/update/channel")
-            .and_then(|v| v.as_str().map(|s| s.eq_ignore_ascii_case("beta")))
-            .unwrap_or_else(|| crate::constants::APP_VERSION.contains('-'));
+        let is_beta = self.config_store.get_value("/update/channel").and_then(|v| v.as_str().map(|s| s.eq_ignore_ascii_case("beta"))).unwrap_or_else(|| crate::constants::APP_VERSION.contains('-'));
         self.tray.set_beta_channel(is_beta);
         if self.tray.is_created() {
             self.tray.refresh_theme_icon(&theme);
@@ -1715,17 +1721,7 @@ impl P1RuntimeCoordinator {
                 OutboundPriority::ControlHigh,
             );
         }
-        if self.registry.resident_pid(ResidentRole::GpuiHost).is_some() {
-            let _ = self.registry.send_resident_envelope(
-                ResidentRole::GpuiHost,
-                &HostEnvelope::cmd(
-                    "clipboard",
-                    "setAppearance",
-                    json!({ "languageTag": resolved_lang, "isRtl": is_rtl }),
-                ),
-                OutboundPriority::ControlHigh,
-            );
-        }
+        crate::clipboard_ui_bridge::push_clipboard_appearance_to_gpui(self);
     }
 
     /// 刷新 `RuntimeCapabilitiesHub` 与视觉主题快照，并向活跃 P2/P3 推送 `theme:snapshotChanged` / `capabilities:changed`。
@@ -1738,7 +1734,7 @@ impl P1RuntimeCoordinator {
         runtime_inbound::sync_overlay_tool_settings_from_config(self);
     }
 
-    /// 轮询前景敏感密码区（更新 Bit 13）、全屏/远控热键让位、自动日夜主题巡检与客户端 QuickSwitch 状态位（约 240ms 节流）；
+    /// 轮询前景敏感密码区（更新 Bit 13）、全屏/远控热键让位、自动日夜主题巡检与客户端 QuickSwitch 状态位（100ms 节流）；
     /// 同时每 80ms 驱动一次 `poll_hot_corner_hover_tick` 以保证 `SetCursorPos` 触发角 `< 100ms` 响应。
     pub fn poll_foreground_input_guards(self: &Arc<Self>) {
         static LAST_FG_GUARD_MS: AtomicU64 = AtomicU64::new(0);
@@ -1746,7 +1742,7 @@ impl P1RuntimeCoordinator {
         static LAST_ACTIVITY_PKTS: AtomicU64 = AtomicU64::new(0);
         let now = monotonic_ms();
         let prev = LAST_FG_GUARD_MS.load(Ordering::Relaxed);
-        if prev == 0 || now.saturating_sub(prev) >= 240 {
+        if prev == 0 || now.saturating_sub(prev) >= 100 {
             LAST_FG_GUARD_MS.store(now, Ordering::Relaxed);
             let _ = self
                 .compliance
@@ -1783,14 +1779,13 @@ impl P1RuntimeCoordinator {
             runtime_inbound::input_bridges::aux_runtime()
                 .fullscreen_suspended
                 .store(fs_suspended, Ordering::Relaxed);
-            let remote_client_fg = !exe.is_empty()
-                && t3k_hooks::is_raw_input_remote_client(&exe, &cls)
-                && self
-                    .config_store
-                    .get_value("/remote_boost/enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-            let _ = self.hotkeys.set_remote_suspended(remote_client_fg);
+            runtime_inbound::input_bridges::poll_remote_master_and_sync_muted(
+                self,
+                hwnd as usize,
+                &exe,
+                &cls,
+                fs_suspended,
+            );
             if !exe.is_empty() {
                 self.kbd_remapper.update_foreground_process(&exe);
                 self.mouse_remapper.update_foreground_process(&exe);
@@ -1876,6 +1871,7 @@ impl P1RuntimeCoordinator {
         self.overlay_host_running.store(true, Ordering::Release);
         self.push_resource_profile_to_resident(ResidentRole::OverlayHost);
         self.sync_overlay_tool_settings_from_config();
+        runtime_wiring_sync::sync_ocr_settings_to_overlay(self);
         self.push_gesture_visual_config_to_overlay();
         let watcher_gen = self.overlay_watcher_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let coord = Arc::clone(self);
@@ -1924,8 +1920,10 @@ impl P1RuntimeCoordinator {
             | input_context_bits::RECORDING
             | input_context_bits::WINDOW_PICKER_MODAL
             | input_context_bits::QUICK_SWITCH_ACTIVE
-            | input_context_bits::QUICK_SWITCH_SEARCH_LOCKED;
+            | input_context_bits::QUICK_SWITCH_SEARCH_LOCKED
+            | input_context_bits::CINEMA_ZOOM_ACTIVE;
         self.arbitrator.set_context_bit(TRANSIENT_OVERLAY_BITS, false);
+        crate::window_manager_ctrl::WindowManagerLiveState::global().reset_transient_overlay_state();
         super::pin_ledger_bridge::sync_capture_modal_suspended_on_host_thread(self, false);
 
         let action = self.registry.on_resident_unexpected_exit(
@@ -1971,10 +1969,11 @@ impl P1RuntimeCoordinator {
         self.overlay_host_running.store(true, Ordering::Release);
         self.push_resource_profile_to_resident(ResidentRole::OverlayHost);
         self.sync_overlay_tool_settings_from_config();
+        runtime_wiring_sync::sync_ocr_settings_to_overlay(self);
         self.push_gesture_visual_config_to_overlay();
         self.compliance.record_audit(
             "overlay.crash_rebuild",
-            "Tools3000_Overlay.exe",
+            crate::constants::EXE_OVERLAY_HOST,
             "rebuilt",
             "L0",
         );
@@ -2003,6 +2002,21 @@ impl P1RuntimeCoordinator {
         }
     }
 
+    #[inline]
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn pin_startup_restore_done(&self) -> Arc<AtomicBool> {
+        let map = pin_startup_restore_done_map();
+        let mut g = map.lock().unwrap_or_else(|p| p.into_inner());
+        Arc::clone(g.entry(self as *const Self as usize).or_insert_with(|| Arc::new(AtomicBool::new(false))))
+    }
+
+    pub(crate) fn input_hook_thread_mutex(&self) -> &Mutex<Option<DedicatedInputHookThread>> {
+        &self.input_hook_thread
+    }
+
     fn install_win32_hooks(&self) {
         let mut slot = self.input_hook_thread.lock().unwrap_or_else(|p| p.into_inner());
         if slot.is_some() { return; }
@@ -2025,6 +2039,9 @@ impl P1RuntimeCoordinator {
     }
     pub fn shutdown_and_flush(&self, is_os_shutdown: bool) {
         self.shutting_down.store(true, Ordering::Release);
+        if let Some(sched) = self.domain_sync_scheduler.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            sched.stop();
+        }
         if !self.probe_mode {
             crate::drive::stop();
             crate::lan::stop();
@@ -2033,6 +2050,7 @@ impl P1RuntimeCoordinator {
         self.overlay_host_running.store(false, Ordering::Release);
         self.overlay_watcher_gen.fetch_add(1, Ordering::AcqRel);
         self.uninstall_win32_hooks(is_os_shutdown);
+        self.keycast_worker.stop(is_os_shutdown);
         if let Ok(mut timer_slot) = runtime_inbound::input_bridges::aux_runtime()
             .mouse_remap_timer
             .lock()
@@ -2077,6 +2095,7 @@ impl P1RuntimeCoordinator {
 
         let _ = self.ledger.restore_all_tray_minimized_hwnds();
         self.ledger.force_flush_mirror(monotonic_ms());
+        let _ = crate::pin_ledger_bridge::persist_pin_session_on_shutdown(self);
 
         if let Some(ref cfg) = self.persisted_config {
             cfg.shutdown();
@@ -2117,6 +2136,23 @@ impl P1RuntimeCoordinator {
         }
         crate::settings_compat_rpc::flush_stats_ledger_to_disk(&self.data_dir, &self.stats);
     }
+
+    pub(crate) fn cleanup_probe_temp_dir(&self) {
+        runtime_inbound::input_bridges::cleanup_coordinator_aux_state(self);
+        if let Ok(mut g) = pin_startup_restore_done_map().lock() {
+            g.remove(&(self as *const Self as usize));
+        }
+        if let Ok(mut g) = self.probe_clip_dir.lock()
+            && let Some(dir) = g.take()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+fn pin_startup_restore_done_map() -> &'static Mutex<HashMap<usize, Arc<AtomicBool>>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, Arc<AtomicBool>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn sync_atomic_stats_from_config_store(config_store: &ConfigStore, stats: &AtomicInputStats) {
@@ -2138,13 +2174,18 @@ pub(crate) fn resolve_stats_persist_read_path(data_dir: &std::path::Path) -> Pat
 
 impl Drop for P1RuntimeCoordinator {
     fn drop(&mut self) {
+        if let Some(sched) = self.domain_sync_scheduler.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            sched.stop();
+        }
         self.uninstall_win32_hooks(false);
+        self.keycast_worker.stop(false);
         if let Ok(mut g) = self.gesture_runtime.lock()
             && let Some(rt) = g.take()
         {
             rt.stop(false);
         }
         self.arbitrator.clear_stream_sink();
+        self.cleanup_probe_temp_dir();
     }
 }
 

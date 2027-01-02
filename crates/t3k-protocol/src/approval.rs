@@ -36,7 +36,7 @@ pub struct ProposedAction {
     pub risk_note: String,
 }
 
-/// L3 非阻塞人类审批草案（队列上限 5、500ms 冷静延迟、自动 TTL 过期）。
+/// L3 非阻塞人类审批草案（队列上限 5、500ms 冷静延迟、自动 TTL 过期与目标/摘要绑定）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PendingActionDraft {
@@ -49,6 +49,10 @@ pub struct PendingActionDraft {
     pub calmdown_until_ms: u64,
     pub expires_at_ms: u64,
     pub status: ApprovalDraftStatus,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub bound_workflow_id: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub bound_payload_hash: Option<String>,
 }
 
 impl PendingActionDraft {
@@ -70,7 +74,30 @@ impl PendingActionDraft {
             calmdown_until_ms: now_ms.saturating_add(L3_APPROVAL_CALMDOWN_MS),
             expires_at_ms: now_ms.saturating_add(DEFAULT_L3_DRAFT_TTL_MS),
             status: ApprovalDraftStatus::PendingApproval,
+            bound_workflow_id: None,
+            bound_payload_hash: None,
         }
+    }
+
+    /// 绑定目标工作流 ID 与规范参数摘要，防止跨工作流越权或参数篡改重放。
+    pub fn with_binding(
+        mut self,
+        workflow_id: impl Into<String>,
+        payload_hash: impl Into<String>,
+    ) -> Self {
+        let wf = workflow_id.into();
+        let ph = payload_hash.into();
+        self.bound_workflow_id = if wf.trim().is_empty() {
+            None
+        } else {
+            Some(wf.trim().to_string())
+        };
+        self.bound_payload_hash = if ph.trim().is_empty() {
+            None
+        } else {
+            Some(ph.trim().to_string())
+        };
+        self
     }
 
     /// 检查当前是否仍处于 500ms 防误触冷静期内。
@@ -202,5 +229,175 @@ impl ApprovalDraftQueue {
     pub fn status_of(&mut self, draft_id: &str, now_ms: u64) -> Option<&PendingActionDraft> {
         self.sweep_expired(now_ms);
         self.drafts.iter().find(|d| d.draft_id == draft_id)
+    }
+
+    /// 原子校验并一次性消费已批准的 L3 草案（校验 `Approved && !expired`、`bound_workflow_id`/非泛化动作目标与 `bound_payload_hash`，成功后立即置为 `Executed` 防 120s 重放）。
+    pub fn consume_approved_draft(
+        &mut self,
+        draft_id: &str,
+        wf_id: &str,
+        payload_hash: &str,
+        now_ms: u64,
+    ) -> Result<(), ProtocolError> {
+        self.sweep_expired(now_ms);
+        let idx = self
+            .drafts
+            .iter()
+            .position(|d| d.draft_id == draft_id)
+            .ok_or_else(|| {
+                ProtocolError::new(
+                    ProtocolErrorCode::ApprovalExpired,
+                    format!("E_APPROVAL_REQUIRED: draft '{draft_id}' not found"),
+                )
+            })?;
+
+        let draft = &self.drafts[idx];
+        if draft.is_expired(now_ms) || draft.status == ApprovalDraftStatus::Expired {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::ApprovalExpired,
+                format!("E_APPROVAL_REQUIRED: draft '{draft_id}' has expired"),
+            ));
+        }
+        if draft.status != ApprovalDraftStatus::Approved {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::InvalidParams,
+                format!(
+                    "E_APPROVAL_REQUIRED: draft '{draft_id}' status is '{}' (expected 'approved')",
+                    draft.status.as_str()
+                ),
+            ));
+        }
+
+        let norm_wf = wf_id.trim();
+        if norm_wf.is_empty() || norm_wf == "workflow" {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::InvalidParams,
+                format!("E_APPROVAL_REQUIRED: invalid target workflow id '{wf_id}'"),
+            ));
+        }
+
+        if let Some(ref bound_wf) = draft.bound_workflow_id {
+            if bound_wf != norm_wf {
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::InvalidParams,
+                    format!(
+                        "E_APPROVAL_REQUIRED: draft '{draft_id}' is bound to workflow '{bound_wf}', not '{norm_wf}'"
+                    ),
+                ));
+            }
+        } else if !draft.actions.is_empty() {
+            let matches_action_target = draft.actions.iter().any(|a| {
+                let target = a.target.trim();
+                !target.is_empty() && target != "workflow" && target == norm_wf
+            });
+            if !matches_action_target {
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::InvalidParams,
+                    format!(
+                        "E_APPROVAL_REQUIRED: draft '{draft_id}' actions do not match workflow '{norm_wf}'"
+                    ),
+                ));
+            }
+        } else {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::InvalidParams,
+                format!("E_APPROVAL_REQUIRED: draft '{draft_id}' has no bound workflow or actions"),
+            ));
+        }
+
+        let Some(ref expected_hash) = draft.bound_payload_hash else {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::InvalidParams,
+                format!("E_APPROVAL_REQUIRED: draft '{draft_id}' missing bound payload hash"),
+            ));
+        };
+        if payload_hash.trim().is_empty() || expected_hash != payload_hash.trim() {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::InvalidParams,
+                format!("E_APPROVAL_REQUIRED: payload hash mismatch for draft '{draft_id}'"),
+            ));
+        }
+
+        self.drafts[idx].status = ApprovalDraftStatus::Executed;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_action(target: &str) -> ProposedAction {
+        ProposedAction {
+            kind: "workflow".to_string(),
+            target: target.to_string(),
+            command_preview: "run()".to_string(),
+            risk_note: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn consume_approved_draft_enforces_single_use_and_bindings() {
+        let mut q = ApprovalDraftQueue::new();
+        let d = PendingActionDraft::new(
+            "d-1",
+            100,
+            "tr-1",
+            "run wf",
+            vec![sample_action("wf.clean")],
+            1_000,
+        )
+        .with_binding("wf.clean", "hash-abc");
+        q.enqueue(d, 1_000).unwrap();
+
+        // PendingApproval 不可消费
+        assert!(q.consume_approved_draft("d-1", "wf.clean", "hash-abc", 1_600).is_err());
+
+        // 冷静期后批准
+        q.approve("d-1", 1_600).unwrap();
+
+        // 工作流不匹配拒绝（且不消耗状态）
+        assert!(q.consume_approved_draft("d-1", "wf.evil", "hash-abc", 1_700).is_err());
+        // 参数哈希不匹配拒绝（且不消耗状态）
+        assert!(q.consume_approved_draft("d-1", "wf.clean", "hash-tampered", 1_700).is_err());
+
+        // 合法首次消费成功并置 Executed
+        q.consume_approved_draft("d-1", "wf.clean", "hash-abc", 1_700).unwrap();
+        assert_eq!(q.status_of("d-1", 1_700).unwrap().status, ApprovalDraftStatus::Executed);
+
+        // 120s 内二次重放必被拒
+        assert!(q.consume_approved_draft("d-1", "wf.clean", "hash-abc", 2_000).is_err());
+    }
+
+    #[test]
+    fn consume_approved_draft_forbids_generic_workflow_fallback_target_and_missing_hash() {
+        let mut q = ApprovalDraftQueue::new();
+        // 无 bound_workflow_id 且 action.target 为泛化 "workflow"，虽有 hash 也必须拒绝匹配 "workflow" 或任意 wf_id
+        let d_generic = PendingActionDraft::new(
+            "d-gen",
+            100,
+            "tr-2",
+            "generic",
+            vec![sample_action("workflow")],
+            1_000,
+        )
+        .with_binding("", "hash-1");
+        q.enqueue(d_generic, 1_000).unwrap();
+        q.approve("d-gen", 1_600).unwrap();
+        assert!(q.consume_approved_draft("d-gen", "workflow", "hash-1", 1_700).is_err());
+        assert!(q.consume_approved_draft("d-gen", "wf.real", "hash-1", 1_700).is_err());
+
+        // 缺 bound_payload_hash 必拒
+        let d_no_hash = PendingActionDraft::new(
+            "d-nohash",
+            100,
+            "tr-3",
+            "no hash",
+            vec![sample_action("wf.real")],
+            1_000,
+        );
+        q.enqueue(d_no_hash, 1_000).unwrap();
+        q.approve("d-nohash", 1_600).unwrap();
+        assert!(q.consume_approved_draft("d-nohash", "wf.real", "hash-1", 1_700).is_err());
     }
 }

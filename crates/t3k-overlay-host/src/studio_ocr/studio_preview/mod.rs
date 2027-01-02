@@ -7,16 +7,21 @@
 //! 4. 左侧 6 栏检视抽屉（背景 / 运镜 / 光标 / 标注 / 音频 / 水印）+ 3 轨时间轴 + 非破坏性导出交付卡片；
 //! 5. 无头快照渲染入口 `StudioPreviewSnapshot` + `render_studio_preview_snapshot_to_d2d`。
 
+mod annot_cards;
+mod backdrop_thumbs;
 pub mod drawers;
 pub mod export_ui;
 pub mod frame_prefetch;
+pub mod inline_edit;
 pub mod input;
 mod input_actions;
+mod luxury_primitives;
 pub mod persistence;
 pub mod render;
 mod stage_render;
 pub mod timeline;
 pub mod video_decoder;
+mod waveform_cinema;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -31,8 +36,8 @@ use t3k_capture_record::{
     StudioAudioPlayer, StudioExportOptions, StudioPreviewCanvasDimensions,
     StudioRecoveryGateDecision, StudioRecoverySession, StudioRenderConfig,
     StudioRenderRecoveryPolicy, StudioSessionStore, StudioTimelineAnalyzer, StudioTimelineData,
-    StudioVideoClip, compute_safe_preview_canvas_size, render_studio_mesh_backdrop_bgra,
-    safe_clamp_f64, should_bypass_in_canvas_close_confirm,
+    StudioVideoClip, StudioZoomMode, compute_safe_preview_canvas_size, safe_clamp_f64,
+    should_bypass_in_canvas_close_confirm,
 };
 use t3k_graphics::RectI;
 use t3k_system::VisualThemeSnapshot;
@@ -63,9 +68,10 @@ use crate::theme_sync::{
     DwmBackdropCache, OverlayThemeHub, apply_overlay_rounded_corners,
 };
 
-use drawers::{BackdropCategory, DrawerTab};
+use backdrop_thumbs::StudioBackdropGpuBank;
+use drawers::{BackdropCategory, DrawerTab, collect_backdrop_page_items};
 use export_ui::{copy_file_hdrop_to_clipboard, default_export_stem};
-use frame_prefetch::StudioFramePrefetcher;
+use frame_prefetch::{PrefetchIdleUpgradeTracker, StudioFramePrefetcher};
 use input::{DragState, InlineTextEditState, get_hwnd_dpi_scale, now_ms, studio_preview_wnd_proc};
 use render::{
     compute_studio_hit_layout_with_scroll, create_bitmap_from_bgra8_direct,
@@ -73,7 +79,6 @@ use render::{
 };
 #[cfg(test)]
 use render::compute_studio_hit_layout;
-use stage_render::backdrop_preset_by_key;
 use timeline::TimelineUndoState;
 use video_decoder::{
     DecodedBgraFrame, StudioVideoDecoder, load_image_bgra_wic, spawn_background_media_loader,
@@ -94,8 +99,7 @@ struct StudioGpuCache {
     last_epoch: u64,
     preview_bmp: Option<(u64, u32, u32, ID2D1Bitmap)>,
     thumb_bmps: Vec<(f64, ID2D1Bitmap)>,
-    custom_bg_bmp: Option<(String, ID2D1Bitmap)>,
-    preset_bg_bmp: Option<(String, ID2D1Bitmap)>,
+    backdrop_bank: StudioBackdropGpuBank,
     watermark_bmp: Option<(String, ID2D1Bitmap)>,
 }
 
@@ -120,8 +124,7 @@ pub(crate) fn release_studio_gpu_resources_for_hwnd(hwnd_raw: usize) {
         cache.last_epoch = 0;
         cache.preview_bmp = None;
         cache.thumb_bmps.clear();
-        cache.custom_bg_bmp = None;
-        cache.preset_bg_bmp = None;
+        cache.backdrop_bank.clear();
         cache.watermark_bmp = None;
     });
 }
@@ -271,6 +274,8 @@ pub struct StudioPreviewWindow {
     pub(crate) drawer_collapsed: bool,
     pub(crate) drawer_scroll_y: f32,
     pub(crate) backdrop_category: BackdropCategory,
+    pub(crate) backdrop_page: usize,
+    pub(crate) hover_changed_ms: u64,
     pub(crate) selected_clip_idx: Option<usize>,
     pub(crate) selected_zoom_idx: Option<usize>,
     pub(crate) selected_annot_idx: Option<usize>,
@@ -300,11 +305,23 @@ pub struct StudioPreviewWindow {
     pub(crate) pending_worker_events: Arc<Mutex<Vec<WorkerWakeEvent>>>,
     pub(crate) bg_loader_handle: Option<JoinHandle<()>>,
     pub(crate) frame_prefetcher: Option<StudioFramePrefetcher>,
+    pub(crate) prefetch_upgrade_tracker: PrefetchIdleUpgradeTracker,
     pub(crate) has_active_timers: bool,
     pub(crate) session_exported_paths: HashSet<String>,
     pub(crate) recovery_dirty_since_ms: Option<u64>,
     pub(crate) active_snap_kept_sec: Option<f64>,
     pub(crate) last_synced_source_sec: f64,
+    pub(crate) baked_frames: Vec<t3k_capture_record::StudioEvaluatedFrame>,
+    pub(crate) baked_fps: u32,
+    pub(crate) baked_dirty: bool,
+}
+
+/// 准备栏单次录屏会话覆写参数（优先级高于 `/recording/studio*` 持久化默认）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StudioSessionLaunchOverrides {
+    pub zoom_mode: i32,
+    pub typing_auto_zoom: bool,
+    pub show_click_effects: bool,
 }
 
 impl Default for StudioPreviewWindow {
@@ -353,6 +370,8 @@ impl Default for StudioPreviewWindow {
             drawer_collapsed: false,
             drawer_scroll_y: 0.0,
             backdrop_category: BackdropCategory::All,
+            backdrop_page: 0,
+            hover_changed_ms: 0,
             selected_clip_idx: Some(0),
             selected_zoom_idx: None,
             selected_annot_idx: None,
@@ -382,11 +401,15 @@ impl Default for StudioPreviewWindow {
             pending_worker_events: Arc::new(Mutex::new(Vec::new())),
             bg_loader_handle: None,
             frame_prefetcher: None,
+            prefetch_upgrade_tracker: PrefetchIdleUpgradeTracker::default(),
             has_active_timers: false,
             session_exported_paths: HashSet::new(),
             recovery_dirty_since_ms: None,
             active_snap_kept_sec: None,
             last_synced_source_sec: -1.0,
+            baked_frames: Vec::new(),
+            baked_fps: 60,
+            baked_dirty: true,
         }
     }
 }
@@ -413,6 +436,25 @@ impl StudioPreviewWindow {
         source_height: u32,
         fast_preview: bool,
         recorded_timeline: Option<StudioTimelineData>,
+    ) {
+        self.open_session_with_timeline_and_options(
+            raw_video_path,
+            source_width,
+            source_height,
+            fast_preview,
+            recorded_timeline,
+            None,
+        );
+    }
+
+    pub fn open_session_with_timeline_and_options(
+        &mut self,
+        raw_video_path: impl Into<String>,
+        source_width: u32,
+        source_height: u32,
+        fast_preview: bool,
+        recorded_timeline: Option<StudioTimelineData>,
+        session_opts: Option<StudioSessionLaunchOverrides>,
     ) {
         let gen_tok = self.generation_token.fetch_add(1, Ordering::AcqRel) + 1;
         self.stop_frame_prefetcher();
@@ -450,6 +492,17 @@ impl StudioPreviewWindow {
 
         self.export_name = default_export_stem(&self.raw_video_path);
         persistence::hydrate_studio_export_prefs_from_config(self);
+        persistence::hydrate_studio_render_config_from_config(self);
+        if let Some(opts) = session_opts {
+            self.render_config.zoom_mode = match opts.zoom_mode {
+                0 => StudioZoomMode::None,
+                1 => StudioZoomMode::Zoom2D,
+                _ => StudioZoomMode::Motion3D,
+            };
+            self.render_config.auto_zoom_enabled = opts.zoom_mode != 0;
+            self.render_config.typing_auto_zoom = opts.typing_auto_zoom;
+            self.render_config.show_click_ripple = opts.show_click_effects;
+        }
         if self.export_dir.trim().is_empty() {
             self.export_dir = self.resolve_effective_export_dir().display().to_string();
         }
@@ -481,17 +534,23 @@ impl StudioPreviewWindow {
         self.timeline.source_height = self.source_height;
         self.ensure_default_clip();
 
-        // 若采集到了真实点击轨迹且尚未有手动运镜段，自动聚类生成平滑运镜关键帧
+        // 若采集到了真实点击/打字轨迹且尚未有手动运镜段，自动聚类生成平滑运镜关键帧（含 4 档防顶部裁切）
         if self.render_config.auto_zoom_enabled
+            && self.render_config.zoom_mode != StudioZoomMode::None
             && self.timeline.zoom_segments.is_empty()
-            && !self.timeline.click_events.is_empty()
+            && (!self.timeline.click_events.is_empty()
+                || (self.render_config.typing_auto_zoom && !self.timeline.focus_events.is_empty()))
         {
-            self.timeline.zoom_segments = StudioTimelineAnalyzer::build_auto_zoom_segments(
-                &self.timeline,
-                self.render_config.default_zoom_factor,
-                self.render_config.auto_zoom_sensitivity,
-            );
+            self.timeline.zoom_segments =
+                StudioTimelineAnalyzer::build_auto_zoom_segments_with_options(
+                    &self.timeline,
+                    self.render_config.default_zoom_factor,
+                    self.render_config.typing_auto_zoom,
+                    self.render_config.auto_zoom_sensitivity,
+                );
         }
+        self.baked_dirty = true;
+        self.ensure_baked_frames_current();
 
         // 确保 HWND 存在并强制重建 TIMER_PLAYBACK_ID / TIMER_STABILITY_ID（彻底根治二次打开死锁！）
         self.ensure_studio_hwnd();
@@ -572,16 +631,93 @@ impl StudioPreviewWindow {
         self.audio_player
             .sync_playback(self.playing, src_sec, eff_speed, force_seek || jumped);
 
-        if let Some(ref pf) = self.frame_prefetcher {
-            pf.request_src_sec(src_sec);
+        let prefer_proxy = self.playing || self.drag_state != DragState::None;
+        if prefer_proxy {
+            self.prefetch_upgrade_tracker
+                .mark_proxy_activity(src_sec, now_ms());
         } else {
-            let _ = self.decoder.decode_frame_at_sec(src_sec);
+            self.prefetch_upgrade_tracker.mark_hires_satisfied();
         }
+        if let Some(ref pf) = self.frame_prefetcher {
+            pf.request_src_sec_tiered(src_sec, prefer_proxy);
+        } else {
+            let _ = self.decoder.decode_frame_at_sec_tiered(src_sec, prefer_proxy);
+        }
+    }
+
+    /// 若预烘焙弹簧帧缓存已脏，重新运行 `StudioTimelineAnalyzer::bake_evaluated_frames`。
+    pub(crate) fn ensure_baked_frames_current(&mut self) {
+        if !self.baked_dirty && !self.baked_frames.is_empty() {
+            return;
+        }
+        let mut tl = self.timeline.clone();
+        tl.source_width = self.source_width.max(16);
+        tl.source_height = self.source_height.max(16);
+        let fallback_ms = (self.kept_duration_sec() * 1000.0).round().max(1.0) as i64;
+        if tl.duration_ms <= 0 {
+            tl.duration_ms = fallback_ms;
+        }
+        let fps = self.baked_fps.clamp(24, 120);
+        self.baked_frames =
+            StudioTimelineAnalyzer::bake_evaluated_frames(&tl, &self.render_config, fps);
+        self.baked_dirty = false;
+    }
+
+    /// 按源视频时间戳在缓存 `baked_frames` 中 O(1)/O(log N) 采样对应物理帧态。
+    pub(crate) fn sample_baked_frame_at_ms(
+        &self,
+        source_ms: i64,
+    ) -> Option<t3k_capture_record::StudioEvaluatedFrame> {
+        if self.baked_frames.is_empty() {
+            return None;
+        }
+        let fps = self.baked_fps.clamp(24, 120) as f64;
+        let step_ms = (1000.0 / fps).max(1.0);
+        let approx = ((source_ms.max(0) as f64) / step_ms).round() as usize;
+        if approx < self.baked_frames.len()
+            && (self.baked_frames[approx].pts_ms - source_ms).abs() as f64 <= step_ms
+        {
+            return Some(self.baked_frames[approx].clone());
+        }
+        let idx = self
+            .baked_frames
+            .partition_point(|f| f.pts_ms <= source_ms)
+            .saturating_sub(1)
+            .min(self.baked_frames.len().saturating_sub(1));
+        Some(self.baked_frames[idx].clone())
+    }
+
+    /// `P1-D4`: 保留全部 `manual_inserted == true` 手动段并重算自动运镜段，立即标脏触发重烘焙。
+    pub(crate) fn rebuild_auto_zoom_segments_preserving_manual(&mut self) {
+        self.timeline.zoom_segments.retain(|seg| seg.manual_inserted);
+        if self.render_config.auto_zoom_enabled
+            && self.render_config.zoom_mode != StudioZoomMode::None
+            && (!self.timeline.click_events.is_empty()
+                || (self.render_config.typing_auto_zoom && !self.timeline.focus_events.is_empty()))
+        {
+            let auto_segs = StudioTimelineAnalyzer::build_auto_zoom_segments_with_options(
+                &self.timeline,
+                self.render_config.default_zoom_factor,
+                self.render_config.typing_auto_zoom,
+                self.render_config.auto_zoom_sensitivity,
+            );
+            for cand in auto_segs {
+                let overlaps_manual = self.timeline.zoom_segments.iter().any(|m| {
+                    m.manual_inserted && cand.start_ms < m.end_ms && cand.end_ms > m.start_ms
+                });
+                if !overlaps_manual {
+                    self.timeline.zoom_segments.push(cand);
+                }
+            }
+            self.timeline.zoom_segments.sort_by_key(|s| s.start_ms);
+        }
+        self.baked_dirty = true;
     }
 
     /// 标记编辑已变脏并重设 500ms 自动保存防抖时间戳（`#556`）。
     pub(crate) fn mark_dirty_for_autosave(&mut self) {
         self.has_unsaved_edits = true;
+        self.baked_dirty = true;
         self.recovery_dirty_since_ms = Some(now_ms());
     }
 
@@ -629,6 +765,7 @@ impl StudioPreviewWindow {
         let dpi = (s * 96.0).round() as u32;
         let ui_scale = compute_effective_ui_scale(Some(hwnd));
         let pal = resolve_studio_ui_palette();
+        self.ensure_baked_frames_current();
         let snap = self.to_snapshot();
         let hovered = self.hovered_part;
         let selected_clip = self.selected_clip_idx;
@@ -637,6 +774,7 @@ impl StudioPreviewWindow {
         let hover_sec = self.hover_timeline_sec;
         let inline_target = self.inline_edit.target;
         let inline_buf = self.inline_edit.buffer.clone();
+        let inline_sel = self.inline_edit.selection_range();
         let can_undo = !self.undo_stack.is_empty();
         let can_redo = !self.redo_stack.is_empty();
         let drawer_scroll_y = self.drawer_scroll_y;
@@ -644,6 +782,24 @@ impl StudioPreviewWindow {
         let frame_opt = self.decoder.cached_frame.clone();
         let custom_bg_path = self.render_config.custom_background_path.clone();
         let preset_bg_key = self.render_config.background_preset_key.clone();
+        let bg_blur_px = self.render_config.background_blur;
+        let (visible_thumb_ids, _, _) =
+            collect_backdrop_page_items(self.backdrop_category, self.backdrop_page);
+        let coach_anim_sec = if matches!(
+            hovered,
+            HoverPart::TimelineSplit
+                | HoverPart::TimelineDelete
+                | HoverPart::TimelineClipSpeed
+                | HoverPart::TimelineUndo
+                | HoverPart::TimelineRedo
+                | HoverPart::TimelineAddMark
+                | HoverPart::TimelineAddZoom
+        ) {
+            let elapsed_ms = now_ms().saturating_sub(self.hover_changed_ms);
+            (elapsed_ms >= 160).then_some((elapsed_ms.saturating_sub(160) as f32) * 0.001)
+        } else {
+            None
+        };
         let wm_path = self.render_config.watermark.image_path_utf8.clone();
         let thumb_entries = self.decoder.thumbnails.clone();
         let hwnd_key = self.hwnd_raw;
@@ -665,8 +821,7 @@ impl StudioPreviewWindow {
                 last_epoch,
                 preview_bmp,
                 thumb_bmps,
-                custom_bg_bmp,
-                preset_bg_bmp,
+                backdrop_bank,
                 watermark_bmp,
             } = &mut *cache;
             let gfx = gfx.as_ref().ok_or("missing SharedGraphics")?;
@@ -681,8 +836,7 @@ impl StudioPreviewWindow {
                     *last_epoch = epoch;
                     *preview_bmp = None;
                     thumb_bmps.clear();
-                    *custom_bg_bmp = None;
-                    *preset_bg_bmp = None;
+                    backdrop_bank.clear();
                     *watermark_bmp = None;
                 }
                 if let Some(ref f) = frame_opt {
@@ -719,41 +873,14 @@ impl StudioPreviewWindow {
                         *preview_bmp = Some((stamp, f.width, f.height, bmp));
                     }
                 }
-                if !custom_bg_path.is_empty() {
-                    let need = custom_bg_bmp
-                        .as_ref()
-                        .is_none_or(|(p, _)| *p != custom_bg_path);
-                    if need
-                        && let Some((w, h, buf)) = load_image_bgra_wic(&custom_bg_path)
-                        && let Some(bmp) = create_bitmap_from_bgra8_direct(rt, w, h, &buf)
-                    {
-                        *custom_bg_bmp = Some((custom_bg_path.clone(), bmp));
-                    }
-                } else {
-                    *custom_bg_bmp = None;
-                    // 49 款官方 SSOT 缓存位图（21 张壁纸经 WIC 加载 + 28 款程序化流体渐变同源渲染）
-                    let resolved = backdrop_preset_by_key(&preset_bg_key);
-                    let need_preset = preset_bg_bmp
-                        .as_ref()
-                        .is_none_or(|(k, _)| k != resolved.key);
-                    if need_preset {
-                        let loaded_wp = if !resolved.wallpaper_filename.is_empty() {
-                            persistence::resolve_wallpaper_file_path(resolved.wallpaper_filename)
-                                .and_then(|p| load_image_bgra_wic(&p.display().to_string()))
-                        } else {
-                            None
-                        };
-                        let bg_opt = loaded_wp.or_else(|| {
-                            render_studio_mesh_backdrop_bgra(&resolved.mesh_spec, 320, 180)
-                                .map(|img| (img.width(), img.height(), img.as_bytes().to_vec()))
-                        });
-                        if let Some((bw, bh, buf)) = bg_opt
-                            && let Some(bmp) = create_bitmap_from_bgra8_direct(rt, bw, bh, &buf)
-                        {
-                            *preset_bg_bmp = Some((resolved.key.to_string(), bmp));
-                        }
-                    }
+                // 1. 懒加载并上传当前分页 28 枚真实 64x64 背景缩略图
+                if !snap.drawer_collapsed && snap.active_drawer == DrawerTab::Background {
+                    backdrop_bank.ensure_thumbs_uploaded(rt, &visible_thumb_ids);
                 }
+                // 2. 构建/命中带真实 bg_blur 景深虚化的舞台完整背景位图
+                let stage_bg_bmp = backdrop_bank
+                    .get_or_upload_stage_bg(rt, &preset_bg_key, &custom_bg_path, bg_blur_px)
+                    .cloned();
                 if !wm_path.is_empty() {
                     let need = watermark_bmp.as_ref().is_none_or(|(p, _)| *p != wm_path);
                     if need
@@ -783,10 +910,11 @@ impl StudioPreviewWindow {
                     &snap,
                     &lo,
                     preview_bmp.as_ref().map(|(_, _, _, b)| b),
-                    custom_bg_bmp.as_ref().map(|(_, b)| b),
-                    preset_bg_bmp.as_ref().map(|(_, b)| b),
+                    None,
+                    stage_bg_bmp.as_ref(),
                     watermark_bmp.as_ref().map(|(_, b)| b),
                     thumb_bmps,
+                    &backdrop_bank.thumb_bmps,
                     &hovered,
                     selected_clip,
                     selected_zoom,
@@ -794,8 +922,10 @@ impl StudioPreviewWindow {
                     hover_sec,
                     inline_target,
                     &inline_buf,
+                    inline_sel,
                     can_undo,
                     can_redo,
+                    coach_anim_sec,
                 );
             })
         });
@@ -1217,13 +1347,33 @@ pub fn open_studio_session_unlocked(
     fast_preview: bool,
     recorded_timeline: Option<StudioTimelineData>,
 ) -> usize {
+    open_studio_session_with_options_unlocked(
+        raw_video_path,
+        source_width,
+        source_height,
+        fast_preview,
+        recorded_timeline,
+        None,
+    )
+}
+
+/// 携带准备栏会话覆写的演播室打开入口（供 `stop_flow.rs` 传入当次 `zoom_mode`/`typing_auto_zoom`/`show_click_effects`）。
+pub fn open_studio_session_with_options_unlocked(
+    raw_video_path: impl Into<String>,
+    source_width: u32,
+    source_height: u32,
+    fast_preview: bool,
+    recorded_timeline: Option<StudioTimelineData>,
+    session_opts: Option<StudioSessionLaunchOverrides>,
+) -> usize {
     let hwnd_raw = if let Ok(mut studio) = global_studio_preview().lock() {
-        studio.open_session_with_timeline(
+        studio.open_session_with_timeline_and_options(
             raw_video_path,
             source_width,
             source_height,
             fast_preview,
             recorded_timeline,
+            session_opts,
         );
         studio.hwnd_raw
     } else {
@@ -1654,15 +1804,66 @@ mod tests {
         );
         assert_eq!(t3k_capture_record::STUDIO_BACKDROP_PRESETS.len(), 49);
 
-        // 切换自动字幕绝不插入假占位文案
+        // 切换自动字幕：无论静音还是仅含音频峰值，无真实 ASR 文本时绝不插入 [Voice #N] 假占位字幕
         win.timeline.captions.clear();
+        win.timeline.audio_waveform_peaks.clear();
         win.execute_drawer_action(
             HWND::default(),
             drawers::DrawerAction::ToggleAutoCaptions,
             render::rect_xywh(0.0, 0.0, 100.0, 28.0),
             10.0,
         );
-        assert!(win.timeline.captions.is_empty(), "禁止插入假占位字幕文案");
+        assert!(win.timeline.captions.is_empty(), "纯静音或无音频轨道禁止插入假占位字幕");
+
+        // 即使存在音频波形峰值，无真实 ASR 转写结果时也必须保持 captions 为空，绝不造假文案
+        win.render_config.auto_captions_enabled = false;
+        win.timeline.duration_ms = 2000;
+        win.timeline.audio_waveform_peaks = vec![0.0, 0.0, 0.25, 0.30, 0.28, 0.0, 0.0, 0.22, 0.26, 0.0];
+        win.execute_drawer_action(
+            HWND::default(),
+            drawers::DrawerAction::ToggleAutoCaptions,
+            render::rect_xywh(0.0, 0.0, 100.0, 28.0),
+            10.0,
+        );
+        assert!(
+            win.timeline.captions.is_empty(),
+            "无真实 ASR 转写文本时不得插入 [Voice #N] 等假占位字幕"
+        );
+
+        // 仅当存在真实字幕条目时，开启自动字幕并导出 .srt 侧车才会按 cut_segments 裁剪映射写出
+        let srt_dir = std::env::temp_dir().join(format!("t3k_preview_srt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&srt_dir);
+        std::fs::create_dir_all(&srt_dir).unwrap();
+        let srt_path = srt_dir.join("real_captions.srt");
+        win.timeline.captions = vec![
+            t3k_capture_record::StudioCaptionSegment {
+                start_ms: 200,
+                end_ms: 900,
+                text: "真实语音转写句子".to_string(),
+            },
+            t3k_capture_record::StudioCaptionSegment {
+                start_ms: 1100,
+                end_ms: 1800,
+                text: "剪掉的段落".to_string(),
+            },
+        ];
+        let cuts = vec![t3k_capture_record::StudioCutSegment {
+            start_ms: 1000,
+            end_ms: 2000,
+            speed_factor: 0.0,
+            enabled: true,
+        }];
+        assert!(t3k_capture_record::StudioTimelineAnalyzer::export_srt_file(
+            &srt_path,
+            &win.timeline.captions,
+            &cuts
+        ));
+        let srt_bytes = std::fs::read(&srt_path).unwrap();
+        let srt_text = String::from_utf8_lossy(&srt_bytes);
+        assert!(srt_text.contains("真实语音转写句子"));
+        assert!(!srt_text.contains("剪掉的段落"));
+        assert!(!srt_text.contains("[Voice #"));
+        let _ = std::fs::remove_dir_all(&srt_dir);
     }
 
     #[test]
@@ -1727,5 +1928,96 @@ mod tests {
         assert!((win.export_percent - 0.0).abs() < 1e-6);
         assert!(win.export_toast_text.is_empty());
         assert!(win.visible);
+    }
+
+    #[test]
+    fn studio_luxury_parity_pagination_18_annots_real_blur_and_views() {
+        // 1. 49 款背景分页契约：每页 28 槽，总计 2 页，全 49 款无遗漏
+        let (p0, idx0, total) = drawers::collect_backdrop_page_items(BackdropCategory::All, 0);
+        let (p1, idx1, total1) = drawers::collect_backdrop_page_items(BackdropCategory::All, 1);
+        assert_eq!(total, 2);
+        assert_eq!(total1, 2);
+        assert_eq!(idx0, 0);
+        assert_eq!(idx1, 1);
+        assert_eq!(p0.len(), 28);
+        assert_eq!(p1.len(), 21);
+        assert_eq!(p0.len() + p1.len(), t3k_capture_record::STUDIO_BACKDROP_PRESETS.len());
+
+        // 2. 18 款标注可视化微缩卡片布局完整暴露
+        let mut snap = StudioPreviewSnapshot::demo();
+        snap.active_drawer = DrawerTab::Annotations;
+        let lo = compute_studio_hit_layout(1280.0, 780.0, &snap);
+        let annot_count = lo
+            .drawer
+            .controls
+            .iter()
+            .filter(|c| matches!(c.action, drawers::DrawerAction::SelectAnnotTool(_)))
+            .count();
+        assert_eq!(annot_count, 18, "Annotations gallery must expose all 18 visual cards");
+
+        // 3. 真实背景模糊生效：blur=0 与 blur=24 的像素必须明显不同
+        let (_, _, raw_clear) =
+            backdrop_thumbs::build_stage_backdrop_bgra("blossom_silk", "", 0.0).unwrap();
+        let (_, _, raw_blur) =
+            backdrop_thumbs::build_stage_backdrop_bgra("blossom_silk", "", 24.0).unwrap();
+        assert_eq!(raw_clear.len(), raw_blur.len());
+        let diff_sum: u64 = raw_clear
+            .iter()
+            .zip(raw_blur.iter())
+            .step_by(17)
+            .map(|(&a, &b)| (a as i32 - b as i32).unsigned_abs() as u64)
+            .sum();
+        assert!(diff_sum > 2000, "background_blur must genuinely blur stage backdrop (diff={diff_sum})");
+
+        // 4. 离屏渲染验证：浅色+18款标注卡片、高定导出弹窗、双环光学快门准备卡
+        if let Ok(out_dir_str) = std::env::var("T3K_STUDIO_AUDIT_OUT_DIR") {
+            let out_dir = PathBuf::from(out_dir_str);
+            let _ = std::fs::create_dir_all(&out_dir);
+            struct AuditComGuard(bool);
+            impl Drop for AuditComGuard {
+                fn drop(&mut self) {
+                    if self.0 {
+                        unsafe { CoUninitialize() };
+                    }
+                }
+            }
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            let _cg = AuditComGuard(hr.is_ok());
+            let gfx = SharedGraphics::new().expect("SharedGraphics::new failed");
+
+            let render_and_save = |filename: &str, dark: bool, s: &StudioPreviewSnapshot| {
+                crate::visual_snapshot::apply_snapshot_theme(
+                    dark,
+                    t3k_system::SurfaceMaterialKind::Solid,
+                    "solid",
+                );
+                let img = crate::visual_snapshot::render_d2d_offscreen_premul(&gfx, 1280, 780, |rt| {
+                    let _ = render_studio_preview_snapshot_to_d2d(
+                        &gfx,
+                        rt,
+                        rect_f(0.0, 0.0, 1280.0, 780.0),
+                        s,
+                    );
+                })
+                .expect("offscreen render failed");
+                crate::visual_snapshot::save_image_png(&img, &out_dir.join(filename))
+                    .expect("save png failed");
+            };
+
+            let mut s_light = StudioPreviewSnapshot::demo();
+            s_light.active_drawer = DrawerTab::Annotations;
+            s_light.render_config.background_preset_key = "sunlit_cream".to_string();
+            s_light.render_config.background_blur = 14.0;
+            render_and_save("studio_light_annot18.png", false, &s_light);
+
+            let mut s_modal = StudioPreviewSnapshot::demo();
+            s_modal.export_modal_open = true;
+            render_and_save("studio_dark_export_modal.png", true, &s_modal);
+
+            let mut s_prep = StudioPreviewSnapshot::demo();
+            s_prep.preparing_session = true;
+            s_prep.anim_time_sec = 1.1;
+            render_and_save("studio_dark_preparing.png", true, &s_prep);
+        }
     }
 }

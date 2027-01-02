@@ -11,15 +11,20 @@ description = "Tools3000 纯 Rust 2024 系统原生浮层全家桶（Toast/粘�
 name = "t3k_overlays"
 crate-type = ["rlib"]
 
+[features]
+default = ["full"]
+client = []
+full = ["dep:t3k-graphics"]
+
 [dependencies]
-t3k-graphics = { path = "../t3k-graphics" }
+t3k-graphics = { path = "../t3k-graphics", optional = true }
 t3k-system = { path = "../t3k-system" }
 t3k-logging = { path = "../t3k-logging" }
 t3k-config = { path = "../t3k-config" }
 t3k-extension-sdk = { path = "../t3k-extension-sdk" }
 serde.workspace = true
 serde_json.workspace = true
-windows = { package = "windows", version = "0.101.0", features = [
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",

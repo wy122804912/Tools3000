@@ -26,7 +26,7 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::LibraryLoader::{
-    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::core::{BOOL, GUID, HRESULT, Interface, PCSTR, PCWSTR, PWSTR};
 
@@ -109,10 +109,8 @@ fn load_system32_dll(name: &str) -> Option<HMODULE> {
     if let Ok(existing) = unsafe { GetModuleHandleW(PCWSTR(wide.as_ptr())) } {
         return Some(existing);
     }
-    // SAFETY: 优先 LOAD_LIBRARY_SEARCH_SYSTEM32 防止 DLL 劫持，缺失返回 Err 无损降级。
-    unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
-        .or_else(|_| unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) })
-        .ok()
+    // SAFETY: 强制 LOAD_LIBRARY_SEARCH_SYSTEM32 防止 DLL 劫持，缺失返回 Err 无损降级。
+    unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()
 }
 
 unsafe fn resolve_proc<T>(module: HMODULE, sym: &CStr) -> Option<T> {

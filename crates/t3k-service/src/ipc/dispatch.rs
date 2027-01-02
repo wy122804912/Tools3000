@@ -3,7 +3,7 @@
 //! 100% 协议兼容 `src/service/main.cpp`、`src/cli/src/pipe_client.rs` 与 `src/search/SearchPlugin.cpp`，
 //! 并全面启用按 `client_sid` 分桶隔离的 `ViewportSessionStore` / `QueryEpochRegistry` / `HistoryRegistry`。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -57,7 +57,7 @@ use crate::query::history::HistoryRegistry;
 use crate::query::viewport::ViewportSessionStore;
 use crate::win_utils::{
     current_epoch_ms, detect_system_or_db_on_rotational_hdd, monotonic_tick_ms,
-    query_self_memory_usage,
+    query_self_memory_usage, query_volume_physical_disk_number,
 };
 
 /// RAII 在途用户查询计数守卫：所有查询入口进入时递增 `in_flight_user_queries`，退场自动递减。
@@ -495,13 +495,25 @@ impl ServiceRuntimeState {
     }
 
     /// 评估当前查询放行状态（Partial-Ready + 外部卷合并）。
-    pub fn evaluate_readiness(&self, requested_drives: &[char]) -> crate::index::exclude_store::PartialQueryReadiness {
+    pub fn evaluate_readiness(
+        &self,
+        requested_drives: &[char],
+    ) -> crate::index::exclude_store::PartialQueryReadiness {
+        self.evaluate_readiness_for_client(requested_drives, "")
+    }
+
+    /// 按 `client_sid` 评估当前查询放行状态（外部卷仅计入属于该客户端 SID 的卷）。
+    pub fn evaluate_readiness_for_client(
+        &self,
+        requested_drives: &[char],
+        client_sid: &str,
+    ) -> crate::index::exclude_store::PartialQueryReadiness {
         let vols = self.snapshot_volumes();
         let mut infos = Vec::new();
         let mut any_external_ready = false;
         for v in &vols {
             if v.is_external_folder {
-                if v.is_ready_for_query() {
+                if v.is_owned_by_sid(client_sid) && v.is_ready_for_query() {
                     any_external_ready = true;
                 }
                 continue;
@@ -605,6 +617,21 @@ pub fn is_action_allowed_during_init(action: &str) -> bool {
     ) || is_folder_index_pipe_action(action)
 }
 
+/// 判断 action 是否属于 SYSTEM 服务边界下必须具备管理员或 SYSTEM 特权的控制/写指令。
+pub fn is_privileged_control_action(action: &str) -> bool {
+    matches!(
+        action,
+        "shutdown"
+            | "rebuild"
+            | "reindex"
+            | "updateIndexExcludeDrives"
+            | "updateMemoryPolicy"
+            | "trimMemory"
+            | "saveSnapshot"
+            | "syncVolumes"
+    )
+}
+
 /// 主入口：处理单帧客户端请求字节并返回容错 UTF-8 JSON 响应体。
 pub fn dispatch_pipe_request_bytes(
     state: &Arc<ServiceRuntimeState>,
@@ -657,7 +684,7 @@ pub fn dispatch_pipe_request(
                 pre_drives = normalize_drive_json(d);
             }
         }
-        let readiness = state.evaluate_readiness(&pre_drives);
+        let readiness = state.evaluate_readiness_for_client(&pre_drives, &auth.client_sid);
         if !allowed_during_init && !readiness.allow_query {
             let drives_arr: Vec<Value> = readiness
                 .indexing_drives
@@ -691,6 +718,16 @@ pub fn dispatch_pipe_request(
             });
         }
 
+        if auth.is_system_service_boundary()
+            && is_privileged_control_action(act)
+            && !auth.is_privileged_admin_or_system()
+        {
+            return json!({
+                "success": false,
+                "error": "access denied: administrator privilege required"
+            });
+        }
+
         // 7 条外部文件夹协议（airgap_mode 严禁挂载远程 UNC/网络共享路径）
         if is_folder_index_pipe_action(act) && state.is_airgap_mode() {
             let candidate_path = req
@@ -708,6 +745,7 @@ pub fn dispatch_pipe_request(
         if let Some(folder_resp) = try_handle_folder_index_action(
             act,
             req,
+            auth,
             &state.volumes,
             &state.folder_staging,
             || {
@@ -735,6 +773,15 @@ fn handle_named_action(
     auth: &PipeClientAuthSession,
     is_external: bool,
 ) -> Value {
+    if auth.is_system_service_boundary()
+        && is_privileged_control_action(act)
+        && !auth.is_privileged_admin_or_system()
+    {
+        return json!({
+            "success": false,
+            "error": "access denied: administrator privilege required"
+        });
+    }
     let client_sid = auth.client_sid.as_str();
     match act {
         "cancel" => {
@@ -748,13 +795,18 @@ fn handle_named_action(
             let mut combined_gen = 0u64;
             let mut total_records = 0u64;
             for v in &vols {
+                if v.is_external_folder && !v.is_owned_by_sid(client_sid) {
+                    continue;
+                }
                 combined_gen = combined_gen
                     .wrapping_add(v.index_generation())
                     .wrapping_add(v.pending_usn_change_count() as u64);
                 total_records += v.file_count() as u64;
             }
             let ready = state.search_index_ready.load(Ordering::Acquire)
-                || state.evaluate_readiness(&[]).allow_query;
+                || state
+                    .evaluate_readiness_for_client(&[], client_sid)
+                    .allow_query;
             json!({
                 "success": true,
                 "running": true,
@@ -1225,8 +1277,71 @@ fn handle_named_action(
     }
 }
 
+/// 将待建库本地卷按介质与物理磁盘号分组：
+/// - 非机械盘（SSD/NVMe）：每卷独立一组全并发建库；
+/// - 机械旋转硬盘：按物理磁盘编号合并为同盘串行组，严禁同机械盘多分区并发争抢磁头。
+pub(crate) fn group_volumes_for_bootstrap<F>(
+    vols: Vec<Arc<VolumeIndex>>,
+    resolve_disk_num: F,
+) -> Vec<(String, bool, Vec<Arc<VolumeIndex>>)>
+where
+    F: Fn(&VolumeIndex) -> Option<u32>,
+{
+    let mut groups: Vec<(String, bool, Vec<Arc<VolumeIndex>>)> = Vec::new();
+    let mut hdd_by_disk: BTreeMap<u32, Vec<Arc<VolumeIndex>>> = BTreeMap::new();
+
+    for vol in vols {
+        if vol.is_rotational_disk() {
+            let disk_id = resolve_disk_num(&vol).unwrap_or(u32::MAX);
+            hdd_by_disk.entry(disk_id).or_default().push(vol);
+        } else {
+            groups.push((vol.desc.volume_key.clone(), false, vec![vol]));
+        }
+    }
+
+    for (disk_id, disk_vols) in hdd_by_disk {
+        let label = if disk_id == u32::MAX {
+            "hdd-unknown".to_string()
+        } else {
+            format!("hdd-disk-{disk_id}")
+        };
+        groups.push((label, true, disk_vols));
+    }
+    groups
+}
+
+struct ScopedBackgroundIoPriority(bool);
+
+impl ScopedBackgroundIoPriority {
+    fn enter(enable: bool) -> Self {
+        if enable {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+            };
+            let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }
+                .is_ok();
+            Self(ok)
+        } else {
+            Self(false)
+        }
+    }
+}
+
+impl Drop for ScopedBackgroundIoPriority {
+    fn drop(&mut self) {
+        if self.0 {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END,
+            };
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+            }
+        }
+    }
+}
+
 /// 启动期自动发现并加载本机固定卷（优先真只读 mmap 加载 `EASYDB03` 快照 + `EASYDL01` `.delta` 侧车回放 +
-/// `UsnJournalID` 校验 + 秒级 USN 追平；遇断层立即自愈全量 MFT 重建；同步探测 HDD 旋转介质）。
+/// `UsnJournalID` 校验 + 秒级 USN 追平；遇断层立即自愈全量 MFT 重建；同物理机械盘多分区串行防争抢磁头）。
 pub fn bootstrap_local_volumes(state: &Arc<ServiceRuntimeState>, only_drive: Option<char>) {
     let db_path_opt = state.db_path.read().unwrap_or_else(|e| e.into_inner()).clone();
     let db_on_hdd = detect_system_or_db_on_rotational_hdd(db_path_opt.as_deref());
@@ -1278,75 +1393,89 @@ pub fn bootstrap_local_volumes(state: &Arc<ServiceRuntimeState>, only_drive: Opt
         .initial_index_workers
         .store(vols.len(), Ordering::Release);
 
+    let grouped = group_volumes_for_bootstrap(vols, |vol| {
+        query_volume_physical_disk_number(&vol.desc.device_path, vol.desc.drive_letter)
+    });
+
     let any_rebuilt_from_gap = Arc::new(AtomicBool::new(false));
-    let mut handles = Vec::with_capacity(vols.len());
-    for vol in vols {
+    let mut handles = Vec::with_capacity(grouped.len());
+    for (group_label, is_rotational_group, group_vols) in grouped {
         let st = Arc::clone(state);
         let gap_flag = Arc::clone(&any_rebuilt_from_gap);
-        let matched_baseline = loaded_snapshot.as_ref().and_then(|snap| {
-            snap.volumes
-                .iter()
-                .find(|base| {
-                    if vol.desc.has_guid_bytes && base.has_guid {
-                        base.guid_bytes == vol.desc.guid_bytes
-                            && base.volume_serial == vol.desc.volume_serial
-                    } else {
-                        base.drive_letter == vol.desc.drive_letter
-                            && base.volume_serial == vol.desc.volume_serial
-                            && base.volume_serial != 0
-                    }
-                })
-                .cloned()
-        });
-        let matched_delta = loaded_delta.as_ref().and_then(|delta| {
-            delta
-                .volumes
-                .iter()
-                .find(|dv| {
-                    dv.drive_letter == vol.desc.drive_letter
-                        && (dv.volume_serial == 0
-                            || vol.desc.volume_serial == 0
-                            || dv.volume_serial == vol.desc.volume_serial)
-                })
-                .cloned()
-        });
+        let snap_ref = loaded_snapshot.clone();
+        let delta_ref = loaded_delta.clone();
+        let vol_count = group_vols.len();
+
         if let Ok(h) = std::thread::Builder::new()
-            .name(format!("t3k-idx-{}", vol.desc.volume_key))
+            .name(format!("t3k-idx-{group_label}"))
             .spawn(move || {
-                let mut loaded_from_snap = false;
-                if let Some(base) = matched_baseline
-                    && let Some(live_jid) = vol.query_live_usn_journal_id()
-                    && !should_rebuild_for_usn_journal_id_mismatch(base.usn_journal_id, live_jid)
-                {
-                    vol.attach_snapshot_baseline(base);
-                    if let Some(ref delta_vol) = matched_delta {
-                        let _ = vol.apply_delta_sidecar_volume(delta_vol);
-                    }
-                    match vol.catch_up_usn_journal_detailed() {
-                        UsnCatchUpOutcome::JournalGap(reason) => {
-                            log_info(&format!(
-                                "USN journal gap on startup for volume {}: {}; triggering full MFT rebuild",
-                                vol.desc.volume_key, reason
-                            ));
-                            gap_flag.store(true, Ordering::Release);
-                            loaded_from_snap = false;
+                let _bg_io = ScopedBackgroundIoPriority::enter(is_rotational_group);
+                for vol in group_vols {
+                    let matched_baseline = snap_ref.as_ref().and_then(|snap| {
+                        snap.volumes
+                            .iter()
+                            .find(|base| {
+                                if vol.desc.has_guid_bytes && base.has_guid {
+                                    base.guid_bytes == vol.desc.guid_bytes
+                                        && base.volume_serial == vol.desc.volume_serial
+                                } else {
+                                    base.drive_letter == vol.desc.drive_letter
+                                        && base.volume_serial == vol.desc.volume_serial
+                                        && base.volume_serial != 0
+                                }
+                            })
+                            .cloned()
+                    });
+                    let matched_delta = delta_ref.as_ref().and_then(|delta| {
+                        delta
+                            .volumes
+                            .iter()
+                            .find(|dv| {
+                                dv.drive_letter == vol.desc.drive_letter
+                                    && (dv.volume_serial == 0
+                                        || vol.desc.volume_serial == 0
+                                        || dv.volume_serial == vol.desc.volume_serial)
+                            })
+                            .cloned()
+                    });
+
+                    let mut loaded_from_snap = false;
+                    if let Some(base) = matched_baseline
+                        && let Some(live_jid) = vol.query_live_usn_journal_id()
+                        && !should_rebuild_for_usn_journal_id_mismatch(base.usn_journal_id, live_jid)
+                    {
+                        vol.attach_snapshot_baseline(base);
+                        if let Some(ref delta_vol) = matched_delta {
+                            let _ = vol.apply_delta_sidecar_volume(delta_vol);
                         }
-                        UsnCatchUpOutcome::Updated(_)
-                        | UsnCatchUpOutcome::UpToDate
-                        | UsnCatchUpOutcome::TransientError(_) => {
-                            loaded_from_snap = true;
+                        match vol.catch_up_usn_journal_detailed() {
+                            UsnCatchUpOutcome::JournalGap(reason) => {
+                                log_info(&format!(
+                                    "USN journal gap on startup for volume {}: {}; triggering full MFT rebuild",
+                                    vol.desc.volume_key, reason
+                                ));
+                                gap_flag.store(true, Ordering::Release);
+                                loaded_from_snap = false;
+                            }
+                            UsnCatchUpOutcome::Updated(_)
+                            | UsnCatchUpOutcome::UpToDate
+                            | UsnCatchUpOutcome::TransientError(_) => {
+                                loaded_from_snap = true;
+                            }
                         }
                     }
+                    if !loaded_from_snap {
+                        vol.enumerate_files();
+                    }
+                    st.initial_index_workers.fetch_sub(1, Ordering::AcqRel);
                 }
-                if !loaded_from_snap {
-                    vol.enumerate_files();
-                }
-                st.initial_index_workers.fetch_sub(1, Ordering::AcqRel);
             })
         {
             handles.push(h);
         } else {
-            state.initial_index_workers.fetch_sub(1, Ordering::AcqRel);
+            state
+                .initial_index_workers
+                .fetch_sub(vol_count, Ordering::AcqRel);
         }
     }
     for h in handles {
@@ -1512,5 +1641,136 @@ mod tests {
         assert!(is_usn_journal_gap_error("usn_journal_gap:journal_id_mismatch"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn rotational_hdd_partitions_on_same_physical_disk_serialize_while_ssds_run_in_parallel() {
+        use crate::index::volume_mount::VolumeDescriptor;
+
+        let make_vol = |drv: char, rot: bool| {
+            let v = Arc::new(VolumeIndex::new_local(VolumeDescriptor {
+                volume_key: drv.to_string(),
+                drive_letter: Some(drv),
+                host_drive_letter: Some(drv),
+                mount_root: format!("{drv}:\\"),
+                ..Default::default()
+            }));
+            v.set_rotational_disk(rot);
+            v
+        };
+
+        let vols = vec![
+            make_vol('C', false), // SSD
+            make_vol('D', true),  // HDD Disk 1
+            make_vol('E', true),  // HDD Disk 1
+            make_vol('F', true),  // HDD Disk 2
+            make_vol('G', false), // SSD
+        ];
+
+        let grouped = group_volumes_for_bootstrap(vols, |v| match v.desc.drive_letter {
+            Some('D' | 'E') => Some(1),
+            Some('F') => Some(2),
+            _ => Some(0),
+        });
+
+        assert_eq!(grouped.len(), 4);
+        assert_eq!(grouped[0].0, "C");
+        assert!(!grouped[0].1);
+        assert_eq!(grouped[0].2.len(), 1);
+
+        assert_eq!(grouped[1].0, "G");
+        assert!(!grouped[1].1);
+        assert_eq!(grouped[1].2.len(), 1);
+
+        assert_eq!(grouped[2].0, "hdd-disk-1");
+        assert!(grouped[2].1);
+        assert_eq!(grouped[2].2.len(), 2);
+
+        assert_eq!(grouped[3].0, "hdd-disk-2");
+        assert!(grouped[3].1);
+        assert_eq!(grouped[3].2.len(), 1);
+    }
+
+    #[test]
+    fn system_boundary_enforces_privilege_on_control_writes_ignoring_client_source() {
+        let state = Arc::new(ServiceRuntimeState::new(
+            None,
+            Arc::new(ScmStatusController::new()),
+        ));
+        state.parsers_assembled.store(true, Ordering::Release);
+        state.search_index_ready.store(true, Ordering::Release);
+
+        let non_admin_under_sys = PipeClientAuthSession::synthetic_for_test(
+            "S-1-5-21-1000-2000-3000-1001",
+            false,
+            r"C:\Users\",
+            r"C:\Users\Alice\",
+        )
+        .with_system_service_boundary_for_test(true);
+
+        // 非管理员无论是否省略 clientSource 或伪造 clientSource="ui"，全部 8 个特权控制写指令必须被拒绝
+        for action in [
+            "shutdown",
+            "rebuild",
+            "reindex",
+            "updateIndexExcludeDrives",
+            "updateMemoryPolicy",
+            "trimMemory",
+            "saveSnapshot",
+            "syncVolumes",
+        ] {
+            for payload in [
+                json!({ "action": action }).to_string(),
+                json!({ "action": action, "clientSource": "ui" }).to_string(),
+            ] {
+                let resp = dispatch_pipe_request(&state, &payload, &non_admin_under_sys);
+                assert_eq!(
+                    resp.get("success").and_then(Value::as_bool),
+                    Some(false),
+                    "non-admin under SYSTEM boundary must be denied {action} with {payload}, got {resp}"
+                );
+                assert!(
+                    resp.get("error")
+                        .and_then(Value::as_str)
+                        .is_some_and(|e| e.contains("administrator privilege required")),
+                    "unexpected error message for {action}: {resp}"
+                );
+                assert!(
+                    state.is_running.load(Ordering::Acquire),
+                    "denied shutdown must not stop service"
+                );
+            }
+        }
+
+        // 管理员在 SYSTEM 边界下允许执行控制写操作
+        let admin_under_sys = PipeClientAuthSession::synthetic_for_test(
+            "S-1-5-21-1000-2000-3000-500",
+            true,
+            r"C:\Users\",
+            r"C:\Users\Admin\",
+        )
+        .with_system_service_boundary_for_test(true);
+        let ok_mem = dispatch_pipe_request(
+            &state,
+            r#"{"action":"updateMemoryPolicy","memoryMode":"idle_trim"}"#,
+            &admin_under_sys,
+        );
+        assert_eq!(ok_mem.get("success").and_then(Value::as_bool), Some(true));
+
+        // SYSTEM (S-1-5-18) 自身在 SYSTEM 边界下也允许执行控制写操作
+        let system_client = PipeClientAuthSession::synthetic_for_test(
+            "S-1-5-18",
+            false,
+            r"C:\Users\",
+            r"C:\Windows\System32\config\systemprofile\",
+        )
+        .with_system_service_boundary_for_test(true);
+        let ok_shutdown =
+            dispatch_pipe_request(&state, r#"{"action":"shutdown"}"#, &system_client);
+        assert_eq!(
+            ok_shutdown.get("success").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(!state.is_running.load(Ordering::Acquire));
     }
 }

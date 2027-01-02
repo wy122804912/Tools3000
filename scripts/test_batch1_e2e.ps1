@@ -5,7 +5,7 @@
 # @t3k-e2e-tier: release
 # @t3k-e2e-order: 44
 # @t3k-e2e-depends: t3k-app, t3k-service, t3k-overlay-host, tools3000_gpui_host, t3k-capture-grab, t3k-capture-markup, t3k-capture-record, t3k-search, t3k-dialog
-# @t3k-e2e-paths: crates/t3k-capture-grab, crates/t3k-capture-markup, crates/t3k-capture-record, crates/t3k-overlay-host, crates/t3k-dialog, crates/t3k-search, src/ui_gpui/gpui_host/src/views/search_table.rs, scripts/test_batch1_e2e.ps1
+# @t3k-e2e-paths: crates/t3k-capture-grab, crates/t3k-capture-markup, crates/t3k-capture-record, crates/t3k-overlay-host, crates/t3k-dialog, crates/t3k-search, src/ui_gpui/gpui_host/src/views/search_table, scripts/test_batch1_e2e.ps1
 # @t3k-e2e-desktop: exclusive
 # @t3k-e2e-args: -ExePath {EXE}
 # @t3k-e2e-desc: 实机验证水印开关SSOT、空心透明序号像素、多层元素吸附滚轮切换、演播室防白屏与Esc逃生门、DOpus文件夹内搜索与搜索结果双击路径列定位文件

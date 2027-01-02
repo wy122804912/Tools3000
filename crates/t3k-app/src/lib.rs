@@ -16,6 +16,7 @@
 //! - `cli_probe`：`--probe-startup` 极速无副作用自检与 PE 静态导入表 0 重型 DLL 实锤校验。
 
 pub mod audio_bridge;
+pub mod autostart_manager;
 mod personal;
 mod drive;
 pub mod lan;
@@ -51,7 +52,9 @@ pub mod supervisor;
 pub mod todo_reminder_daemon;
 pub mod translate_gateway;
 pub mod tts_player;
+pub mod update_authenticode;
 pub mod update_gateway;
+pub mod window_manager_ctrl;
 
 pub use message_loop as message_window;
 pub use supervisor as host_supervisor;

@@ -72,70 +72,57 @@ impl SettingsAppView {
     ) -> impl IntoElement {
         // 消费本地异步 RPC 回调（不改 settings_view.rs）
         self.consume_data_dir_rpc_results(cx);
-        if let Some(res) = self.domains.remove("__fm_browse_draft")
-            && res.get("accepted").and_then(Value::as_bool).unwrap_or(false)
-                && let Some(exe) = res.get("exePath").and_then(Value::as_str).map(str::trim)
-                    && !exe.is_empty() {
-                        let owned = exe.to_string();
-                        let inp = self.get_or_create_input(
-                            "fm-custom-exe",
-                            &i18n::tr_zh_str("例如 C:\\Program Files\\TotalCmd\\TOTALCMD64.EXE"),
-                            window,
-                            cx,
-                        );
-                        inp.update(cx, |st, cx| st.set_value(owned.clone(), window, cx));
-                        self.ui_strings.insert("fm_browse_tab".into(), "custom".into());
-                        self.toast_text = Some((i18n::tr_zh_fmt_str("已选取程序路径：{{owned}}，点击「保存并启用」生效", &[("owned", &owned.to_string())]), false));
-                    }
-        if let Some(res) = self.domains.remove("__i18n_action_res") {
-            let ok = res.get("success").and_then(Value::as_bool).unwrap_or(true);
-            let canceled = res
+        if let Some(res) = self.domains.remove("__fm_browse_draft") {
+            let cancelled = res
                 .get("cancelled")
                 .or_else(|| res.get("canceled"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if !canceled {
-                if ok {
-                    if let Some(arr) = res.get("packs").and_then(Value::as_array) {
-                        self.custom_lang_packs = arr.clone();
-                    }
-                    let msg = res
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .map(String::from)
-                        .or_else(|| {
-                            res.get("packs")
-                                .and_then(Value::as_array)
-                                .map(|arr| i18n::tr_zh_fmt_str("已重载 {{count}} 个自定义语言包", &[("count", &format!("{}", arr.len()))]))
-                        })
-                        .or_else(|| {
-                            res.get("path")
-                                .and_then(Value::as_str)
-                                .map(|p| i18n::tr_zh_fmt_str("语言包操作完成：{{p}}", &[("p", p)]))
-                        })
-                        .unwrap_or_else(|| i18n::tr_zh_str("自定义语言包操作已完成"));
-                    self.toast_text = Some((msg, false));
-                    self.fetch_rpc_into("_custom_lang_packs", "i18n.listCustomPacks", json!({}), cx);
-                    self.fetch_rpc_into("general", "general.getSettings", json!({}), cx);
-                } else {
-                    let err_list = res
-                        .get("errors")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .collect::<Vec<_>>()
-                                .join("；")
-                        })
-                        .filter(|s| !s.is_empty());
-                    let err = err_list
-                        .or_else(|| res.get("error").and_then(Value::as_str).map(String::from))
-                        .unwrap_or_else(|| i18n::tr_zh_str("语言包操作失败"));
-                    self.toast_text = Some((err, true));
-                }
+            let ok = res
+                .get("accepted")
+                .or_else(|| res.get("success"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !cancelled && ok
+                && let Some(exe) = res
+                    .get("exePath")
+                    .or_else(|| res.get("selectedPath"))
+                    .or_else(|| res.get("path"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let owned = exe.to_string();
+                let inp = self.get_or_create_input(
+                    "fm-custom-exe",
+                    &i18n::tr_zh_str("例如 C:\\Program Files\\TotalCmd\\TOTALCMD64.EXE"),
+                    window,
+                    cx,
+                );
+                inp.update(cx, |st, cx| st.set_value(owned.clone(), window, cx));
+                self.ui_strings.insert("fm_browse_tab".into(), "custom".into());
+                self.toast_text = Some((i18n::tr_zh_fmt_str("已选取程序路径：{{owned}}，点击「保存并启用」生效", &[("owned", &owned.to_string())]), false));
+            } else if !cancelled && res.get("success").and_then(Value::as_bool) == Some(false)
+                && let Some(err) = res.get("error").and_then(Value::as_str)
+            {
+                self.toast_text = Some((crate::ipc_errors::friendly_backend_error(err), true));
             }
+        }
+        if let Some(res) = self.domains.remove("__i18n_action_res")
+            && let Some((msg, is_err, active_locale)) =
+                super::custom_lang_banner::parse_i18n_action_outcome(&res)
+        {
+            if !is_err {
+                if let Some(arr) = res.get("packs").and_then(Value::as_array) {
+                    self.custom_lang_packs = arr.clone();
+                }
+                if let Some(loc) = active_locale {
+                    self.lang = loc;
+                }
+                self.fetch_rpc_into("_custom_lang_packs", "i18n.listCustomPacks", json!({}), cx);
+                self.fetch_rpc_into("general", "general.getSettings", json!({}), cx);
+            }
+            self.toast_text = Some((msg, is_err));
         }
 
         let theme_cards = [

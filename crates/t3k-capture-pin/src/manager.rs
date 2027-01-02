@@ -17,7 +17,7 @@ use t3k_extension_sdk::{
     ActivationPolicy, CompatDimension, ConfigSectionSpec, FaultDomain, FeatureModule, HotkeySpec,
     ModuleDescriptor, RpcError, RpcRegistrationError, RpcRouter,
 };
-use t3k_graphics::{ImageBuf, PixelFormat, RectI};
+use t3k_system::{ImageBuf, PixelFormat, RectI};
 use t3k_system::fs_atomic::{atomic_write_bytes, ensure_directory_safe_no_reparse};
 
 use crate::constants::{
@@ -25,8 +25,11 @@ use crate::constants::{
     PIN_RECYCLE_BIN_MAX_BYTES, PIN_RECYCLE_BIN_MAX_ITEMS, PIN_SESSION_MAX_PERSISTED_PINS,
     PIN_SESSION_SCHEMA_VERSION, PIN_UNGROUPED_ID,
 };
+#[cfg(feature = "full")]
 use crate::gif_decoder::DecodedGifAnimation;
-use crate::policy::{PinBorderStyle, flip_image_axis, rotate_image_orthogonal};
+use crate::policy::PinBorderStyle;
+#[cfg(feature = "full")]
+use crate::policy::{flip_image_axis, rotate_image_orthogonal};
 
 // ── 1. 热/冷分级无损压缩内存槽与内存治理器 (PinMemoryGovernor) ────────────────
 
@@ -237,6 +240,7 @@ pub struct PinWindow {
     pub note: String,
     pub source_text: String,
     pub gif_path: Option<PathBuf>,
+    #[cfg(feature = "full")]
     pub gif_animation: Option<DecodedGifAnimation>,
     pub image_slot: PinLosslessImageSlot,
     /// 可编辑干净底图（来自截图或 F3 Sidecar 离线还原，用于无损再标注）。
@@ -274,6 +278,7 @@ impl PinWindow {
             note: String::new(),
             source_text: String::new(),
             gif_path: None,
+            #[cfg(feature = "full")]
             gif_animation: None,
             image_slot: PinLosslessImageSlot::from_hot(image),
             clean_base_slot: None,
@@ -301,6 +306,7 @@ impl PinWindow {
     }
 
     /// 执行正交旋转（90 / 180 / 270 度）并同步更新原图尺寸与窗口外框。
+    #[cfg(feature = "full")]
     pub fn rotate(&mut self, angle_deg: i32) -> Result<(), String> {
         let hot = self.image_slot.materialize_hot()?.clone();
         let rotated = rotate_image_orthogonal(&hot, angle_deg)
@@ -317,6 +323,7 @@ impl PinWindow {
     }
 
     /// 执行水平或垂直镜像翻转。
+    #[cfg(feature = "full")]
     pub fn flip(&mut self, horizontal: bool) -> Result<(), String> {
         let hot = self.image_slot.materialize_hot()?.clone();
         let flipped = flip_image_axis(&hot, horizontal)
@@ -328,10 +335,10 @@ impl PinWindow {
 
 // ── 3. PinGroupManager & PinGridLayout：分组管理、显隐、对齐与自适应网格排布 ────
 
-/// 12 色高辨识度宝石色调色板 (SSOT)。
+/// 12 色高辨识度宝石色调色板 (SSOT — 与前端 `PIN_GROUP_PRESET_COLORS` / `DEFAULT_PIN_GROUP_PRESETS` 1:1 对齐)。
 pub const GROUP_PALETTE_HEXES: [&str; 12] = [
-    "#3B82F6", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6", "#EC4899", "#06B6D4", "#84CC16",
-    "#F97316", "#6366F1", "#14B8A6", "#E11D48",
+    "#0EA5E9", "#10B981", "#F59E0B", "#EC4899", "#8B5CF6", "#06B6D4", "#F97316", "#84CC16",
+    "#6366F1", "#EF4444", "#14B8A6", "#D946EF",
 ];
 
 /// 分组自定义元数据。
@@ -569,6 +576,12 @@ impl PinGroupManager {
         self.custom_meta.remove(&gid).is_some()
     }
 
+    pub fn reset_all_group_meta(&mut self) -> bool {
+        let had = !self.custom_meta.is_empty();
+        self.custom_meta.clear();
+        had
+    }
+
     pub fn has_group_customization(&self, group_id: i32) -> bool {
         let gid = Self::normalize_group_id(group_id);
         self.custom_meta.get(&gid).is_some_and(|m| {
@@ -762,6 +775,11 @@ impl PinRecycleBin {
 
 // ── 5. PinSessionStore：原子会话持久化、孤儿清理与多屏钳位 ────────────────────
 
+#[inline]
+const fn default_pin_session_dpi() -> u32 {
+    96
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PinSessionRecord {
     pub id: String,
@@ -781,6 +799,16 @@ pub struct PinSessionRecord {
     pub grayscale: bool,
     pub note: String,
     pub source_text: String,
+    #[serde(default = "default_pin_session_dpi")]
+    pub dpi: u32,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub sidecar_key: String,
+    #[serde(default)]
+    pub clipboard_item_id: u64,
+    #[serde(default)]
+    pub content_hash: String,
     #[serde(default)]
     pub rotation_deg: i32,
     #[serde(default)]
@@ -791,6 +819,40 @@ pub struct PinSessionRecord {
     pub translate_mode: String,
     #[serde(default)]
     pub translate_target_lang: String,
+}
+
+impl Default for PinSessionRecord {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            media_file: String::new(),
+            rect: RectI::default(),
+            orig_width: 0,
+            orig_height: 0,
+            scale: 1.0,
+            opacity: 1.0,
+            group_id: 0,
+            collapsed: false,
+            always_on_top: true,
+            click_through: false,
+            show_shadow: true,
+            show_border: true,
+            inverted: false,
+            grayscale: false,
+            note: String::new(),
+            source_text: String::new(),
+            dpi: default_pin_session_dpi(),
+            locked: false,
+            sidecar_key: String::new(),
+            clipboard_item_id: 0,
+            content_hash: String::new(),
+            rotation_deg: 0,
+            flip_h: false,
+            flip_v: false,
+            translate_mode: String::new(),
+            translate_target_lang: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -805,6 +867,16 @@ pub struct PinSessionDocument {
 pub struct LoadedPinSession {
     pub document: PinSessionDocument,
     pub items: Vec<(PinSessionRecord, ImageBuf)>,
+}
+
+/// 跨进程（如 P1 `OverlaySessionLedger`）直传原始 BGRA 缓冲的会话持久化条目。
+#[derive(Debug, Clone)]
+pub struct PinSessionRawEntry {
+    pub record: PinSessionRecord,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub bgra_pixels: Vec<u8>,
 }
 
 /// 原子贴图会话存储引擎。
@@ -892,31 +964,12 @@ impl PinSessionStore {
         pins: &[PinWindow],
         groups: &PinGroupManager,
     ) -> Result<usize, String> {
-        ensure_directory_safe_no_reparse(&self.session_dir)
-            .map_err(|e| format!("prepare pin session dir failed: {e}"))?;
-
-        let mut records = Vec::new();
-        let mut live_media_files = HashSet::new();
-
+        let mut entries = Vec::with_capacity(pins.len().min(PIN_SESSION_MAX_PERSISTED_PINS));
         for pin in pins.iter().take(PIN_SESSION_MAX_PERSISTED_PINS) {
-            let safe_id: String = pin
-                .session_id
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            let media_file = format!("pin_{safe_id}_v1.png");
-            if !Self::is_safe_media_file_name(&media_file) {
-                continue;
-            }
             let png_bytes = pin.image_slot.export_png_bytes()?;
-            let media_path = self.session_dir.join(&media_file);
-            atomic_write_bytes(&media_path, &png_bytes, true)
-                .map_err(|e| format!("atomic write pin media failed: {e}"))?;
-            live_media_files.insert(media_file.clone());
-
-            records.push(PinSessionRecord {
+            let rec = PinSessionRecord {
                 id: pin.session_id.clone(),
-                media_file,
+                media_file: String::new(),
                 rect: pin.rect,
                 orig_width: pin.orig_width,
                 orig_height: pin.orig_height,
@@ -932,18 +985,140 @@ impl PinSessionStore {
                 grayscale: pin.grayscale,
                 note: pin.note.clone(),
                 source_text: pin.source_text.clone(),
+                dpi: 96,
+                locked: false,
+                sidecar_key: String::new(),
+                clipboard_item_id: 0,
+                content_hash: String::new(),
                 rotation_deg: 0,
                 flip_h: false,
                 flip_v: false,
                 translate_mode: String::new(),
                 translate_target_lang: String::new(),
+            };
+            entries.push((rec, png_bytes));
+        }
+        self.save_encoded_entries(&entries, groups.active_filter, groups.all_hidden)
+    }
+
+    /// 供 P1 `OverlaySessionLedger` 或 P3 `PinHostRegistry` 直接传入贴图元数据与 BGRA 图像进行原子会话落盘。
+    pub fn save_session_entries(
+        &self,
+        entries: &[(PinSessionRecord, ImageBuf)],
+        active_group_filter: i32,
+        all_hidden: bool,
+    ) -> Result<usize, String> {
+        let mut encoded = Vec::with_capacity(entries.len().min(PIN_SESSION_MAX_PERSISTED_PINS));
+        for (rec, img) in entries.iter().take(PIN_SESSION_MAX_PERSISTED_PINS) {
+            let png_bytes = encode_image_png_bytes(img, png::Compression::Fast)?;
+            encoded.push((rec.clone(), png_bytes));
+        }
+        self.save_encoded_entries(&encoded, active_group_filter, all_hidden)
+    }
+
+    /// 供 P1 `OverlaySessionLedger` 直接从 BGRA SHM 原始像素切片进行原子会话落盘（无需额外图像库依赖）。
+    pub fn save_raw_bgra_entries(
+        &self,
+        entries: &[PinSessionRawEntry],
+        active_group_filter: i32,
+        all_hidden: bool,
+    ) -> Result<usize, String> {
+        let mut encoded = Vec::with_capacity(entries.len().min(PIN_SESSION_MAX_PERSISTED_PINS));
+        for item in entries.iter().take(PIN_SESSION_MAX_PERSISTED_PINS) {
+            if item.width == 0 || item.height == 0 {
+                continue;
+            }
+            let min_stride = (item.width as usize).saturating_mul(4);
+            let stride = (item.stride as usize).max(min_stride);
+            let expected = stride.saturating_mul(item.height as usize);
+            if item.bgra_pixels.len() < expected {
+                continue;
+            }
+            let mut img = ImageBuf::new_zeroed(item.width, item.height, PixelFormat::Bgra8Straight)
+                .ok_or_else(|| "alloc ImageBuf for session persist failed".to_string())?;
+            let dst_stride = img.stride();
+            let dst = img.as_bytes_mut();
+            for row in 0..(item.height as usize) {
+                let s_off = row * stride;
+                let d_off = row * dst_stride;
+                dst[d_off..d_off + min_stride]
+                    .copy_from_slice(&item.bgra_pixels[s_off..s_off + min_stride]);
+            }
+            let png_bytes = encode_image_png_bytes(&img, png::Compression::Fast)?;
+            encoded.push((item.record.clone(), png_bytes));
+        }
+        self.save_encoded_entries(&encoded, active_group_filter, all_hidden)
+    }
+
+    /// 供 P1 `OverlaySessionLedger` 加载持久化的贴图会话为原始 BGRA 像素缓冲并执行多屏工作区安全钳位。
+    pub fn load_raw_bgra_session(
+        &self,
+        monitor_work_areas: &[RectI],
+        primary_work_area: RectI,
+    ) -> Result<Option<(PinSessionDocument, Vec<PinSessionRawEntry>)>, String> {
+        let Some(loaded) = self.load_session(monitor_work_areas, primary_work_area)? else {
+            return Ok(None);
+        };
+        let mut raw_items = Vec::with_capacity(loaded.items.len());
+        for (rec, img) in loaded.items {
+            raw_items.push(PinSessionRawEntry {
+                record: rec,
+                width: img.width(),
+                height: img.height(),
+                stride: img.stride() as u32,
+                bgra_pixels: img.as_bytes().to_vec(),
             });
+        }
+        Ok(Some((loaded.document, raw_items)))
+    }
+
+    /// 检查磁盘是否存在可恢复的贴图会话文档。
+    pub fn has_persisted_session(&self) -> bool {
+        self.session_dir.join("session.json").is_file()
+    }
+
+    /// 清空当前会话并删除所有孤儿媒体文件（无任何残留）。
+    pub fn clear_session(&self) -> Result<(), String> {
+        self.save_encoded_entries(&[], -1, false)?;
+        Ok(())
+    }
+
+    fn save_encoded_entries(
+        &self,
+        entries: &[(PinSessionRecord, Vec<u8>)],
+        active_group_filter: i32,
+        all_hidden: bool,
+    ) -> Result<usize, String> {
+        ensure_directory_safe_no_reparse(&self.session_dir)
+            .map_err(|e| format!("prepare pin session dir failed: {e}"))?;
+
+        let mut records = Vec::new();
+        let mut live_media_files = HashSet::new();
+
+        for (raw_rec, png_bytes) in entries.iter().take(PIN_SESSION_MAX_PERSISTED_PINS) {
+            let safe_id: String = raw_rec
+                .id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let media_file = format!("pin_{safe_id}_v1.png");
+            if !Self::is_safe_media_file_name(&media_file) {
+                continue;
+            }
+            let media_path = self.session_dir.join(&media_file);
+            atomic_write_bytes(&media_path, png_bytes, true)
+                .map_err(|e| format!("atomic write pin media failed: {e}"))?;
+            live_media_files.insert(media_file.clone());
+
+            let mut rec = raw_rec.clone();
+            rec.media_file = media_file;
+            records.push(rec);
         }
 
         let doc = PinSessionDocument {
             schema_version: PIN_SESSION_SCHEMA_VERSION,
-            active_group_filter: groups.active_filter,
-            all_hidden: groups.all_hidden,
+            active_group_filter,
+            all_hidden,
             items: records,
         };
         let json_bytes =
@@ -953,8 +1128,8 @@ impl PinSessionStore {
             .map_err(|e| format!("atomic write session json failed: {e}"))?;
 
         // 清理不再被引用的孤儿 pin_* 媒体文件
-        if let Ok(entries) = fs::read_dir(&self.session_dir) {
-            for ent in entries.flatten() {
+        if let Ok(dir_entries) = fs::read_dir(&self.session_dir) {
+            for ent in dir_entries.flatten() {
                 let p = ent.path();
                 let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
                     continue;
@@ -1081,6 +1256,7 @@ impl PinManager {
         let mut restored_from_sidecar = false;
         let mut restored_markup_count = 0usize;
 
+        #[cfg(feature = "full")]
         let pin = if let Some(store) = &self.sidecar_store
             && let Ok(Some(restored)) = store.restore_clean_pin_from_sidecar(&image)
         {
@@ -1091,6 +1267,11 @@ impl PinManager {
             p.markup_elements = restored.elements;
             p
         } else {
+            PinWindow::new_image(id, origin, image, seq)
+        };
+        #[cfg(not(feature = "full"))]
+        let pin = {
+            let _ = (&self.sidecar_store, &mut restored_from_sidecar, &mut restored_markup_count);
             PinWindow::new_image(id, origin, image, seq)
         };
 
@@ -1209,6 +1390,150 @@ impl PinManager {
         self.groups.all_hidden = !self.groups.all_hidden;
         self.groups.sync_visibility(&mut self.pins);
         !self.groups.all_hidden
+    }
+
+    /// 显式设置全部贴图隐藏状态（返回设置后的可见布尔值 `!all_hidden`）。
+    pub fn set_all_hidden(&mut self, hidden: bool) -> bool {
+        self.groups.all_hidden = hidden;
+        self.groups.sync_visibility(&mut self.pins);
+        !self.groups.all_hidden
+    }
+
+    /// 查询下一个可用分组 ID（`1..=32` 首个未被活跃贴图或自定义组占用的最小 ID，全满回落 `32`）。
+    pub fn next_available_group_id(&self) -> i32 {
+        (PIN_MIN_GROUP_ID..=PIN_MAX_GROUP_ID)
+            .find(|&gid| {
+                !self.pins.iter().any(|p| p.group_id == gid)
+                    && !self.groups.custom_meta.contains_key(&gid)
+            })
+            .unwrap_or(PIN_MAX_GROUP_ID)
+    }
+
+    /// 在 `PinGroupManager` 中预占下一个可用分组槽位并返回分配的分组 ID（`1..=32`）。
+    pub fn create_new_group(&mut self) -> i32 {
+        let gid = self.next_available_group_id();
+        self.groups.custom_meta.entry(gid).or_default();
+        gid
+    }
+
+    /// 将所有未分组贴图（`group_id <= 0`）批量归入同一空闲/新建分组，返回 `(group_id, moved_count)`。
+    pub fn auto_group_ungrouped(&mut self) -> (i32, usize) {
+        let has_ungrouped = self.pins.iter().any(|p| p.group_id <= PIN_UNGROUPED_ID);
+        if !has_ungrouped {
+            return (0, 0);
+        }
+        let gid = self.next_available_group_id();
+        let mut count = 0usize;
+        for p in &mut self.pins {
+            if p.group_id <= PIN_UNGROUPED_ID {
+                p.group_id = gid;
+                p.visible = self.groups.should_pin_be_visible(gid);
+                count += 1;
+            }
+        }
+        (gid, count)
+    }
+
+    /// 解散指定分组：组内贴图退回未分组、清理该组自定义元数据并在必要时重置过滤器，返回受影响张数。
+    pub fn dissolve_group(&mut self, group_id: i32) -> usize {
+        let gid = PinGroupManager::normalize_group_id(group_id);
+        if gid == PIN_UNGROUPED_ID {
+            return 0;
+        }
+        let mut affected = 0usize;
+        for p in &mut self.pins {
+            if p.group_id == gid {
+                p.group_id = PIN_UNGROUPED_ID;
+                affected += 1;
+            }
+        }
+        if self.groups.active_filter == gid {
+            self.groups.active_filter = PIN_FILTER_ALL_GROUPS;
+        }
+        self.groups.custom_meta.remove(&gid);
+        self.groups.sync_visibility(&mut self.pins);
+        affected
+    }
+
+    /// 关闭指定分组内的全部贴图（入回收站以便撤销），返回关闭张数。
+    pub fn close_group(&mut self, group_id: i32) -> usize {
+        let gid = PinGroupManager::normalize_group_id(group_id);
+        if gid == PIN_UNGROUPED_ID {
+            return 0;
+        }
+        let ids: Vec<u64> = self
+            .pins
+            .iter()
+            .filter(|p| p.group_id == gid)
+            .map(|p| p.id)
+            .collect();
+        let mut closed = 0usize;
+        for id in ids {
+            if self.close_pin(id) {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    /// 对指定分组内的贴图执行 `PinGridLayout` 不重叠自适应网格排布（全部隐藏态仍返回 0）。
+    pub fn arrange_group(
+        &mut self,
+        group_id: i32,
+        work_area: RectI,
+        dpi_scale: f32,
+        reserve_top_group_bar: bool,
+    ) -> usize {
+        if self.groups.all_hidden {
+            return 0;
+        }
+        let target_gid = if group_id == PIN_FILTER_ALL_GROUPS {
+            return self.arrange_visible_grid(work_area, dpi_scale, reserve_top_group_bar);
+        } else {
+            PinGroupManager::normalize_group_id(group_id)
+        };
+        let indices: Vec<usize> = self
+            .pins
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (p.group_id == target_gid).then_some(i))
+            .collect();
+        if indices.is_empty() {
+            return 0;
+        }
+        let inputs: Vec<PinGridItemInput> = indices
+            .iter()
+            .map(|&i| {
+                let p = &self.pins[i];
+                PinGridItemInput {
+                    width: if p.collapsed {
+                        p.rect.width()
+                    } else {
+                        p.orig_width as i32
+                    },
+                    height: if p.collapsed {
+                        p.rect.height()
+                    } else {
+                        p.orig_height as i32
+                    },
+                    preserve_size: p.collapsed,
+                }
+            })
+            .collect();
+        let cells = compute_adaptive_pin_grid_tile_layout(
+            work_area,
+            &inputs,
+            dpi_scale,
+            reserve_top_group_bar,
+        );
+        for (&idx, &cell) in indices.iter().zip(cells.iter()) {
+            let p = &mut self.pins[idx];
+            p.rect = cell;
+            if !p.collapsed && p.orig_width > 0 {
+                p.scale = (cell.width() as f32 / p.orig_width as f32).clamp(0.1, 5.0);
+            }
+        }
+        indices.len()
     }
 
     /// 对当前全部可见贴图应用 `PinGridLayout` 不重叠自适应网格排布。
@@ -1513,4 +1838,61 @@ impl FeatureModule for CapturePinModule {
 /// 便捷工具：快速构造单色测试贴图图像（生产/测试均可用）。
 pub fn make_solid_pin_image(width: u32, height: u32, bgra: [u8; 4]) -> Option<ImageBuf> {
     ImageBuf::filled_bgra(width, height, PixelFormat::Bgra8Straight, bgra)
+}
+
+#[cfg(test)]
+mod group_ops_tests {
+    use super::*;
+
+    fn spawn_dummy_pin(mgr: &mut PinManager, group_id: i32) -> u64 {
+        let img = make_solid_pin_image(120, 80, [10, 20, 30, 255]).unwrap();
+        let info = mgr.create_pin_from_image(PointI::new(100, 100), img);
+        if group_id > 0 {
+            let _ = mgr.assign_group(info.pin_id, group_id);
+        }
+        info.pin_id
+    }
+
+    #[test]
+    fn group_lifecycle_supports_1_to_32_auto_group_dissolve_arrange_and_close() {
+        let mut mgr = PinManager::new(None);
+        let p1 = spawn_dummy_pin(&mut mgr, 0);
+        let p2 = spawn_dummy_pin(&mut mgr, 0);
+        let p3 = spawn_dummy_pin(&mut mgr, 1);
+        assert_eq!(mgr.next_available_group_id(), 2);
+
+        let (gid, moved) = mgr.auto_group_ungrouped();
+        assert_eq!(gid, 2);
+        assert_eq!(moved, 2);
+        assert_eq!(mgr.pins().iter().filter(|p| p.group_id == 2).count(), 2);
+
+        let arranged = mgr.arrange_group(2, RectI::new(0, 0, 1920, 1040), 1.0, true);
+        assert_eq!(arranged, 2);
+
+        let _ = mgr.set_group_filter(2);
+        assert_eq!(mgr.groups.active_filter, 2);
+        assert_eq!(mgr.dissolve_group(2), 2);
+        assert_eq!(mgr.groups.active_filter, PIN_FILTER_ALL_GROUPS);
+        assert!(mgr.pins().iter().filter(|p| p.id == p1 || p.id == p2).all(|p| p.group_id == 0));
+
+        assert!(!mgr.set_all_hidden(true));
+        assert!(mgr.pins().iter().all(|p| !p.visible));
+        assert!(mgr.set_all_hidden(false));
+        assert!(mgr.pins().iter().all(|p| p.visible));
+
+        assert_eq!(mgr.close_group(1), 1);
+        assert!(!mgr.pins().iter().any(|p| p.id == p3));
+        assert_eq!(mgr.recycle_bin.count(), 1);
+    }
+
+    #[test]
+    fn next_available_group_id_reaches_32_and_clamps_when_full() {
+        let mut mgr = PinManager::new(None);
+        for g in 1..=32 {
+            assert_eq!(mgr.create_new_group(), g);
+        }
+        assert_eq!(mgr.next_available_group_id(), 32);
+        assert!(mgr.groups.reset_all_group_meta());
+        assert_eq!(mgr.next_available_group_id(), 1);
+    }
 }

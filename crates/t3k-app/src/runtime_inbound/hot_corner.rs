@@ -1,12 +1,226 @@
 //! 工作流热键动态绑定与 8 触发角悬停/点击拦截子模块 (`runtime_inbound/hot_corner.rs`)。
 
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Mutex, OnceLock, RwLock};
+
+use t3k_hooks::constants::{
+    HOTKEY_CONVERT_CHINESE_SCRIPT, HOTKEY_QUICK_TRANSLATE_ZH_CONVERT,
+    named_hotkey_zh_convert_peer,
+};
+
 use super::*;
 
-/// 从 `ConfigStore` 动态同步用户工作流热键 (`"Workflow: <id>"`) 到 `HotkeyManager`。
-pub(crate) fn sync_workflow_hotkeys_from_config(coord: &Arc<P1RuntimeCoordinator>) {
-    let mut wanted: Vec<(String, String)> = Vec::new();
-    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+#[derive(Debug, Clone, Default)]
+struct HotCornerHoverExtra {
+    last_hover_trigger_ms: Option<u64>,
+    active_is_shared_boundary: bool,
+    anchor_pt: Option<TrackPoint>,
+    last_pt: Option<TrackPoint>,
+    dwell_progress: f32,
+    pending_shared_zone: HotZone,
+    pending_shared_monitor_id: String,
+    pending_shared_since_ms: u64,
+    pending_shared_anchor: Option<TrackPoint>,
+}
 
+/// 供 `WH_MOUSE_LL` 热路径零互斥锁、零整树克隆读取的触发角只读快照（P1-3）。
+#[derive(Debug, Clone, Default)]
+struct HotCornerHookSnapshot {
+    state: t3k_gesture::HotCornerState,
+    monitors: Vec<MonitorRectInfo>,
+}
+
+static HOT_CORNER_HOVER_EXTRAS: OnceLock<Mutex<HashMap<usize, HotCornerHoverExtra>>> =
+    OnceLock::new();
+static HOT_CORNER_HOOK_SNAPSHOTS: OnceLock<RwLock<HashMap<usize, Arc<HotCornerHookSnapshot>>>> =
+    OnceLock::new();
+static VOLUME_FEEDBACK_SYNC_GUARD: AtomicBool = AtomicBool::new(false);
+
+fn hover_extras_map() -> &'static Mutex<HashMap<usize, HotCornerHoverExtra>> {
+    HOT_CORNER_HOVER_EXTRAS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn hook_snapshots_map() -> &'static RwLock<HashMap<usize, Arc<HotCornerHookSnapshot>>> {
+    HOT_CORNER_HOOK_SNAPSHOTS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn publish_hot_corner_hook_snapshot(
+    coord: &P1RuntimeCoordinator,
+    state: t3k_gesture::HotCornerState,
+    monitors: Vec<MonitorRectInfo>,
+) {
+    let key = hover_extra_key(coord);
+    if let Ok(mut map) = hook_snapshots_map().write() {
+        map.insert(key, Arc::new(HotCornerHookSnapshot { state, monitors }));
+    }
+}
+
+fn try_read_hot_corner_hook_snapshot(
+    coord: &P1RuntimeCoordinator,
+) -> Option<Arc<HotCornerHookSnapshot>> {
+    let key = hover_extra_key(coord);
+    hook_snapshots_map()
+        .try_read()
+        .ok()
+        .and_then(|map| map.get(&key).cloned())
+}
+
+#[inline]
+fn hover_extra_key(coord: &P1RuntimeCoordinator) -> usize {
+    coord as *const P1RuntimeCoordinator as usize
+}
+
+pub(crate) fn cleanup_hot_corner_hover_extra(coord: &P1RuntimeCoordinator) {
+    let key = hover_extra_key(coord);
+    if let Ok(mut map) = hover_extras_map().lock() {
+        map.remove(&key);
+    }
+    if let Ok(mut map) = hook_snapshots_map().write() {
+        map.remove(&key);
+    }
+}
+
+fn any_mouse_button_currently_down() -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetAsyncKeyState(vKey: i32) -> i16;
+        }
+        unsafe {
+            (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(0x02) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(0x04) as u16 & 0x8000) != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+const MAX_HOT_CORNER_QUEUE_LEN: usize = 8;
+
+struct HotCornerJob {
+    coord: Arc<P1RuntimeCoordinator>,
+    cfg: HotCornerConfig,
+}
+
+struct HotCornerDispatchQueue {
+    queue: Mutex<VecDeque<HotCornerJob>>,
+    worker_active: AtomicBool,
+}
+
+impl HotCornerDispatchQueue {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::with_capacity(MAX_HOT_CORNER_QUEUE_LEN)),
+            worker_active: AtomicBool::new(false),
+        }
+    }
+
+    fn try_enqueue(&self, coord: Arc<P1RuntimeCoordinator>, cfg: HotCornerConfig) -> bool {
+        {
+            let Ok(mut q) = self.queue.try_lock() else {
+                return false;
+            };
+            if q.len() >= MAX_HOT_CORNER_QUEUE_LEN {
+                return false;
+            }
+            q.push_back(HotCornerJob { coord, cfg });
+        }
+        self.ensure_worker_spawned();
+        true
+    }
+
+    fn ensure_worker_spawned(&self) {
+        if self
+            .worker_active
+            .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let spawned = thread::Builder::new()
+            .name("t3k-hot-corner".to_string())
+            .spawn(move || {
+                let dispatcher = hot_corner_dispatch_queue();
+                loop {
+                    let next_job = {
+                        let mut q = dispatcher.queue.lock().unwrap_or_else(|p| p.into_inner());
+                        let job = q.pop_front();
+                        if job.is_none() {
+                            dispatcher.worker_active.store(false, AtomicOrdering::Release);
+                        }
+                        job
+                    };
+                    let Some(job) = next_job else {
+                        let has_more = dispatcher
+                            .queue
+                            .try_lock()
+                            .is_ok_and(|q| !q.is_empty());
+                        if has_more
+                            && dispatcher
+                                .worker_active
+                                .compare_exchange(
+                                    false,
+                                    true,
+                                    AtomicOrdering::AcqRel,
+                                    AtomicOrdering::Acquire,
+                                )
+                                .is_ok()
+                        {
+                            continue;
+                        }
+                        break;
+                    };
+                    if !job.coord.is_shutting_down() {
+                        emit_hot_zone_pulse(&job.coord);
+                        dispatch_hot_corner_action(&job.coord, job.cfg);
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.worker_active.store(false, AtomicOrdering::Release);
+        }
+    }
+}
+
+fn hot_corner_dispatch_queue() -> &'static HotCornerDispatchQueue {
+    static DISPATCHER: OnceLock<HotCornerDispatchQueue> = OnceLock::new();
+    DISPATCHER.get_or_init(HotCornerDispatchQueue::new)
+}
+
+/// 从 `ConfigStore` 动态同步用户工作流热键 (`"Workflow: <id>"`) 到 `HotkeyManager`，
+/// 并自动注销已删除或已禁用的工作流旧热键（`P0-03`），同时互认 `"Convert Chinese Script"` <-> `"QuickTranslateZhConvert"`（`P0-04`）。
+pub(crate) fn sync_workflow_hotkeys_from_config(coord: &Arc<P1RuntimeCoordinator>) {
+    let mut defined_wfs: HashMap<String, (bool, Option<String>)> = HashMap::new();
+    let mut has_authoritative_wf_list = false;
+
+    for list_ptr in ["/workflows/items", "/actions/workflows"] {
+        if let Some(Value::Array(wfs)) = coord.config_store().get_value(list_ptr) {
+            has_authoritative_wf_list = true;
+            for wf in wfs {
+                let Some(id) = wf.get("id").and_then(Value::as_str).map(str::trim) else {
+                    continue;
+                };
+                if id.is_empty() {
+                    continue;
+                }
+                let enabled = wf.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let hk = wf
+                    .get("hotkey")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                defined_wfs.entry(id.to_string()).or_insert((enabled, hk));
+            }
+        }
+    }
+
+    let mut hotkey_map_overrides: HashMap<String, String> = HashMap::new();
     if let Some(Value::Object(hk_map)) = coord.config_store().get_value("/hotkeys") {
         for (k, v) in hk_map {
             let shortcut = v.as_str().unwrap_or("").trim().to_string();
@@ -16,26 +230,49 @@ pub(crate) fn sync_workflow_hotkeys_from_config(coord: &Arc<P1RuntimeCoordinator
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            if let Some(id) = id_opt
-                && seen_ids.insert(id.clone())
-            {
-                wanted.push((id, shortcut));
+            if let Some(id) = id_opt {
+                hotkey_map_overrides.insert(id, shortcut);
             }
         }
     }
-    if let Some(Value::Array(wfs)) = coord.config_store().get_value("/actions/workflows") {
-        for wf in wfs {
-            if let Some(id) = wf.get("id").and_then(Value::as_str).map(str::trim)
-                && !id.is_empty()
-                && seen_ids.insert(id.to_string())
-                && let Some(sc) = wf.get("hotkey").and_then(Value::as_str)
-            {
-                wanted.push((id.to_string(), sc.trim().to_string()));
+
+    let mut wanted: Vec<(String, String)> = Vec::new();
+    let mut wanted_names: BTreeSet<String> = BTreeSet::new();
+
+    for (wf_id, (enabled, wf_hk)) in &defined_wfs {
+        if !*enabled {
+            continue;
+        }
+        let shortcut = wf_hk
+            .clone()
+            .or_else(|| hotkey_map_overrides.get(wf_id).cloned())
+            .unwrap_or_default();
+        let hk_name = format!("Workflow: {wf_id}");
+        wanted_names.insert(hk_name);
+        wanted.push((wf_id.clone(), shortcut));
+    }
+
+    if !has_authoritative_wf_list {
+        for (wf_id, shortcut) in hotkey_map_overrides {
+            if !defined_wfs.contains_key(&wf_id) {
+                let hk_name = format!("Workflow: {wf_id}");
+                wanted_names.insert(hk_name);
+                wanted.push((wf_id, shortcut));
             }
         }
     }
 
     let hk_mgr = coord.hotkeys();
+
+    // P0-03: 注销已删除或已禁用的工作流旧热键
+    for existing in hk_mgr.snapshot_all() {
+        let is_wf = existing.name.starts_with("Workflow: ")
+            || existing.name.starts_with(HOTKEY_PREFIX_WORKFLOW);
+        if is_wf && !wanted_names.contains(&existing.name) {
+            hk_mgr.unregister_hotkey(&existing.name);
+        }
+    }
+
     for (wf_id, shortcut) in wanted {
         let hk_name = format!("Workflow: {wf_id}");
         let def = if shortcut.is_empty() {
@@ -78,10 +315,42 @@ pub(crate) fn sync_workflow_hotkeys_from_config(coord: &Arc<P1RuntimeCoordinator
             }
         }
     }
+
+    // P0-04: 互认 "/hotkeys/Convert Chinese Script" <-> "/hotkeys/QuickTranslateZhConvert"
+    let canonical_sc = coord
+        .config_store()
+        .get_value(&format!("/hotkeys/{HOTKEY_CONVERT_CHINESE_SCRIPT}"))
+        .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned));
+    let alias_sc = coord
+        .config_store()
+        .get_value(&format!("/hotkeys/{HOTKEY_QUICK_TRANSLATE_ZH_CONVERT}"))
+        .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned));
+    let effective_zh_sc = canonical_sc
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| alias_sc.as_deref().filter(|s| !s.is_empty()))
+        .unwrap_or("");
+    let zh_def = if effective_zh_sc.is_empty() {
+        HotkeyDef::default()
+    } else {
+        HotkeyDef::from_str_def(effective_zh_sc).unwrap_or_default()
+    };
+    if let Some(prev) = hk_mgr.snapshot_entry(HOTKEY_QUICK_TRANSLATE_ZH_CONVERT) {
+        if prev.def != zh_def {
+            let _ = hk_mgr.rebind_hotkey(HOTKEY_QUICK_TRANSLATE_ZH_CONVERT, zh_def, false);
+        }
+    } else if let Some(peer) = named_hotkey_zh_convert_peer(HOTKEY_CONVERT_CHINESE_SCRIPT) {
+        let c_cb = Arc::clone(coord);
+        let cb: HookHotkeyCallback = Arc::new(move || {
+            dispatch_named_hotkey_action(&c_cb, HOTKEY_CONVERT_CHINESE_SCRIPT);
+        });
+        let _ = hk_mgr.register_hotkey(peer, zh_def, cb, false, false);
+    }
+
     flush_global_logger();
 }
 
-/// 将 `ConfigStore` 的 `/gesture`、`/plugins/gesture/enabled` 与 `/gesture/hotCorners` 全量同步至共享手势与触发角状态。
+/// 将 `ConfigStore` 的 `/gesture`、`/plugins/gesture/enabled`、`/general/volumeFeedbackSound` 与 `/gesture/hotCorners` 全量同步至共享手势与触发角状态。
 pub(crate) fn sync_gesture_and_hotcorner_from_config(coord: &P1RuntimeCoordinator) {
     let mut gesture_patch = coord
         .config_store()
@@ -95,6 +364,19 @@ pub(crate) fn sync_gesture_and_hotcorner_from_config(coord: &P1RuntimeCoordinato
     {
         obj.entry("enabled".to_string())
             .or_insert_with(|| json!(plugin_enabled));
+    }
+    let vol_sound = coord
+        .config_store()
+        .get_value("/general/volumeFeedbackSound")
+        .or_else(|| coord.config_store().get_value("/gesture/volumeFeedbackSound"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    coord
+        .actions_bus()
+        .set_volume_feedback_sound_enabled(vol_sound);
+    if let Some(obj) = gesture_patch.as_object_mut() {
+        obj.entry("volumeFeedbackSound".to_string())
+            .or_insert_with(|| json!(vol_sound));
     }
     if gesture_patch.is_object() {
         coord.gesture_shared().load_from_config_json(&gesture_patch);
@@ -113,6 +395,13 @@ pub(crate) fn sync_gesture_and_hotcorner_from_config(coord: &P1RuntimeCoordinato
             payload: hc_val,
         });
     }
+    let hc_state = coord.gesture_shared().hot_corner_snapshot();
+    let mons = if hc_state.enabled {
+        coord.cached_monitors_snapshot(collect_monitor_rects)
+    } else {
+        Vec::new()
+    };
+    publish_hot_corner_hook_snapshot(coord, hc_state, mons);
 
     if let Some(tok) = coord
         .config_store()
@@ -160,15 +449,28 @@ fn dispatch_hot_corner_action(coord: &Arc<P1RuntimeCoordinator>, cfg: HotCornerC
         return;
     }
     if let Some(keys) = raw.strip_prefix("keys:").or_else(|| raw.strip_prefix("hotkey:")) {
-        let keys_str = keys.trim().to_string();
+        let keys_str = keys.trim();
         if !keys_str.is_empty() {
-            // 若命中具名热键直接分发，否则作为组合键发送
-            if coord.hotkeys().snapshot_entry(&keys_str).is_some() {
-                dispatch_named_hotkey_action(coord, &keys_str);
+            // 若命中具名热键直接分发，否则作为组合键发送（当前已在 t3k-hot-corner 后台线程中）
+            if coord.hotkeys().snapshot_entry(keys_str).is_some() {
+                dispatch_named_hotkey_action(coord, keys_str);
                 return;
             }
-            thread::spawn(move || {
-                if let Some((mods, vk)) = t3k_remapper::parse_combo_string(&keys_str) {
+            if let Some((mods, vk)) = t3k_remapper::parse_combo_string(keys_str) {
+                // P1-3: 统一经手势按键管线发送，保证前台焦点同步与 Alt 菜单栏中立化
+                #[cfg(windows)]
+                {
+                    let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+                    let target = (!fg.0.is_null()).then_some(fg);
+                    crate::gesture_runtime::win32_probe::send_gesture_keystroke_to_window(
+                        mods,
+                        vk as u16,
+                        target,
+                        t3k_gesture::CloseTabFallbackPolicy::Passthrough,
+                    );
+                }
+                #[cfg(not(windows))]
+                {
                     input_exec::send_combo(
                         mods,
                         0,
@@ -176,32 +478,35 @@ fn dispatch_hot_corner_action(coord: &Arc<P1RuntimeCoordinator>, cfg: HotCornerC
                         t3k_hooks::constants::TAG_REMAPPER_OUTPUT,
                     );
                 }
-            });
+            }
         }
         return;
     }
-    if let Some(prog) = raw.strip_prefix("run:").or_else(|| raw.strip_prefix("shell:")) {
+    if let Some(prog) = raw.strip_prefix("run:") {
         let prog_str = prog.trim().to_string();
         if !prog_str.is_empty() {
-            thread::spawn(move || {
-                input_exec::launch_program_spec(&t3k_remapper::ProgramLaunchSpec {
-                    path: prog_str,
-                    ..Default::default()
-                });
-            });
+            let mut spec = input_exec::parse_program_launch_spec_value(&prog_str);
+            if !cfg.command_param.trim().is_empty() && spec.args.trim().is_empty() {
+                spec.args = cfg.command_param.clone();
+            }
+            input_exec::launch_program_spec(&spec);
+        }
+        return;
+    }
+    if let Some(shell_cmd) = raw.strip_prefix("shell:") {
+        let cmd_str = shell_cmd.trim();
+        if !cmd_str.is_empty() {
+            let _ = super::lua_bridge::run_shell_command_impl(cmd_str, false);
         }
         return;
     }
     if let Some(lua_code) = raw.strip_prefix("lua:") {
-        let code = lua_code.trim().to_string();
-        let br = Arc::clone(coord.bridge());
+        let code = lua_code.trim();
         if !code.is_empty() {
-            thread::spawn(move || {
-                let _ = br.dispatch_sync(RpcRequest {
-                    method: "lua.execute".to_string(),
-                    trace_id: "hotcorner-lua".to_string(),
-                    payload: json!({ "script": code }),
-                });
+            let _ = coord.bridge().dispatch_sync(RpcRequest {
+                method: "lua.execute".to_string(),
+                trace_id: "hotcorner-lua".to_string(),
+                payload: json!({ "script": code }),
             });
         }
         return;
@@ -224,16 +529,45 @@ fn dispatch_hot_corner_action(coord: &Arc<P1RuntimeCoordinator>, cfg: HotCornerC
         dispatch_named_hotkey_action(coord, hk_name);
         return;
     }
+    if let Ok(idx) = norm.parse::<i32>()
+        && let Some(g_cmd) = t3k_gesture::BuiltinCommand::from_cpp_index(idx)
+    {
+        if g_cmd.to_actions_bus_code().is_none() {
+            let c_hk = Arc::clone(coord);
+            input_exec::execute_gesture_action(
+                t3k_gesture::GestureAction {
+                    action_type: t3k_gesture::ActionType::BuiltinCommand,
+                    builtin_cmd: g_cmd,
+                    builtin_param: cfg.command_param.clone(),
+                    ..Default::default()
+                },
+                coord.actions_bus(),
+                coord.bridge(),
+                move |hk| dispatch_named_hotkey_action(&c_hk, hk),
+            );
+            return;
+        }
+        if let Some(code) = g_cmd.to_actions_bus_code() {
+            let bus = Arc::clone(coord.actions_bus());
+            let br = Arc::clone(coord.bridge());
+            let code = code.to_string();
+            let param = cfg.command_param;
+            thread::spawn(move || {
+                if let Err(err) = input_exec::execute_builtin_command_code(&code, &param, &bus, &br) {
+                    t3k_logging::t3k_warn!("热角内建命令执行失败 [{code}]: {err}");
+                }
+            });
+            return;
+        }
+    }
     let bus = Arc::clone(coord.actions_bus());
     let br = Arc::clone(coord.bridge());
-    let cmd = norm.parse::<i32>().ok()
-        .and_then(t3k_gesture::BuiltinCommand::from_cpp_index)
-        .and_then(t3k_gesture::BuiltinCommand::to_actions_bus_code)
-        .unwrap_or(norm)
-        .to_string();
+    let cmd = norm.to_string();
     let param = cfg.command_param;
     thread::spawn(move || {
-        input_exec::execute_builtin_command_code(&cmd, &param, &bus, &br);
+        if let Err(err) = input_exec::execute_builtin_command_code(&cmd, &param, &bus, &br) {
+            t3k_logging::t3k_warn!("热角内建命令执行失败 [{cmd}]: {err}");
+        }
     });
 }
 
@@ -256,6 +590,41 @@ fn emit_hot_zone_pulse(coord: &P1RuntimeCoordinator) {
 /// 绝不在未绑定动作时误吞鼠标按键！）。
 pub(crate) fn wire_hot_corner_interceptor(coord: &Arc<P1RuntimeCoordinator>) {
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    // P0-28/P0-29: 挂载触发角显示器拓扑探针与 Lua 5.4 执行处理器
+    coord
+        .gesture_shared()
+        .set_hotcorner_monitors_provider(Arc::new(collect_monitor_rects));
+    coord.set_lua_execute_handler(super::lua_bridge::create_lua_execute_handler(coord));
+
+    // P0-28: /gesture/volumeFeedbackSound <-> /general/volumeFeedbackSound 双向联动
+    let cfg_vol = Arc::clone(coord.config_store());
+    let bus_vol = Arc::clone(coord.actions_bus());
+    let g_vol = Arc::clone(coord.gesture_shared());
+    let _ = coord.config_store().on_change(move |key| {
+        if VOLUME_FEEDBACK_SYNC_GUARD.load(Ordering::Acquire) {
+            return;
+        }
+        let target_sync_ptr = if key == "/general/volumeFeedbackSound" {
+            Some("/gesture/volumeFeedbackSound")
+        } else if key == "/gesture/volumeFeedbackSound" {
+            Some("/general/volumeFeedbackSound")
+        } else {
+            None
+        };
+        if let Some(other_ptr) = target_sync_ptr
+            && let Some(en) = cfg_vol.get_value(key).and_then(|v| v.as_bool())
+        {
+            VOLUME_FEEDBACK_SYNC_GUARD.store(true, Ordering::Release);
+            let _ = cfg_vol.set_value(other_ptr, json!(en));
+            bus_vol.set_volume_feedback_sound_enabled(en);
+            let mut patch = serde_json::Map::new();
+            patch.insert("volumeFeedbackSound".to_string(), json!(en));
+            g_vol.load_from_config_json(&Value::Object(patch));
+            VOLUME_FEEDBACK_SYNC_GUARD.store(false, Ordering::Release);
+        }
+    });
+
     let consumed_down_msg = Arc::new(AtomicU32::new(0));
     let last_wheel_ms = Arc::new(AtomicU64::new(0));
     let c_hz = Arc::clone(coord);
@@ -299,23 +668,54 @@ pub(crate) fn wire_hot_corner_interceptor(coord: &Arc<P1RuntimeCoordinator>) {
                 return false;
             };
 
-            let Some(active_zone_and_mon) = c_hz.try_read_active_hot_zone_fast() else {
+            // P1-3: 钩子热路径零互斥锁实时坐标判区 + 拖拽滚轮保护 + 全屏/浮层/手势避让
+            if ev.msg == WM_MOUSEWHEEL && any_mouse_button_currently_down() {
+                return false;
+            }
+            if c_hz.arbitrator().is_silenced(input_context_bits::FULLSCREEN) {
+                return false;
+            }
+            if c_hz.has_active_gesture_input()
+                || crate::gesture_runtime::win32_probe::is_global_modal_overlay_visible()
+            {
+                return false;
+            }
+
+            let Some(snap) = try_read_hot_corner_hook_snapshot(&c_hz) else {
                 return false;
             };
-            let (active_zone, active_monitor_id) = active_zone_and_mon;
-            if active_zone == HotZone::None {
+            if !snap.state.enabled || snap.monitors.is_empty() {
                 return false;
             }
-            let state = c_hz.gesture_shared().hot_corner_snapshot();
-            if !state.enabled {
+
+            let live_pt = TrackPoint::new(ev.x, ev.y);
+            let Some(mon) = t3k_gesture::find_monitor_for_point(&snap.monitors, live_pt) else {
+                return false;
+            };
+            let params = HotZoneGeometryParams::default();
+            let cached_active = c_hz
+                .try_read_active_hot_zone_fast()
+                .filter(|(_, mid)| mid == &mon.id)
+                .map(|(z, _)| z)
+                .unwrap_or(HotZone::None);
+            let live_zone =
+                t3k_gesture::detect_hot_zone_in_monitor(live_pt, mon, cached_active, &params);
+            if live_zone == HotZone::None {
                 return false;
             }
+            // 多屏拼接共享边界防误触：若处于两屏贴合内边/内角且不在已确认共享边上，直接放行
+            if t3k_gesture::is_shared_monitor_boundary(live_pt, live_zone, mon, &snap.monitors)
+                && cached_active != live_zone
+            {
+                return false;
+            }
+
             let prof = t3k_gesture::resolve_effective_hot_zone_profile(
-                &state.shared,
-                &state.monitors,
-                &active_monitor_id,
+                &snap.state.shared,
+                &snap.state.monitors,
+                &mon.id,
             );
-            if let Some(cfg) = prof.and_then(|p| p.get(active_zone, trig))
+            if let Some(cfg) = prof.and_then(|p| p.get(live_zone, trig))
                 && !cfg.is_empty()
             {
                 if ev.msg == WM_MOUSEWHEEL {
@@ -328,12 +728,7 @@ pub(crate) fn wire_hot_corner_interceptor(coord: &Arc<P1RuntimeCoordinator>) {
                 } else {
                     consumed_down_msg.store(ev.msg, Ordering::Release);
                 }
-                let cfg_owned = cfg.clone();
-                let c_exec = Arc::clone(&c_hz);
-                thread::spawn(move || {
-                    emit_hot_zone_pulse(&c_exec);
-                    dispatch_hot_corner_action(&c_exec, cfg_owned);
-                });
+                let _ = hot_corner_dispatch_queue().try_enqueue(Arc::clone(&c_hz), cfg.clone());
                 return true;
             }
             // 铁律：未绑定触发角动作时必须返回 false 原生放行，严禁吞掉右键/左键/中键！
@@ -345,6 +740,7 @@ pub(crate) fn wire_hot_corner_interceptor(coord: &Arc<P1RuntimeCoordinator>) {
 pub(crate) fn poll_hot_corner_hover_tick(coord: &Arc<P1RuntimeCoordinator>) {
     let state = coord.gesture_shared().hot_corner_snapshot();
     if !state.enabled {
+        publish_hot_corner_hook_snapshot(coord, state, Vec::new());
         return;
     }
     let live_cursor = {
@@ -369,11 +765,18 @@ pub(crate) fn poll_hot_corner_hover_tick(coord: &Arc<P1RuntimeCoordinator>) {
     if monitors.is_empty() {
         return;
     }
+    publish_hot_corner_hook_snapshot(coord, state.clone(), monitors.clone());
     let fullscreen = coord
         .arbitrator()
         .is_silenced(input_context_bits::FULLSCREEN);
     let params = HotZoneGeometryParams::default();
     let now = monotonic_epoch_ms();
+
+    let extra_key = hover_extra_key(coord);
+    let pointer_buttons_down = any_mouse_button_currently_down();
+    // P0-1 根治：严禁误用 is_paused_atomic()（暂停手势时触发角必须照常工作，仅在手势追踪中或模态浮层可见时屏蔽！）
+    let gesture_blocking = coord.has_active_gesture_input()
+        || crate::gesture_runtime::win32_probe::is_global_modal_overlay_visible();
 
     let (
         triggered_opt,
@@ -390,20 +793,58 @@ pub(crate) fn poll_hot_corner_hover_tick(coord: &Arc<P1RuntimeCoordinator>) {
         eval_state.entered_at_ms = tracker.entered_at_ms;
         eval_state.hover_fired_for_entry = tracker.hover_fired_for_entry;
 
-        let triggered = eval_state.on_pointer_tick(
-            TrackPoint::new(x, y),
-            now,
+        // P1: 恢复全部 4 个防抖与 350ms 跨屏共享边确认状态字段
+        if let Ok(extras) = hover_extras_map().lock()
+            && let Some(ex) = extras.get(&extra_key)
+        {
+            eval_state.last_hover_trigger_ms = ex.last_hover_trigger_ms;
+            eval_state.active_is_shared_boundary = ex.active_is_shared_boundary;
+            eval_state.anchor_pt = ex.anchor_pt;
+            eval_state.last_pt = ex.last_pt;
+            eval_state.dwell_progress = ex.dwell_progress;
+            eval_state.pending_shared_zone = ex.pending_shared_zone;
+            eval_state.pending_shared_monitor_id = ex.pending_shared_monitor_id.clone();
+            eval_state.pending_shared_since_ms = ex.pending_shared_since_ms;
+            eval_state.pending_shared_anchor = ex.pending_shared_anchor;
+        }
+
+        let outcome = eval_state.on_pointer_tick_with_input(
+            t3k_gesture::HotCornerTickInput {
+                pt: TrackPoint::new(x, y),
+                now_ms: now,
+                fullscreen_active: fullscreen,
+                pointer_buttons_down,
+                overlay_or_gesture_blocking: gesture_blocking,
+            },
             &monitors,
-            fullscreen,
             &params,
         );
+        let triggered = outcome.triggered;
         tracker.active_zone = eval_state.active_zone;
         tracker.active_monitor_id = eval_state.active_monitor_id.clone();
         tracker.entered_at_ms = eval_state.entered_at_ms;
         tracker.hover_fired_for_entry = eval_state.hover_fired_for_entry;
+
+        if let Ok(mut extras) = hover_extras_map().lock() {
+            extras.insert(
+                extra_key,
+                HotCornerHoverExtra {
+                    last_hover_trigger_ms: eval_state.last_hover_trigger_ms,
+                    active_is_shared_boundary: eval_state.active_is_shared_boundary,
+                    anchor_pt: eval_state.anchor_pt,
+                    last_pt: eval_state.last_pt,
+                    dwell_progress: eval_state.dwell_progress,
+                    pending_shared_zone: eval_state.pending_shared_zone,
+                    pending_shared_monitor_id: eval_state.pending_shared_monitor_id.clone(),
+                    pending_shared_since_ms: eval_state.pending_shared_since_ms,
+                    pending_shared_anchor: eval_state.pending_shared_anchor,
+                },
+            );
+        }
+
         let prev = tracker.last_notified_zone;
         let prev_mon = tracker.last_notified_monitor_id.clone();
-        let next = if state.show_zone_indicator {
+        let next = if state.show_zone_indicator && outcome.should_show_indicator {
             eval_state.active_zone
         } else {
             HotZone::None
@@ -436,11 +877,7 @@ pub(crate) fn poll_hot_corner_hover_tick(coord: &Arc<P1RuntimeCoordinator>) {
         && !triggered_cfg.action.trim().is_empty()
         && !triggered_cfg.action.trim().eq_ignore_ascii_case("none")
     {
-        let c_exec = Arc::clone(coord);
-        thread::spawn(move || {
-            emit_hot_zone_pulse(&c_exec);
-            dispatch_hot_corner_action(&c_exec, triggered_cfg);
-        });
+        let _ = hot_corner_dispatch_queue().try_enqueue(Arc::clone(coord), triggered_cfg);
     }
 
     if next_zone != prev_zone || active_mon_id != prev_mon_id {
@@ -685,5 +1122,67 @@ mod tests {
         assert_eq!(fwd["anchorYPx"], json!(220));
         assert_eq!(fwd["popupRect"]["left"], json!(-1200));
         assert_eq!(fwd["workArea"]["left"], json!(-1920));
+    }
+
+    #[test]
+    fn hot_corner_dispatch_queue_enforces_bounded_capacity_and_cas_guard() {
+        let dir = std::env::temp_dir().join(format!("t3k_hc_q_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ns = RuntimeNamespace::from_lookup(|_| None);
+        ns.prefix = format!("T3kHcQ_{}", std::process::id());
+        ns.allow_scm_service = false;
+        let root = HostCompositionRoot::bootstrap(HostBootConfig::for_probe(ns, dir.clone()))
+            .expect("bootstrap");
+        let coord = root.coordinator();
+
+        let q = HotCornerDispatchQueue::new();
+        // 预先置位 worker_active 模拟当前有工作线程在运行：仅能入队 MAX_HOT_CORNER_QUEUE_LEN 条，超出必须被有界丢弃
+        q.worker_active.store(true, AtomicOrdering::Release);
+        for idx in 0..(MAX_HOT_CORNER_QUEUE_LEN + 5) {
+            let ok = q.try_enqueue(
+                Arc::clone(&coord),
+                HotCornerConfig {
+                    action: "none".to_string(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(ok, idx < MAX_HOT_CORNER_QUEUE_LEN);
+        }
+        assert_eq!(q.queue.lock().unwrap().len(), MAX_HOT_CORNER_QUEUE_LEN);
+
+        // P0-1 & P1-3 防回退：手势暂停绝不阻断触发角快照读取，且按实时坐标可立即命中最左边缘
+        coord.gesture_shared().set_paused(true);
+        assert!(coord.gesture_shared().is_paused_atomic());
+        assert!(
+            !coord.has_active_gesture_input(),
+            "暂停态下不应判定为活跃手势追踪阻断"
+        );
+        let hc_state = t3k_gesture::HotCornerState {
+            enabled: true,
+            ..Default::default()
+        };
+        let mon = MonitorRectInfo {
+            id: "mon0".to_string(),
+            device_name: "DISPLAY1".to_string(),
+            display_name: "Primary".to_string(),
+            index: 0,
+            is_primary: true,
+            rc_monitor: ScreenRect::new(0, 0, 1920, 1080),
+            dpi_scale: 1.0,
+        };
+        publish_hot_corner_hook_snapshot(&coord, hc_state, vec![mon]);
+        let snap = try_read_hot_corner_hook_snapshot(&coord).expect("snapshot available");
+        let hit_mon = t3k_gesture::find_monitor_for_point(&snap.monitors, TrackPoint::new(0, 540))
+            .expect("live point hits monitor");
+        let zone = t3k_gesture::detect_hot_zone_in_monitor(
+            TrackPoint::new(0, 540),
+            hit_mon,
+            HotZone::None,
+            &HotZoneGeometryParams::default(),
+        );
+        assert_eq!(zone, HotZone::LeftEdge);
+        cleanup_hot_corner_hover_extra(&coord);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

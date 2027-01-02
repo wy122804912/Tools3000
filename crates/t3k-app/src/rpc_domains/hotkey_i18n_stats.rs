@@ -8,18 +8,158 @@ use serde_json::{Map, Value, json};
 use t3k_config::{ConfigDomainSyncBridge, ConfigStore};
 use t3k_extension_sdk::RpcError;
 use t3k_hooks::{HotkeyDef, HotkeyManager, HotkeySafetyLevel, ShortcutScope};
-use t3k_i18n::{list_custom_language_packs, parse_language_tag};
+use t3k_i18n::{
+    list_custom_language_packs, parse_language_tag, resolve_custom_pack_file_path_in_dir,
+    validate_custom_language_pack_bytes,
+};
 use t3k_system::fs_atomic::atomic_write_str;
 
 use crate::composition::HostCompositionRoot;
-use crate::managed_registry::{ManagedProcessRegistry, ResidentRole};
+use crate::managed_registry::{ManagedProcessRegistry, ResidentRole, WorkerMode};
 use crate::settings_compat_rpc::{
     STATS_LEDGER_LOCK, StatsDayBucket, StatsLedger, clear_stats_all_in_ledger,
     clear_stats_today_in_ledger, current_local_date_ymd, day_bucket_to_json,
     ensure_stats_ledger_synced, get_domain_object,
 };
 
-use super::{check_and_set_pointer, open_folder_or_select};
+use super::{check_and_set_pointer, dispatch_p4_worker_job, open_folder_or_select};
+
+fn resolve_official_ui_bundle_name(lang: t3k_i18n::UiLanguage) -> &'static str {
+    match lang {
+        t3k_i18n::UiLanguage::ZhCN => "zh",
+        t3k_i18n::UiLanguage::ZhTW => "zh-TW",
+        t3k_i18n::UiLanguage::EnUS => "en",
+        t3k_i18n::UiLanguage::JaJP => "ja",
+        t3k_i18n::UiLanguage::KoKR => "ko",
+        t3k_i18n::UiLanguage::RuRU => "ru",
+        t3k_i18n::UiLanguage::PtBR => "pt-BR",
+        t3k_i18n::UiLanguage::EsES => "es",
+        t3k_i18n::UiLanguage::DeDE => "de",
+        t3k_i18n::UiLanguage::FrFR => "fr",
+        t3k_i18n::UiLanguage::PlPL => "pl",
+        t3k_i18n::UiLanguage::TrTR => "tr",
+        t3k_i18n::UiLanguage::ViVN => "vi",
+        t3k_i18n::UiLanguage::ItIT => "it",
+        t3k_i18n::UiLanguage::IdID => "id",
+        t3k_i18n::UiLanguage::ArSA => "ar",
+    }
+}
+
+fn load_export_ui_and_native_entries(
+    base_lang: t3k_i18n::UiLanguage,
+    ui_override: Option<&Value>,
+) -> (Value, Value) {
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
+    let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let cwd = std::env::current_dir().unwrap_or_else(|_| manifest_root.clone());
+
+    let ui_val = if let Some(Value::Object(m)) = ui_override
+        && !m.is_empty()
+    {
+        Value::Object(m.clone())
+    } else {
+        let bundle = resolve_official_ui_bundle_name(base_lang);
+        let ui_candidates = [
+            exe_dir.as_ref().map(|d| d.join("resources").join("i18n").join("locales").join(format!("{bundle}.json"))),
+            exe_dir.as_ref().map(|d| d.join("i18n").join("locales").join(format!("{bundle}.json"))),
+            Some(manifest_root.join("i18n").join("locales").join(format!("{bundle}.json"))),
+            Some(cwd.join("i18n").join("locales").join(format!("{bundle}.json"))),
+        ];
+        ui_candidates
+            .into_iter()
+            .flatten()
+            .find_map(|p| std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()))
+            .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+            .unwrap_or_else(|| json!({ "common": { "save": "Save", "cancel": "Cancel" } }))
+    };
+
+    let native_dir = t3k_i18n::resolve_native_locales_dir(
+        exe_dir.as_deref(),
+        &cwd,
+        &[manifest_root.as_path(), cwd.as_path()],
+    );
+    let native_val = if let Some(nd) = native_dir {
+        let file_tag = if base_lang == t3k_i18n::UiLanguage::EnUS {
+            "zh-CN"
+        } else {
+            base_lang.canonical_tag()
+        };
+        let npath = nd.join(format!("{file_tag}.json"));
+        if let Ok(raw) = std::fs::read_to_string(npath)
+            && let Ok(Value::Object(raw_map)) = serde_json::from_str::<Value>(&raw)
+            && !raw_map.is_empty()
+        {
+            if base_lang == t3k_i18n::UiLanguage::EnUS {
+                let mut en_map = Map::new();
+                for (k, _) in raw_map {
+                    let en_text = k
+                        .split_once(t3k_i18n::constants::NATIVE_COMPOSITE_KEY_SEP)
+                        .map(|(_, e)| e.to_string())
+                        .unwrap_or_else(|| k.clone());
+                    if !en_text.is_empty() {
+                        en_map.insert(k, json!(en_text));
+                    }
+                }
+                Value::Object(en_map)
+            } else {
+                let mut clean_map = Map::new();
+                for (k, v) in raw_map {
+                    let Some(s) = v.as_str() else {
+                        continue;
+                    };
+                    if s.is_empty() || t3k_logging::contains_native_emoji(s) {
+                        continue;
+                    }
+                    let (built_in_zh, base_en) = match k.find(t3k_i18n::constants::NATIVE_COMPOSITE_KEY_SEP) {
+                        Some(sep) => (&k[..sep], &k[sep + t3k_i18n::constants::NATIVE_COMPOSITE_KEY_SEP.len()..]),
+                        None => ("", k.as_str()),
+                    };
+                    if t3k_i18n::is_untranslated_identity_native_overlay_entry(
+                        base_lang, &k, s, built_in_zh, base_en,
+                    ) {
+                        continue;
+                    }
+                    if t3k_i18n::extract_positional_placeholders(base_en)
+                        != t3k_i18n::extract_positional_placeholders(s)
+                    {
+                        continue;
+                    }
+                    let (bpf, _, _) = t3k_i18n::extract_printf_placeholders(base_en);
+                    let (vpf, unsafe_n, dangling) = t3k_i18n::extract_printf_placeholders(s);
+                    if unsafe_n || bpf != vpf || (!bpf.is_empty() && dangling) {
+                        continue;
+                    }
+                    clean_map.insert(k, json!(s));
+                }
+                if clean_map.is_empty() {
+                    json!({ "Save": "Save" })
+                } else {
+                    Value::Object(clean_map)
+                }
+            }
+        } else {
+            json!({ "Save": "Save" })
+        }
+    } else {
+        json!({ "Save": "Save" })
+    };
+
+    (ui_val, native_val)
+}
+
+fn dispatch_i18n_set_language_via_bridge(
+    bridge: &t3k_ipc::MessageBridge,
+    trace_id: &str,
+    language: &str,
+) -> Option<String> {
+    let resp = bridge.dispatch_sync(t3k_extension_sdk::RpcRequest {
+        method: "i18n.setLanguage".to_string(),
+        trace_id: trace_id.to_string(),
+        payload: json!({ "language": language }),
+    });
+    resp.data
+        .and_then(|d| d.get("language").and_then(Value::as_str).map(str::to_string))
+}
 
 fn sanitize_pack_id(raw: &str) -> Result<String, RpcError> {
     let trimmed = raw.trim();
@@ -315,33 +455,115 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     let locales_dir = data_dir.join("locales");
 
     let dir_exp = locales_dir.clone();
+    let reg_exp = root.registry();
+    let data_dir_exp = data_dir.clone();
     root.register_host_fn("i18n.exportLanguagePack", move |req| {
         let lang = req
             .payload
-            .get("language")
+            .get("baseLang")
+            .or_else(|| req.payload.get("language"))
             .and_then(Value::as_str)
-            .unwrap_or("en");
+            .unwrap_or("zh-CN");
         let parsed = parse_language_tag(lang);
-        let out_path = req
+        let mode = req
             .payload
-            .get("path")
+            .get("mode")
             .and_then(Value::as_str)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| dir_exp.join(format!("{}.custom.json", parsed.canonical_tag())));
+            .unwrap_or("current");
+        let is_template = matches!(mode, "template" | "new-language");
+        let pack_id = req
+            .payload
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| t3k_i18n::is_valid_custom_pack_id(s))
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if is_template {
+                    format!("custom_{}", parsed.canonical_tag().to_ascii_lowercase().replace('-', "_"))
+                } else {
+                    parsed.canonical_tag().to_string()
+                }
+            });
+
+        let explicit_path = req
+            .payload
+            .get("filePath")
+            .or_else(|| req.payload.get("path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let out_path = if let Some(p) = explicit_path {
+            p
+        } else if req.payload.get("dryRunForTest").and_then(Value::as_bool) == Some(true) {
+            dir_exp.join(format!("{pack_id}.t3klang.json"))
+        } else {
+            let _ = std::fs::create_dir_all(&dir_exp);
+            let dlg = dispatch_p4_worker_job(
+                &reg_exp,
+                &data_dir_exp,
+                WorkerMode::ShellDialog,
+                json!({
+                    "mode": "save_file",
+                    "title": "Export Tools3000 Language Pack",
+                    "defaultFileName": format!("{pack_id}.t3klang.json"),
+                    "initialDirectory": dir_exp.display().to_string(),
+                    "filters": [{ "label": "Tools3000 Language Pack (*.t3klang.json;*.json)", "pattern": "*.t3klang.json;*.json" }],
+                }),
+            );
+            if dlg.get("cancelled").and_then(Value::as_bool) == Some(true) {
+                return Ok(json!({ "success": false, "cancelled": true }));
+            }
+            let Some(sel) = dlg
+                .get("selectedPath")
+                .or_else(|| dlg.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(json!({
+                    "success": false,
+                    "cancelled": true,
+                    "error": dlg.get("error").cloned().unwrap_or(json!("save_dialog_unavailable")),
+                }));
+            };
+            PathBuf::from(sel)
+        };
+
         if let Some(p) = out_path.parent() {
             let _ = std::fs::create_dir_all(p);
         }
+        let (ui_val, native_val) =
+            load_export_ui_and_native_entries(parsed, req.payload.get("uiEntries"));
         let template = json!({
-            "id": parsed.canonical_tag(),
-            "name": parsed.canonical_tag(),
-            "rtl": parsed.is_rtl(),
-            "entries": {},
+            "schemaVersion": t3k_i18n::constants::CUSTOM_LANGUAGE_PACK_SCHEMA_VERSION,
+            "meta": {
+                "id": pack_id,
+                "name": if is_template { format!("Custom ({})", parsed.english_name()) } else { parsed.english_name().to_string() },
+                "nativeName": if is_template { format!("Custom ({})", parsed.native_name()) } else { parsed.native_name().to_string() },
+                "baseLocale": parsed.canonical_tag(),
+                "dir": if parsed.is_rtl() { "rtl" } else { "ltr" },
+                "appVersion": crate::constants::APP_VERSION,
+            },
+            "ui": ui_val,
+            "native": native_val,
         });
         let raw = serde_json::to_string_pretty(&template)
             .map_err(|e| RpcError::new("EXPORT_PACK_FAILED", e.to_string()))?;
         atomic_write_str(&out_path, &raw)
             .map_err(|e| RpcError::new("EXPORT_PACK_WRITE_FAILED", e.to_string()))?;
-        Ok(json!({ "success": true, "path": out_path.display().to_string() }))
+        let out_str = out_path.display().to_string();
+        Ok(json!({
+            "success": true,
+            "id": pack_id,
+            "mode": mode,
+            "baseLocale": parsed.canonical_tag(),
+            "path": out_str,
+            "filePath": out_str,
+            "uiEntryCount": template["ui"].as_object().map(|m| m.len()).unwrap_or(0),
+            "nativeEntryCount": template["native"].as_object().map(|m| m.len()).unwrap_or(0),
+        }))
     })?;
 
     let dir_pay = locales_dir.clone();
@@ -352,10 +574,12 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
                 .and_then(Value::as_str)
                 .unwrap_or(""),
         )?;
-        let candidate = dir_pay.join(format!("{id}.json"));
-        if !candidate.is_file() {
-            return Err(RpcError::new("PACK_NOT_FOUND", format!("pack not found: {id}")));
-        }
+        let t3k_path = resolve_custom_pack_file_path_in_dir(&dir_pay, &id);
+        let legacy_path = dir_pay.join(format!("{id}.json"));
+        let candidate = t3k_path
+            .filter(|p| p.is_file())
+            .or_else(|| legacy_path.is_file().then_some(legacy_path))
+            .ok_or_else(|| RpcError::new("PACK_NOT_FOUND", format!("pack not found: {id}")))?;
         let raw = std::fs::read_to_string(&candidate)
             .map_err(|e| RpcError::new("PACK_READ_FAILED", e.to_string()))?;
         let val: Value = serde_json::from_str(&raw)
@@ -364,46 +588,128 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     })?;
 
     let dir_imp = locales_dir.clone();
+    let reg_imp = root.registry();
+    let cfg_imp = root.config();
+    let br_imp = root.bridge();
+    let data_dir_imp = data_dir.clone();
     root.register_host_fn("i18n.importLanguagePack", move |req| {
         let _ = std::fs::create_dir_all(&dir_imp);
-        let (id, val) = if let Some(path) = req
+        let explicit_path = req
             .payload
-            .get("path")
+            .get("filePath")
+            .or_else(|| req.payload.get("path"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let activate = req
+            .payload
+            .get("activate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let raw_bytes: Vec<u8> = if let Some(src_path) = explicit_path {
+            std::fs::read(&src_path)
+                .map_err(|e| RpcError::new("PACK_READ_FAILED", e.to_string()))?
+        } else if let Some(explicit_pack) = req
+            .payload
+            .get("payload")
+            .or_else(|| req.payload.get("pack"))
+            .filter(|v| v.get("schemaVersion").is_some() && v.get("meta").is_some())
         {
-            let raw = std::fs::read_to_string(path)
-                .map_err(|e| RpcError::new("PACK_READ_FAILED", e.to_string()))?;
-            let v: Value = serde_json::from_str(&raw)
-                .map_err(|e| RpcError::new("PACK_INVALID_JSON", e.to_string()))?;
-            let stem = PathBuf::from(path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("custom")
-                .to_string();
-            let id = sanitize_pack_id(v.get("id").and_then(Value::as_str).unwrap_or(&stem))?;
-            (id, v)
+            serde_json::to_vec_pretty(explicit_pack)
+                .map_err(|e| RpcError::new("PACK_SERIALIZE_FAILED", e.to_string()))?
+        } else if req.payload.get("dryRunForTest").and_then(Value::as_bool) == Some(true) {
+            return Ok(json!({ "success": false, "error": "missing_file_path" }));
         } else {
-            let id = sanitize_pack_id(
-                req.payload
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("custom"),
-            )?;
-            let v = req
-                .payload
-                .get("payload")
-                .cloned()
-                .unwrap_or_else(|| req.payload.clone());
-            (id, v)
+            let dlg = dispatch_p4_worker_job(
+                &reg_imp,
+                &data_dir_imp,
+                WorkerMode::ShellDialog,
+                json!({
+                    "mode": "open_file",
+                    "title": "Import Tools3000 Language Pack",
+                    "initialDirectory": dir_imp.display().to_string(),
+                    "filters": [{ "label": "Tools3000 Language Pack (*.t3klang.json;*.json)", "pattern": "*.t3klang.json;*.json" }],
+                }),
+            );
+            if dlg.get("cancelled").and_then(Value::as_bool) == Some(true) {
+                return Ok(json!({ "success": false, "cancelled": true }));
+            }
+            let Some(sel) = dlg
+                .get("selectedPath")
+                .or_else(|| dlg.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(json!({
+                    "success": false,
+                    "error": dlg.get("error").cloned().unwrap_or(json!("missing_file_path")),
+                }));
+            };
+            std::fs::read(sel)
+                .map_err(|e| RpcError::new("PACK_READ_FAILED", e.to_string()))?
         };
-        let dst = dir_imp.join(format!("{id}.json"));
-        let raw = serde_json::to_string_pretty(&val)
-            .map_err(|e| RpcError::new("PACK_SERIALIZE_FAILED", e.to_string()))?;
-        atomic_write_str(&dst, &raw)
+
+        let validation = validate_custom_language_pack_bytes(&raw_bytes);
+        if !validation.valid {
+            return Ok(json!({
+                "success": false,
+                "errors": validation.errors,
+                "warnings": validation.warnings,
+                "error": validation.errors.join("; "),
+            }));
+        }
+
+        let id = validation.meta.id.clone();
+        let dst = resolve_custom_pack_file_path_in_dir(&dir_imp, &id)
+            .ok_or_else(|| RpcError::new("INVALID_PACK_ID", "invalid custom language pack id"))?;
+        let text = String::from_utf8(
+            raw_bytes
+                .strip_prefix(&[0xEF, 0xBB, 0xBF])
+                .unwrap_or(&raw_bytes)
+                .to_vec(),
+        )
+        .map_err(|e| RpcError::new("PACK_INVALID_UTF8", e.to_string()))?;
+        atomic_write_str(&dst, &text)
             .map_err(|e| RpcError::new("PACK_WRITE_FAILED", e.to_string()))?;
-        Ok(json!({ "success": true, "id": id, "path": dst.display().to_string() }))
+
+        let target_lang = if validation.is_official_override && !validation.official_tag.is_empty() {
+            validation.official_tag.clone()
+        } else {
+            format!("{}{}", t3k_i18n::constants::CUSTOM_LANGUAGE_SETTING_PREFIX, id)
+        };
+        let active_locale = if activate {
+            dispatch_i18n_set_language_via_bridge(&br_imp, &req.trace_id, &target_lang)
+                .unwrap_or_else(|| target_lang.clone())
+        } else {
+            let current_lang = cfg_imp.get_or("/general/language", "auto".to_string());
+            let _ = dispatch_i18n_set_language_via_bridge(&br_imp, &req.trace_id, &current_lang);
+            current_lang
+        };
+
+        let packs = list_custom_language_packs(&dir_imp);
+        let _ = reg_imp.send_resident_envelope(
+            ResidentRole::GpuiHost,
+            &t3k_ipc::HostEnvelope::event(
+                "i18n",
+                "i18n:customPacksChanged",
+                json!({ "packs": packs, "activeLocale": active_locale }),
+            ),
+            t3k_ipc::OutboundPriority::Normal,
+        );
+        let dst_str = dst.display().to_string();
+        Ok(json!({
+            "success": true,
+            "id": id,
+            "path": dst_str,
+            "filePath": dst_str,
+            "activated": activate,
+            "activeLocale": if activate { Some(active_locale) } else { None },
+            "warnings": validation.warnings,
+            "packs": packs,
+        }))
     })?;
 
     let dir_open = locales_dir.clone();
@@ -414,16 +720,39 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     })?;
 
     let dir_rel = locales_dir.clone();
-    root.register_host_fn("i18n.reloadCustomPacks", move |_req| {
+    let cfg_rel = root.config();
+    let br_rel = root.bridge();
+    let reg_rel = root.registry();
+    root.register_host_fn("i18n.reloadCustomPacks", move |req| {
         let packs = if dir_rel.is_dir() {
             list_custom_language_packs(&dir_rel)
         } else {
             Vec::new()
         };
-        Ok(json!({ "success": true, "packs": packs }))
+        let mut current_lang = cfg_rel.get_or("/general/language", "auto".to_string());
+        if let Some(active_id) = t3k_i18n::extract_custom_pack_id(&current_lang)
+            && !packs.iter().any(|p| p.meta.id.eq_ignore_ascii_case(&active_id))
+        {
+            current_lang = "auto".to_string();
+        }
+        let resolved = dispatch_i18n_set_language_via_bridge(&br_rel, &req.trace_id, &current_lang)
+            .unwrap_or_else(|| current_lang.clone());
+        let _ = reg_rel.send_resident_envelope(
+            ResidentRole::GpuiHost,
+            &t3k_ipc::HostEnvelope::event(
+                "i18n",
+                "i18n:customPacksChanged",
+                json!({ "packs": packs, "activeLocale": resolved }),
+            ),
+            t3k_ipc::OutboundPriority::Normal,
+        );
+        Ok(json!({ "success": true, "packs": packs, "activeLocale": resolved }))
     })?;
 
     let dir_rm = locales_dir;
+    let cfg_rm = root.config();
+    let br_rm = root.bridge();
+    let reg_rm = root.registry();
     root.register_host_fn("i18n.removeCustomPack", move |req| {
         let id = sanitize_pack_id(
             req.payload
@@ -431,13 +760,64 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
                 .and_then(Value::as_str)
                 .unwrap_or(""),
         )?;
-        let dst = dir_rm.join(format!("{id}.json"));
-        let removed = if dst.is_file() {
-            std::fs::remove_file(&dst).is_ok()
+        let mut removed_base_locale: Option<String> = None;
+        let mut removed = false;
+        if let Some(t3k_path) = resolve_custom_pack_file_path_in_dir(&dir_rm, &id)
+            && t3k_path.is_file()
+        {
+            if let Some((meta, ..)) = t3k_i18n::load_custom_pack_meta_from_file(&t3k_path) {
+                removed_base_locale = Some(meta.base_locale);
+            }
+            removed |= std::fs::remove_file(&t3k_path).is_ok();
+        }
+        let legacy_path = dir_rm.join(format!("{id}.json"));
+        if legacy_path.is_file() {
+            removed |= std::fs::remove_file(&legacy_path).is_ok();
+        }
+
+        let current_lang = cfg_rm.get_or("/general/language", "auto".to_string());
+        let was_active_custom = t3k_i18n::extract_custom_pack_id(&current_lang)
+            .is_some_and(|active_id| active_id.eq_ignore_ascii_case(&id));
+        let was_official_override = t3k_i18n::try_parse_official_language_tag(&id).is_some_and(|tag| {
+            let eff = parse_language_tag(&current_lang);
+            current_lang == "auto" || eff == tag
+        });
+        let mut fallback_locale: Option<String> = None;
+        if removed && was_active_custom {
+            let fb = removed_base_locale
+                .filter(|b| t3k_i18n::try_parse_official_language_tag(b).is_some())
+                .unwrap_or_else(|| "auto".to_string());
+            let resolved = dispatch_i18n_set_language_via_bridge(&br_rm, &req.trace_id, &fb)
+                .unwrap_or(fb);
+            fallback_locale = Some(resolved);
+        } else if removed && was_official_override {
+            let resolved =
+                dispatch_i18n_set_language_via_bridge(&br_rm, &req.trace_id, &current_lang)
+                    .unwrap_or_else(|| current_lang.clone());
+            fallback_locale = Some(resolved);
+        }
+
+        let packs = if dir_rm.is_dir() {
+            list_custom_language_packs(&dir_rm)
         } else {
-            false
+            Vec::new()
         };
-        Ok(json!({ "success": true, "id": id, "removed": removed }))
+        let _ = reg_rm.send_resident_envelope(
+            ResidentRole::GpuiHost,
+            &t3k_ipc::HostEnvelope::event(
+                "i18n",
+                "i18n:customPacksChanged",
+                json!({ "packs": packs, "fallbackLocale": fallback_locale }),
+            ),
+            t3k_ipc::OutboundPriority::Normal,
+        );
+        Ok(json!({
+            "success": true,
+            "id": id,
+            "removed": removed,
+            "packs": packs,
+            "fallbackLocale": fallback_locale,
+        }))
     })?;
 
     // ── 3. stats.* (3 条) ────────────────────────────────────────────────────
@@ -488,6 +868,24 @@ unsafe extern "system" {
     fn GetKeyState(n_virt_key: i32) -> i16;
 }
 
+const STATS_HISTORY_MIN_DAYS: usize = 1;
+const STATS_HISTORY_MAX_DAYS: usize = 3660;
+const STATS_HISTORY_DEFAULT_DAYS: usize = 366;
+
+pub(crate) fn clamp_stats_history_days(payload: &Value) -> usize {
+    match payload.get("days") {
+        Some(v) if v.is_i64() => {
+            let raw = v.as_i64().unwrap_or(STATS_HISTORY_DEFAULT_DAYS as i64);
+            raw.clamp(STATS_HISTORY_MIN_DAYS as i64, STATS_HISTORY_MAX_DAYS as i64) as usize
+        }
+        Some(v) if v.is_u64() => {
+            let raw = v.as_u64().unwrap_or(STATS_HISTORY_DEFAULT_DAYS as u64);
+            raw.clamp(STATS_HISTORY_MIN_DAYS as u64, STATS_HISTORY_MAX_DAYS as u64) as usize
+        }
+        _ => STATS_HISTORY_DEFAULT_DAYS,
+    }
+}
+
 pub(crate) fn register_stats_read_routes(root: &HostCompositionRoot) -> Result<(), String> {
     let cfg = root.config();
     root.register_host_fn("stats.getSettings", move |_req| {
@@ -516,11 +914,7 @@ pub(crate) fn register_stats_read_routes(root: &HostCompositionRoot) -> Result<(
     let stats_hist = root.stats();
     let dir_hist = root.supervisor().data_dir().to_path_buf();
     root.register_host_fn("stats.getHistory", move |req| {
-        let max_days = req
-            .payload
-            .get("days")
-            .and_then(Value::as_u64)
-            .unwrap_or(366) as usize;
+        let max_days = clamp_stats_history_days(&req.payload);
         let lock = STATS_LEDGER_LOCK.get_or_init(|| Mutex::new(StatsLedger::default()));
         let mut ledger = lock.lock().unwrap_or_else(|p| p.into_inner());
         ensure_stats_ledger_synced(&mut ledger, &dir_hist, &stats_hist);
@@ -704,7 +1098,26 @@ fn sync_domain_hotkey_mirror(
                 json!({ "pasteQueueAutoFillHotkey": shortcut }),
             );
         }
-        _ => {}
+        other => {
+            if let Some(cfg_key) = crate::window_manager_ctrl::map_wm_hotkey_name_to_config_key(other)
+            {
+                let (en, mut settings) = crate::window_manager_ctrl::load_normalized_wm_state(cfg);
+                if let Some(hobj) = settings.get_mut("hotkeys").and_then(Value::as_object_mut) {
+                    hobj.insert(cfg_key.to_string(), json!(shortcut));
+                }
+                let _ = crate::window_manager_ctrl::persist_normalized_wm_state(
+                    cfg,
+                    Some(sync),
+                    en,
+                    &settings,
+                );
+                push(
+                    "settings",
+                    "windowManager:stateChanged",
+                    json!({ "enabled": en, "settings": settings }),
+                );
+            }
+        }
     }
 
     push("settings", "hotkeys:changed", json!({ "name": name, "shortcut": shortcut }));
@@ -1181,5 +1594,120 @@ mod tests {
         });
         assert_eq!(clr_win_s.data.unwrap()["success"], json!(true));
         assert_eq!(root.config().get_value("/search/takeoverWinS"), Some(json!(false)));
+    }
+
+    #[test]
+    fn stats_get_history_clamps_days_within_1_to_3660_bounds() {
+        assert_eq!(super::clamp_stats_history_days(&json!({})), 366);
+        assert_eq!(super::clamp_stats_history_days(&json!({ "days": 0 })), 1);
+        assert_eq!(super::clamp_stats_history_days(&json!({ "days": -42 })), 1);
+        assert_eq!(super::clamp_stats_history_days(&json!({ "days": 1 })), 1);
+        assert_eq!(super::clamp_stats_history_days(&json!({ "days": 30 })), 30);
+        assert_eq!(super::clamp_stats_history_days(&json!({ "days": 999_999 })), 3660);
+        assert_eq!(super::clamp_stats_history_days(&json!({ "days": u64::MAX })), 3660);
+
+        let root = make_test_root("StatsHistoryBounds");
+        let r0 = root.dispatch_rpc(RpcRequest {
+            method: "stats.getHistory".to_string(),
+            trace_id: "sh-0".to_string(),
+            payload: json!({ "days": 0 }),
+        });
+        assert!(r0.ok);
+        assert!(r0.data.unwrap().is_object());
+
+        let r_max = root.dispatch_rpc(RpcRequest {
+            method: "stats.getHistory".to_string(),
+            trace_id: "sh-max".to_string(),
+            payload: json!({ "days": 999_999 }),
+        });
+        assert!(r_max.ok);
+        assert!(r_max.data.unwrap().is_object());
+    }
+
+    #[test]
+    fn i18n_export_import_reload_and_remove_pack_lifecycle() {
+        let mut ns = t3k_isolation::RuntimeNamespace::from_lookup(|_| None);
+        ns.prefix = format!("T3kI18nPackTest_{}", std::process::id());
+        ns.allow_scm_service = false;
+        let data_dir = std::env::temp_dir().join(&ns.prefix);
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let mut boot = crate::composition::HostBootConfig::for_probe(ns, data_dir.clone());
+        boot.probe_mode = false;
+        let root = crate::composition::HostCompositionRoot::bootstrap(boot).expect("bootstrap");
+        let tmp_export = root
+            .supervisor()
+            .data_dir()
+            .join("exported_pack.t3klang.json");
+
+        // 1. exportLanguagePack writes non-empty schemaVersion 1 pack
+        let exp = root.dispatch_rpc(RpcRequest {
+            method: "i18n.exportLanguagePack".to_string(),
+            trace_id: "i18n-exp-1".to_string(),
+            payload: json!({
+                "baseLang": "ja-JP",
+                "mode": "template",
+                "id": "custom_ja",
+                "filePath": tmp_export.display().to_string(),
+                "uiEntries": { "app": { "title": "Tools3000 JP" } }
+            }),
+        });
+        assert!(exp.ok, "{exp:?}");
+        let exp_data = exp.data.unwrap();
+        assert_eq!(exp_data["success"], json!(true));
+        let exported_raw = std::fs::read_to_string(&tmp_export).unwrap();
+        let exported_json: Value = serde_json::from_str(&exported_raw).unwrap();
+        assert_eq!(exported_json["schemaVersion"], json!(1));
+        assert!(!exported_json["ui"].as_object().unwrap().is_empty());
+        assert!(!exported_json["native"].as_object().unwrap().is_empty());
+
+        // 2. importLanguagePack with missing path & dryRunForTest MUST NOT write custom.json
+        let no_path = root.dispatch_rpc(RpcRequest {
+            method: "i18n.importLanguagePack".to_string(),
+            trace_id: "i18n-imp-none".to_string(),
+            payload: json!({ "activate": true, "dryRunForTest": true }),
+        });
+        assert!(no_path.ok);
+        assert_eq!(no_path.data.unwrap()["success"], json!(false));
+        assert!(!root.supervisor().data_dir().join("locales").join("custom.json").exists());
+
+        // 3. importLanguagePack with filePath + activate: true validates, writes .t3klang.json & activates
+        let imp = root.dispatch_rpc(RpcRequest {
+            method: "i18n.importLanguagePack".to_string(),
+            trace_id: "i18n-imp-1".to_string(),
+            payload: json!({
+                "filePath": tmp_export.display().to_string(),
+                "activate": true
+            }),
+        });
+        assert!(imp.ok, "{imp:?}");
+        let imp_data = imp.data.unwrap();
+        assert_eq!(imp_data["success"], json!(true), "import failed: {imp_data:?}");
+        assert_eq!(imp_data["id"], json!("custom_ja"));
+        assert_eq!(imp_data["activeLocale"], json!("ja-JP"));
+        assert_eq!(root.config().get_value("/general/language"), Some(json!("custom:custom_ja")));
+        assert!(root.supervisor().data_dir().join("locales").join("custom_ja.t3klang.json").is_file());
+
+        // 4. reloadCustomPacks refreshes packs and keeps active language
+        let rel = root.dispatch_rpc(RpcRequest {
+            method: "i18n.reloadCustomPacks".to_string(),
+            trace_id: "i18n-rel-1".to_string(),
+            payload: json!({}),
+        });
+        assert!(rel.ok);
+        let rel_data = rel.data.unwrap();
+        assert_eq!(rel_data["packs"].as_array().unwrap().len(), 1);
+
+        // 5. removeCustomPack deletes active pack and falls back safely
+        let rm = root.dispatch_rpc(RpcRequest {
+            method: "i18n.removeCustomPack".to_string(),
+            trace_id: "i18n-rm-1".to_string(),
+            payload: json!({ "id": "custom_ja" }),
+        });
+        assert!(rm.ok);
+        let rm_data = rm.data.unwrap();
+        assert_eq!(rm_data["removed"], json!(true));
+        assert_eq!(rm_data["fallbackLocale"], json!("ja-JP"));
+        assert_ne!(root.config().get_value("/general/language"), Some(json!("custom:custom_ja")));
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

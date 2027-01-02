@@ -15,10 +15,10 @@ crate-type = ["rlib"]
 default = ["client", "ui"]
 # 宿主侧轻量客户端与策略/IPC/WinRT OCR/纯 Rust 条码能力（0 链接 onnxruntime）
 client = []
-# 工作台文档、对照窗布局与无痕原位浮层协调（按需依赖 t3k-graphics 与 regex）
-ui = ["dep:t3k-graphics", "dep:regex"]
+# 工作台文档、对照窗布局与无痕原位浮层协调（按需依赖 t3k-graphics、regex 与 fast_image_resize）
+ui = ["dep:t3k-graphics", "dep:regex", "dep:fast_image_resize"]
 # 仅限 Tools3000_MediaWorker.exe 启用：动态按需 LoadLibraryExW 加载 onnxruntime.dll（冷启 0 预载）
-worker-ort = []
+worker-ort = ["dep:fast_image_resize"]
 
 [dependencies]
 t3k-isolation = { path = "../t3k-isolation" }
@@ -27,6 +27,7 @@ t3k-logging = { path = "../t3k-logging" }
 t3k-system = { path = "../t3k-system" }
 t3k-config = { path = "../t3k-config" }
 t3k-graphics = { path = "../t3k-graphics", optional = true }
+fast_image_resize = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 regex = { version = "1", optional = true }
@@ -38,7 +39,7 @@ rxing = { version = "0.9.4", default-features = false, features = [
     "full_barcode_format_support",
     "multi_barcode_readers",
 ] }
-windows = { package = "windows", version = "0.101.0", features = [
+windows = { workspace = true, features = [
     "Foundation",
     "Foundation_Collections",
     "Globalization",

@@ -1715,6 +1715,8 @@ impl SearchAppView {
                 v_flex()
                     .id("pcat-modal-card")
                     .w(px(396.0))
+                    .max_w(gpui_kit::relative(0.92))
+                    .min_w(px(0.0))
                     .rounded(px(14.0))
                     .bg(pal.popover_bg)
                     .border_1()
@@ -1727,6 +1729,7 @@ impl SearchAppView {
                     .child(
                         h_dir()
                             .w_full()
+                            .min_w_0()
                             .px(px(18.0))
                             .py(px(14.0))
                             .items_center()
@@ -1734,6 +1737,8 @@ impl SearchAppView {
                             .gap(px(10.0))
                             .child(
                                 h_dir()
+                                    .flex_1()
+                                    .min_w_0()
                                     .gap(px(10.0))
                                     .items_center()
                                     .child(

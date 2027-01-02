@@ -7,12 +7,12 @@
 //! 4. `FixedVkTtlTable` 采用单 `AtomicU64` 打包 `(valid | vk | timestamp_ms)` 实现 0 锁 0 分配去重；
 //! 5. 单向镜像写入 `SharedInputCoherenceBlock` 共享内存与零分配跨进程流槽 (`InputStreamSink`)。
 
-use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::hint::spin_loop;
-use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex};
+
+use arc_swap::{ArcSwap, ArcSwapOption};
 
 use crate::coherence::SharedInputCoherence;
 use crate::keyboard_hook::KeyboardHookEvent;
@@ -39,6 +39,8 @@ pub mod input_context_bits {
     pub const QUICK_SWITCH_SEARCH_LOCKED: u64 = 1 << 15;
     /// GPUI 录制快捷键静默位。
     pub const UI_RECORDING_HOTKEY: u64 = 1 << 16;
+    /// 电影级平滑放大活跃位（用于 P1 热路径优先吞噬 Alt+左键激光画圈与 Ctrl+滚轮调倍，优先于 WindowKit AltDrag）。
+    pub const CINEMA_ZOOM_ACTIVE: u64 = 1 << 17;
 
     /// 全局键盘拦截无条件静默掩码（含密码框避让、暂停、远控、锁屏、休眠、UI 录键）。
     pub const DEFAULT_KEYBOARD_BYPASS_MASK: u64 = PAUSED
@@ -286,185 +288,117 @@ pub enum MouseSlotDispatchResult {
     ConsumedBy(MouseSlotKind),
 }
 
-struct RcuEpochSlot {
-    readers: AtomicUsize,
-    ptr: *mut ArbitratorSnapshot,
+/// 基于 `arc_swap::ArcSwap` 的无锁快照管理器：
+/// - 读路径 (`load`) 严格 Wait-Free、0 互斥锁、0 堆分配、0 UAF；
+/// - 写路径持短锁克隆并原子发布新 `Arc<ArbitratorSnapshot>`。
+struct SnapshotStorage {
+    current: ArcSwap<ArbitratorSnapshot>,
+    write_guard: Mutex<()>,
 }
 
-/// 两代无锁 RCU 快照管理器：
-/// - 读路径 0 互斥锁、0 堆分配、仅 1 次 `fetch_add` / `fetch_sub`；
-/// - 写路径先发布新快照并延迟回收无读者旧快照，可安全应对回调内重入更新。
-struct RcuSnapshotStorage {
-    current: AtomicPtr<ArbitratorSnapshot>,
-    active_epoch: AtomicUsize,
-    epoch_readers: [AtomicUsize; 2],
-    write_guard: Mutex<RetiredSnapshots>,
-}
-
-struct RetiredSnapshots {
-    pending: Vec<RcuEpochSlot>,
-}
-
-// SAFETY: `ArbitratorSnapshot` 内全部条目均为 `Send + Sync`，且读写经原子 Epoch 严格保护内存生命周期。
-unsafe impl Send for RcuSnapshotStorage {}
-unsafe impl Sync for RcuSnapshotStorage {}
-
-impl RcuSnapshotStorage {
+impl SnapshotStorage {
     fn new(initial: ArbitratorSnapshot) -> Self {
-        let ptr = Box::into_raw(Box::new(initial));
         Self {
-            current: AtomicPtr::new(ptr),
-            active_epoch: AtomicUsize::new(0),
-            epoch_readers: [AtomicUsize::new(0), AtomicUsize::new(0)],
-            write_guard: Mutex::new(RetiredSnapshots {
-                pending: Vec::new(),
-            }),
+            current: ArcSwap::from_pointee(initial),
+            write_guard: Mutex::new(()),
         }
     }
 
     #[inline]
-    fn read_guard(&self) -> RcuReadGuard<'_> {
-        let epoch = self.active_epoch.load(Ordering::Acquire) & 1;
-        self.epoch_readers[epoch].fetch_add(1, Ordering::AcqRel);
-        let ptr = self.current.load(Ordering::Acquire);
-        RcuReadGuard {
-            storage: self,
-            epoch,
-            ptr,
-        }
+    fn load(&self) -> arc_swap::Guard<Arc<ArbitratorSnapshot>> {
+        self.current.load()
     }
 
     fn update_with<F>(&self, mutator: F)
     where
         F: FnOnce(&mut ArbitratorSnapshot),
     {
-        let mut retired = match self.write_guard.lock() {
+        let _guard = match self.write_guard.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-
-        // 先回收已无活跃读者的历史快照
-        Self::reclaim_quiescent(&self.epoch_readers, &mut retired.pending);
-
-        let old_ptr = self.current.load(Ordering::Acquire);
-        let mut next_snap = unsafe { (&*old_ptr).clone() };
+        let cur = self.current.load();
+        let mut next_snap = (**cur).clone();
         mutator(&mut next_snap);
-        let new_ptr = Box::into_raw(Box::new(next_snap));
-
-        let old_epoch = self.active_epoch.load(Ordering::Acquire) & 1;
-        self.current.store(new_ptr, Ordering::Release);
-        self.active_epoch.store(old_epoch ^ 1, Ordering::Release);
-
-        // 短暂自旋等待旧 Epoch 读者退出（若存在回调重入则延后至下次更新或 Drop 回收，绝不死锁）
-        for _ in 0..64 {
-            if self.epoch_readers[old_epoch].load(Ordering::Acquire) == 0 {
-                unsafe {
-                    drop(Box::from_raw(old_ptr));
-                }
-                return;
-            }
-            spin_loop();
-        }
-        retired.pending.push(RcuEpochSlot {
-            readers: AtomicUsize::new(old_epoch),
-            ptr: old_ptr,
-        });
-    }
-
-    fn reclaim_quiescent(epoch_readers: &[AtomicUsize; 2], pending: &mut Vec<RcuEpochSlot>) {
-        pending.retain(|slot| {
-            let ep = slot.readers.load(Ordering::Relaxed) & 1;
-            if epoch_readers[ep].load(Ordering::Acquire) == 0 {
-                unsafe {
-                    drop(Box::from_raw(slot.ptr));
-                }
-                false
-            } else {
-                true
-            }
-        });
+        self.current.store(Arc::new(next_snap));
     }
 }
 
-impl Drop for RcuSnapshotStorage {
-    fn drop(&mut self) {
-        let cur = self.current.swap(null_mut(), Ordering::AcqRel);
-        if !cur.is_null() {
-            unsafe {
-                drop(Box::from_raw(cur));
-            }
-        }
-        if let Ok(mut retired) = self.write_guard.lock() {
-            for slot in retired.pending.drain(..) {
-                if !slot.ptr.is_null() {
-                    unsafe {
-                        drop(Box::from_raw(slot.ptr));
-                    }
-                }
-            }
-        }
-    }
+struct StreamSinkTarget {
+    ctx: *const c_void,
+    func: RawInputStreamSinkFn,
 }
 
-struct RcuReadGuard<'a> {
-    storage: &'a RcuSnapshotStorage,
-    epoch: usize,
-    ptr: *const ArbitratorSnapshot,
+// SAFETY: `set_raw_stream_sink` 调用方须保证在 `clear_stream_sink()` 或覆盖安装返回前 `ctx` 持续有效且线程安全。
+unsafe impl Send for StreamSinkTarget {}
+unsafe impl Sync for StreamSinkTarget {}
+
+struct ActiveEmitterGuard<'a> {
+    active_emitters: &'a AtomicU32,
 }
 
-impl<'a> RcuReadGuard<'a> {
+impl<'a> ActiveEmitterGuard<'a> {
     #[inline]
-    fn snapshot(&self) -> &ArbitratorSnapshot {
-        // SAFETY: 持有 `epoch_readers[epoch]` 计数 > 0，写路径确保该代归零前绝不释放 `ptr`。
-        unsafe { &*self.ptr }
+    fn enter(active_emitters: &'a AtomicU32) -> Self {
+        active_emitters.fetch_add(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        Self { active_emitters }
     }
 }
 
-impl Drop for RcuReadGuard<'_> {
+impl Drop for ActiveEmitterGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.storage.epoch_readers[self.epoch].fetch_sub(1, Ordering::Release);
+        self.active_emitters.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// 跨进程 POD 输入流零分配转发句柄（原子读指针，热路径 0 锁 0 堆分配）。
+/// 跨进程 POD 输入流零分配转发句柄（`ArcSwapOption` + `SeqCst` 在途计数排空栅栏）。
 struct StreamSinkSlot {
-    active: AtomicBool,
-    ctx: AtomicPtr<c_void>,
-    func: UnsafeCell<Option<RawInputStreamSinkFn>>,
+    target: ArcSwapOption<StreamSinkTarget>,
+    active_emitters: AtomicU32,
     update_lock: Mutex<()>,
 }
 
-unsafe impl Send for StreamSinkSlot {}
-unsafe impl Sync for StreamSinkSlot {}
-
 impl StreamSinkSlot {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
-            active: AtomicBool::new(false),
-            ctx: AtomicPtr::new(null_mut()),
-            func: UnsafeCell::new(None),
+            target: ArcSwapOption::empty(),
+            active_emitters: AtomicU32::new(0),
             update_lock: Mutex::new(()),
+        }
+    }
+
+    fn drain_active_emitters(&self) {
+        let mut spins = 0u32;
+        while self.active_emitters.load(Ordering::SeqCst) != 0 {
+            spins = spins.wrapping_add(1);
+            if spins < 64 {
+                spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
         }
     }
 
     fn install(&self, ctx: *const c_void, func: RawInputStreamSinkFn) {
         let _g = self.update_lock.lock().unwrap_or_else(|p| p.into_inner());
-        self.active.store(false, Ordering::Release);
-        self.ctx.store(ctx.cast_mut(), Ordering::Release);
-        unsafe {
-            *self.func.get() = Some(func);
+        if self.target.load().is_some() {
+            self.target.store(None);
+            fence(Ordering::SeqCst);
+            self.drain_active_emitters();
         }
-        self.active.store(true, Ordering::Release);
+        if !ctx.is_null() {
+            self.target
+                .store(Some(Arc::new(StreamSinkTarget { ctx, func })));
+        }
     }
 
     fn clear(&self) {
         let _g = self.update_lock.lock().unwrap_or_else(|p| p.into_inner());
-        self.active.store(false, Ordering::Release);
-        self.ctx.store(null_mut(), Ordering::Release);
-        unsafe {
-            *self.func.get() = None;
-        }
+        self.target.store(None);
+        fence(Ordering::SeqCst);
+        self.drain_active_emitters();
     }
 
     #[inline]
@@ -477,16 +411,15 @@ impl StreamSinkSlot {
         delta: i32,
         timestamp_ms: u32,
     ) {
-        if !self.active.load(Ordering::Acquire) {
+        if self.target.load().is_none() {
             return;
         }
-        let ctx = self.ctx.load(Ordering::Acquire);
-        if ctx.is_null() {
-            return;
-        }
-        let func_opt = unsafe { *self.func.get() };
-        if let Some(f) = func_opt {
-            unsafe { f(ctx, event_kind, vk_or_button, x, y, delta, timestamp_ms) };
+        let _emitter = ActiveEmitterGuard::enter(&self.active_emitters);
+        let guard = self.target.load();
+        if let Some(t) = guard.as_ref()
+            && !t.ctx.is_null()
+        {
+            unsafe { (t.func)(t.ctx, event_kind, vk_or_button, x, y, delta, timestamp_ms) };
         }
     }
 }
@@ -494,7 +427,7 @@ impl StreamSinkSlot {
 /// 统一输入仲裁总线 (`InputArbitrator`)。
 pub struct InputArbitrator {
     context_bits: AtomicU64,
-    snapshots: RcuSnapshotStorage,
+    snapshots: SnapshotStorage,
     context_vk_ttl: FixedVkTtlTable,
     text_expander_vk_ttl: FixedVkTtlTable,
     coherence: Mutex<Option<Arc<SharedInputCoherence>>>,
@@ -511,7 +444,7 @@ impl InputArbitrator {
     pub fn new(coherence: Option<Arc<SharedInputCoherence>>) -> Self {
         Self {
             context_bits: AtomicU64::new(0),
-            snapshots: RcuSnapshotStorage::new(ArbitratorSnapshot::default()),
+            snapshots: SnapshotStorage::new(ArbitratorSnapshot::default()),
             context_vk_ttl: FixedVkTtlTable::new(),
             text_expander_vk_ttl: FixedVkTtlTable::new(),
             coherence: Mutex::new(coherence),
@@ -647,6 +580,16 @@ impl InputArbitrator {
         coh.set_capture_active(capture_active);
     }
 
+    /// 通知 `SharedInputCoherence` 刚刚消费了一次 Alt 组合操作（如 Alt+Tab / Alt+拖拽 / Alt+滚轮），
+    /// 立即熔断双击 Alt 候选态，杜绝误触 Spotlight 等双击 Alt 热键（无阻塞 `try_lock`）。
+    pub fn notify_alt_combo_consumed(&self) {
+        if let Ok(guard) = self.coherence.try_lock()
+            && let Some(ref coh) = *guard
+        {
+            coh.notify_alt_combo_consumed();
+        }
+    }
+
     /// 注册/替换键盘固定优先级槽位（RCU 无锁发布）。
     pub fn set_keyboard_slot(
         &self,
@@ -681,8 +624,7 @@ impl InputArbitrator {
     #[inline]
     pub fn dispatch_keyboard_slots(&self, event: &KeyboardHookEvent) -> KeyboardSlotDispatchResult {
         let ctx = self.context_bits.load(Ordering::Acquire);
-        let guard = self.snapshots.read_guard();
-        let snap = guard.snapshot();
+        let snap = self.snapshots.load();
         for kind in KeyboardSlotKind::ALL {
             if let Some(ref entry) = snap.keyboard_slots[kind as usize]
                 && (ctx & entry.bypass_mask) == 0
@@ -698,8 +640,7 @@ impl InputArbitrator {
     #[inline]
     pub fn dispatch_mouse_slots(&self, event: &MouseHookEvent) -> MouseSlotDispatchResult {
         let ctx = self.context_bits.load(Ordering::Acquire);
-        let guard = self.snapshots.read_guard();
-        let snap = guard.snapshot();
+        let snap = self.snapshots.load();
         for kind in MouseSlotKind::ALL {
             if let Some(ref entry) = snap.mouse_slots[kind as usize]
                 && (ctx & entry.bypass_mask) == 0
@@ -872,5 +813,207 @@ mod tests {
         arb.clear_stream_sink();
         arb.emit_stream_event(1, 0, 100, 200, 0, 43);
         assert_eq!(count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn concurrent_arc_swap_slot_updates_and_dispatches_never_uaf() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let arb = Arc::new(InputArbitrator::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let dispatch_hits = Arc::new(AtomicUsize::new(0));
+        let start_barrier = Arc::new(Barrier::new(6));
+
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let a = Arc::clone(&arb);
+            let s = Arc::clone(&stop);
+            let hits = Arc::clone(&dispatch_hits);
+            let b = Arc::clone(&start_barrier);
+            readers.push(thread::spawn(move || {
+                b.wait();
+                let kev = KeyboardHookEvent {
+                    vk_code: b'K' as u32,
+                    now_tick_ms: 100,
+                    ..Default::default()
+                };
+                let mev = MouseHookEvent::default();
+                while !s.load(Ordering::Acquire) {
+                    if let KeyboardSlotDispatchResult::ConsumedBy(_) = a.dispatch_keyboard_slots(&kev)
+                    {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = a.dispatch_mouse_slots(&mev);
+                }
+            }));
+        }
+
+        let mut writers = Vec::new();
+        for w in 0..2usize {
+            let a = Arc::clone(&arb);
+            let b = Arc::clone(&start_barrier);
+            writers.push(thread::spawn(move || {
+                b.wait();
+                for round in 0..400usize {
+                    let k_slot = KeyboardSlotKind::ALL[(round + w) % KeyboardSlotKind::COUNT];
+                    let m_slot = MouseSlotKind::ALL[(round + w) % MouseSlotKind::COUNT];
+                    let local_hits = Arc::new(AtomicUsize::new(0));
+                    let lh = Arc::clone(&local_hits);
+                    a.set_keyboard_slot(
+                        k_slot,
+                        input_context_bits::SENSITIVE_PASSWORD_FIELD,
+                        Some(Arc::new(move |_| {
+                            lh.fetch_add(1, Ordering::Relaxed);
+                            true
+                        })),
+                    );
+                    a.set_mouse_slot(
+                        m_slot,
+                        input_context_bits::SENSITIVE_PASSWORD_FIELD,
+                        Some(Arc::new(|_| true)),
+                    );
+                    if round % 3 == 0 {
+                        a.set_keyboard_slot(k_slot, 0, None);
+                        a.set_mouse_slot(m_slot, 0, None);
+                    }
+                }
+            }));
+        }
+
+        for w in writers {
+            w.join().expect("writer join");
+        }
+        // 确保写线程结束后读线程至少真实命中一次再停机，消除调度器饥饿假阴性
+        if dispatch_hits.load(Ordering::Acquire) == 0 {
+            arb.set_keyboard_slot(
+                KeyboardSlotKind::ScrollCaptureNav,
+                input_context_bits::SENSITIVE_PASSWORD_FIELD,
+                Some(Arc::new(|_| true)),
+            );
+            while dispatch_hits.load(Ordering::Acquire) == 0 {
+                thread::yield_now();
+            }
+        }
+        stop.store(true, Ordering::Release);
+        for r in readers {
+            r.join().expect("reader join");
+        }
+        assert!(dispatch_hits.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn concurrent_stream_sink_emit_install_clear_drains_before_ctx_free() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        struct SinkCtx {
+            freed: AtomicBool,
+            invocations: AtomicUsize,
+        }
+
+        unsafe fn checked_sink_fn(
+            ctx: *const c_void,
+            _kind: u32,
+            _vk: u32,
+            _x: i32,
+            _y: i32,
+            _delta: i32,
+            _ts: u32,
+        ) {
+            let c = unsafe { &*(ctx as *const SinkCtx) };
+            assert!(
+                !c.freed.load(Ordering::SeqCst),
+                "stream sink invoked after clear/overwrite returned!"
+            );
+            c.invocations.fetch_add(1, Ordering::Release);
+            // 故意拉长回调窗口，放大并发排空竞态压力
+            for _ in 0..8 {
+                spin_loop();
+            }
+        }
+
+        let arb = Arc::new(InputArbitrator::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let start_barrier = Arc::new(Barrier::new(5));
+
+        // 先安装初始槽位 0，再同步拉起 4 个发射线程并等待其真正执行回调
+        let initial_ptr = Box::into_raw(Box::new(SinkCtx {
+            freed: AtomicBool::new(false),
+            invocations: AtomicUsize::new(0),
+        }));
+        unsafe {
+            arb.set_raw_stream_sink(initial_ptr.cast(), checked_sink_fn);
+        }
+
+        let mut emitters = Vec::new();
+        for tid in 0..4u32 {
+            let a = Arc::clone(&arb);
+            let s = Arc::clone(&stop);
+            let b = Arc::clone(&start_barrier);
+            emitters.push(thread::spawn(move || {
+                b.wait();
+                let mut seq = 0u32;
+                while !s.load(Ordering::Acquire) {
+                    seq = seq.wrapping_add(1);
+                    a.emit_stream_event(1, tid, seq as i32, 0, 0, seq);
+                }
+            }));
+        }
+
+        start_barrier.wait();
+        while unsafe { (*initial_ptr).invocations.load(Ordering::Acquire) } == 0 {
+            thread::yield_now();
+        }
+
+        let mut total_invocations = 0usize;
+        let mut active_ptr: Option<*mut SinkCtx> = Some(initial_ptr);
+        for round in 0..200usize {
+            let boxed = Box::new(SinkCtx {
+                freed: AtomicBool::new(false),
+                invocations: AtomicUsize::new(0),
+            });
+            let next_ptr = Box::into_raw(boxed);
+            unsafe {
+                arb.set_raw_stream_sink(next_ptr.cast(), checked_sink_fn);
+            }
+            if let Some(prev_ptr) = active_ptr.replace(next_ptr) {
+                unsafe {
+                    (*prev_ptr).freed.store(true, Ordering::SeqCst);
+                    total_invocations += (*prev_ptr).invocations.load(Ordering::Acquire);
+                    drop(Box::from_raw(prev_ptr));
+                }
+            }
+            thread::yield_now();
+            if round % 2 == 1 {
+                arb.clear_stream_sink();
+                if let Some(prev_ptr) = active_ptr.take() {
+                    unsafe {
+                        (*prev_ptr).freed.store(true, Ordering::SeqCst);
+                        total_invocations += (*prev_ptr).invocations.load(Ordering::Acquire);
+                        drop(Box::from_raw(prev_ptr));
+                    }
+                }
+            }
+        }
+
+        arb.clear_stream_sink();
+        if let Some(prev_ptr) = active_ptr.take() {
+            unsafe {
+                (*prev_ptr).freed.store(true, Ordering::SeqCst);
+                total_invocations += (*prev_ptr).invocations.load(Ordering::Acquire);
+                drop(Box::from_raw(prev_ptr));
+            }
+        }
+
+        stop.store(true, Ordering::Release);
+        for e in emitters {
+            e.join().expect("emitter join");
+        }
+
+        assert_eq!(arb.stream_sink.active_emitters.load(Ordering::SeqCst), 0);
+        assert!(total_invocations > 0);
     }
 }

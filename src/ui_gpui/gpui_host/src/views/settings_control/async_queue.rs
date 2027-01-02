@@ -16,9 +16,22 @@ impl SettingsAppView {
 
         for (tag, val) in items {
             if tag == "srch_browse_excl" {
+                let canceled = val
+                    .get("canceled")
+                    .or_else(|| val.get("cancelled"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if canceled {
+                    continue;
+                }
                 let raw_path = val
                     .as_str()
-                    .or_else(|| val.get("path").and_then(Value::as_str))
+                    .or_else(|| {
+                        val.get("selectedPath")
+                            .or_else(|| val.get("path"))
+                            .or_else(|| val.get("filePath"))
+                            .and_then(Value::as_str)
+                    })
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(String::from);
@@ -59,9 +72,22 @@ impl SettingsAppView {
                     }
                 }
             } else if tag == "srch_browse_custom_shortcut_dir" {
+                let canceled = val
+                    .get("canceled")
+                    .or_else(|| val.get("cancelled"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if canceled {
+                    continue;
+                }
                 let raw_path = val
                     .as_str()
-                    .or_else(|| val.get("path").and_then(Value::as_str))
+                    .or_else(|| {
+                        val.get("selectedPath")
+                            .or_else(|| val.get("path"))
+                            .or_else(|| val.get("filePath"))
+                            .and_then(Value::as_str)
+                    })
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(String::from);
@@ -108,9 +134,22 @@ impl SettingsAppView {
                     }
                 }
             } else if tag == "srch_browse_ext_allowed" || tag == "srch_browse_ext_excl" {
+                let canceled = val
+                    .get("canceled")
+                    .or_else(|| val.get("cancelled"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if canceled {
+                    continue;
+                }
                 let raw_path = val
                     .as_str()
-                    .or_else(|| val.get("path").and_then(Value::as_str))
+                    .or_else(|| {
+                        val.get("selectedPath")
+                            .or_else(|| val.get("path"))
+                            .or_else(|| val.get("filePath"))
+                            .and_then(Value::as_str)
+                    })
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(String::from);
@@ -169,9 +208,22 @@ impl SettingsAppView {
                     }
                 }
             } else if tag == "dlg_browse_fav" {
+                let canceled = val
+                    .get("canceled")
+                    .or_else(|| val.get("cancelled"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if canceled {
+                    continue;
+                }
                 let raw_path = val
                     .as_str()
-                    .or_else(|| val.get("path").and_then(Value::as_str))
+                    .or_else(|| {
+                        val.get("selectedPath")
+                            .or_else(|| val.get("path"))
+                            .or_else(|| val.get("filePath"))
+                            .and_then(Value::as_str)
+                    })
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(String::from);
@@ -271,12 +323,23 @@ impl SettingsAppView {
                 }
                 self.ui_values.insert("wm_runtime_stats".into(), val);
             } else if let Some(ws_id) = tag.strip_prefix("wm_browse_exe:") {
-                let accepted = val.get("accepted").and_then(Value::as_bool).unwrap_or(false);
+                let canceled = val
+                    .get("canceled")
+                    .or_else(|| val.get("cancelled"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let exe_path = val
                     .get("exePath")
+                    .or_else(|| val.get("selectedPath"))
+                    .or_else(|| val.get("path"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
+                let accepted = val
+                    .get("accepted")
+                    .or_else(|| val.get("success"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!canceled && !exe_path.is_empty());
                 if accepted && !exe_path.is_empty() {
                     let app_name = val
                         .get("appName")
@@ -313,12 +376,23 @@ impl SettingsAppView {
                     self.append_entry_to_workspace(ws_id, entry, i18n::tr_zh_fmt_str("已添加应用「{{app_name}}」到工作区", &[("app_name", &app_name.to_string())]), cx);
                 }
             } else if let Some(ws_id) = tag.strip_prefix("wm_browse_folder:") {
-                let accepted = val.get("accepted").and_then(Value::as_bool).unwrap_or(false);
+                let canceled = val
+                    .get("canceled")
+                    .or_else(|| val.get("cancelled"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let proj_path = val
                     .get("projectPath")
+                    .or_else(|| val.get("selectedPath"))
+                    .or_else(|| val.get("path"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
+                let accepted = val
+                    .get("accepted")
+                    .or_else(|| val.get("success"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!canceled && !proj_path.is_empty());
                 if accepted && !proj_path.is_empty() {
                     let app_name = val
                         .get("appName")

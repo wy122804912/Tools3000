@@ -27,3 +27,6 @@ pub const MAX_UI_NESTING_DEPTH: usize = 16;
 
 /// 原生词典复合键分隔符（`zh||en`）。
 pub const NATIVE_COMPOSITE_KEY_SEP: &str = "||";
+
+/// 96 DPI 经典低分屏判定上限（等效缩放 `<= 1.05` 时优先微软原生 TrueType Hinting 中文字体）。
+pub const LOW_DPI_HINTED_FONT_MAX_SCALE: f32 = 1.05;

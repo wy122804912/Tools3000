@@ -447,30 +447,59 @@ fn run_host() -> Result<i32, String> {
     }
     if cli.register_autostart {
         let current_exe = std::env::current_exe().unwrap_or_else(|_| bin_dir.join("Tools3000.exe"));
-        let run_as_admin = t3k_app::elevation::read_persisted_run_as_admin_preference(&data_dir);
-        let ok = t3k_app::input_exec::apply_windows_autostart_with_privilege(
+        let target_user = cli.autostart_for_user.as_deref();
+        let target_data_dir = match target_user {
+            Some(u) => t3k_app::autostart_manager::resolve_data_dir_for_target_user(
+                u,
+                &data_dir,
+                &namespace.prefix,
+            ),
+            None => data_dir.clone(),
+        };
+        let run_as_admin = cli.autostart_admin_override.unwrap_or_else(|| {
+            t3k_app::elevation::read_persisted_run_as_admin_preference(&target_data_dir)
+        });
+        let ok = t3k_app::autostart_manager::apply_autostart(
             true,
             &current_exe,
             &namespace.prefix,
             false,
             run_as_admin,
+            false,
+            target_user,
         )
         .is_ok();
-        persist_autostart_flag_in_config(&data_dir, ok);
+        if ok {
+            persist_autostart_flag_in_config(&target_data_dir, true);
+        }
         refresh_existing_shortcuts_aumid_and_icon(&current_exe);
         notify_shell_icon_cache_refresh();
         return Ok(if ok { 0 } else { 1 });
     }
     if cli.unregister_autostart {
         let current_exe = std::env::current_exe().unwrap_or_else(|_| bin_dir.join("Tools3000.exe"));
-        let ok = t3k_app::input_exec::apply_windows_autostart(
+        let target_user = cli.autostart_for_user.as_deref();
+        let target_data_dir = match target_user {
+            Some(u) => t3k_app::autostart_manager::resolve_data_dir_for_target_user(
+                u,
+                &data_dir,
+                &namespace.prefix,
+            ),
+            None => data_dir.clone(),
+        };
+        let ok = t3k_app::autostart_manager::apply_autostart(
             false,
             &current_exe,
             &namespace.prefix,
             false,
+            false,
+            false,
+            target_user,
         )
         .is_ok();
-        persist_autostart_flag_in_config(&data_dir, false);
+        if ok {
+            persist_autostart_flag_in_config(&target_data_dir, false);
+        }
         return Ok(if ok { 0 } else { 1 });
     }
     if let Some(ref unlock_target) = cli.unlock_path {
@@ -612,11 +641,12 @@ fn run_host() -> Result<i32, String> {
     let _ = crash_guard::begin_crash_session_tracker(&data_dir, APP_VERSION);
 
     t3k_info!(
-        "Tools3000 域 1 主宿主启动: version={}, ns={}, role={}, no_elevate={}, log_level={}",
+        "Tools3000 域 1 主宿主启动: version={}, ns={}, role={}, no_elevate={}, autostart={}, log_level={}",
         APP_VERSION,
         namespace.prefix,
         role,
         cli.no_elevate,
+        cli.autostart_launch,
         global_log_level().as_str()
     );
 
@@ -641,6 +671,7 @@ fn run_host() -> Result<i32, String> {
     crash_guard::apply_initial_modules_if_needed(&bin_dir, &cfg_arc, || {
         coordinator.flush_persisted_config_now();
     });
+    coordinator.set_autostart_launch(cli.autostart_launch);
     coordinator.set_force_no_keep_warm(cli.no_keep_warm);
     coordinator
         .registry()
@@ -854,7 +885,8 @@ fn run_host() -> Result<i32, String> {
             c_time.on_power_resume_or_time_change();
         })),
     });
-    msg_window.start_foreground_guard_timer(80);
+    // 35ms 周期对齐 v1.7.25 HotCorner 悬停响应精度（前景重型守卫内部自带 100ms 节流，0 额外开销）
+    msg_window.start_foreground_guard_timer(35);
 
     let wm_shell_action = register_shell_action_window_message();
     let mut prev_wnd_proc = 0isize;

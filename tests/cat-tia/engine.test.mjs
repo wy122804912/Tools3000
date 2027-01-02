@@ -7,7 +7,7 @@
  *   1. 版本无关指纹稳定器 (Version-Invariant Normalization) 防版本号雪崩；
  *   2. 真实业务代码/三方依赖变更 100% 触发 Digest 失效；
  *   3. Receipt 凭证原子落盘、损坏 JSON 自愈、TTL 过期淘汰与 LRU 数量上限；
- *   4. MSBuild UTF-16LE CL.read.1.tlog 精确编译器依赖图解析；
+ *   4. 纯 Rust Workspace、schema/ 目录与全仓 12+ Node 测试自发现对齐；
  *   5. 面向未来增删功能的零配置自发现 (动态增删 Rust Crate / E2E 脚本 / 静态门禁)；
  *   6. Fail-Closed 守卫：未映射受控源码变更强制保守全失效 (0 假绿灯)；
  *   7. 资源池调度器：desktop-exclusive 严格互斥串行 + cpu-parallel 真并行；
@@ -31,9 +31,9 @@ import {
   analyzeImpactAndSafety,
   discoverAllUnits,
   discoverE2eUnits,
+  discoverNodeTestUnits,
   discoverRustUnits,
   discoverStaticGateUnits,
-  parseTargetTlogInputs,
 } from '../../scripts/cat-tia/discovery.mjs';
 import {
   runCompatInvariantsAudit,
@@ -48,6 +48,8 @@ import { MAX_RECEIPTS_PER_UNIT, RESOURCE_POOL } from '../../scripts/cat-tia/cons
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
+const PWSH_BIN = process.platform === 'win32' ? 'pwsh.exe' : 'pwsh';
+const PWSH_EXEC_POLICY_ARGS = process.platform === 'win32' ? ['-ExecutionPolicy', 'Bypass'] : [];
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `t3k_cattia_test_${prefix}_`));
@@ -107,14 +109,14 @@ test('1. 版本无关指纹剥离自身版本号，但真实业务或三方依�
     assert.equal(wsA, wsB, '根 Cargo.toml [workspace.package] 纯版本号变更不得导致缓存失效');
     assert.notEqual(wsB, wsC, '根 Cargo.toml 第三方依赖变更必须立即导致缓存失效');
 
-    // 验证 Cargo.lock 自有包版本规范化
+    // 验证 Cargo.lock 自有包版本规范化（涵盖 tools3000* 与 t3k-* 全部自研包）
     const lockA = normalizeContentForFingerprint(
       'Cargo.lock',
-      Buffer.from('[[package]]\nname = "tools3000_picasa_viewer"\nversion = "1.6.18"\n[[package]]\nname = "serde"\nversion = "1.0.1"\n')
+      Buffer.from('[[package]]\nname = "tools3000_picasa_viewer"\nversion = "1.6.18"\n[[package]]\nname = "t3k-app"\nversion = "1.7.25"\n[[package]]\nname = "serde"\nversion = "1.0.1"\n')
     ).toString('utf8');
     const lockB = normalizeContentForFingerprint(
       'Cargo.lock',
-      Buffer.from('[[package]]\nname = "tools3000_picasa_viewer"\nversion = "1.6.19"\n[[package]]\nname = "serde"\nversion = "1.0.1"\n')
+      Buffer.from('[[package]]\nname = "tools3000_picasa_viewer"\nversion = "1.6.19"\n[[package]]\nname = "t3k-app"\nversion = "1.7.26"\n[[package]]\nname = "serde"\nversion = "1.0.1"\n')
     ).toString('utf8');
     assert.equal(lockA, lockB);
   } finally {
@@ -166,37 +168,31 @@ test('2. Receipt 仓库原子读写、损坏 JSON 自愈、TTL 过期失效与 L
   }
 });
 
-test('3. MSBuild UTF-16LE CL.read.1.tlog 解析器精准提取仓库内文件并过滤 SDK/build', () => {
-  const tmp = makeTempDir('tlog');
+test('3. 纯 Rust Workspace 自发现、schema/ 目录监听与全仓 Node 测试单元全覆盖', () => {
+  const tmp = makeTempDir('schema_dir');
   try {
-    const f1 = path.join(tmp, 'src', 'search', 'Foo.cpp');
-    const f2 = path.join(tmp, 'src', 'core', 'WinUtils.h');
-    writeFile(f1, '// cpp');
-    writeFile(f2, '// h');
+    const schemaMod = path.join(tmp, 'src', 'ui_shared', 'settings_model', 'src', 'schema', 'mod.rs');
+    const schemaPart = path.join(tmp, 'src', 'ui_shared', 'settings_model', 'src', 'schema', 'general.rs');
+    const gateFile = path.join(tmp, 'scripts', 'gates', 'check-settings-contract.mjs');
+    writeFile(schemaMod, 'pub mod general;\n');
+    writeFile(schemaPart, 'pub const ITEMS: &[&str] = &[];\n');
+    writeFile(gateFile, 'console.log("ok");\n');
 
-    const tlogDir = path.join(tmp, 'build', 'Tools3000Tests_Search.dir', 'Release', 'Tools3000Tests_Search.tlog');
-    fs.mkdirSync(tlogDir, { recursive: true });
-    const tlogText = [
-      `^${f1.toUpperCase()}`,
-      f2.toUpperCase(),
-      'C:\\PROGRAM FILES (X86)\\WINDOWS KITS\\10\\INCLUDE\\WINDOWS.H',
-      path.join(tmp, 'build', 'generated', 'Tools3000Version.h').toUpperCase(),
-      path.join(tmp, 'vcpkg_installed', 'x64-windows', 'include', 'gtest', 'gtest.h').toUpperCase(),
-    ].join('\r\n');
-    const utf16Buf = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(tlogText, 'utf16le')]);
-    fs.writeFileSync(path.join(tlogDir, 'CL.read.1.tlog'), utf16Buf);
-
-    const caseMap = new Map([
-      [f1.toLowerCase(), f1],
-      [f2.toLowerCase(), f2],
-    ]);
-
-    const res = parseTargetTlogInputs(tmp, path.join(tmp, 'build'), 'Release', 'Tools3000Tests_Search', caseMap);
-    assert.equal(res.hasTlog, true);
-    assert.deepEqual(res.files.sort(), [f2, f1].sort());
+    const gateUnits = discoverStaticGateUnits(tmp);
+    const scGate = gateUnits.find((u) => u.id === 'gate:settings-contract');
+    assert.ok(scGate, '必须发现 gate:settings-contract');
+    assert.ok(scGate.inputFiles.some((f) => path.resolve(f) === path.resolve(schemaMod)), 'gate:settings-contract 必须监听 schema/mod.rs');
+    assert.ok(scGate.inputFiles.some((f) => path.resolve(f) === path.resolve(schemaPart)), 'gate:settings-contract 必须监听 schema/ 子文件');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+
+  const realRust = discoverRustUnits(REPO_ROOT);
+  assert.ok(realRust.length >= 50, `应发现 >= 50 个纯 Rust Crate，实际=${realRust.length}`);
+  assert.ok(realRust.some((u) => u.id === 'rust:t3k-color'), 'Workspace 必须包含 t3k-color');
+
+  const nodeUnits = discoverNodeTestUnits(REPO_ROOT);
+  assert.ok(nodeUnits.length >= 12, `Node 测试单元必须 >= 12 套，实际=${nodeUnits.length}`);
 });
 
 test('4. 面向未来增删功能的零配置自发现 (Rust Crate + E2E 脚本 + 自定义静态门禁)', () => {
@@ -343,7 +339,7 @@ test('7. WorkspaceLock.ps1 跨进程内核互斥锁 Fail-Fast 与父子令牌合
       Exit-WorkspacePipelineLock $h
     }
   `;
-  const holder = spawn('pwsh.exe', ['-NoProfile', '-Command', holderCode], {
+  const holder = spawn(PWSH_BIN, ['-NoProfile', '-Command', holderCode], {
     stdio: ['ignore', 'pipe', 'pipe'],
     env: cleanEnv,
     windowsHide: true,
@@ -371,7 +367,7 @@ test('7. WorkspaceLock.ps1 跨进程内核互斥锁 Fail-Fast 与父子令牌合
     let blocked = false;
     let errMsg = '';
     try {
-      execFileSync('pwsh.exe', ['-NoProfile', '-Command', contenderCode], {
+      execFileSync(PWSH_BIN, ['-NoProfile', '-Command', contenderCode], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         env: cleanEnv,
@@ -392,7 +388,7 @@ test('7. WorkspaceLock.ps1 跨进程内核互斥锁 Fail-Fast 与父子令牌合
       Exit-WorkspacePipelineLock $h
       Write-Host "REENTRANT_OK"
     `;
-    const childOut = execFileSync('pwsh.exe', ['-NoProfile', '-Command', childCode], {
+    const childOut = execFileSync(PWSH_BIN, ['-NoProfile', '-Command', childCode], {
       encoding: 'utf8',
       env: { ...cleanEnv, TOOLS3000_PIPELINE_LOCK_TOKEN: holderToken },
       windowsHide: true,
@@ -429,7 +425,7 @@ test('8. 云发版防呆硬门禁：彻底移除本地 -Promote 晋升逻辑且�
   let failedAsExpected = false;
   let errOut = '';
   try {
-    execFileSync('pwsh.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', releaseScript], {
+    execFileSync(PWSH_BIN, ['-NoProfile', ...PWSH_EXEC_POLICY_ARGS, '-File', releaseScript], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
@@ -445,7 +441,7 @@ test('8. 云发版防呆硬门禁：彻底移除本地 -Promote 晋升逻辑且�
   let preFailedAsExpected = false;
   let preErrOut = '';
   try {
-    execFileSync('pwsh.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', releaseScript, '-PreRelease'], {
+    execFileSync(PWSH_BIN, ['-NoProfile', ...PWSH_EXEC_POLICY_ARGS, '-File', releaseScript, '-PreRelease'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
@@ -512,7 +508,7 @@ test('9. ReleaseHelpers 版本零跳号复用、Release Notes 幂等校验表、
 
       Write-Host "RELEASE_HELPERS_ALL_OK"
     `;
-    const out = execFileSync('pwsh.exe', ['-NoProfile', '-Command', psCode], {
+    const out = execFileSync(PWSH_BIN, ['-NoProfile', '-Command', psCode], {
       encoding: 'utf8',
       windowsHide: true,
     });
@@ -595,47 +591,6 @@ test('spawnCapture 实时心跳追踪：长耗时用例执行中应周期上报�
     heartbeats.some((h) => h.activeTest === 'LiveSuite.LongOp'),
     `心跳应准确追踪到 LiveSuite.LongOp，实际=${JSON.stringify(heartbeats)}`
   );
-});
-
-test('Invoke-ParallelNativeTests Job Object 隔离执行器：物理阻断管道继承并原子收割孤儿孙进程', () => {
-  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-  const scriptPath = path.join(repoRoot, 'scripts', 'Invoke-ParallelNativeTests.ps1');
-  // 从脚本中仅加载 Invoke-IsolatedJobProcess 定义，验证真实 Windows Job + HANDLE_LIST 隔离能力
-  const psDriver = `
-    $ErrorActionPreference = 'Stop'
-    $src = Get-Content -LiteralPath '${scriptPath.replace(/'/g, "''")}' -Raw
-    $startIdx = $src.IndexOf('function Invoke-IsolatedJobProcess')
-    $endIdx = $src.IndexOf('# 1. 优先走多领域 CAT-TIA')
-    if ($startIdx -lt 0 -or $endIdx -le $startIdx) { throw 'Cannot locate Invoke-IsolatedJobProcess' }
-    Invoke-Expression $src.Substring($startIdx, $endIdx - $startIdx)
-
-    $childScript = 'const { spawn } = require("node:child_process"); const gc = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { detached: true, stdio: ["ignore", 1, 2], windowsHide: true }); console.log("GC_PID=" + gc.pid); gc.unref(); process.exit(0);'
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $code = Invoke-IsolatedJobProcess -FilePath '${process.execPath.replace(/'/g, "''")}' -ArgumentList @('-e', $childScript) -WorkingDirectory '${repoRoot.replace(/'/g, "''")}' -TimeoutSeconds 15
-    $sw.Stop()
-    Write-Host "ISOLATED_EXIT=$code ELAPSED_MS=$([int]$sw.ElapsedMilliseconds)"
-  `;
-  const out = execFileSync('pwsh.exe', ['-NoProfile', '-Command', psDriver], {
-    encoding: 'utf8',
-    windowsHide: true,
-    timeout: 20_000,
-  });
-  assert.match(out, /ISOLATED_EXIT=0/, `隔离执行器退出码异常: ${out}`);
-  const m = out.match(/GC_PID=(\d+)/);
-  assert.ok(m, `未捕获到实时流式输出 GC_PID: ${out}`);
-  const gcPid = Number(m[1]);
-  // 校验孤儿孙进程已被 Windows Job Object 原子收割（不再存活）
-  let stillAlive = false;
-  try {
-    process.kill(gcPid, 0);
-    stillAlive = true;
-  } catch {
-    stillAlive = false;
-  }
-  if (stillAlive) {
-    killProcessTree(gcPid);
-  }
-  assert.equal(stillAlive, false, `孤儿孙进程 PID=${gcPid} 必须被 Job Object 自动回收`);
 });
 
 test('10. 双仓资产边界静态门禁：精准拦截 docs/images、禁用媒体/模型、散落位图与本地相对图片链接回潮', () => {

@@ -42,7 +42,8 @@ use crate::theme_sync::{
 
 use super::drawers::{DrawerAction, DrawerTab, SliderId, hit_test_drawer};
 use super::export_ui::{ModalAction, copy_file_hdrop_to_clipboard, hit_test_modal};
-use super::frame_prefetch::StudioFramePrefetcher;
+use super::frame_prefetch::{STUDIO_HIRES_UPGRADE_IDLE_MS, StudioFramePrefetcher};
+pub(crate) use super::inline_edit::{InlineTextEditState, estimate_char_index_at_x};
 use super::render::{
     HEADER_HEIGHT_DIP, StudioHitLayout, compute_studio_hit_layout_with_scroll, hex_from_argb,
     hit_test_header,
@@ -105,75 +106,30 @@ pub(crate) enum DragState {
     StageWatermarkMove,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct InlineTextEditState {
-    pub target: InlineEditTarget,
-    pub buffer: String,
-    pub cursor_chars: usize,
-}
-
-impl InlineTextEditState {
-    pub fn start(&mut self, target: InlineEditTarget, initial: String) {
-        self.cursor_chars = initial.chars().count();
-        self.target = target;
-        self.buffer = initial;
-    }
-
-    pub fn cancel(&mut self) {
-        self.target = InlineEditTarget::None;
-        self.buffer.clear();
-        self.cursor_chars = 0;
-    }
-
-    fn byte_index_at_char(&self, char_idx: usize) -> usize {
-        self.buffer
-            .char_indices()
-            .nth(char_idx)
-            .map(|(b, _)| b)
-            .unwrap_or(self.buffer.len())
-    }
-
-    pub fn insert_str(&mut self, text: &str) {
-        let cur_len = self.buffer.chars().count();
-        let avail = 120usize.saturating_sub(cur_len);
-        if avail == 0 {
-            return;
-        }
-        let clipped: String = text
-            .chars()
-            .filter(|c| !c.is_control() || *c == '\n')
-            .take(avail)
-            .collect();
-        if clipped.is_empty() {
-            return;
-        }
-        let pos = self.cursor_chars.min(cur_len);
-        let byte_pos = self.byte_index_at_char(pos);
-        self.buffer.insert_str(byte_pos, &clipped);
-        self.cursor_chars = pos + clipped.chars().count();
-    }
-
-    pub fn backspace(&mut self) {
-        let cur_len = self.buffer.chars().count();
-        let pos = self.cursor_chars.min(cur_len);
-        if pos == 0 {
-            return;
-        }
-        let b0 = self.byte_index_at_char(pos - 1);
-        let b1 = self.byte_index_at_char(pos);
-        self.buffer.replace_range(b0..b1, "");
-        self.cursor_chars = pos - 1;
-    }
-
-    pub fn delete_forward(&mut self) {
-        let cur_len = self.buffer.chars().count();
-        let pos = self.cursor_chars.min(cur_len);
-        if pos >= cur_len {
-            return;
-        }
-        let b0 = self.byte_index_at_char(pos);
-        let b1 = self.byte_index_at_char(pos + 1);
-        self.buffer.replace_range(b0..b1, "");
+fn find_active_inline_edit_rect(
+    target: InlineEditTarget,
+    lo: &StudioHitLayout,
+) -> Option<D2D_RECT_F> {
+    match target {
+        InlineEditTarget::None => None,
+        InlineEditTarget::ExportFilename => lo
+            .modal
+            .controls
+            .iter()
+            .find(|c| c.action == ModalAction::EditFilename)
+            .map(|c| c.rect),
+        InlineEditTarget::WatermarkText => lo
+            .drawer
+            .controls
+            .iter()
+            .find(|c| c.action == DrawerAction::EditWatermarkText)
+            .map(|c| c.rect),
+        InlineEditTarget::AnnotationText(_) => lo
+            .drawer
+            .controls
+            .iter()
+            .find(|c| c.action == DrawerAction::EditAnnotText)
+            .map(|c| c.rect),
     }
 }
 
@@ -181,6 +137,7 @@ pub(crate) fn get_hwnd_dpi_scale(hwnd: HWND) -> f32 {
     if hwnd.is_invalid() {
         return 1.0;
     }
+    // dpi-ssot: Direct2D RenderTarget physical DPI & WM_* lparam-to-DIP coordinate conversion
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi == 0 {
         1.0
@@ -741,6 +698,20 @@ impl StudioPreviewWindow {
             self.playhead_sec = next;
             self.sync_preview_media_at_playhead(force_seek);
             let _ = self.render_preview_window();
+        } else if self.preparing_session || self.is_coach_card_animating(now) {
+            // 双环旋转光学快门准备卡或 7 幕动态微缩教学卡处于活跃态时，60FPS 驱动顺滑动效
+            let _ = self.render_preview_window();
+        } else if self.drag_state == DragState::None
+            && let Some(upgrade_sec) = self
+                .prefetch_upgrade_tracker
+                .poll_should_upgrade(now, STUDIO_HIRES_UPGRADE_IDLE_MS)
+        {
+            if let Some(ref pf) = self.frame_prefetcher {
+                pf.request_src_sec_tiered(upgrade_sec, false);
+            } else {
+                let _ = self.decoder.decode_frame_at_sec_tiered(upgrade_sec, false);
+            }
+            let _ = self.render_preview_window();
         }
     }
 
@@ -826,6 +797,9 @@ impl StudioPreviewWindow {
                 WorkerWakeEvent::PreviewFrameReady { generation, frame } => {
                     if generation != cur_gen {
                         continue;
+                    }
+                    if !frame.is_proxy {
+                        self.prefetch_upgrade_tracker.mark_hires_satisfied();
                     }
                     self.decoder.last_decoded_sec = frame.timestamp_sec;
                     self.decoder.cached_frame = Some(frame);
@@ -953,13 +927,33 @@ impl StudioPreviewWindow {
 
     fn handle_mouse_down(&mut self, hwnd: HWND, lx: f32, ly: f32) {
         let lo = self.current_hit_layout(hwnd);
+        if self.inline_edit.target != InlineEditTarget::None
+            && let Some(edit_rect) = find_active_inline_edit_rect(self.inline_edit.target, &lo)
+            && hit_rect(edit_rect, lx, ly)
+        {
+            let idx = estimate_char_index_at_x(&self.inline_edit.buffer, edit_rect, lx);
+            self.inline_edit.begin_mouse_drag(idx);
+            unsafe {
+                let _ = SetCapture(hwnd);
+            }
+            return;
+        }
         self.inline_edit.cancel();
 
         if let Some(HoverPart::ModalControl(idx)) = hit_test_modal(&lo.modal, lx, ly) {
             if let Some(ctrl) = lo.modal.controls.get(idx).cloned()
                 && ctrl.enabled
             {
+                let entering_filename = ctrl.action == ModalAction::EditFilename;
+                let ctrl_rect = ctrl.rect;
                 self.execute_modal_action(ctrl.action);
+                if entering_filename && self.inline_edit.target == InlineEditTarget::ExportFilename {
+                    let idx = estimate_char_index_at_x(&self.inline_edit.buffer, ctrl_rect, lx);
+                    self.inline_edit.begin_mouse_drag(idx);
+                    unsafe {
+                        let _ = SetCapture(hwnd);
+                    }
+                }
             }
             return;
         }
@@ -993,7 +987,19 @@ impl StudioPreviewWindow {
         if let Some(HoverPart::DrawerControl(idx)) = hit_test_drawer(&lo.drawer, lx, ly)
             && let Some(ctrl) = lo.drawer.controls.get(idx).cloned()
         {
+            let entering_text = matches!(
+                ctrl.action,
+                DrawerAction::EditAnnotText | DrawerAction::EditWatermarkText
+            );
+            let ctrl_rect = ctrl.rect;
             self.execute_drawer_action(hwnd, ctrl.action, ctrl.rect, lx);
+            if entering_text && self.inline_edit.target != InlineEditTarget::None {
+                let idx = estimate_char_index_at_x(&self.inline_edit.buffer, ctrl_rect, lx);
+                self.inline_edit.begin_mouse_drag(idx);
+                unsafe {
+                    let _ = SetCapture(hwnd);
+                }
+            }
             return;
         }
 
@@ -1078,6 +1084,14 @@ impl StudioPreviewWindow {
 
     fn handle_mouse_move(&mut self, hwnd: HWND, lx: f32, ly: f32) -> bool {
         let lo = self.current_hit_layout(hwnd);
+        if self.inline_edit.mouse_selecting && self.inline_edit.target != InlineEditTarget::None {
+            if let Some(edit_rect) = find_active_inline_edit_rect(self.inline_edit.target, &lo) {
+                let idx = estimate_char_index_at_x(&self.inline_edit.buffer, edit_rect, lx);
+                self.inline_edit.update_mouse_drag(idx);
+                return true;
+            }
+            return false;
+        }
         match self.drag_state.clone() {
             DragState::None => {
                 let next_hov = hit_test_modal(&lo.modal, lx, ly)
@@ -1102,6 +1116,9 @@ impl StudioPreviewWindow {
                 };
 
                 let changed = next_hov != self.hovered_part || next_sec != self.hover_timeline_sec;
+                if next_hov != self.hovered_part {
+                    self.hover_changed_ms = now_ms();
+                }
                 self.hovered_part = next_hov;
                 self.hover_timeline_sec = next_sec;
                 return changed;
@@ -1459,6 +1476,12 @@ impl StudioPreviewWindow {
 
     fn handle_mouse_up(&mut self, _hwnd: HWND) {
         self.active_snap_kept_sec = None;
+        if self.inline_edit.mouse_selecting {
+            self.inline_edit.end_mouse_drag();
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
         if self.drag_state != DragState::None {
             self.drag_state = DragState::None;
             unsafe {
@@ -1530,7 +1553,7 @@ impl StudioPreviewWindow {
             }
             ModalAction::ToggleGifNoLoop => {
                 self.export_opts.gif_loop_count =
-                    if self.export_opts.gif_loop_count == 1 { 0 } else { 1 };
+                    if self.export_opts.gif_loop_count != 0 { 0 } else { -1 };
             }
             ModalAction::ToggleSavePrefs => self.export_save_prefs = !self.export_save_prefs,
             ModalAction::ToggleAutoClose => self.export_auto_close = !self.export_auto_close,
@@ -1609,7 +1632,12 @@ impl StudioPreviewWindow {
                 self.render_config.inset_border_color_hex = BORDER_COLORS[pos].to_string();
                 self.has_unsaved_edits = true;
             }
-            DrawerAction::BackdropCat(cat) => self.backdrop_category = cat,
+            DrawerAction::BackdropCat(cat) => {
+                self.backdrop_category = cat;
+                self.backdrop_page = 0;
+            }
+            DrawerAction::BackdropPagePrev => self.step_backdrop_page(-1),
+            DrawerAction::BackdropPageNext => self.step_backdrop_page(1),
             DrawerAction::SelectBackdropPreset(id) => {
                 let key = STUDIO_BACKDROP_PRESETS
                     .get(id)
@@ -1624,42 +1652,45 @@ impl StudioPreviewWindow {
             }
             DrawerAction::ZoomMode(m) => {
                 self.render_config.zoom_mode = m;
-                self.has_unsaved_edits = true;
+                self.render_config.auto_zoom_enabled = m != StudioZoomMode::None;
+                self.rebuild_auto_zoom_segments_preserving_manual();
+                self.mark_dirty_for_autosave();
             }
             DrawerAction::ZoomPreset(p) => {
                 self.render_config.apply_zoom_preset(p);
-                self.has_unsaved_edits = true;
+                self.rebuild_auto_zoom_segments_preserving_manual();
+                self.mark_dirty_for_autosave();
             }
             DrawerAction::ToggleLockCameraWhileZoomed => {
                 self.render_config.lock_camera_while_zoomed =
                     !self.render_config.lock_camera_while_zoomed;
-                self.has_unsaved_edits = true;
+                self.mark_dirty_for_autosave();
             }
             DrawerAction::ToggleMotionBlur => {
                 self.render_config.motion_blur_enabled = !self.render_config.motion_blur_enabled;
-                self.has_unsaved_edits = true;
+                self.mark_dirty_for_autosave();
             }
             DrawerAction::ToggleSmoothCursor => {
                 self.render_config.smooth_cursor_enabled =
                     !self.render_config.smooth_cursor_enabled;
-                self.has_unsaved_edits = true;
+                self.mark_dirty_for_autosave();
             }
             DrawerAction::CursorScale(sc) => {
                 self.render_config.cursor_scale = sc;
-                self.has_unsaved_edits = true;
+                self.mark_dirty_for_autosave();
             }
             DrawerAction::ToggleCursorHalo => {
                 self.render_config.cursor_highlight_halo =
                     !self.render_config.cursor_highlight_halo;
-                self.has_unsaved_edits = true;
+                self.mark_dirty_for_autosave();
             }
             DrawerAction::ToggleClickRipple => {
                 self.render_config.show_click_ripple = !self.render_config.show_click_ripple;
-                self.has_unsaved_edits = true;
+                self.mark_dirty_for_autosave();
             }
             DrawerAction::ClickEffect(ef) => {
                 self.render_config.click_effect_style = ef;
-                self.has_unsaved_edits = true;
+                self.mark_dirty_for_autosave();
             }
             DrawerAction::SelectAnnotTool(kind) => {
                 self.active_annot_tool = kind;
@@ -1699,7 +1730,7 @@ impl StudioPreviewWindow {
             }
             DrawerAction::ToggleAudioMute => self.toggle_preview_mute(),
             DrawerAction::ToggleAutoCaptions => {
-                // 仅真实切换字幕开关状态，严禁硬塞假占位文案
+                // 严禁插入 [Voice #N] 等假占位文案：仅切换显示开关，真实字幕来自 ASR 转写或外部真实字幕轨道
                 self.render_config.auto_captions_enabled =
                     !self.render_config.auto_captions_enabled;
                 self.mark_dirty_for_autosave();
@@ -1782,9 +1813,13 @@ impl StudioPreviewWindow {
                 {
                     seg.target_zoom = z;
                 }
+                self.rebuild_auto_zoom_segments_preserving_manual();
             }
             SliderId::ZoomPacing => self.render_config.zoom_pacing = t01,
-            SliderId::AutoZoomSensitivity => self.render_config.auto_zoom_sensitivity = t01,
+            SliderId::AutoZoomSensitivity => {
+                self.render_config.auto_zoom_sensitivity = t01;
+                self.rebuild_auto_zoom_segments_preserving_manual();
+            }
             SliderId::FocusDim => self.render_config.focus_spotlight_dim = t01 * 0.75,
             SliderId::AudioGain => {
                 let g = t01 * 2.0;

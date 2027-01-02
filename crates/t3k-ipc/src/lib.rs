@@ -9,7 +9,6 @@
 //! - `windowkit_ctrl`：默认全关 0 进程、Job Object `KILL_ON_JOB_CLOSE` 与 30s/>2 次崩溃熔断器；
 //! - `autostart`：防开发构建目录 (`CMakeCache.txt` / `build-*` / `target`) 覆写正式版自启策略。
 
-pub mod autostart;
 pub mod bridge;
 pub mod constants;
 pub mod duplex_host;
@@ -18,17 +17,15 @@ pub mod framing;
 pub mod pipe_server;
 pub mod search_client;
 pub mod shm_ring;
-pub mod windowkit_ctrl;
 
-pub use autostart::{AutoStartPolicy, AutoStartTargetDecision};
 pub use bridge::{
     AsyncResponder, EventPusher, MessageBridge, resolve_bridge_payload_limit,
     resolve_raw_message_size_limit,
 };
 pub use duplex_host::{
-    CliControlPipeNames, CliControlPipeServer, CliRequestHandler, ControlTransport,
-    DuplexPipeHostSession, InboundHostCallback, InboundHostRpcInterceptor, ManualResetEvent,
-    OutboundPriority, Win32CliPipeTransport,
+    CLI_PIPE_READ_TIMEOUT_MS, CliControlPipeNames, CliControlPipeServer, CliRequestHandler,
+    ControlTransport, DuplexPipeHostSession, InboundHostCallback, InboundHostRpcInterceptor,
+    MAX_CLI_PIPE_CLIENTS, ManualResetEvent, OutboundPriority, Win32CliPipeTransport,
 };
 pub use envelope::{
     HostEnvelope, HostPipeArgs, handoff_foreground_if_own_process_active, parse_host_pipe_args,
@@ -48,13 +45,13 @@ pub use search_client::{
     make_user_search_pipe_sddl, make_user_sid_pipe_name, should_allow_auto_start,
 };
 pub use shm_ring::{
-    CacheLineAtomicU32, DEFAULT_INPUT_STREAM_CAPACITY, FRAME_PIXEL_FORMAT_BGRA8, FRAME_SHM_MAGIC,
-    FRAME_SHM_VERSION, FrameShmHeader, INPUT_STREAM_RING_MAGIC, INPUT_STREAM_RING_VERSION,
-    IPC_COHERENCE_MAGIC, IPC_COHERENCE_VERSION, InputStreamEventKind, InputStreamRingHeader,
-    InputStreamRingView, InputStreamSlot, SharedInputCoherenceBlock, SharedMemoryMapping,
-    frame_shm_name, input_stream_shm_name, input_stream_shm_total_bytes, pin_shm_name,
-};
-pub use windowkit_ctrl::{
-    CrashCircuitBreaker, CrashRecoveryDecision, JobObjectGuard, WindowKitController,
-    WindowKitDesiredAction, WindowKitFeatures, has_any_active_feature, resolve_action_code,
+    CacheLineAtomicU32, DEFAULT_GESTURE_TRAIL_CAPACITY, DEFAULT_INPUT_STREAM_CAPACITY,
+    FRAME_PIXEL_FORMAT_BGRA8, FRAME_SHM_MAGIC, FRAME_SHM_VERSION, FrameShmHeader,
+    GESTURE_TRAIL_RING_MAGIC, GESTURE_TRAIL_RING_VERSION, GestureTrailRingView,
+    GestureTrailShmSlot, INPUT_STREAM_RING_MAGIC, INPUT_STREAM_RING_VERSION, IPC_COHERENCE_MAGIC,
+    IPC_COHERENCE_VERSION, InputStreamEventKind, InputStreamRingHeader, InputStreamRingView,
+    InputStreamSlot, NamedWakeEvent, SharedInputCoherenceBlock, SharedMemoryMapping,
+    frame_shm_name, gesture_trail_shm_name, gesture_trail_shm_total_bytes,
+    gesture_trail_wake_event_name, input_stream_shm_name, input_stream_shm_total_bytes,
+    pin_shm_name,
 };

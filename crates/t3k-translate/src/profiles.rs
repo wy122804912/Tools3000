@@ -79,7 +79,7 @@ impl TranslationProviderKind {
 }
 
 /// 独立翻译服务槽位（彻底隔离各厂商凭据，杜绝切换预设覆写与 Key 串台）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranslationProfile {
     pub id: String,
@@ -94,6 +94,44 @@ pub struct TranslationProfile {
     pub region: String,
     pub enabled: bool,
     pub priority: i32,
+}
+
+impl std::fmt::Debug for TranslationProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranslationProfile")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("display_name", &self.display_name)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field(
+                "api_key",
+                &if self.api_key.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field(
+                "app_id",
+                &if self.app_id.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("region", &self.region)
+            .field("enabled", &self.enabled)
+            .field("priority", &self.priority)
+            .finish()
+    }
+}
+
+impl Drop for TranslationProfile {
+    fn drop(&mut self) {
+        self.api_key.zeroize();
+        self.app_id.zeroize();
+    }
 }
 
 impl Default for TranslationProfile {
@@ -114,7 +152,7 @@ impl Default for TranslationProfile {
 }
 
 /// 持久化翻译配置快照。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranslationSettings {
     pub provider: String,
@@ -141,6 +179,69 @@ pub struct TranslationSettings {
     pub profiles: Vec<TranslationProfile>,
     pub active_profile_id: String,
     pub timeout_ms: i32,
+}
+
+impl std::fmt::Debug for TranslationSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranslationSettings")
+            .field("provider", &self.provider)
+            .field("free_primary", &self.free_primary)
+            .field("target_lang", &self.target_lang)
+            .field("secondary_target_lang", &self.secondary_target_lang)
+            .field("openai_base_url", &self.openai_base_url)
+            .field(
+                "openai_api_key",
+                &if self.openai_api_key.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("openai_model", &self.openai_model)
+            .field("deepl_base_url", &self.deepl_base_url)
+            .field(
+                "deepl_api_key",
+                &if self.deepl_api_key.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("claude_base_url", &self.claude_base_url)
+            .field(
+                "claude_api_key",
+                &if self.claude_api_key.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("claude_model", &self.claude_model)
+            .field("prompt_preset", &self.prompt_preset)
+            .field("custom_system_prompt", &self.custom_system_prompt)
+            .field("glossary_text", &self.glossary_text)
+            .field("compare_engines", &self.compare_engines)
+            .field("selection_icon_enabled", &self.selection_icon_enabled)
+            .field("selection_icon_blacklist", &self.selection_icon_blacklist)
+            .field(
+                "triple_space_translate_enabled",
+                &self.triple_space_translate_enabled,
+            )
+            .field("vlm_ocr_enabled", &self.vlm_ocr_enabled)
+            .field("vlm_ocr_model", &self.vlm_ocr_model)
+            .field("profiles", &self.profiles)
+            .field("active_profile_id", &self.active_profile_id)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
+}
+
+impl Drop for TranslationSettings {
+    fn drop(&mut self) {
+        self.openai_api_key.zeroize();
+        self.deepl_api_key.zeroize();
+        self.claude_api_key.zeroize();
+    }
 }
 
 impl Default for TranslationSettings {
@@ -203,9 +304,12 @@ pub fn is_supported_profile_kind(kind: &str) -> bool {
     ALL_SUPPORTED_PROFILE_KINDS.contains(&kind)
 }
 
-/// 判断 provider 是否合法（含 `auto_free` 与全部 16 类独立槽位）。
+/// 判断 provider 是否合法（含 `auto_free` / `free_auto` 与全部 16 类独立槽位）。
 pub fn is_supported_provider_id(provider: &str) -> bool {
-    provider == PROVIDER_AUTO_FREE || is_supported_profile_kind(provider)
+    let trimmed = provider.trim();
+    trimmed == PROVIDER_AUTO_FREE
+        || trimmed.eq_ignore_ascii_case("free_auto")
+        || is_supported_profile_kind(trimmed)
 }
 
 /// 判断 kind 是否为区域/传统专业机翻引擎。
@@ -400,27 +504,37 @@ pub fn migrate_legacy_to_profiles(settings: &TranslationSettings) -> Vec<Transla
         } else {
             INDEX_TRANSLATE_DEFAULT_MODEL.to_string()
         },
+        api_key: String::new(),
+        app_id: String::new(),
+        region: String::new(),
         enabled: true,
         priority: 0,
-        ..Default::default()
     });
 
     out.push(TranslationProfile {
         id: PROFILE_ID_EDGE_FREE.to_string(),
         kind: PROVIDER_EDGE_FREE.to_string(),
         display_name: "Edge Translate".to_string(),
+        base_url: String::new(),
+        model: String::new(),
+        api_key: String::new(),
+        app_id: String::new(),
+        region: String::new(),
         enabled: true,
         priority: 1,
-        ..Default::default()
     });
 
     out.push(TranslationProfile {
         id: PROFILE_ID_GOOGLE_FREE.to_string(),
         kind: PROVIDER_GOOGLE_FREE.to_string(),
         display_name: "Google Translate".to_string(),
+        base_url: String::new(),
+        model: String::new(),
+        api_key: String::new(),
+        app_id: String::new(),
+        region: String::new(),
         enabled: true,
         priority: 2,
-        ..Default::default()
     });
 
     let trimmed_oai_url = settings.openai_base_url.trim();
@@ -453,9 +567,10 @@ pub fn migrate_legacy_to_profiles(settings: &TranslationSettings) -> Vec<Transla
                 settings.openai_model.trim().to_string()
             },
             api_key,
+            app_id: String::new(),
+            region: String::new(),
             enabled: true,
             priority: 10,
-            ..Default::default()
         });
     }
 
@@ -468,10 +583,12 @@ pub fn migrate_legacy_to_profiles(settings: &TranslationSettings) -> Vec<Transla
             kind: PROVIDER_DEEPL.to_string(),
             display_name: "DeepL".to_string(),
             base_url: settings.deepl_base_url.trim().to_string(),
+            model: String::new(),
             api_key: settings.deepl_api_key.trim().to_string(),
+            app_id: String::new(),
+            region: String::new(),
             enabled: true,
             priority: 11,
-            ..Default::default()
         });
     }
 
@@ -495,9 +612,10 @@ pub fn migrate_legacy_to_profiles(settings: &TranslationSettings) -> Vec<Transla
                 settings.claude_model.trim().to_string()
             },
             api_key: settings.claude_api_key.trim().to_string(),
+            app_id: String::new(),
+            region: String::new(),
             enabled: true,
             priority: 12,
-            ..Default::default()
         });
     }
 
@@ -509,7 +627,7 @@ pub fn build_isolated_settings_for_profile(
     base_settings: &TranslationSettings,
     profile: &TranslationProfile,
 ) -> TranslationSettings {
-    let clean = sanitize_profile_for_storage(profile);
+    let mut clean = sanitize_profile_for_storage(profile);
     let mut isolated = base_settings.clone();
 
     // 先物理清空全部跨槽位凭据字段
@@ -531,7 +649,7 @@ pub fn build_isolated_settings_for_profile(
             isolated.openai_model = if clean.model.is_empty() {
                 INDEX_TRANSLATE_DEFAULT_MODEL.to_string()
             } else {
-                clean.model
+                std::mem::take(&mut clean.model)
             };
         }
         PROVIDER_EDGE_FREE => {
@@ -547,37 +665,37 @@ pub fn build_isolated_settings_for_profile(
             isolated.openai_base_url = if clean.base_url.is_empty() {
                 DEFAULT_OPENAI_BASE_URL.to_string()
             } else {
-                clean.base_url
+                std::mem::take(&mut clean.base_url)
             };
             isolated.openai_model = if clean.model.is_empty() {
                 DEFAULT_OPENAI_MODEL.to_string()
             } else {
-                clean.model
+                std::mem::take(&mut clean.model)
             };
             isolated.openai_api_key = if is_keyless_public_openai_url(&isolated.openai_base_url) {
                 String::new()
             } else {
-                clean.api_key
+                std::mem::take(&mut clean.api_key)
             };
         }
         PROVIDER_DEEPL => {
             isolated.provider = PROVIDER_DEEPL.to_string();
-            isolated.deepl_base_url = clean.base_url;
-            isolated.deepl_api_key = clean.api_key;
+            isolated.deepl_base_url = std::mem::take(&mut clean.base_url);
+            isolated.deepl_api_key = std::mem::take(&mut clean.api_key);
         }
         PROVIDER_CLAUDE => {
             isolated.provider = PROVIDER_CLAUDE.to_string();
             isolated.claude_base_url = if clean.base_url.is_empty() {
                 DEFAULT_CLAUDE_BASE_URL.to_string()
             } else {
-                clean.base_url
+                std::mem::take(&mut clean.base_url)
             };
             isolated.claude_model = if clean.model.is_empty() {
                 DEFAULT_CLAUDE_MODEL.to_string()
             } else {
-                clean.model
+                std::mem::take(&mut clean.model)
             };
-            isolated.claude_api_key = clean.api_key;
+            isolated.claude_api_key = std::mem::take(&mut clean.api_key);
         }
         other => {
             isolated.provider = other.to_string();
@@ -850,7 +968,11 @@ pub fn load_settings_from_store(store: &ConfigStore) -> TranslationSettings {
     let mut s = TranslationSettings::default();
     let raw_provider: String = store.get_or("/translate/provider", DEFAULT_PROVIDER.to_string());
     s.provider = if is_supported_provider_id(&raw_provider) {
-        raw_provider
+        if raw_provider.trim().eq_ignore_ascii_case("free_auto") {
+            "free_auto".to_string()
+        } else {
+            raw_provider.trim().to_string()
+        }
     } else {
         DEFAULT_PROVIDER.to_string()
     };
@@ -901,7 +1023,7 @@ pub fn load_settings_from_store(store: &ConfigStore) -> TranslationSettings {
     s.selection_icon_enabled = store.get_or("/translate/selectionIconEnabled", false);
     s.selection_icon_blacklist = store.get_or(
         "/translate/selectionIconBlacklist",
-        TranslationSettings::default().selection_icon_blacklist,
+        DEFAULT_SELECTION_ICON_BLACKLIST.to_string(),
     );
     s.triple_space_translate_enabled = store.get_or("/translate/tripleSpaceTranslateEnabled", false);
     s.vlm_ocr_enabled = store.get_or("/translate/vlmOcrEnabled", false);
@@ -1026,9 +1148,19 @@ pub fn save_settings_to_store(
         .collect();
 
     let compare = sanitize_compare_engines(&settings.compare_engines, &sanitized_profiles);
+    let stored_provider = if is_supported_provider_id(&settings.provider) {
+        let trimmed = settings.provider.trim();
+        if trimmed.eq_ignore_ascii_case("free_auto") {
+            "free_auto"
+        } else {
+            trimmed
+        }
+    } else {
+        DEFAULT_PROVIDER
+    };
     let patch = json!({
         "translate": {
-            "provider": if is_supported_provider_id(&settings.provider) { settings.provider.as_str() } else { DEFAULT_PROVIDER },
+            "provider": stored_provider,
             "freePrimary": if settings.free_primary == FREE_PRIMARY_GOOGLE { FREE_PRIMARY_GOOGLE } else { FREE_PRIMARY_EDGE },
             "targetLang": canonicalize_language_code(&settings.target_lang),
             "secondaryTargetLang": canonicalize_language_code(&settings.secondary_target_lang),
@@ -1056,4 +1188,36 @@ pub fn save_settings_to_store(
     });
 
     store.merge_patch(&patch, "/translate")
+}
+
+#[cfg(test)]
+mod profile_debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn debug_formatting_redacts_secrets_on_profile_and_settings() {
+        let mut prof = TranslationProfile::default();
+        prof.id = "p1".to_string();
+        prof.kind = PROVIDER_TENCENT_TMT.to_string();
+        prof.display_name = "Tencent".to_string();
+        prof.api_key = "super-secret-api-key-123".to_string();
+        prof.app_id = "AKID-secret-app-id-456".to_string();
+        let prof_dbg = format!("{prof:?}");
+        assert!(!prof_dbg.contains("super-secret-api-key-123"));
+        assert!(!prof_dbg.contains("AKID-secret-app-id-456"));
+        assert!(prof_dbg.contains("[REDACTED]"));
+
+        let mut settings = TranslationSettings::default();
+        settings.openai_api_key = "sk-openai-plain-secret".to_string();
+        settings.deepl_api_key = "deepl-plain-secret:fx".to_string();
+        settings.claude_api_key = "sk-ant-plain-secret".to_string();
+        settings.profiles = vec![prof];
+        let st_dbg = format!("{settings:?}");
+        assert!(!st_dbg.contains("sk-openai-plain-secret"));
+        assert!(!st_dbg.contains("deepl-plain-secret:fx"));
+        assert!(!st_dbg.contains("sk-ant-plain-secret"));
+        assert!(!st_dbg.contains("super-secret-api-key-123"));
+        assert!(!st_dbg.contains("AKID-secret-app-id-456"));
+        assert!(st_dbg.contains("[REDACTED]"));
+    }
 }

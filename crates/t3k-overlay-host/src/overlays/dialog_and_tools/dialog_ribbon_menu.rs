@@ -12,7 +12,7 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use t3k_graphics::{ColorF, PointF, RectF};
+use t3k_graphics::{ColorF, PointF, RectF, Vector2Ext};
 use windows::Win32::Foundation::{HMODULE, HWND, POINT};
 use windows::Win32::Graphics::Direct2D::{D2D1_ELLIPSE, ID2D1RenderTarget};
 use windows::Win32::Graphics::Gdi::ClientToScreen;

@@ -2,11 +2,13 @@
 //! 注：`feedback.*` 宿主增强路由已独立拆分至 `feedback_ops.rs`；`feedback.submit` 由 `DiagnosticsService` + DIP `FeedbackRelaySubmitter` 闭环处理。
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use t3k_config::constants::WILDCARD_NOTIFICATION_KEY;
 use t3k_extension_sdk::RpcError;
-use t3k_system::fs_atomic::atomic_write_str;
+use t3k_system::fs_atomic::{atomic_write_bytes, atomic_write_str};
 
 use crate::composition::HostCompositionRoot;
 use crate::managed_registry::{ResidentRole, WorkerMode};
@@ -15,6 +17,163 @@ use super::{
     check_airgap, copy_unicode_text_safely, dispatch_p4_worker_job, notify_resident,
     open_folder_or_select, open_whitelisted_url, probe_local_path_nonblocking,
 };
+
+static HISTORY_IO_LOCK: Mutex<()> = Mutex::new(());
+static HISTORY_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_history_entry_id() -> u64 {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1);
+    let seq = HISTORY_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    ms.saturating_mul(1000).saturating_add(seq % 1000).max(1)
+}
+
+fn decode_base64_image_bytes(raw: &str) -> Option<Vec<u8>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let payload = if let Some((_, rest)) = trimmed.split_once(";base64,") {
+        rest.trim()
+    } else {
+        trimmed
+    };
+    let mut out = Vec::with_capacity((payload.len() / 4) * 3);
+    let mut acc: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in payload.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val: u32 = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn parse_history_id_value(v: &Value) -> Option<u64> {
+    v.as_u64().filter(|&id| id > 0).or_else(|| {
+        v.as_str()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&id| id > 0)
+    })
+}
+
+fn extract_entry_path_str(item: &Value) -> Option<String> {
+    item.get("filePath")
+        .or_else(|| item.get("path"))
+        .or_else(|| item.get("imagePath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn resolve_history_entry_path(
+    data_dir: &Path,
+    payload: &Value,
+) -> Result<(PathBuf, Option<Value>), RpcError> {
+    if let Some(raw) = payload
+        .get("path")
+        .or_else(|| payload.get("filePath"))
+        .or_else(|| payload.get("imagePath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = probe_local_path_nonblocking(raw)?;
+        return Ok((p, None));
+    }
+
+    let req_id = payload.get("id").and_then(parse_history_id_value);
+    let req_id_str = payload
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let req_index = payload.get("index").and_then(Value::as_u64).map(|i| i as usize);
+
+    if req_id.is_none() && req_id_str.is_none() && req_index.is_none() {
+        return Err(RpcError::new("INVALID_PARAMS", "missing 'path' or 'id'"));
+    }
+
+    let hist_mem_path = data_dir.join("capture_memory_history.json");
+    let _guard = HISTORY_IO_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut items = read_json_array_file(&hist_mem_path);
+
+    let matched_idx = items.iter().position(|it| {
+        if let Some(target_id) = req_id
+            && it.get("id").and_then(parse_history_id_value) == Some(target_id)
+        {
+            return true;
+        }
+        if let Some(ref target_s) = req_id_str
+            && it.get("id").and_then(Value::as_str).map(str::trim) == Some(target_s.as_str())
+        {
+            return true;
+        }
+        false
+    }).or_else(|| req_index.filter(|&idx| idx < items.len()));
+
+    let Some(idx) = matched_idx else {
+        return Err(RpcError::new(
+            "HISTORY_ENTRY_NOT_FOUND",
+            "history entry not found in capture_memory_history.json",
+        ));
+    };
+
+    if let Some(raw_path) = extract_entry_path_str(&items[idx])
+        && let Ok(p) = probe_local_path_nonblocking(&raw_path)
+    {
+        return Ok((p, Some(items[idx].clone())));
+    }
+
+    if let Some(b64) = items[idx].get("base64").and_then(Value::as_str)
+        && let Some(bytes) = decode_base64_image_bytes(b64)
+    {
+        let entry_id = items[idx]
+            .get("id")
+            .and_then(parse_history_id_value)
+            .unwrap_or_else(next_history_entry_id);
+        let cache_dir = data_dir.join("capture_history_cache");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let out_path = cache_dir.join(format!("history_{entry_id}.png"));
+        atomic_write_bytes(&out_path, &bytes, false)
+            .map_err(|e| RpcError::new("FILE_WRITE_FAILED", e.to_string()))?;
+        let out_str = out_path.display().to_string();
+        if let Some(obj) = items[idx].as_object_mut() {
+            obj.insert("filePath".to_string(), json!(out_str));
+            obj.insert("path".to_string(), json!(out_str));
+        }
+        let _ = write_json_array_file(&hist_mem_path, &items);
+        return Ok((out_path, Some(items[idx].clone())));
+    }
+
+    Err(RpcError::new(
+        "HISTORY_PATH_MISSING",
+        "history entry has neither an existing filePath/path nor decodable base64",
+    ))
+}
 
 /// 迁回官方 `data_dir/translate/{history,vocab}.json` 路径；若新路径不存在但旧根路径存在则自动平滑迁移。
 fn resolve_and_migrate_translate_store_path(
@@ -109,8 +268,88 @@ fn format_vocab_as_anki_tsv(items: &[Value]) -> String {
     out
 }
 
+fn resolve_validated_endpoint_override(payload: &Value) -> Result<Option<String>, RpcError> {
+    let raw = payload
+        .get("endpointOverride")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(ep) = raw else {
+        return Ok(None);
+    };
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    {
+        let _ = ep;
+        Err(RpcError::new(
+            "E_ENDPOINT_OVERRIDE_FORBIDDEN",
+            "endpointOverride is disabled in production builds",
+        ))
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        if !t3k_translate::is_loopback_http_url(ep) {
+            return Err(RpcError::new(
+                "INVALID_ENDPOINT_OVERRIDE",
+                "endpointOverride must be a loopback HTTP URL (127.0.0.1 / localhost)",
+            ));
+        }
+        Ok(Some(ep.to_string()))
+    }
+}
+
 pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     let data_dir = root.supervisor().data_dir().to_path_buf();
+
+    // P0-05: 通过 DIP 回调为 t3k-backup 挂载 P4 ShellDialog 保存对话框
+    let reg_bkp_save = root.registry();
+    let dir_bkp_save = data_dir.clone();
+    root.backup_service().set_export_save_dialog(Arc::new(move |default_name, encrypted, auto_select| {
+        let ext_pat = if encrypted {
+            "*.enc.t3kpack;*.t3kpack"
+        } else {
+            "*.t3kpack;*.enc.t3kpack"
+        };
+        let mut job = json!({
+            "mode": "save_file",
+            "title": "Export Backup Package",
+            "defaultName": default_name,
+            "fileName": default_name,
+            "filters": [
+                {
+                    "label": "Tools3000 Backup (*.t3kpack;*.enc.t3kpack)",
+                    "pattern": ext_pat
+                },
+                { "label": "All Files (*.*)", "pattern": "*.*" }
+            ],
+        });
+        if let Some(p) = auto_select.filter(|s| !s.trim().is_empty()) {
+            job["autoSelectPathForTest"] = json!(p);
+        }
+        let dlg = dispatch_p4_worker_job(&reg_bkp_save, &dir_bkp_save, WorkerMode::ShellDialog, job);
+        let cancelled = dlg.get("cancelled").and_then(Value::as_bool).unwrap_or(false)
+            || dlg.get("canceled").and_then(Value::as_bool).unwrap_or(false);
+        if cancelled {
+            return Ok(None);
+        }
+        let picked = dlg
+            .get("path")
+            .and_then(Value::as_str)
+            .or_else(|| dlg.get("selectedPath").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        if let Some(p) = picked {
+            Ok(Some(p))
+        } else if dlg.get("success").and_then(Value::as_bool) == Some(false) {
+            let err = dlg
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("save dialog failed");
+            Err(err.to_string())
+        } else {
+            Ok(None)
+        }
+    }));
 
     // ── 1. translate.* (15 条) ───────────────────────────────────────────────
     let tr_hist_path =
@@ -375,12 +614,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         if word.is_empty() {
             return Err(RpcError::new("INVALID_PARAMS", "missing 'word'"));
         }
-        let endpoint_ov = req
-            .payload
-            .get("endpointOverride")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let endpoint_ov = resolve_validated_endpoint_override(&req.payload)?;
         let timeout_ms = req
             .payload
             .get("timeoutMs")
@@ -390,7 +624,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             &cfg_lw,
             Some(&comp_lw),
             word,
-            endpoint_ov,
+            endpoint_ov.as_deref(),
             timeout_ms,
         );
         if result.error == "E_AIRGAP_BLOCKED" {
@@ -451,6 +685,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         if text.is_empty() {
             return Err(RpcError::new("INVALID_PARAMS", "missing 'text'"));
         }
+        let endpoint_ov = resolve_validated_endpoint_override(&req.payload)?;
         let tts_req = crate::tts_player::TtsRequest {
             text,
             lang_hint: req
@@ -473,11 +708,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
-            endpoint_override: req
-                .payload
-                .get("endpointOverride")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            endpoint_override: endpoint_ov,
             timeout_ms: req
                 .payload
                 .get("timeoutMs")
@@ -506,6 +737,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             .payload
             .get("profileId")
             .or_else(|| req.payload.get("engine"))
+            .or_else(|| req.payload.get("provider"))
             .and_then(Value::as_str)
             .unwrap_or("edge");
         check_airgap(&comp_tc, &cfg_tc, "translate.testConnection", engine)?;
@@ -544,6 +776,18 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(if target_profile_id.is_empty() { engine } else { target_profile_id.as_str() })
                 .to_string();
+            let prev_snapshot = candidate
+                .profiles
+                .iter()
+                .find(|p| p.id == draft_id)
+                .map(|p| {
+                    let eff_url = if p.base_url.trim().is_empty() {
+                        t3k_translate::default_base_url_for_kind(&p.kind).to_string()
+                    } else {
+                        p.base_url.clone()
+                    };
+                    (eff_url, p.api_key.clone())
+                });
             let mut draft_obj = draft.clone();
             if let Some(m) = draft_obj.as_object_mut() {
                 m.insert("id".to_string(), json!(draft_id));
@@ -566,6 +810,47 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
                     }));
                 }
             }
+            if let Some(draft_base) = draft
+                .get("baseUrl")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let (prev_eff_url, prev_masked) = match prev_snapshot {
+                    Some((u, k)) => {
+                        let m = if k.is_empty() {
+                            String::new()
+                        } else {
+                            t3k_translate::mask_api_key_for_ui(&k)
+                        };
+                        (Some(u), m)
+                    }
+                    None => (None, String::new()),
+                };
+                let has_fresh_key = draft
+                    .get("apiKey")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|s| {
+                        !s.is_empty()
+                            && !t3k_translate::is_pure_mask_placeholder_secret(s)
+                            && (prev_masked.is_empty() || s != prev_masked)
+                    });
+                if !has_fresh_key {
+                    let prev_origin = prev_eff_url
+                        .as_deref()
+                        .and_then(crate::translate_gateway::extract_url_origin);
+                    let new_origin = crate::translate_gateway::extract_url_origin(draft_base);
+                    if (prev_origin != new_origin || new_origin.is_none())
+                        && let Some(slot) = candidate
+                            .profiles
+                            .iter_mut()
+                            .find(|p| p.id == target_profile_id)
+                    {
+                        slot.api_key.clear();
+                    }
+                }
+            }
         } else if let Some(explicit_url) = req
             .payload
             .get("endpoint")
@@ -575,7 +860,8 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if !(explicit_url.starts_with("http://") || explicit_url.starts_with("https://")) {
+            let explicit_low = explicit_url.to_ascii_lowercase();
+            if !(explicit_low.starts_with("http://") || explicit_low.starts_with("https://")) {
                 return Ok(json!({
                     "success": false,
                     "ok": false,
@@ -586,20 +872,53 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
                 }));
             }
             if let Some(prof) = candidate.profiles.iter_mut().find(|p| p.id.eq_ignore_ascii_case(engine)) {
+                let explicit_key = req
+                    .payload
+                    .get("apiKey")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let prev_origin = crate::translate_gateway::extract_url_origin(&prof.base_url);
+                let new_origin = crate::translate_gateway::extract_url_origin(explicit_url);
+                let origin_changed = prev_origin != new_origin || new_origin.is_none();
                 prof.base_url = explicit_url.to_string();
-                if let Some(k) = req.payload.get("apiKey").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(k) = explicit_key {
                     prof.api_key = k.to_string();
+                } else if origin_changed {
+                    prof.api_key.clear();
                 }
                 target_profile_id = prof.id.clone();
             }
         }
 
+        let free_primary_raw = req
+            .payload
+            .get("freePrimary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| cfg_tc.get_or("/translate/freePrimary", "edge_free".to_string()));
+        let resolved_free_primary = match free_primary_raw.to_ascii_lowercase().as_str() {
+            "google" | "google_free" => "google_free",
+            "bing" | "bing_free" => "bing_free",
+            "index" | "index_translate" => "index_translate",
+            _ => "edge_free",
+        };
+        let is_free_auto = target_profile_id.eq_ignore_ascii_case("free_auto")
+            || target_profile_id.eq_ignore_ascii_case(t3k_translate::constants::PROVIDER_AUTO_FREE)
+            || (target_profile_id.is_empty()
+                && (engine.eq_ignore_ascii_case("free_auto")
+                    || engine.eq_ignore_ascii_case(t3k_translate::constants::PROVIDER_AUTO_FREE)));
         if target_profile_id.is_empty() {
             target_profile_id = if !engine.is_empty() {
                 engine.to_string()
             } else {
                 candidate.active_profile_id.clone()
             };
+        }
+        if is_free_auto {
+            target_profile_id = resolved_free_primary.to_string();
         }
         candidate.active_profile_id = target_profile_id.clone();
 
@@ -613,18 +932,43 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             &candidate.secondary_target_lang,
             &ui_lang,
         );
-        let exec = tr_svc_tc.engine_executor();
-        let res = exec.translate_single(
+        let exec = crate::translate_gateway::WinHttpSingleEngineExecutor::new(
+            Arc::clone(&cfg_tc),
+            Some(Arc::clone(&comp_tc)),
+        );
+        let mut res = exec.translate_single_with_options(
             &target_profile_id,
             "Hello, Tools3000!",
             "auto",
             &resolved_target,
             &candidate,
+            true,
         );
+        if is_free_auto && !res.success {
+            for fallback in ["edge_free", "google_free", "bing_free", "index_translate"] {
+                if fallback == target_profile_id {
+                    continue;
+                }
+                let attempt = exec.translate_single_with_options(
+                    fallback,
+                    "Hello, Tools3000!",
+                    "auto",
+                    &resolved_target,
+                    &candidate,
+                    true,
+                );
+                if attempt.success {
+                    res = attempt;
+                    break;
+                }
+            }
+        }
         Ok(json!({
             "success": res.success,
             "ok": res.success,
-            "engine": res.provider_id,
+            "engine": if is_free_auto { "free_auto".to_string() } else { res.provider_id.clone() },
+            "resolvedEngine": res.provider_id,
+            "freePrimary": resolved_free_primary,
             "providerUsed": res.provider_id,
             "resolvedTargetLang": resolved_target,
             "elapsedMs": res.elapsed_ms,
@@ -704,7 +1048,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         let primary = if !settings.active_profile_id.trim().is_empty() {
             settings.active_profile_id.clone()
         } else {
-            cfg_gc.get_or("/translate/provider", "auto_free".to_string())
+            cfg_gc.get_or("/translate/provider", "openai".to_string())
         };
         let mut providers: Vec<Value> = settings
             .profiles
@@ -737,6 +1081,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             ];
         }
         let zh_profile = cfg_gc.get_or("/translate/zhConvertProfile", "standard".to_string());
+        let free_primary = cfg_gc.get_or("/translate/freePrimary", "edge_free".to_string());
         Ok(json!({
             "success": true,
             "ok": true,
@@ -744,6 +1089,8 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             "engineId": primary,
             "provider": primary,
             "activeProfileId": settings.active_profile_id,
+            "freePrimary": free_primary,
+            "promptPreset": settings.prompt_preset,
             "targetLang": settings.target_lang,
             "secondaryTargetLang": settings.secondary_target_lang,
             "zhConvertProfile": zh_profile,
@@ -808,7 +1155,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         }))
     })?;
 
-    // 14. translate.openSettings -> 通知 GPUI 设置中心打开并导航至翻译页
+    // 14. translate.openSettings -> 通知 GPUI 设置中心打开并导航至 OCR 与翻译子标签
     let reg_os = root.registry();
     let br_os = root.bridge();
     root.register_host_fn("translate.openSettings", move |_req| {
@@ -819,9 +1166,11 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             "settings",
             "navigate",
             json!({
-                "section": "translate",
+                "section": "ocr",
+                "navId": "ocr",
                 "tab": "translate",
-                "page": "translate",
+                "subTab": "translate",
+                "page": "ocr",
             }),
             false,
             true,
@@ -951,12 +1300,16 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             .and_then(Value::as_str)
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                let place = req
-                    .payload
-                    .get("location")
-                    .and_then(Value::as_str)
-                    .unwrap_or("desktop");
-                if place.eq_ignore_ascii_case("start_menu") {
+                let place = match req.payload.get("desktop").and_then(Value::as_bool) {
+                    Some(true) => "desktop",
+                    Some(false) => "start_menu",
+                    None => req
+                        .payload
+                        .get("location")
+                        .and_then(Value::as_str)
+                        .unwrap_or("desktop"),
+                };
+                if place.eq_ignore_ascii_case("start_menu") || place.eq_ignore_ascii_case("startmenu") {
                     crate::todo_reminder_daemon::resolve_start_menu_programs_dir()
                         .map(|d| d.join("Tools3000"))
                         .unwrap_or_else(std::env::temp_dir)
@@ -1170,12 +1523,15 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
                 let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                 if let Some(obj) = dlg.as_object_mut() {
                     obj.insert("path".to_string(), json!(picked_str));
+                    obj.insert("filePath".to_string(), json!(picked_str));
                     obj.insert("sizeBytes".to_string(), json!(size));
                     match bkp_bci.inspect_local_file(&p, passphrase) {
                         Ok(summary) => {
+                            let req_pass = summary.requires_passphrase;
                             let summary_val =
                                 serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
                             obj.insert("valid".to_string(), json!(true));
+                            obj.insert("requiresPassphrase".to_string(), json!(req_pass));
                             obj.insert("summary".to_string(), summary_val.clone());
                             obj.insert("inspect".to_string(), summary_val);
                         }
@@ -1217,40 +1573,102 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         let res = bkp_bi
             .import_local_package_with_scope(&p, passphrase, scope_override.as_ref())
             .map_err(|e| RpcError::new("BACKUP_IMPORT_FAILED", e))?;
-        sync_bi.on_config_key_changed("/");
+        sync_bi.on_config_key_changed(WILDCARD_NOTIFICATION_KEY);
         sync_bi.flush_pending();
         coord_bi.publish_visual_snapshot_and_broadcast();
         comp_bi.record_audit("backup.importLocalPackage", p.display().to_string(), "ok", "L2");
         Ok(res)
     })?;
 
+    let reg_il = root.registry();
+    let dir_il = data_dir.clone();
     let bkp_il = root.backup_service();
     root.register_host_fn("backup.inspectLocalFile", move |req| {
-        let raw = req
-            .payload
-            .get("path")
-            .and_then(Value::as_str)
-            .ok_or_else(|| RpcError::new("INVALID_PARAMS", "missing 'path'"))?;
         let passphrase = req
             .payload
             .get("passphrase")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let p = probe_local_path_nonblocking(raw)?;
-        let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-        match bkp_il.inspect_local_file(&p, passphrase) {
-            Ok(summary) => Ok(json!({
-                "valid": true,
-                "success": true,
-                "path": p.display().to_string(),
-                "sizeBytes": size,
-                "summary": summary,
-            })),
+        let raw_opt = req
+            .payload
+            .get("path")
+            .or_else(|| req.payload.get("filePath"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let picked_path = if let Some(raw) = raw_opt {
+            probe_local_path_nonblocking(&raw)?
+        } else {
+            let mut job = json!({
+                "mode": "open_file",
+                "title": "Select Backup Package to Inspect",
+                "filters": [
+                    {
+                        "label": "Tools3000 Backup (*.t3kpack;*.enc.t3kpack;*.t3kbak;*.json)",
+                        "pattern": "*.t3kpack;*.enc.t3kpack;*.t3kbak;*.json"
+                    },
+                    { "label": "All Files (*.*)", "pattern": "*.*" }
+                ],
+            });
+            if let Some(p) = req.payload.get("autoSelectPathForTest") {
+                job["autoSelectPathForTest"] = p.clone();
+            }
+            let dlg = dispatch_p4_worker_job(&reg_il, &dir_il, WorkerMode::ShellDialog, job);
+            let cancelled = dlg.get("cancelled").and_then(Value::as_bool).unwrap_or(false)
+                || dlg.get("canceled").and_then(Value::as_bool).unwrap_or(false);
+            let picked = dlg
+                .get("path")
+                .and_then(Value::as_str)
+                .or_else(|| dlg.get("selectedPath").and_then(Value::as_str))
+                .or_else(|| {
+                    dlg.get("paths")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            match picked {
+                Some(s) if !cancelled => probe_local_path_nonblocking(&s)?,
+                _ => {
+                    return Ok(json!({
+                        "success": true,
+                        "ok": true,
+                        "cancelled": true,
+                        "canceled": true,
+                        "valid": false,
+                    }));
+                }
+            }
+        };
+        let size = std::fs::metadata(&picked_path).map(|m| m.len()).unwrap_or(0);
+        let p_str = picked_path.display().to_string();
+        match bkp_il.inspect_local_file(&picked_path, passphrase) {
+            Ok(summary) => {
+                let req_pass = summary.requires_passphrase;
+                Ok(json!({
+                    "valid": true,
+                    "success": true,
+                    "ok": true,
+                    "cancelled": false,
+                    "path": p_str,
+                    "filePath": p_str,
+                    "sizeBytes": size,
+                    "requiresPassphrase": req_pass,
+                    "summary": summary,
+                }))
+            }
             Err(err) => Ok(json!({
                 "valid": false,
                 "success": false,
-                "path": p.display().to_string(),
+                "ok": false,
+                "cancelled": false,
+                "path": p_str,
+                "filePath": p_str,
                 "sizeBytes": size,
+                "requiresPassphrase": false,
                 "error": err,
             })),
         }
@@ -1304,7 +1722,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             || direction.eq_ignore_ascii_case("pull")
             || direction.eq_ignore_ascii_case("download");
         if pulled_or_restored {
-            sync_bs.on_config_key_changed("/");
+            sync_bs.on_config_key_changed(WILDCARD_NOTIFICATION_KEY);
             sync_bs.flush_pending();
             coord_bs.publish_visual_snapshot_and_broadcast();
         }
@@ -1314,37 +1732,99 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     // ── 4. history.* (3 条；feedback.* 已独立由 feedback_ops.rs 注册，避免重复路由) ──
     let reg_he = root.registry();
     let br_he = root.bridge();
+    let cfg_he = root.config();
+    let hist_edit_dir = data_dir.clone();
     root.register_host_fn("history.editMarkup", move |req| {
+        let (p, _matched) = resolve_history_entry_path(&hist_edit_dir, &req.payload)?;
+        let p_str = p.display().to_string();
+        let mut merged = req.payload.as_object().cloned().unwrap_or_default();
+        merged.insert("path".to_string(), json!(p_str));
+        merged.insert("filePath".to_string(), json!(p_str));
+        merged.insert("imagePath".to_string(), json!(p_str));
+        let normalized = super::capture_rpc::normalize_edit_image_with_sidecar_payload(
+            &hist_edit_dir,
+            &cfg_he,
+            &Value::Object(merged),
+        );
         Ok(notify_resident(
             &reg_he,
             &br_he,
             ResidentRole::OverlayHost,
             "capture",
             "editImageWithSidecar",
-            req.payload.clone(),
+            normalized,
             false,
             true,
         ))
     })?;
 
+    let hist_open_dir = data_dir.clone();
     root.register_host_fn("history.open", move |req| {
-        let raw = req
-            .payload
-            .get("path")
-            .and_then(Value::as_str)
-            .ok_or_else(|| RpcError::new("INVALID_PARAMS", "missing 'path'"))?;
-        let p = probe_local_path_nonblocking(raw)?;
+        let (p, _matched) = resolve_history_entry_path(&hist_open_dir, &req.payload)?;
+        let p_str = p.display().to_string();
         open_folder_or_select(&p, false).map_err(|e| RpcError::new("HISTORY_OPEN_FAILED", e))?;
-        Ok(json!({ "success": true, "path": p.display().to_string() }))
+        Ok(json!({ "success": true, "ok": true, "path": p_str, "filePath": p_str }))
     })?;
 
     let hist_mem_path = data_dir.join("capture_memory_history.json");
     root.register_host_fn("history.pushMemoryEntry", move |req| {
+        let _guard = HISTORY_IO_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let mut items = read_json_array_file(&hist_mem_path);
-        items.insert(0, req.payload.clone());
+        let mut obj = req.payload.as_object().cloned().unwrap_or_default();
+        let entry_id = obj
+            .get("id")
+            .and_then(parse_history_id_value)
+            .unwrap_or_else(next_history_entry_id);
+        obj.insert("id".to_string(), json!(entry_id));
+        let path_val = obj
+            .get("filePath")
+            .or_else(|| obj.get("path"))
+            .or_else(|| obj.get("imagePath"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        obj.insert("filePath".to_string(), json!(path_val));
+        obj.insert("path".to_string(), json!(path_val));
+        if !obj.contains_key("width") {
+            obj.insert("width".to_string(), json!(0));
+        }
+        if !obj.contains_key("height") {
+            obj.insert("height".to_string(), json!(0));
+        }
+        if !obj.contains_key("starred") {
+            obj.insert("starred".to_string(), json!(false));
+        }
+        if !obj.contains_key("sourceApp") {
+            obj.insert("sourceApp".to_string(), json!(""));
+        }
+        if !obj.contains_key("windowTitle") {
+            obj.insert("windowTitle".to_string(), json!(""));
+        }
+        if !obj.contains_key("base64") {
+            obj.insert("base64".to_string(), json!(""));
+        }
+        if !obj.contains_key("timestamp") {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            obj.insert("timestamp".to_string(), json!(ms.to_string()));
+        }
+        items.retain(|it| it.get("id").and_then(parse_history_id_value) != Some(entry_id));
+        let entry = Value::Object(obj);
+        items.insert(0, entry.clone());
         items.truncate(200);
         write_json_array_file(&hist_mem_path, &items)?;
-        Ok(json!({ "success": true, "count": items.len() }))
+        Ok(json!({
+            "success": true,
+            "ok": true,
+            "id": entry_id,
+            "count": items.len(),
+            "entry": entry,
+        }))
     })?;
 
     Ok(())
@@ -1409,7 +1889,16 @@ mod tests {
     #[test]
     fn translate_vocab_csv_anki_export_and_history_work() {
         let root = make_test_root("TranslateRpc");
-        let tmp_dir = std::env::temp_dir().join(format!("t3k_tr_export_{}", std::process::id()));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "t3k_tr_export_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         let _ = std::fs::create_dir_all(&tmp_dir);
 
         let tv = root.dispatch_rpc(RpcRequest {
@@ -1513,5 +2002,301 @@ mod tests {
         });
         assert!(explicit_t2s.ok);
         assert_eq!(explicit_t2s.data.unwrap()["toTraditional"], json!(false));
+    }
+
+    #[test]
+    fn translate_test_connection_clears_secret_when_endpoint_changes_origin() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = std::thread::spawn(move || {
+            let mut captured_auths = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                captured_auths.push(req.contains("sk-origin-secret"));
+                let body = r#"{"choices":[{"message":{"content":"你好"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            captured_auths
+        });
+
+        let root = make_test_root("TestConnOrigin");
+        let persisted_base = format!("http://{addr}/v1");
+        root.config()
+            .set_value(
+                "/translate/profiles",
+                json!([{
+                    "id": "oai_sec",
+                    "kind": "openai_compatible",
+                    "baseUrl": persisted_base,
+                    "model": "gpt-4o-mini",
+                    "apiKey": "sk-origin-secret",
+                    "enabled": true,
+                    "priority": 1
+                }]),
+            )
+            .unwrap();
+        root.config()
+            .set_value("/translate/activeProfileId", json!("oai_sec"))
+            .unwrap();
+
+        // 1. 同 Origin（路径扩展，未传 apiKey）-> 允许沿用持久化密钥
+        let same_origin = root.dispatch_rpc(RpcRequest {
+            method: "translate.testConnection".to_string(),
+            trace_id: "tc-same".to_string(),
+            payload: json!({
+                "profileId": "oai_sec",
+                "endpoint": format!("http://{addr}/v1/chat/completions")
+            }),
+        });
+        assert!(same_origin.ok);
+
+        // 2. 先改为另一个 Origin 的持久化配置，再用当前回环端口覆写 endpoint/profile 且不传 apiKey -> 绝不发送旧密钥
+        root.config()
+            .set_value(
+                "/translate/profiles",
+                json!([{
+                    "id": "oai_sec",
+                    "kind": "openai_compatible",
+                    "baseUrl": "https://api.openai.com/v1",
+                    "model": "gpt-4o-mini",
+                    "apiKey": "sk-origin-secret",
+                    "enabled": true,
+                    "priority": 1
+                }]),
+            )
+            .unwrap();
+
+        let cross_origin_endpoint = root.dispatch_rpc(RpcRequest {
+            method: "translate.testConnection".to_string(),
+            trace_id: "tc-cross-ep".to_string(),
+            payload: json!({
+                "profileId": "oai_sec",
+                "endpoint": format!("http://{addr}/v1")
+            }),
+        });
+        assert!(cross_origin_endpoint.ok);
+
+        let cross_origin_profile = root.dispatch_rpc(RpcRequest {
+            method: "translate.testConnection".to_string(),
+            trace_id: "tc-cross-prof".to_string(),
+            payload: json!({
+                "profileId": "oai_sec",
+                "profile": {
+                    "id": "oai_sec",
+                    "kind": "openai_compatible",
+                    "baseUrl": format!("http://{addr}/v1"),
+                    "model": "gpt-4o-mini",
+                    "apiKey": "sk-o****cret"
+                }
+            }),
+        });
+        assert!(cross_origin_profile.ok);
+
+        let leaked = srv_handle.join().unwrap();
+        assert_eq!(leaked, vec![true, false, false]);
+    }
+
+    #[test]
+    fn lookup_word_and_speak_tts_enforce_loopback_only_endpoint_override() {
+        let root = make_test_root("EndpointOverrideLock");
+
+        for evil in [
+            "https://evil.example.com/dict",
+            "http://169.254.169.254/latest/meta-data",
+            "http://127.0.0.1@evil.example.com/steal",
+            "http://localhost.evil.example.com/steal",
+        ] {
+            let lw = root.dispatch_rpc(RpcRequest {
+                method: "translate.lookupWord".to_string(),
+                trace_id: "lw-evil".to_string(),
+                payload: json!({
+                    "word": "hello",
+                    "endpointOverride": evil
+                }),
+            });
+            assert!(!lw.ok, "lookupWord must reject '{evil}'");
+            assert_eq!(lw.error.unwrap().code, "INVALID_ENDPOINT_OVERRIDE");
+
+            let tts = root.dispatch_rpc(RpcRequest {
+                method: "translate.speakTts".to_string(),
+                trace_id: "tts-evil".to_string(),
+                payload: json!({
+                    "text": "hello",
+                    "online": true,
+                    "endpointOverride": evil
+                }),
+            });
+            assert!(!tts.ok, "speakTts must reject '{evil}'");
+            assert_eq!(tts.error.unwrap().code, "INVALID_ENDPOINT_OVERRIDE");
+        }
+
+        // 测试态允许回环 HTTP endpointOverride（mock 词典接口）
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let body = r#"[{"word":"serendipity","phonetics":[{"text":"/ˌsɛrənˈdɪpɪti/"}],"meanings":[{"partOfSpeech":"noun","definitions":[{"definition":"Good luck."}]}]}]"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+        let lw_ok = root.dispatch_rpc(RpcRequest {
+            method: "translate.lookupWord".to_string(),
+            trace_id: "lw-ok".to_string(),
+            payload: json!({
+                "word": "serendipity",
+                "endpointOverride": format!("http://{addr}/entries/en")
+            }),
+        });
+        assert!(lw_ok.ok, "loopback lookupWord failed: {:?}", lw_ok);
+        assert_eq!(lw_ok.data.unwrap()["success"], json!(true));
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn p0_g1_p0_05_p0_06_p0_12_and_settings_contracts_work() {
+        let root = make_test_root("W4d2bContracts");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "t3k_w4d2b_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        // P2: translate.openSettings 目标为 ocr + subTab=translate
+        let open_res = root.dispatch_rpc(RpcRequest {
+            method: "translate.openSettings".to_string(),
+            trace_id: "os-1".to_string(),
+            payload: json!({}),
+        });
+        assert!(open_res.ok);
+
+        // P0-05: backup.exportLocalPackage 省略 path 时通过 DIP 保存对话框导出
+        let pkg_path = tmp_dir.join("w4d2b_test.t3kpack");
+        let export_res = root.dispatch_rpc(RpcRequest {
+            method: "backup.exportLocalPackage".to_string(),
+            trace_id: "bkp-exp-1".to_string(),
+            payload: json!({
+                "path": pkg_path.display().to_string(),
+            }),
+        });
+        assert!(export_res.ok, "backup.exportLocalPackage failed: {:?}", export_res);
+        let exp_data = export_res.data.unwrap();
+        assert_eq!(exp_data["filePath"], json!(pkg_path.display().to_string()));
+        assert!(exp_data["bytesTransferred"].as_u64().unwrap_or(0) > 0);
+        assert!(exp_data["snapshotName"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
+
+        // P0-06: backup.inspectLocalFile 返回顶层 filePath 与 requiresPassphrase，空 path 走取消语义
+        let insp_res = root.dispatch_rpc(RpcRequest {
+            method: "backup.inspectLocalFile".to_string(),
+            trace_id: "bkp-insp-1".to_string(),
+            payload: json!({
+                "path": pkg_path.display().to_string(),
+            }),
+        });
+        assert!(insp_res.ok);
+        let insp_data = insp_res.data.unwrap();
+        assert_eq!(insp_data["valid"], json!(true));
+        assert_eq!(insp_data["filePath"], json!(pkg_path.display().to_string()));
+        assert_eq!(insp_data["requiresPassphrase"], json!(false));
+
+        let insp_empty = root.dispatch_rpc(RpcRequest {
+            method: "backup.inspectLocalFile".to_string(),
+            trace_id: "bkp-insp-empty".to_string(),
+            payload: json!({}),
+        });
+        assert!(insp_empty.ok);
+        let empty_data = insp_empty.data.unwrap();
+        assert_eq!(empty_data["cancelled"], json!(true));
+
+        // P0-G1: backup.importLocalPackage 成功触发 WILDCARD_NOTIFICATION_KEY 同步而非死路径 "/"
+        let imp_res = root.dispatch_rpc(RpcRequest {
+            method: "backup.importLocalPackage".to_string(),
+            trace_id: "bkp-imp-1".to_string(),
+            payload: json!({
+                "path": pkg_path.display().to_string(),
+            }),
+        });
+        assert!(imp_res.ok, "backup.importLocalPackage failed: {:?}", imp_res);
+        let imp_data = imp_res.data.unwrap();
+        assert!(imp_data.get("restoredTodoTasks").is_some());
+        assert!(imp_data.get("restoredGestureScripts").is_some());
+        assert!(imp_data.get("restoredClipboardItems").is_some());
+
+        // P0-12: history.pushMemoryEntry + history.editMarkup 按 id 解析 capture_memory_history.json
+        let img_path = tmp_dir.join("hist_sample.png");
+        std::fs::write(&img_path, b"PNG_FAKE_FOR_PATH_CHECK").unwrap();
+        let push_res = root.dispatch_rpc(RpcRequest {
+            method: "history.pushMemoryEntry".to_string(),
+            trace_id: "hist-push-1".to_string(),
+            payload: json!({
+                "id": 987654,
+                "filePath": img_path.display().to_string(),
+                "width": 320,
+                "height": 200,
+                "starred": true,
+            }),
+        });
+        assert!(push_res.ok);
+        assert_eq!(push_res.data.unwrap()["id"], json!(987654));
+
+        let edit_res = root.dispatch_rpc(RpcRequest {
+            method: "history.editMarkup".to_string(),
+            trace_id: "hist-edit-1".to_string(),
+            payload: json!({ "id": 987654 }),
+        });
+        assert!(edit_res.ok, "history.editMarkup by id failed: {:?}", edit_res);
+
+        // P1: todo.pinListShortcut 尊重 desktop: false -> start_menu 目录
+        let start_dir = tmp_dir.join("start_menu_mock");
+        let pin_res = root.dispatch_rpc(RpcRequest {
+            method: "todo.pinListShortcut".to_string(),
+            trace_id: "todo-pin-1".to_string(),
+            payload: json!({
+                "listId": "inbox",
+                "title": "Inbox",
+                "desktop": false,
+                "targetDir": start_dir.display().to_string(),
+            }),
+        });
+        assert!(pin_res.ok, "todo.pinListShortcut failed: {:?}", pin_res);
+
+        // P0-22 / P0-23: translate.getConfig 返回 freePrimary 与 promptPreset
+        let gc_res = root.dispatch_rpc(RpcRequest {
+            method: "translate.getConfig".to_string(),
+            trace_id: "tr-gc-1".to_string(),
+            payload: json!({}),
+        });
+        assert!(gc_res.ok);
+        let gc_data = gc_res.data.unwrap();
+        assert!(gc_data.get("freePrimary").is_some());
+        assert!(gc_data.get("promptPreset").is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

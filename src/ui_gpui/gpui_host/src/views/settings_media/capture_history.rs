@@ -607,9 +607,15 @@ impl SettingsAppView {
                                         None
                                     };
 
-                                let has_open_key = id > 0 || orig_idx >= 0;
+                                let has_open_key = id > 0 || orig_idx >= 0 || !fpath.is_empty();
                                 let open_payload = if id > 0 {
-                                    json!({ "id": id, "index": orig_idx })
+                                    if !fpath.is_empty() {
+                                        json!({ "id": id, "index": orig_idx, "path": fpath })
+                                    } else {
+                                        json!({ "id": id, "index": orig_idx })
+                                    }
+                                } else if !fpath.is_empty() {
+                                    json!({ "index": orig_idx, "path": fpath })
                                 } else {
                                     json!({ "index": orig_idx })
                                 };
@@ -619,7 +625,13 @@ impl SettingsAppView {
                                     json!({ "index": orig_idx, "path": fpath })
                                 };
                                 let edit_markup_payload = if id > 0 {
-                                    json!({ "id": id })
+                                    if !fpath.is_empty() {
+                                        json!({ "id": id, "path": fpath })
+                                    } else {
+                                        json!({ "id": id })
+                                    }
+                                } else if !fpath.is_empty() {
+                                    json!({ "id": 0, "index": orig_idx, "path": fpath })
                                 } else {
                                     json!({ "id": 0, "index": orig_idx })
                                 };

@@ -7,8 +7,8 @@ use crate::render::svg_path::IconCache;
 use crate::surface_host::{mark_window_hidden, mark_window_visible};
 use crate::ui_native::chrome::{
     FramelessChromeSpec, NativeCursorKind, apply_frameless_chrome, apply_native_cursor,
-    begin_native_window_move, create_frameless_popup_window, handle_frameless_chrome_message,
-    position_frameless_window, set_hwnd_topmost, window_dpi,
+    begin_native_window_move, create_frameless_popup_window, forget_frameless_chrome,
+    handle_frameless_chrome_message, position_frameless_window, set_hwnd_topmost, window_dpi,
 };
 use crate::ui_native::text_input::{CARET_BLINK_MS, NativeTextInput};
 use crate::ui_native::theme::{ThemeFonts, ThemePalette};
@@ -225,11 +225,20 @@ impl WorkspaceHubNativeWindow {
         let maximized = state.maximized;
         let rebuild = newly_created || state.items_changed;
 
-        win.input.set_text_external(&state.filter_text);
+        let prev_state = win.state.take();
+        let mut merged_state = state;
+        if !rebuild
+            && merged_state.items.is_empty()
+            && let Some(old) = prev_state
+            && !old.items.is_empty()
+        {
+            merged_state.items = old.items;
+        }
+        win.input.set_text_external(&merged_state.filter_text);
         if rebuild {
             win.row_bitmaps.clear();
         }
-        win.state = Some(state);
+        win.state = Some(merged_state);
         let hwnd = win.hwnd;
 
         if reposition {
@@ -341,12 +350,37 @@ impl WorkspaceHubNativeWindow {
     pub fn destroy(&mut self) {
         self.hide_and_clear();
         self.surface.release();
+        forget_frameless_chrome(self.hwnd);
         if !self.hwnd.0.is_null() && unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
             }
         }
         self.hwnd = HWND::default();
+    }
+
+    pub fn refresh_theme(&mut self) {
+        if self.hwnd.0.is_null() || !unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
+            return;
+        }
+        let dark = self.state.as_ref().map(|s| s.theme.dark).unwrap_or(false);
+        let is_max = unsafe { IsZoomed(self.hwnd).as_bool() };
+        let mut rc = RECT::default();
+        if unsafe { GetClientRect(self.hwnd, &mut rc).is_ok() } {
+            apply_frameless_chrome(
+                self.hwnd,
+                dark,
+                (rc.right - rc.left).max(1),
+                (rc.bottom - rc.top).max(1),
+                is_max,
+                10,
+            );
+        }
+        if self.visible {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
     }
 
     fn chrome_spec(&self) -> FramelessChromeSpec {
@@ -538,6 +572,7 @@ impl WorkspaceHubNativeWindow {
         };
         let pal = ThemePalette::for_runtime(state.theme.dark, &state.theme.accent_hex);
         let fonts = ThemeFonts::from_ui_scale(state.theme.ui_scale);
+        self.surface.set_translucent(pal.translucent_backdrop);
         let (w, h) = self.surface.logical_size();
         let eff_scale = self.surface.dpi_scale() * fonts.ui_scale;
         let is_max = unsafe { IsZoomed(self.hwnd).as_bool() } || state.maximized;

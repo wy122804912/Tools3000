@@ -488,3 +488,22 @@
         assert!((loaded.effective_ui_scale(&mon_4k) - 1.80).abs() < 1e-5);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn resolve_layout_for_monitor_falls_back_between_pnp_edid_and_device_name() {
+        let mut cfg = WindowKitConfig::default();
+        cfg.snap_zones
+            .bind_monitor_layout(r"\\.\DISPLAY2", "", "template_columns");
+        let mon = MonitorInfo {
+            hmonitor: 0,
+            id: "DISPLAY#DEL4120#5&1234&0&UID4353".to_string(),
+            device_name: r"\\.\DISPLAY2".to_string(),
+            friendly_name: "Dell".to_string(),
+            physical_rect: RectI::from_xywh(1920, 0, 1920, 1080),
+            work_rect: RectI::from_xywh(1920, 0, 1920, 1040),
+            dpi: 96,
+            scale_percent: 100,
+            is_primary: false,
+        };
+        assert_eq!(cfg.resolve_layout_for_monitor(&mon, None).id, "template_columns");
+    }

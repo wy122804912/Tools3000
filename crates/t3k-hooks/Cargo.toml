@@ -15,9 +15,10 @@ crate-type = ["rlib"]
 t3k-logging = { path = "../t3k-logging" }
 t3k-system = { path = "../t3k-system" }
 t3k-config = { path = "../t3k-config" }
+arc-swap = "1.9"
 serde.workspace = true
 serde_json.workspace = true
-windows = { package = "windows", version = "0.101.0", features = [
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_System_Diagnostics_ToolHelp",

@@ -26,7 +26,7 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
-use t3k_graphics::{ImageBuf, PixelFormat, RectF, RectI};
+use t3k_graphics::{ImageBuf, PixelFormat, RectF, RectI, rect_from_win32};
 use t3k_overlays::file_locksmith::scan_target_locks_full;
 use t3k_overlays::{
     FileLockProcessInfo, FileLockScanResult, LockProcessRisk, can_terminate_process_safely,
@@ -1033,7 +1033,7 @@ pub(super) unsafe extern "system" fn file_locksmith_wnd_proc(
                     && let Ok(mut g) = global_file_locksmith().try_lock()
                     && g.visible
                 {
-                    let next_rect = RectI::from(wr);
+                    let next_rect = rect_from_win32(wr);
                     if next_rect != g.rect {
                         g.rect = next_rect;
                         let _ = g.render_window();
@@ -1087,7 +1087,7 @@ pub(super) unsafe extern "system" fn file_locksmith_wnd_proc(
                     && suggested.bottom > suggested.top
                     && let Ok(mut g) = global_file_locksmith().try_lock()
                 {
-                    g.rect = RectI::from(suggested);
+                    g.rect = rect_from_win32(suggested);
                     if g.visible {
                         let _ = g.render_window();
                     }

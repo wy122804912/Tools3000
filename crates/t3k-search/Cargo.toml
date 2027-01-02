@@ -18,7 +18,7 @@ t3k-system = { path = "../t3k-system" }
 t3k-ipc = { path = "../t3k-ipc" }
 serde.workspace = true
 serde_json.workspace = true
-windows = { package = "windows", version = "0.101.0", features = [
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",

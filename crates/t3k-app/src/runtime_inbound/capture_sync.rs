@@ -157,7 +157,12 @@ fn parse_string_array(val: Option<&Value>) -> Vec<String> {
 
 /// 判断变更的配置键是否需要触发向活跃 P3 `OverlayHost` 广播 `capture.toolbarConfigChanged`。
 pub fn is_capture_toolbar_sync_config_key(key: &str) -> bool {
-    if key == WILDCARD_NOTIFICATION_KEY || key == "/capture" {
+    if key == WILDCARD_NOTIFICATION_KEY
+        || key == "/capture"
+        || key == "/screenshot/cornerRadius"
+        || key == "/recording"
+        || key == "/recording/hideIndicatorInCapture"
+    {
         return true;
     }
     let Some(sub) = key.strip_prefix("/capture/") else {
@@ -171,7 +176,7 @@ pub fn is_capture_toolbar_sync_config_key(key: &str) -> bool {
         || sub.starts_with("beautyShell")
         || sub.starts_with("actionShortcuts")
         || sub.starts_with("keys")
-        || sub.starts_with("shortcuts")
+        || sub.starts_with("shortcut")
         || matches!(
             sub,
             "showCrosshair"
@@ -182,6 +187,7 @@ pub fn is_capture_toolbar_sync_config_key(key: &str) -> bool {
                 | "cornerRadius"
                 | "watermarkEnabled"
                 | "afterSelectionAction"
+                | "detectGranularity"
                 | "elementDetectGranularity"
                 | "copyToClipboard"
                 | "saveToFile"
@@ -190,6 +196,9 @@ pub fn is_capture_toolbar_sync_config_key(key: &str) -> bool {
                 | "quality"
                 | "filenameTemplate"
                 | "floatingOverlayStyle"
+                | "hideAnnotatorToolbarInCapture"
+                | "hideGestureTrailInCapture"
+                | "hideCaptureAndAssistOverlaysInCapture"
         )
         || sub.starts_with("watermark")
         || sub.starts_with("pin")
@@ -255,14 +264,66 @@ pub fn build_capture_toolbar_config_payload(
         .get("copyColorAutoExit")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let action_shortcuts = capture_obj
+    let mut action_shortcuts = capture_obj
         .get("actionShortcuts")
+        .filter(|v| v.is_object())
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let keys = capture_obj
+    let mut keys = capture_obj
         .get("keys")
+        .filter(|v| v.is_object())
         .cloned()
         .unwrap_or_else(|| json!({}));
+    // 镜像前端扁平 `/capture/shortcut{Pin,Ocr,Translate,QrCode,ScrollCapture}`（含 MouseMiddle/MouseX1/MouseX2）
+    for (flat_key, nested_key) in [
+        ("shortcutPin", "pin"),
+        ("shortcutOcr", "ocr"),
+        ("shortcutTranslate", "translate"),
+        ("shortcutQrCode", "qrCode"),
+        ("shortcutScrollCapture", "scrollCapture"),
+    ] {
+        let flat_val = capture_obj
+            .get(flat_key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(raw_sc) = flat_val {
+            if let Some(obj) = action_shortcuts.as_object_mut() {
+                obj.entry(nested_key.to_string())
+                    .or_insert_with(|| json!(raw_sc));
+            }
+            if let Some(obj) = keys.as_object_mut() {
+                obj.entry(nested_key.to_string())
+                    .or_insert_with(|| json!(raw_sc));
+            }
+        }
+    }
+    if let Some(cap_map) = capture_obj.as_object_mut() {
+        cap_map.insert("actionShortcuts".to_string(), action_shortcuts.clone());
+        cap_map.insert("keys".to_string(), keys.clone());
+    }
+    let corner_radius = capture_obj
+        .get("cornerRadius")
+        .and_then(Value::as_i64)
+        .or_else(|| cfg.get_value("/screenshot/cornerRadius").and_then(|v| v.as_i64()))
+        .unwrap_or(0)
+        .clamp(0, 64);
+    let detect_granularity = capture_obj
+        .get("elementDetectGranularity")
+        .or_else(|| capture_obj.get("detectGranularity"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("element")
+        .to_string();
+    if let Some(cap_map) = capture_obj.as_object_mut() {
+        cap_map.insert("cornerRadius".to_string(), json!(corner_radius));
+        cap_map.insert("detectGranularity".to_string(), json!(&detect_granularity));
+        cap_map.insert(
+            "elementDetectGranularity".to_string(),
+            json!(&detect_granularity),
+        );
+    }
     let reannotate_policy = capture_obj
         .get("reannotateClipboardPolicy")
         .and_then(Value::as_str)
@@ -278,6 +339,22 @@ pub fn build_capture_toolbar_config_payload(
         .get("keepEditableLayers")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let hide_rec_indicator = cfg
+        .get_value("/recording/hideIndicatorInCapture")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let hide_annotator_tb = capture_obj
+        .get("hideAnnotatorToolbarInCapture")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let hide_gesture_trail = capture_obj
+        .get("hideGestureTrailInCapture")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let hide_capture_assist = capture_obj
+        .get("hideCaptureAndAssistOverlaysInCapture")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let mut payload = json!({
         "toolbarOrder": norm_order,
@@ -286,10 +363,19 @@ pub fn build_capture_toolbar_config_payload(
         "beautyShell": beauty_shell,
         "showCrosshair": show_crosshair,
         "copyColorAutoExit": copy_color_auto_exit,
+        "cornerRadius": corner_radius,
+        "detectGranularity": detect_granularity,
+        "elementDetectGranularity": detect_granularity,
         "actionShortcuts": action_shortcuts,
         "keys": keys,
         "reannotateClipboardPolicy": reannotate_policy,
         "keepEditableLayers": keep_editable_layers,
+        "overlayCaptureVisibility": {
+            "hideIndicatorInCapture": hide_rec_indicator,
+            "hideAnnotatorToolbarInCapture": hide_annotator_tb,
+            "hideGestureTrailInCapture": hide_gesture_trail,
+            "hideCaptureAndAssistOverlaysInCapture": hide_capture_assist,
+        },
         "capture": capture_obj,
     });
     if let Some(k) = changed_key {
@@ -580,6 +666,13 @@ fn handle_overlay_toolbar_config_changed(coord: &Arc<P1RuntimeCoordinator>, payl
         "copyColorAutoExit",
         "sizeUnit",
         "cornerRadius",
+        "detectGranularity",
+        "elementDetectGranularity",
+        "shortcutPin",
+        "shortcutOcr",
+        "shortcutTranslate",
+        "shortcutQrCode",
+        "shortcutScrollCapture",
         "actionShortcuts",
         "keys",
         "toolbarCustomizerHintSeen",
@@ -589,6 +682,13 @@ fn handle_overlay_toolbar_config_changed(coord: &Arc<P1RuntimeCoordinator>, payl
             let ptr = format!("/capture/{sub_key}");
             if let Err(err) = cfg.set_value(&ptr, val.clone()) {
                 t3k_warn!("同步 P3 截图配置子键失败: ptr={ptr}, err={err}");
+            }
+            if sub_key == "cornerRadius" {
+                let _ = cfg.set_value("/screenshot/cornerRadius", val.clone());
+            } else if sub_key == "detectGranularity" {
+                let _ = cfg.set_value("/capture/elementDetectGranularity", val.clone());
+            } else if sub_key == "elementDetectGranularity" {
+                let _ = cfg.set_value("/capture/detectGranularity", val.clone());
             }
         }
     }

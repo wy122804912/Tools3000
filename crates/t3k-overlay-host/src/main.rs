@@ -9,9 +9,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod capture;
+mod capture_visibility;
 mod dcomp_presenter;
+mod dcomp_surface;
 mod ipc_client;
 mod ipc_dispatch;
+mod ipc_dispatch_extras;
 mod layered_presenter;
 mod ledger_restore;
 mod native_win;
@@ -41,8 +44,9 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
+    ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThreadId, OpenProcess,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    QueryFullProcessImageNameW, SetPriorityClass, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW,
@@ -66,21 +70,29 @@ use crate::overlays::gesture_hotzone::{
 };
 use crate::surface_host::{
     on_all_windows_closed_cold_path, on_all_windows_closed_explicit_cold_path,
-    record_idle_watermark_activity, should_purge_idle_and_exit, visible_window_count,
+    on_window_hidden_l1_surface_trim, record_idle_watermark_activity, should_purge_idle_and_exit,
+    visible_window_count,
 };
 use crate::theme_sync::OverlayThemeHub;
 use crate::window_manager::runtime::{shutdown_runtime_on_main_thread, tick_runtime_on_main_thread};
 
-/// 计算 P3 主消息循环动态空闲设备释放阈值（毫秒，对齐 8GB=15s / 16GB=25s / 32GB+=45s 硬件分档）。
+/// 计算 P3 主消息循环动态 L1 表面回收阈值（毫秒，对齐 8GB=15s / 16GB=25s / 32GB+=45s 硬件分档）。
 #[inline]
 fn current_idle_release_grace_ms() -> u64 {
     overlay_compositor_idle_release_ms().clamp(1_000, 120_000)
 }
 
-/// 关闭 Windows 11 后台 EcoQoS 电源降频节流，确保 CPU 100% 满载下手势 DComp 渲染线程不被系统锁入能效小核。
+/// P3 主消息循环 L2 超长空闲深度设备销毁阈值（90 秒完全无交互销毁核心 GPU 设备壳至 all_zero=true，
+/// 前 15~45 秒 L1 保持热设备壳保 F1 截图/手势 0ms 瞬开）。
+const IDLE_L2_DEEP_RELEASE_MS: u64 = 90_000;
+
+/// 关闭 Windows 11 后台 EcoQoS 电源降频节流并提升进程调度基座至 `ABOVE_NORMAL_PRIORITY_CLASS`，
+/// 确保 CPU 100% 满载下全部原生浮层与手势 DComp 渲染线程稳定抢占物理性能核而不卡段（对标 WGestures 2）。
 fn disable_eco_qos_for_overlay() {
     #[cfg(windows)]
     unsafe {
+        let cur = GetCurrentProcess();
+        let _ = SetPriorityClass(cur, ABOVE_NORMAL_PRIORITY_CLASS);
         #[repr(C)]
         struct ProcessPowerThrottlingState {
             version: u32,
@@ -102,7 +114,7 @@ fn disable_eco_qos_for_overlay() {
             state_mask: 0,
         };
         let _ = SetProcessInformation(
-            windows::Win32::System::Threading::GetCurrentProcess(),
+            cur,
             4, // ProcessPowerThrottling
             (&state as *const ProcessPowerThrottlingState).cast(),
             std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
@@ -228,6 +240,7 @@ fn run_message_loop(
     let mut msg = MSG::default();
     let mut last_parent_check = Instant::now();
     let mut last_scroll_z_ms = 0u64;
+    let mut l1_surface_trimmed_for_idle = false;
     let mut cold_trimmed_for_warm_idle = false;
     let mut last_low_mem_epoch = current_low_memory_epoch();
     let mut last_trim_mem_epoch = current_trim_memory_epoch();
@@ -250,6 +263,7 @@ fn run_message_loop(
             match msg.message {
                 WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
                     OverlayThemeHub::global().refresh_local_environment();
+                    crate::ui_native::refresh_theme_for_open_windows();
                 }
                 _ => {}
             }
@@ -328,12 +342,15 @@ fn run_message_loop(
                 crate::capture::scroll_overlay::enforce_scroll_z_order(&sc);
             }
         }
+        let mut toast_animating = false;
         if let Ok(mut toast) = crate::overlays::toast_and_queue::global_toast_overlay().try_lock() {
             let _ = toast.tick();
+            toast_animating = toast.is_animating();
         }
         let mut keycast_animating = false;
         let mut spotlight_animating = false;
         let mut annotator_animating = false;
+        let mut hotzone_animating = false;
         if let Ok(mut kc) = crate::overlays::keycast_overlay::global_keycast_overlay().try_lock() {
             let _ = kc.tick_fade(ts);
             keycast_animating = kc.has_active_animation();
@@ -351,9 +368,13 @@ fn run_message_loop(
             annotator_animating = true;
         }
         if let Ok(mut hz) = crate::overlays::gesture_hotzone::global_hot_zone_indicator().try_lock()
-            && hz.is_pulse_active()
         {
-            let _ = hz.tick_pulse(ts);
+            if hz.is_pulse_active() {
+                let _ = hz.tick_pulse(ts);
+            }
+            if hz.is_fading_out() {
+                hotzone_animating = hz.tick_fade_out(ts);
+            }
         }
         if let Ok(mut pq) = crate::overlays::toast_and_queue::global_paste_queue_overlay().try_lock()
             && pq.visible
@@ -375,9 +396,22 @@ fn run_message_loop(
         let has_live_pins = crate::capture::pin_windows::live_pin_count() > 0;
         let gesture_engine = crate::overlays::gesture_hotzone::GestureRenderEngine::global();
         let gesture_active = gesture_engine.has_active_or_pending_work();
-        let any_active =
-            visible_window_count() > 0 || has_live_pins || gesture_active || !stream_slots.is_empty();
+        let wm_active_ui = crate::window_manager::runtime::has_active_window_manager_ui_on_main_thread();
+        let wm_stay_resident = crate::window_manager::runtime::should_stay_resident_on_main_thread();
+        let has_active_overlay_anim = keycast_animating
+            || spotlight_animating
+            || annotator_animating
+            || toast_animating
+            || hotzone_animating;
+        let any_active = compute_overlay_loop_any_active(
+            visible_window_count(),
+            has_live_pins,
+            gesture_active,
+            wm_active_ui,
+            has_active_overlay_anim,
+        );
         if any_active {
+            l1_surface_trimmed_for_idle = false;
             cold_trimmed_for_warm_idle = false;
             record_idle_watermark_activity(ts);
         }
@@ -391,20 +425,27 @@ fn run_message_loop(
             if explicit_trim_now || low_mem_now {
                 if gesture_engine.try_run_cold_trim_if_idle(on_all_windows_closed_explicit_cold_path)
                 {
+                    l1_surface_trimmed_for_idle = true;
                     cold_trimmed_for_warm_idle = true;
                     t3k_info!(
-                        "[INFO] P3 主循环响应低内存/主动清理事件 (low_memory={})：已释放闲置 GPU 设备并修剪工作集，保持 keep_warm 进程壳待机",
+                        "[INFO] P3 主循环响应低内存/主动清理事件 (low_memory={})：已执行 L2 深度释放 GPU 设备并修剪工作集，保持 keep_warm 进程壳待机",
                         low_mem_now
                     );
                 }
-            } else if !cold_trimmed_for_warm_idle
+            } else if !l1_surface_trimmed_for_idle
                 && should_purge_idle_and_exit(ts, idle_grace_ms, has_live_pins)
             {
-                if gesture_engine.is_keep_warm() || args.managed_wm_mode {
-                    if gesture_engine.try_run_cold_trim_if_idle(on_all_windows_closed_cold_path) {
+                if gesture_engine.is_keep_warm() || args.managed_wm_mode || wm_stay_resident {
+                    if !t3k_graphics::SharedGpuContext::global().has_live_devices() {
+                        // L2 已将 GPU 设备彻底归零且此后仅发生无 GPU 开销的短暂事件：静默闭环，杜绝冗余 L1/L2 日志刷屏
+                        l1_surface_trimmed_for_idle = true;
                         cold_trimmed_for_warm_idle = true;
+                    } else if gesture_engine
+                        .try_run_cold_trim_if_idle(on_window_hidden_l1_surface_trim)
+                    {
+                        l1_surface_trimmed_for_idle = true;
                         t3k_info!(
-                            "[INFO] P3 全部浮层关闭且空闲达 {}ms：已释放闲置 GPU 设备并执行静默水位修剪，保持 keep_warm 进程壳待机（0% CPU）",
+                            "[INFO] P3 全部浮层关闭且空闲达 {}ms：已执行 L1 表面显存归零并保活核心 GPU 设备壳，下次 F1 截图/手势/窗口管理 0ms 瞬开（0% CPU 待机）",
                             idle_grace_ms
                         );
                     }
@@ -416,6 +457,17 @@ fn run_message_loop(
                     );
                     break;
                 }
+            } else if l1_surface_trimmed_for_idle
+                && !cold_trimmed_for_warm_idle
+                && should_purge_idle_and_exit(ts, IDLE_L2_DEEP_RELEASE_MS, has_live_pins)
+                && (gesture_engine.is_keep_warm() || args.managed_wm_mode || wm_stay_resident)
+                && gesture_engine.try_run_cold_trim_if_idle(on_all_windows_closed_cold_path)
+            {
+                cold_trimmed_for_warm_idle = true;
+                t3k_info!(
+                    "[INFO] P3 超长完全空闲达 {}ms：已执行 L2 深度释放闲置 GPU 设备与静默水位修剪，保持 keep_warm 进程壳待机（0% CPU）",
+                    IDLE_L2_DEEP_RELEASE_MS
+                );
             }
         }
 
@@ -431,7 +483,7 @@ fn run_message_loop(
         }
 
         // 智能事件驱动等待：活跃动画期启用动态 1ms 高精度定时器与 8ms(120Hz) 步进；常规活跃窗 12ms；纯空闲 200ms 零功耗挂起
-        let high_freq_anim = keycast_animating || spotlight_animating || annotator_animating;
+        let high_freq_anim = has_active_overlay_anim;
         high_res_timer_boost.set_active(high_freq_anim);
         let has_active_ui = has_live_pins
             || visible_window_count() > 0
@@ -457,6 +509,7 @@ fn release_all_tls_caches_and_cold_path() {
     crate::capture::live_window::destroy_live_capture_windows();
     crate::studio_ocr::ocr_result::render::release_ocr_thread_local_caches();
     crate::capture::collage_editor::render::release_collage_icon_cache();
+    crate::capture::scroll_overlay::editor_overlay::release_scroll_editor_bitmap_cache();
     crate::studio_ocr::studio_preview::release_studio_thread_local_caches();
     on_all_windows_closed_cold_path();
 }
@@ -619,4 +672,34 @@ fn main() {
     OverlayIpcClient::global().stop();
     release_all_tls_caches_and_cold_path();
     flush_global_logger();
+}
+
+/// 判定 P3 主消息循环本帧是否处于真实活跃交互/动画状态（严禁受被动背景 `stream_slots` 饿死 L1/L2 闲置回收）。
+pub(crate) fn compute_overlay_loop_any_active(
+    visible_windows: usize,
+    has_live_pins: bool,
+    gesture_active: bool,
+    wm_active_ui: bool,
+    has_active_overlay_anim: bool,
+) -> bool {
+    visible_windows > 0
+        || has_live_pins
+        || gesture_active
+        || wm_active_ui
+        || has_active_overlay_anim
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_overlay_loop_any_active;
+
+    #[test]
+    fn compute_overlay_loop_any_active_allows_idle_reclaim_when_all_overlays_inactive() {
+        assert!(!compute_overlay_loop_any_active(0, false, false, false, false));
+        assert!(compute_overlay_loop_any_active(1, false, false, false, false));
+        assert!(compute_overlay_loop_any_active(0, true, false, false, false));
+        assert!(compute_overlay_loop_any_active(0, false, true, false, false));
+        assert!(compute_overlay_loop_any_active(0, false, false, true, false));
+        assert!(compute_overlay_loop_any_active(0, false, false, false, true));
+    }
 }

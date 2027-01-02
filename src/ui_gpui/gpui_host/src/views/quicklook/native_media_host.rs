@@ -578,7 +578,8 @@ impl QuickLookAppView {
             .child(
                 v_flex()
                     .w(px(500.0))
-                    .max_w_full()
+                    .max_w(gpui_kit::relative(0.92))
+                    .min_w(px(0.0))
                     .p(px(24.0))
                     .gap(px(14.0))
                     .rounded(px(R_CARD))
@@ -612,6 +613,9 @@ impl QuickLookAppView {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
                             .text_center()
                             .text_size(crate::typography::fpx(crate::typography::TYPE_SUBHEAD))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -620,6 +624,9 @@ impl QuickLookAppView {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
                             .text_center()
                             .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                             .font_weight(FontWeight::MEDIUM)
@@ -628,6 +635,8 @@ impl QuickLookAppView {
                     )
                     .child(
                         h_dir()
+                            .flex_wrap()
+                            .justify_center()
                             .gap(px(8.0))
                             .items_center()
                             .child(
@@ -753,7 +762,8 @@ impl QuickLookAppView {
             .child(
                 v_flex()
                     .w(px(520.0))
-                    .max_w_full()
+                    .max_w(gpui_kit::relative(0.92))
+                    .min_w(px(0.0))
                     .p(px(24.0))
                     .gap(px(14.0))
                     .rounded(px(R_CARD))
@@ -775,6 +785,9 @@ impl QuickLookAppView {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
                             .text_center()
                             .text_size(crate::typography::fpx(crate::typography::TYPE_SUBHEAD))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -783,6 +796,9 @@ impl QuickLookAppView {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
                             .text_center()
                             .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                             .font_weight(FontWeight::MEDIUM)

@@ -12,28 +12,28 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "graphics-pal")]
 use t3k_graphics::{RectF, expand_rect_for_glass_shadow};
 
-#[cfg(feature = "windows-pal")]
+#[cfg(any(feature = "client", feature = "windows-pal"))]
 use std::sync::{Arc, Mutex};
-#[cfg(feature = "windows-pal")]
+#[cfg(any(feature = "client", feature = "windows-pal"))]
 use serde_json::{Value, json};
-#[cfg(feature = "windows-pal")]
+#[cfg(any(feature = "client", feature = "windows-pal"))]
 use t3k_config::ConfigStore;
-#[cfg(feature = "windows-pal")]
+#[cfg(any(feature = "client", feature = "windows-pal"))]
 use t3k_extension_sdk::{
     ActivationPolicy, CompatDimension, ConfigSectionSpec, FaultDomain, FeatureModule, HotkeySpec,
     ModuleDescriptor, RpcError, RpcRegistrationError, RpcRouter,
 };
 
-#[cfg(feature = "windows-pal")]
+#[cfg(any(feature = "client", feature = "windows-pal"))]
 use crate::constants::{CONFIG_KEEP_EDITABLE_LAYERS, CONFIG_MARKUP_ROOT, CONFIG_WATERMARK_ENABLED};
-#[cfg(feature = "windows-pal")]
-use crate::preferences::MarkupPreferences;
-#[cfg(feature = "windows-pal")]
+#[cfg(any(feature = "client", feature = "windows-pal"))]
+use crate::preferences::{
+    MarkupPreferences, is_global_watermark_enabled, set_global_watermark_enabled,
+};
+#[cfg(any(feature = "client", feature = "windows-pal"))]
 use crate::sidecar::MarkupSidecarStore;
-#[cfg(feature = "windows-pal")]
+#[cfg(any(feature = "client", feature = "windows-pal"))]
 use crate::types::MarkupTool;
-#[cfg(feature = "windows-pal")]
-use crate::watermark::WatermarkRenderer;
 
 /// 跨平台纯核心浮点矩形（Layer 1 零 `windows` / `t3k-graphics` 依赖，在 `graphics-pal` 下与 `RectF` 无损互转）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -326,7 +326,7 @@ impl ActiveCapturePopup {
 /// 工具栏与样式弹层互斥状态机。
 #[derive(Debug, Clone)]
 pub struct CaptureToolbarState {
-    #[cfg(feature = "windows-pal")]
+    #[cfg(any(feature = "client", feature = "windows-pal"))]
     pub preferences: MarkupPreferences,
     pub active_popup: ActiveCapturePopup,
     pub beauty_shell_enabled: bool,
@@ -334,11 +334,11 @@ pub struct CaptureToolbarState {
 
 impl Default for CaptureToolbarState {
     fn default() -> Self {
-        #[cfg(feature = "windows-pal")]
+        #[cfg(any(feature = "client", feature = "windows-pal"))]
         {
             Self::new(MarkupPreferences::default())
         }
-        #[cfg(not(feature = "windows-pal"))]
+        #[cfg(not(any(feature = "client", feature = "windows-pal")))]
         {
             Self::new_core()
         }
@@ -349,14 +349,14 @@ impl CaptureToolbarState {
     /// 纯核心构造器（Layer 1 跨平台可用，0 `windows` 依赖）。
     pub fn new_core() -> Self {
         Self {
-            #[cfg(feature = "windows-pal")]
+            #[cfg(any(feature = "client", feature = "windows-pal"))]
             preferences: MarkupPreferences::default(),
             active_popup: ActiveCapturePopup::None,
             beauty_shell_enabled: false,
         }
     }
 
-    #[cfg(feature = "windows-pal")]
+    #[cfg(any(feature = "client", feature = "windows-pal"))]
     pub fn new(preferences: MarkupPreferences) -> Self {
         Self {
             preferences,
@@ -366,7 +366,7 @@ impl CaptureToolbarState {
     }
 
     /// 切换标注工具（同时关闭所有悬停/弹出微面板并严格保持 `#551` 独立填充槽不串台）。
-    #[cfg(feature = "windows-pal")]
+    #[cfg(any(feature = "client", feature = "windows-pal"))]
     pub fn select_tool(&mut self, tool: MarkupTool) {
         self.dismiss_all_popups();
         self.preferences.select_tool(tool);
@@ -527,7 +527,7 @@ impl CaptureToolbarState {
 }
 
 /// 截图标注 `FeatureModule` 接入实现（开放封闭原则，无任何反向依赖）。
-#[cfg(feature = "windows-pal")]
+#[cfg(any(feature = "client", feature = "windows-pal"))]
 pub struct CaptureMarkupModule {
     config: Arc<ConfigStore>,
     sidecar_store: Arc<MarkupSidecarStore>,
@@ -535,7 +535,7 @@ pub struct CaptureMarkupModule {
     watermark_policy_forced: bool,
 }
 
-#[cfg(feature = "windows-pal")]
+#[cfg(any(feature = "client", feature = "windows-pal"))]
 impl CaptureMarkupModule {
     pub fn new(config: Arc<ConfigStore>, sidecar_store: Arc<MarkupSidecarStore>) -> Self {
         let prefs = MarkupPreferences::load_from_config(&config);
@@ -561,7 +561,7 @@ impl CaptureMarkupModule {
     }
 }
 
-#[cfg(feature = "windows-pal")]
+#[cfg(any(feature = "client", feature = "windows-pal"))]
 impl FeatureModule for CaptureMarkupModule {
     fn descriptor(&self) -> ModuleDescriptor {
         ModuleDescriptor {
@@ -623,6 +623,8 @@ impl FeatureModule for CaptureMarkupModule {
             router.register_fn(mod_id.clone(), "capture.clearEditableLayers", move |_req| {
                 let cleared = store.clear_all_sidecars();
                 Ok(json!({
+                    "success": true,
+                    "clearedCount": cleared.entry_count,
                     "clearedEntries": cleared.entry_count,
                     "clearedBytes": cleared.total_bytes,
                 }))
@@ -673,7 +675,7 @@ impl FeatureModule for CaptureMarkupModule {
             let config = Arc::clone(&self.config);
             let forced = self.watermark_policy_forced;
             router.register_fn(mod_id.clone(), "capture.getWatermarkConfig", move |_req| {
-                let enabled = WatermarkRenderer::is_global_enabled(&config, forced);
+                let enabled = is_global_watermark_enabled(&config, forced);
                 Ok(json!({
                     "enabled": enabled,
                     "policyForced": forced,
@@ -694,10 +696,10 @@ impl FeatureModule for CaptureMarkupModule {
                     .ok_or_else(|| {
                         RpcError::new("INVALID_PARAMS", "missing boolean field 'enabled'")
                     })?;
-                let ok = WatermarkRenderer::set_global_enabled(&config, desired, forced);
+                let ok = set_global_watermark_enabled(&config, desired, forced);
                 Ok(json!({
                     "updated": ok,
-                    "enabled": WatermarkRenderer::is_global_enabled(&config, forced),
+                    "enabled": is_global_watermark_enabled(&config, forced),
                     "policyForced": forced,
                 }))
             })?;

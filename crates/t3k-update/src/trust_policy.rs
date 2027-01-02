@@ -222,8 +222,9 @@ pub fn evaluate_update_trust_policy(input: &UpdateTrustPolicyInput) -> UpdateTru
         return out;
     }
 
-    // 6. 非 .exe（如便携 .zip）或本地开发构建无需签名时的回退放行
-    if !input.is_exe || !input.require_signature {
+    // 6. 仅当显式关闭强制验签（如本地开发构建 `require_signature == false`）时才允许回退放行；
+    //    `require_signature == true` 时绝不允许 `.zip` 或 `.exe` 静默降级为未验签的 `sha256_only`。
+    if !input.require_signature {
         out.allowed = true;
         out.trust_mode = if input.sha256_checked {
             "sha256_only".to_string()
@@ -233,13 +234,14 @@ pub fn evaluate_update_trust_policy(input: &UpdateTrustPolicyInput) -> UpdateTru
         return out;
     }
 
-    // 7. 需签名的 .exe 且无 Ed25519 放行路径 -> 回退传统 Authenticode（公网 CA 或同源签名）
-    if input.target_auth_state == TargetAuthenticodeState::PublicCaTrusted {
+    // 7. 需签名的 `.exe` 且无 Ed25519 放行路径 -> 仅允许已验证发布者身份的 Authenticode（公网 CA 或同源签名）；
+    //    `.zip` 无 Authenticode 载体，在 `require_signature == true` 下强制要求有效 Ed25519 `.sig`。
+    if input.is_exe && input.target_auth_state == TargetAuthenticodeState::PublicCaTrusted {
         out.allowed = true;
         out.trust_mode = "public_ca_only".to_string();
         return out;
     }
-    if input.target_auth_state == TargetAuthenticodeState::SelfSignedMatchedHost {
+    if input.is_exe && input.target_auth_state == TargetAuthenticodeState::SelfSignedMatchedHost {
         out.allowed = true;
         out.trust_mode = "matched_host_signer".to_string();
         return out;
@@ -261,10 +263,112 @@ pub fn evaluate_update_trust_policy(input: &UpdateTrustPolicyInput) -> UpdateTru
     out.error_code = "signatureInvalid".to_string();
     out.detail = if !input.target_auth_reason.is_empty() {
         input.target_auth_reason.clone()
-    } else if input.target_auth_state == TargetAuthenticodeState::Unsigned {
+    } else if !input.is_exe || input.target_auth_state == TargetAuthenticodeState::Unsigned {
         "target_no_signature".to_string()
     } else {
         "signer_mismatch".to_string()
     };
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zip_without_ed25519_sig_never_downgrades_to_sha256_only_when_signature_required() {
+        // 1. `.zip` 在 `.sig` 404（!ed25519_sig_present）且 `require_signature == true` 时必须终态拒绝
+        let zip_404 = UpdateTrustPolicyInput {
+            is_exe: false,
+            require_signature: true,
+            sha256_checked: true,
+            sha256_matched: true,
+            ed25519_sig_present: false,
+            ed25519_sig_valid: false,
+            ed25519_sig_fetch_transient_failure: false,
+            ..Default::default()
+        };
+        let dec = evaluate_update_trust_policy(&zip_404);
+        assert!(!dec.allowed);
+        assert!(dec.terminal_failure);
+        assert_eq!(dec.error_code, "signatureInvalid");
+        assert_eq!(dec.detail, "target_no_signature");
+        assert_ne!(dec.trust_mode, "sha256_only");
+
+        // 2. `.zip` 在 `.sig` 瞬态拉取失败时走 #420 保留 `.part`，但绝不放行 `sha256_only`
+        let zip_transient = UpdateTrustPolicyInput {
+            ed25519_sig_fetch_transient_failure: true,
+            ..zip_404.clone()
+        };
+        let dec_t = evaluate_update_trust_policy(&zip_transient);
+        assert!(!dec_t.allowed);
+        assert!(!dec_t.terminal_failure);
+        assert!(dec_t.preserve_downloaded_asset);
+        assert_eq!(dec_t.error_code, "signatureFetchFailed");
+
+        // 3. `.zip` 即使 `target_auth_state` 被误传为 PublicCaTrusted 也绝不允许绕过 Ed25519
+        let zip_auth_spoof = UpdateTrustPolicyInput {
+            target_auth_state: TargetAuthenticodeState::PublicCaTrusted,
+            ..zip_404
+        };
+        let dec_spoof = evaluate_update_trust_policy(&zip_auth_spoof);
+        assert!(!dec_spoof.allowed);
+        assert!(dec_spoof.terminal_failure);
+
+        // 4. `.zip` 具备有效 Ed25519 + SHA-256 匹配时正常放行
+        let zip_valid = UpdateTrustPolicyInput {
+            is_exe: false,
+            require_signature: true,
+            sha256_checked: true,
+            sha256_matched: true,
+            ed25519_sig_present: true,
+            ed25519_sig_valid: true,
+            ..Default::default()
+        };
+        let dec_ok = evaluate_update_trust_policy(&zip_valid);
+        assert!(dec_ok.allowed);
+        assert_eq!(dec_ok.trust_mode, "ed25519_verified");
+    }
+
+    #[test]
+    fn exe_without_sig_requires_verified_authenticode_and_never_uses_sha256_only() {
+        // 无 `.sig` 且无有效 Authenticode 的 `.exe` 必须终态拒绝
+        let unsigned_exe = UpdateTrustPolicyInput {
+            is_exe: true,
+            require_signature: true,
+            sha256_checked: true,
+            sha256_matched: true,
+            ed25519_sig_present: false,
+            ed25519_sig_valid: false,
+            host_tier: HostAuthenticodeTier::Unsigned,
+            target_auth_state: TargetAuthenticodeState::Unsigned,
+            ..Default::default()
+        };
+        let dec_u = evaluate_update_trust_policy(&unsigned_exe);
+        assert!(!dec_u.allowed);
+        assert!(dec_u.terminal_failure);
+        assert_eq!(dec_u.detail, "target_no_signature");
+
+        // 无 `.sig` 但携带已验证发布者的公信 CA Authenticode 时可回退 `public_ca_only`
+        let ca_exe = UpdateTrustPolicyInput {
+            host_tier: HostAuthenticodeTier::PublicCaTrusted,
+            target_auth_state: TargetAuthenticodeState::PublicCaTrusted,
+            ..unsigned_exe
+        };
+        let dec_ca = evaluate_update_trust_policy(&ca_exe);
+        assert!(dec_ca.allowed);
+        assert_eq!(dec_ca.trust_mode, "public_ca_only");
+
+        // 仅在开发模式显式关闭 `require_signature` 时才允许 `sha256_only`
+        let dev_zip = UpdateTrustPolicyInput {
+            is_exe: false,
+            require_signature: false,
+            sha256_checked: true,
+            sha256_matched: true,
+            ..Default::default()
+        };
+        let dec_dev = evaluate_update_trust_policy(&dev_zip);
+        assert!(dec_dev.allowed);
+        assert_eq!(dec_dev.trust_mode, "sha256_only");
+    }
 }

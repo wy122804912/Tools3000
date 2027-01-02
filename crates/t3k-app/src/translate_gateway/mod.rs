@@ -36,12 +36,30 @@ fn unix_now_seconds() -> i64 {
 }
 
 fn next_nonce_string() -> String {
+    if let Ok(hex) = t3k_backup::crypto::generate_random_hex_128() {
+        return hex;
+    }
     let seq = NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let ts = SystemTime::now()
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    format!("{ts}_{seq}")
+        .map(|d| d.as_nanos())
+        .unwrap_or_else(|e| e.duration().as_nanos());
+    format!("{nanos:x}_{seq}")
+}
+
+#[cfg(test)]
+mod nonce_tests {
+    use super::*;
+
+    #[test]
+    fn next_nonce_string_returns_unique_128bit_hex() {
+        let a = next_nonce_string();
+        let b = next_nonce_string();
+        assert_eq!(a.len(), 32);
+        assert_eq!(b.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
 }
 
 fn tr_err(

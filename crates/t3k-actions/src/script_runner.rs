@@ -822,6 +822,23 @@ mod win_runner {
         fn GetLastError() -> u32;
     }
 
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn CreateProcessAsUserW(
+            token: *mut c_void,
+            application_name: *const u16,
+            command_line: *mut u16,
+            process_attributes: *const c_void,
+            thread_attributes: *const c_void,
+            inherit_handles: i32,
+            creation_flags: u32,
+            environment: *const c_void,
+            current_directory: *const u16,
+            startup_info: *const StartupInfoW,
+            process_information: *mut ProcessInformation,
+        ) -> i32;
+    }
+
     struct ScopedHandle(*mut c_void);
 
     unsafe impl Send for ScopedHandle {}
@@ -1200,31 +1217,53 @@ mod win_runner {
         let mut pi = ProcessInformation::default();
         let exe_w = to_wide_null(&exe_path);
         let mut cmd_w = to_wide_null(&cmd_line);
+        let cmd_ptr = cmd_w.as_mut_ptr();
+        let pi_ptr = &mut pi as *mut ProcessInformation;
         let flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
-        let created = unsafe {
-            CreateProcessW(
-                exe_w.as_ptr(),
-                cmd_w.as_mut_ptr(),
-                null_mut(),
-                null_mut(),
-                1,
-                flags,
-                env_block.as_ptr().cast(),
-                null_mut(),
-                &si,
-                &mut pi,
-            )
-        };
+        let elevated = t3k_isolation::privilege::is_current_process_elevated();
+        let spawn_result = spawn_external_process_with_demotion(
+            elevated,
+            t3k_isolation::build_medium_il_demoted_token,
+            |token| unsafe {
+                CreateProcessAsUserW(
+                    token.raw_handle().0,
+                    exe_w.as_ptr(),
+                    cmd_ptr,
+                    null_mut(),
+                    null_mut(),
+                    1,
+                    flags,
+                    env_block.as_ptr().cast(),
+                    null_mut(),
+                    &si,
+                    pi_ptr,
+                )
+            },
+            || unsafe {
+                CreateProcessW(
+                    exe_w.as_ptr(),
+                    cmd_ptr,
+                    null_mut(),
+                    null_mut(),
+                    1,
+                    flags,
+                    env_block.as_ptr().cast(),
+                    null_mut(),
+                    &si,
+                    pi_ptr,
+                )
+            },
+            || unsafe { GetLastError() },
+        );
 
         // 立刻关闭父进程侧子进程端管道句柄防 EOF 死锁
         h_in_r.close();
         h_out_w.close();
         h_err_w.close();
 
-        if created == 0 {
-            let err = unsafe { GetLastError() };
+        if let Err(err_msg) = spawn_result {
             h_in_w.close();
-            res.error = format!("create_process_failed:{err}");
+            res.error = err_msg;
             finish(&mut res);
             return res;
         }
@@ -1349,5 +1388,142 @@ mod win_runner {
         res.success = true;
         finish(&mut res);
         res
+    }
+
+    fn spawn_external_process_with_demotion<T, FBuild, FAsUser, FDirect, FErr>(
+        elevated: bool,
+        build_demoted_token: FBuild,
+        mut spawn_as_user: FAsUser,
+        mut spawn_direct: FDirect,
+        get_last_error: FErr,
+    ) -> Result<(), String>
+    where
+        FBuild: FnOnce() -> Result<T, String>,
+        FAsUser: FnMut(&T) -> i32,
+        FDirect: FnMut() -> i32,
+        FErr: Fn() -> u32,
+    {
+        if elevated {
+            // High-IL 下强制降权：令牌构造失败或 CreateProcessAsUserW 失败一律 Fail-Closed，严禁回退 CreateProcessW
+            let token = match build_demoted_token() {
+                Ok(tok) => tok,
+                Err(reason) => {
+                    t3k_logging::t3k_warn!(
+                        "[WARN] High-IL 外部脚本降权令牌构造失败，拒绝派生子进程 (Fail-Closed): {}",
+                        reason
+                    );
+                    return Err("demoted_process_spawn_failed".to_string());
+                }
+            };
+            if spawn_as_user(&token) == 0 {
+                let win32_err = get_last_error();
+                t3k_logging::t3k_warn!(
+                    "[WARN] High-IL CreateProcessAsUserW(Medium-IL) 启动外部脚本失败，拒绝回退 CreateProcessW (win32_error={})",
+                    win32_err
+                );
+                return Err("demoted_process_spawn_failed".to_string());
+            }
+            return Ok(());
+        }
+
+        if spawn_direct() == 0 {
+            let err = get_last_error();
+            return Err(format!("create_process_failed:{err}"));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn high_il_token_build_failure_fails_closed_without_fallback() {
+            let mut direct_called = false;
+            let mut as_user_called = false;
+            let res = spawn_external_process_with_demotion::<(), _, _, _, _>(
+                true,
+                || Err("simulated_token_error".to_string()),
+                |_| {
+                    as_user_called = true;
+                    1
+                },
+                || {
+                    direct_called = true;
+                    1
+                },
+                || 5,
+            );
+            assert_eq!(res, Err("demoted_process_spawn_failed".to_string()));
+            assert!(!as_user_called);
+            assert!(!direct_called, "High-IL 降权失败绝不允许回退 CreateProcessW");
+        }
+
+        #[test]
+        fn high_il_create_process_as_user_failure_fails_closed_without_fallback() {
+            let mut direct_called = false;
+            let mut as_user_called = false;
+            let res = spawn_external_process_with_demotion(
+                true,
+                || Ok(()),
+                |_| {
+                    as_user_called = true;
+                    0
+                },
+                || {
+                    direct_called = true;
+                    1
+                },
+                || 1314,
+            );
+            assert_eq!(res, Err("demoted_process_spawn_failed".to_string()));
+            assert!(as_user_called);
+            assert!(
+                !direct_called,
+                "CreateProcessAsUserW 失败绝不允许回退 CreateProcessW"
+            );
+        }
+
+        #[test]
+        fn medium_il_uses_direct_create_process_without_demotion() {
+            let mut direct_called = false;
+            let mut as_user_called = false;
+            let res = spawn_external_process_with_demotion::<(), _, _, _, _>(
+                false,
+                || unreachable!("Medium-IL 不应构造降权令牌"),
+                |_| {
+                    as_user_called = true;
+                    1
+                },
+                || {
+                    direct_called = true;
+                    1
+                },
+                || 0,
+            );
+            assert_eq!(res, Ok(()));
+            assert!(!as_user_called);
+            assert!(direct_called);
+        }
+
+        #[test]
+        fn external_script_runner_executes_powershell_echo_cleanly() {
+            let detected = detect_installed_interpreters();
+            if !detected
+                .iter()
+                .any(|d| d.id == "powershell" && d.available)
+            {
+                return;
+            }
+            let spec = ExternalScriptSpec {
+                interpreter: "powershell".to_string(),
+                script_code: "Write-Output 't3k_runner_ok'".to_string(),
+                timeout_ms: 5_000,
+                ..Default::default()
+            };
+            let res = run_external_script_with_pipe(&spec, "", &HashMap::new());
+            assert!(res.success, "unexpected script failure: {:?}", res);
+            assert_eq!(res.stdout_utf8.trim(), "t3k_runner_ok");
+        }
     }
 }

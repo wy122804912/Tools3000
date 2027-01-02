@@ -12,6 +12,8 @@
 //! - **8 秒连续乱画无语彩蛋**：红底白边 `128×58dp` (`18dp` 圆角) + 3 个水平居中纯白圆点；
 //! - 供 DirectComposition 硬件合成管线、GDI 兼容降级管线与 `--snapshot-phase4` 离屏自检共用。
 
+use std::cell::RefCell;
+
 use t3k_gesture::{
     DEFAULT_TRAIL_OUTLINE_WIDTH_DIP, DEFAULT_TRAIL_WIDTH_DIP, GestureHudPosition, ScreenRect,
     TrackPoint, clamp_trail_outline_width, clamp_trail_width, compute_gesture_hud_center,
@@ -20,7 +22,8 @@ use t3k_gesture::{
     should_show_gesture_result_toast, trail_outline_widen_width,
 };
 use t3k_graphics::{
-    ColorF, FloatingOverlayStyle, GlassBackdropContext, PointF, RectF, ThemePalette, VectorIconId,
+    ColorF, FloatingOverlayStyle, GlassBackdropContext, PointF, RectF, ThemePalette, Vector2Ext,
+    VectorIconId,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D_RECT_F,
@@ -32,7 +35,6 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteFactory, IDWriteTextFormat,
 };
-use windows::core::Interface;
 use windows_numerics::Vector2;
 
 use crate::native_win::render_vector_icon_d2d;
@@ -120,6 +122,15 @@ pub fn clamp_standalone_toast_fade_ms(fade_out_ms: u32) -> u32 {
     } else {
         fade_out_ms.clamp(16, 5_000)
     }
+}
+
+/// 独立实时 OSD（调亮度、调音量、静音、窗口置顶、暂停手势等）锚定位置单一事实源：
+/// 1:1 对齐 `v1.7.25` 屏幕正下方工作区 82% 黄金位，水平居中且永不遮挡屏幕中央视线焦点。
+#[inline]
+pub const fn resolve_standalone_toast_hud_position(
+    _user_hud_pos: GestureHudPosition,
+) -> GestureHudPosition {
+    GestureHudPosition::Bottom
 }
 
 /// 计算全屏手势录制顶部引导横幅中心坐标（1:1 对齐 `GestureTrailOverlay.cpp:3162-3165`）。
@@ -495,102 +506,115 @@ pub fn draw_trail_geometry_v1725(
     let outline_color = ColorF::rgba(1.0, 1.0, 1.0, 0.96 * fade);
     let head_core_color = ColorF::rgba(1.0, 1.0, 1.0, fade);
 
-    let local_pts: Vec<PointF> = points
-        .iter()
-        .map(|p| PointF::new((p.x - origin.0) as f32, (p.y - origin.1) as f32))
-        .collect();
+    thread_local! {
+        static TRAIL_LOCAL_PTS_SCRATCH: RefCell<Vec<PointF>> =
+            RefCell::new(Vec::with_capacity(128));
+    }
 
     let core_w = (line_w_cfg * scale).max(4.0);
     let outline_w = outline_w_cfg * scale;
     let white_w = trail_outline_widen_width(core_w, outline_w);
     let cap_r = (line_w_cfg * scale * 0.55).max(3.0);
 
-    if local_pts.len() >= 2 {
-        let round_style: Option<ID2D1StrokeStyle> = gfx.get_or_create_round_stroke_style();
-        if let Some(path) = build_smooth_quadratic_path(gfx, &local_pts) {
-            unsafe {
-                if white_w > 0.0 {
-                    if let Some(outline_br) = create_solid_brush(rt, outline_color) {
-                        let b: ID2D1Brush = outline_br.cast().unwrap();
-                        rt.DrawGeometry(&path, &b, white_w, round_style.as_ref());
-                    }
-                    if !is_high_contrast
+    TRAIL_LOCAL_PTS_SCRATCH.with(|cell| {
+        let mut local_pts = cell.borrow_mut();
+        local_pts.clear();
+        local_pts.extend(
+            points
+                .iter()
+                .map(|p| PointF::new((p.x - origin.0) as f32, (p.y - origin.1) as f32)),
+        );
+
+        if local_pts.len() >= 2 {
+            let round_style: Option<ID2D1StrokeStyle> = gfx.get_or_create_round_stroke_style();
+            if let Some(path) = build_smooth_quadratic_path(gfx, &local_pts) {
+                unsafe {
+                    if white_w > 0.0 {
+                        if let Some(outline_br) = create_solid_brush(rt, outline_color) {
+                            let b: ID2D1Brush = outline_br.into();
+                            rt.DrawGeometry(&path, &b, white_w, round_style.as_ref());
+                        }
+                        if !is_high_contrast
+                            && let Some(glow_br) =
+                                create_solid_brush(rt, glow_color.scale_alpha(0.22 * fade))
+                        {
+                            let b: ID2D1Brush = glow_br.into();
+                            rt.DrawGeometry(&path, &b, core_w * 1.35, round_style.as_ref());
+                        }
+                    } else if !is_high_contrast
                         && let Some(glow_br) =
-                            create_solid_brush(rt, glow_color.scale_alpha(0.22 * fade))
+                            create_solid_brush(rt, glow_color.scale_alpha(0.28 * fade))
                     {
-                        let b: ID2D1Brush = glow_br.cast().unwrap();
-                        rt.DrawGeometry(&path, &b, core_w * 1.35, round_style.as_ref());
+                        let b: ID2D1Brush = glow_br.into();
+                        rt.DrawGeometry(&path, &b, core_w * 2.4, round_style.as_ref());
                     }
-                } else if !is_high_contrast
-                    && let Some(glow_br) =
-                        create_solid_brush(rt, glow_color.scale_alpha(0.28 * fade))
-                {
-                    let b: ID2D1Brush = glow_br.cast().unwrap();
-                    rt.DrawGeometry(&path, &b, core_w * 2.4, round_style.as_ref());
-                }
-                if let Some(line_br) = create_solid_brush(rt, line_color) {
-                    let b: ID2D1Brush = line_br.cast().unwrap();
-                    rt.DrawGeometry(&path, &b, core_w, round_style.as_ref());
+                    if let Some(line_br) = create_solid_brush(rt, line_color) {
+                        let b: ID2D1Brush = line_br.into();
+                        rt.DrawGeometry(&path, &b, core_w, round_style.as_ref());
+                    }
                 }
             }
-        }
 
-        // 起点圆头笔刷与柔光晕
-        let start_pt = local_pts[0];
-        if !is_high_contrast {
-            fill_ellipse(
-                rt,
-                start_pt,
-                cap_r * 2.2,
-                cap_r * 2.2,
-                glow_color.scale_alpha(0.25 * fade),
-            );
-        }
-        if outline_w > 0.0 {
-            fill_ellipse(
-                rt,
-                start_pt,
-                cap_r + outline_w,
-                cap_r + outline_w,
-                outline_color,
-            );
-        }
-        fill_ellipse(rt, start_pt, cap_r, cap_r, line_color);
+            // 起点圆头笔刷与柔光晕
+            let start_pt = local_pts[0];
+            if !is_high_contrast {
+                fill_ellipse(
+                    rt,
+                    start_pt,
+                    cap_r * 2.2,
+                    cap_r * 2.2,
+                    glow_color.scale_alpha(0.25 * fade),
+                );
+            }
+            if outline_w > 0.0 {
+                fill_ellipse(
+                    rt,
+                    start_pt,
+                    cap_r + outline_w,
+                    cap_r + outline_w,
+                    outline_color,
+                );
+            }
+            fill_ellipse(rt, start_pt, cap_r, cap_r, line_color);
 
-        // 终点头部能量晶体
-        let end_pt = local_pts[local_pts.len() - 1];
-        let active_head = if is_recognized || local_pts.len() < 4 {
-            head_core_color
+            // 终点头部能量晶体
+            let end_pt = local_pts[local_pts.len() - 1];
+            let active_head = if is_recognized || local_pts.len() < 4 {
+                head_core_color
+            } else {
+                line_color
+            };
+            if outline_w > 0.0 {
+                fill_ellipse(
+                    rt,
+                    end_pt,
+                    cap_r + outline_w,
+                    cap_r + outline_w,
+                    outline_color,
+                );
+            }
+            fill_ellipse(rt, end_pt, cap_r, cap_r, active_head);
         } else {
-            line_color
-        };
-        if outline_w > 0.0 {
-            fill_ellipse(
-                rt,
-                end_pt,
-                cap_r + outline_w,
-                cap_r + outline_w,
-                outline_color,
-            );
+            // 单点起始能量点
+            let p0 = local_pts[0];
+            if !is_high_contrast {
+                fill_ellipse(
+                    rt,
+                    p0,
+                    cap_r * 2.2,
+                    cap_r * 2.2,
+                    glow_color.scale_alpha(0.28 * fade),
+                );
+            }
+            if outline_w > 0.0 {
+                fill_ellipse(rt, p0, cap_r + outline_w, cap_r + outline_w, outline_color);
+            }
+            fill_ellipse(rt, p0, cap_r, cap_r, line_color);
         }
-        fill_ellipse(rt, end_pt, cap_r, cap_r, active_head);
-    } else {
-        // 单点起始能量点
-        let p0 = local_pts[0];
-        if !is_high_contrast {
-            fill_ellipse(
-                rt,
-                p0,
-                cap_r * 2.2,
-                cap_r * 2.2,
-                glow_color.scale_alpha(0.28 * fade),
-            );
+        if local_pts.capacity() > 4096 {
+            local_pts.shrink_to(256);
         }
-        if outline_w > 0.0 {
-            fill_ellipse(rt, p0, cap_r + outline_w, cap_r + outline_w, outline_color);
-        }
-        fill_ellipse(rt, p0, cap_r, cap_r, line_color);
-    }
+    });
 }
 
 /// 1:1 复刻原正式版 `GestureTrailOverlay::drawToastContentDirect`：
@@ -779,7 +803,7 @@ pub fn draw_hud_card_v1725(
                 bottom: rrect.rect.bottom,
             };
             let wide: Vec<u16> = trimmed.encode_utf16().collect();
-            let brush: ID2D1Brush = tx_br.cast().unwrap();
+            let brush: ID2D1Brush = tx_br.into();
             rt.DrawText(
                 &wide,
                 &fmt,
@@ -917,7 +941,7 @@ pub fn draw_screen_record_banner_v1725(
                 bottom,
             };
             let wide: Vec<u16> = trimmed.encode_utf16().collect();
-            let brush: ID2D1Brush = tx_br.cast().unwrap();
+            let brush: ID2D1Brush = tx_br.into();
             rt.DrawText(
                 &wide,
                 &fmt,
@@ -930,7 +954,7 @@ pub fn draw_screen_record_banner_v1725(
     }
 }
 
-/// 1:1 复刻独立居中实时 OSD（用于亮度/应用音量/录制捕获提示，支持文本 + 纯矢量图标 + 淡出）。
+/// 1:1 复刻独立底部实时 OSD（用于亮度/应用音量/录制捕获提示，支持文本 + 纯矢量图标 + 淡出）。
 #[allow(clippy::too_many_arguments)]
 pub fn draw_standalone_toast_v1725(
     gfx: &SharedGraphics,
@@ -1063,7 +1087,7 @@ pub fn draw_standalone_toast_v1725(
                 bottom,
             };
             let wide: Vec<u16> = trimmed.encode_utf16().collect();
-            let brush: ID2D1Brush = tx_br.cast().unwrap();
+            let brush: ID2D1Brush = tx_br.into();
             rt.DrawText(
                 &wide,
                 &fmt,

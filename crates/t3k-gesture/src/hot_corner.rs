@@ -944,6 +944,222 @@ impl HotCornerState {
         }
     }
 
+    /// RFC 7396 增量热更新：仅修补标量参数或指定的 `zoneUpdate` / `zoneBatchUpdate` /
+    /// `clearZone` / `monitorOverride` / `shared` 子树，绝不擦除未触及的现有热区与多屏配置。
+    pub fn apply_patch_json(&mut self, patch: &Value) {
+        let Some(obj) = patch.as_object() else {
+            return;
+        };
+
+        if let Some(v) = obj.get("enabled").and_then(Value::as_bool) {
+            self.enabled = v;
+        }
+        if let Some(v) = obj.get("autoBypassFullscreen").and_then(Value::as_bool) {
+            self.auto_bypass_fullscreen = v;
+        }
+        if let Some(v) = obj
+            .get("triggerDelay")
+            .or_else(|| obj.get("delay"))
+            .and_then(Value::as_i64)
+        {
+            self.trigger_delay_ms =
+                (v as i32).clamp(MIN_HOTCORNER_DELAY_MS, MAX_HOTCORNER_DELAY_MS);
+        }
+        if let Some(v) = obj.get("showZoneIndicator").and_then(Value::as_bool) {
+            self.show_zone_indicator = v;
+        }
+        if let Some(v) = obj.get("ignoreSharedEdges").and_then(Value::as_bool) {
+            self.ignore_shared_edges = v;
+        }
+
+        // 1. 单槽增量更新 `zoneUpdate`
+        if let Some(zu) = obj.get("zoneUpdate").and_then(Value::as_object)
+            && let Some(zone) = zu.get("zone").and_then(Value::as_str).and_then(HotZone::from_key)
+        {
+            let trig = zu
+                .get("trigger")
+                .and_then(Value::as_str)
+                .and_then(HotZoneTrigger::from_key)
+                .unwrap_or(HotZoneTrigger::Hover);
+            let cfg = if zu.get("actionType").is_some()
+                || zu.get("commandIndex").is_some()
+                || zu.get("keyStroke").is_some()
+                || zu.get("programPath").is_some()
+                || zu.get("shellCommand").is_some()
+                || zu.get("luaScript").is_some()
+            {
+                parse_hotcorner_action_json(&Value::Object(zu.clone())).unwrap_or_default()
+            } else if let Some(act_val) = zu.get("action") {
+                let mut parsed = parse_hotcorner_action_json(act_val).unwrap_or_default();
+                if let Some(p) = zu.get("commandParam").and_then(Value::as_str) {
+                    parsed.command_param = p.trim().to_string();
+                }
+                parsed
+            } else {
+                HotCornerConfig::default()
+            };
+            let target_mon = zu
+                .get("monitorId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("shared"));
+            if let Some(mid) = target_mon {
+                let ov = self.monitors.entry(mid.to_string()).or_insert_with(|| {
+                    MonitorHotZoneOverride {
+                        mode: MonitorScopeMode::Custom,
+                        profile: HotZoneProfile::default(),
+                    }
+                });
+                if ov.mode == MonitorScopeMode::Inherit {
+                    ov.mode = MonitorScopeMode::Custom;
+                }
+                ov.profile.set(zone, trig, cfg);
+            } else {
+                self.shared.set(zone, trig, cfg);
+            }
+        }
+
+        // 2. 单热区 6 模态批量增量更新 `zoneBatchUpdate`
+        if let Some(zb) = obj.get("zoneBatchUpdate").and_then(Value::as_object)
+            && let Some(zone) = zb.get("zone").and_then(Value::as_str).and_then(HotZone::from_key)
+            && let Some(trigs_obj) = zb.get("triggers").and_then(Value::as_object)
+        {
+            let target_mon = zb
+                .get("monitorId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("shared"));
+            let prof = if let Some(mid) = target_mon {
+                let ov = self.monitors.entry(mid.to_string()).or_insert_with(|| {
+                    MonitorHotZoneOverride {
+                        mode: MonitorScopeMode::Custom,
+                        profile: HotZoneProfile::default(),
+                    }
+                });
+                if ov.mode == MonitorScopeMode::Inherit {
+                    ov.mode = MonitorScopeMode::Custom;
+                }
+                &mut ov.profile
+            } else {
+                &mut self.shared
+            };
+            for (tk, tv) in trigs_obj {
+                let Some(trig) = HotZoneTrigger::from_key(tk) else {
+                    continue;
+                };
+                if let Some(cfg) = parse_hotcorner_action_json(tv) {
+                    prof.set(zone, trig, cfg);
+                }
+            }
+        }
+
+        // 3. 清除单个热区 `clearZone`
+        if let Some(cz) = obj.get("clearZone").and_then(Value::as_object)
+            && let Some(zone) = cz.get("zone").and_then(Value::as_str).and_then(HotZone::from_key)
+        {
+            let target_mon = cz
+                .get("monitorId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("shared"));
+            let prof = if let Some(mid) = target_mon {
+                self.monitors.get_mut(mid).map(|ov| &mut ov.profile)
+            } else {
+                Some(&mut self.shared)
+            };
+            if let Some(p) = prof {
+                for t in ALL_HOT_ZONE_TRIGGERS {
+                    p.set(zone, t, HotCornerConfig::default());
+                }
+            }
+        }
+
+        // 4. 多显示器作用域切换 `monitorOverride`（支持 `copyFromShared`）
+        if let Some(mo) = obj.get("monitorOverride").and_then(Value::as_object)
+            && let Some(mid) = mo
+                .get("monitorId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let mode = MonitorScopeMode::parse(
+                mo.get("mode").and_then(Value::as_str).unwrap_or("inherit"),
+            );
+            let copy_from_shared = mo
+                .get("copyFromShared")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match mode {
+                MonitorScopeMode::Inherit => {
+                    self.monitors.remove(mid);
+                }
+                MonitorScopeMode::Disabled => {
+                    let ov = self.monitors.entry(mid.to_string()).or_default();
+                    ov.mode = MonitorScopeMode::Disabled;
+                }
+                MonitorScopeMode::Custom => {
+                    let shared_clone = self.shared.clone();
+                    let ov = self.monitors.entry(mid.to_string()).or_default();
+                    ov.mode = MonitorScopeMode::Custom;
+                    if copy_from_shared || !ov.profile.has_any_action() {
+                        ov.profile = shared_clone;
+                    }
+                }
+            }
+        }
+
+        // 5. 部分 `shared` / `monitors` / 旧 4 角键合并（仅覆盖显式传入的键）
+        if let Some(shared_obj) = obj.get("shared").and_then(Value::as_object) {
+            merge_profile_json(&mut self.shared, shared_obj);
+        }
+        if let Some(mon_obj) = obj.get("monitors").and_then(Value::as_object) {
+            for (mon_id, mon_val) in mon_obj {
+                if mon_val.is_null() {
+                    self.monitors.remove(mon_id);
+                    continue;
+                }
+                let Some(m_obj) = mon_val.as_object() else {
+                    continue;
+                };
+                let mode = m_obj
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .map(MonitorScopeMode::parse);
+                if mode == Some(MonitorScopeMode::Inherit) && m_obj.get("zones").is_none() {
+                    self.monitors.remove(mon_id);
+                    continue;
+                }
+                let entry = self.monitors.entry(mon_id.clone()).or_default();
+                if let Some(m) = mode {
+                    entry.mode = m;
+                }
+                if let Some(z_obj) = m_obj.get("zones").and_then(Value::as_object) {
+                    merge_profile_json(&mut entry.profile, z_obj);
+                }
+            }
+        }
+        for (key, zone) in [
+            ("topLeft", HotZone::TopLeft),
+            ("topRight", HotZone::TopRight),
+            ("bottomLeft", HotZone::BottomLeft),
+            ("bottomRight", HotZone::BottomRight),
+        ] {
+            if let Some(val) = obj.get(key)
+                && let Some(mut cfg) = parse_hotcorner_action_json(val)
+            {
+                if let Some(p) = obj
+                    .get(&format!("{key}Param"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    cfg.command_param = p.to_string();
+                }
+                self.shared.set(zone, HotZoneTrigger::Hover, cfg);
+            }
+        }
+    }
+
     pub fn to_settings_json(&self) -> Value {
         let mut shared_map = serde_json::Map::new();
         for z in ALL_HOT_ZONES {
@@ -990,10 +1206,21 @@ impl HotCornerState {
 
 fn decode_profile_json(obj: &serde_json::Map<String, Value>) -> HotZoneProfile {
     let mut prof = HotZoneProfile::default();
+    merge_profile_json(&mut prof, obj);
+    prof
+}
+
+fn merge_profile_json(prof: &mut HotZoneProfile, obj: &serde_json::Map<String, Value>) {
     for (zk, zv) in obj {
         let Some(zone) = HotZone::from_key(zk) else {
             continue;
         };
+        if zv.is_null() {
+            for t in ALL_HOT_ZONE_TRIGGERS {
+                prof.set(zone, t, HotCornerConfig::default());
+            }
+            continue;
+        }
         let Some(z_obj) = zv.as_object() else {
             continue;
         };
@@ -1001,12 +1228,13 @@ fn decode_profile_json(obj: &serde_json::Map<String, Value>) -> HotZoneProfile {
             let Some(trig) = HotZoneTrigger::from_key(tk) else {
                 continue;
             };
-            if let Some(cfg) = parse_hotcorner_action_json(tv) {
+            if tv.is_null() {
+                prof.set(zone, trig, HotCornerConfig::default());
+            } else if let Some(cfg) = parse_hotcorner_action_json(tv) {
                 prof.set(zone, trig, cfg);
             }
         }
     }
-    prof
 }
 
 /// 将单槽触发角动作编码为标准 JSON。
@@ -1082,9 +1310,9 @@ pub fn parse_hotcorner_action_json(value: &Value) -> Option<HotCornerConfig> {
         if idx == -1 {
             return Some(HotCornerConfig::default());
         }
-        BuiltinCommand::from_cpp_index(idx)?;
+        let cmd = BuiltinCommand::from_cpp_index(idx).or_else(|| BuiltinCommand::from_index(idx))?;
         return Some(HotCornerConfig {
-            action: idx.to_string(),
+            action: cmd.to_cpp_index().to_string(),
             command_param: String::new(),
         });
     }
@@ -1093,11 +1321,87 @@ pub fn parse_hotcorner_action_json(value: &Value) -> Option<HotCornerConfig> {
         match action_type {
             "none" => return Some(HotCornerConfig::default()),
             "hotkey" => {
-                let raw_ks = obj.get("keyStroke").and_then(Value::as_str).unwrap_or("");
+                let raw_ks = obj
+                    .get("keyStroke")
+                    .or_else(|| obj.get("hotkey"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let ks = KeyStroke::parse_str(raw_ks);
                 return Some(HotCornerConfig {
                     action: format!("{HOTCORNER_HOTKEY_PREFIX}{}", ks.to_display_string()),
-                    command_param: String::new(),
+                    command_param: obj
+                        .get("commandParam")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string(),
+                });
+            }
+            "run" => {
+                let prog = obj
+                    .get("programPath")
+                    .or_else(|| obj.get("program"))
+                    .or_else(|| obj.get("path"))
+                    .or_else(|| obj.get("action"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                let clean = prog.strip_prefix(HOTCORNER_RUN_PREFIX).unwrap_or(prog).trim();
+                if clean.is_empty() {
+                    return Some(HotCornerConfig::default());
+                }
+                return Some(HotCornerConfig {
+                    action: format!("{HOTCORNER_RUN_PREFIX}{clean}"),
+                    command_param: obj
+                        .get("commandParam")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string(),
+                });
+            }
+            "shell" => {
+                let cmd = obj
+                    .get("shellCommand")
+                    .or_else(|| obj.get("command"))
+                    .or_else(|| obj.get("action"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                let clean = cmd.strip_prefix(HOTCORNER_SHELL_PREFIX).unwrap_or(cmd).trim();
+                if clean.is_empty() {
+                    return Some(HotCornerConfig::default());
+                }
+                return Some(HotCornerConfig {
+                    action: format!("{HOTCORNER_SHELL_PREFIX}{clean}"),
+                    command_param: obj
+                        .get("commandParam")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string(),
+                });
+            }
+            "lua" => {
+                let script = obj
+                    .get("luaScript")
+                    .or_else(|| obj.get("script"))
+                    .or_else(|| obj.get("action"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                let clean = script.strip_prefix(HOTCORNER_LUA_PREFIX).unwrap_or(script).trim();
+                if clean.is_empty() {
+                    return Some(HotCornerConfig::default());
+                }
+                return Some(HotCornerConfig {
+                    action: format!("{HOTCORNER_LUA_PREFIX}{clean}"),
+                    command_param: obj
+                        .get("commandParam")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string(),
                 });
             }
             "builtin" => {
@@ -1105,9 +1409,10 @@ pub fn parse_hotcorner_action_json(value: &Value) -> Option<HotCornerConfig> {
                 if idx == -1 {
                     return Some(HotCornerConfig::default());
                 }
-                BuiltinCommand::from_cpp_index(idx)?;
+                let cmd = BuiltinCommand::from_cpp_index(idx)
+                    .or_else(|| BuiltinCommand::from_index(idx))?;
                 return Some(HotCornerConfig {
-                    action: idx.to_string(),
+                    action: cmd.to_cpp_index().to_string(),
                     command_param: obj
                         .get("commandParam")
                         .and_then(Value::as_str)
@@ -1117,6 +1422,24 @@ pub fn parse_hotcorner_action_json(value: &Value) -> Option<HotCornerConfig> {
                 });
             }
             _ => {
+                if let Some(p) = obj.get("programPath").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(HotCornerConfig {
+                        action: format!("{HOTCORNER_RUN_PREFIX}{p}"),
+                        command_param: obj.get("commandParam").and_then(Value::as_str).unwrap_or_default().trim().to_string(),
+                    });
+                }
+                if let Some(c) = obj.get("shellCommand").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(HotCornerConfig {
+                        action: format!("{HOTCORNER_SHELL_PREFIX}{c}"),
+                        command_param: obj.get("commandParam").and_then(Value::as_str).unwrap_or_default().trim().to_string(),
+                    });
+                }
+                if let Some(l) = obj.get("luaScript").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(HotCornerConfig {
+                        action: format!("{HOTCORNER_LUA_PREFIX}{l}"),
+                        command_param: obj.get("commandParam").and_then(Value::as_str).unwrap_or_default().trim().to_string(),
+                    });
+                }
                 if let Some(raw_act) = obj.get("action").and_then(Value::as_str) {
                     let mut cfg = parse_hotcorner_action_json(&Value::String(raw_act.to_string()))?;
                     if let Some(p) = obj.get("commandParam").and_then(Value::as_str) {

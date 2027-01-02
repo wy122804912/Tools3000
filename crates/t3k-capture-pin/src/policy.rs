@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use t3k_capture_markup::PointI;
-use t3k_graphics::{ImageBuf, PixelFormat, RectI};
+use t3k_system::RectI;
+#[cfg(feature = "full")]
+use t3k_system::{ImageBuf, PixelFormat};
 
 use crate::constants::{
     PIN_AUTO_FIT_FITTED_THRESHOLD, PIN_AUTO_FIT_MAX_WORK_AREA_FRACTION,
@@ -1507,6 +1509,7 @@ pub const fn requires_pin_drag_start_threshold(
 }
 
 /// 贴图正交 90/180/270 度无损像素旋转（100% 零 OpenCV）。
+#[cfg(feature = "full")]
 pub fn rotate_image_orthogonal(src: &ImageBuf, angle_deg: i32) -> Option<ImageBuf> {
     let norm = angle_deg.rem_euclid(360);
     if norm == 0 {
@@ -1539,6 +1542,7 @@ pub fn rotate_image_orthogonal(src: &ImageBuf, angle_deg: i32) -> Option<ImageBu
 }
 
 /// 贴图水平或垂直镜像翻转（100% 零 OpenCV）。
+#[cfg(feature = "full")]
 pub fn flip_image_axis(src: &ImageBuf, horizontal: bool) -> Option<ImageBuf> {
     let bgra = src.convert_to(PixelFormat::Bgra8Straight);
     let w = bgra.width();
@@ -1562,6 +1566,7 @@ pub fn flip_image_axis(src: &ImageBuf, horizontal: bool) -> Option<ImageBuf> {
 }
 
 /// 贴图灰度黑白滤镜（BT.601 亮度，完整保留 Alpha 通道，100% 零 OpenCV）。
+#[cfg(feature = "full")]
 pub fn apply_grayscale_bgra(src: &ImageBuf) -> Option<ImageBuf> {
     let mut dst = src.convert_to(PixelFormat::Bgra8Straight);
     let w = dst.width() as usize;
@@ -1582,6 +1587,7 @@ pub fn apply_grayscale_bgra(src: &ImageBuf) -> Option<ImageBuf> {
 }
 
 /// 贴图反色（负片）滤镜（完整保留 Alpha 通道，100% 零 OpenCV）。
+#[cfg(feature = "full")]
 pub fn apply_invert_bgra(src: &ImageBuf) -> Option<ImageBuf> {
     let mut dst = src.convert_to(PixelFormat::Bgra8Straight);
     let w = dst.width() as usize;
@@ -1598,6 +1604,7 @@ pub fn apply_invert_bgra(src: &ImageBuf) -> Option<ImageBuf> {
 }
 
 /// 按变换状态（正交旋转 -> 水平/垂直翻转 -> 灰度 -> 反色）单遍无损派生贴图显示像素（0 中间缓冲）。
+#[cfg(feature = "full")]
 pub fn apply_image_transforms_bgra(
     src: &ImageBuf,
     rotation_deg: i32,

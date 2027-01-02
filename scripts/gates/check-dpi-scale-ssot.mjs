@@ -21,6 +21,8 @@ const TARGET_DIRS = [
   'crates/t3k-gesture/src',
   'crates/t3k-dialog/src',
   'crates/t3k-tray/src',
+  'crates/t3k-overlay-host/src',
+  'crates/t3k-window-manager/src',
 ];
 
 const FORBIDDEN_PATTERNS = [
@@ -54,8 +56,20 @@ function walkRustFiles(dirAbs, out = []) {
 function main() {
   const startMs = Date.now();
   const files = [];
+  const emptyDirs = [];
   for (const relDir of TARGET_DIRS) {
-    walkRustFiles(path.join(REPO_ROOT, relDir), files);
+    const dirFiles = walkRustFiles(path.join(REPO_ROOT, relDir));
+    if (dirFiles.length === 0) {
+      emptyDirs.push(relDir);
+    }
+    files.push(...dirFiles);
+  }
+
+  if (emptyDirs.length > 0 || files.length === 0) {
+    console.error(
+      `[ERROR] [Fail-Closed] DPI 缩放单一事实源门禁 Zero-Scan 失败 (总文件=${files.length}, 空目录=[${emptyDirs.join(', ')}])`,
+    );
+    process.exit(1);
   }
 
   const violations = [];

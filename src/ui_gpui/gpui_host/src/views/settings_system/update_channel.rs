@@ -442,7 +442,7 @@ impl SettingsAppView {
                     call_rpc(
                         "settings",
                         "app.checkForUpdates",
-                        json!({}),
+                        json!({ "force": true }),
                         move |check_val| {
                             if let Ok(mut g) = q_act_check.lock() {
                                 g.push(("_refresh_page:about".to_string(), check_val.clone()));

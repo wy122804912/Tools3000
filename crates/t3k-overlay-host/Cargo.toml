@@ -22,6 +22,7 @@ t3k-logging = { path = "../t3k-logging" }
 t3k-system = { path = "../t3k-system" }
 t3k-config = { path = "../t3k-config" }
 t3k-i18n = { path = "../t3k-i18n" }
+t3k-protocol = { path = "../t3k-protocol" }
 t3k-ipc = { path = "../t3k-ipc" }
 t3k-extension-sdk = { path = "../t3k-extension-sdk" }
 t3k-graphics = { path = "../t3k-graphics" }
@@ -40,7 +41,7 @@ t3k-window-manager = { path = "../t3k-window-manager" }
 tools3000_ipc_client = { path = "../../src/ui_shared/ipc_client" }
 serde.workspace = true
 serde_json.workspace = true
-png = "0.17"
+png = { workspace = true }
 windows-numerics = "0.101.0"
 windows-core.workspace = true
 windows = { workspace = true, features = [

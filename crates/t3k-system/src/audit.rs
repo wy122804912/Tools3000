@@ -29,7 +29,8 @@ pub struct AuditRecord {
 }
 
 impl AuditRecord {
-    /// 构建审计记录并自动填充当前 UTC ISO-8601 时间戳（缺省 `trace_id` 自动取当前线程上下文）。
+    /// 构建审计记录并自动填充当前 UTC ISO-8601 时间戳（缺省 `trace_id` 自动取当前线程上下文），
+    /// 同时对 `target` 执行 URL Query/Fragment 剥离与凭据脱敏。
     pub fn new(
         caller_pid: u32,
         user_sid: impl Into<String>,
@@ -38,13 +39,14 @@ impl AuditRecord {
         outcome: impl Into<String>,
         policy_tier: impl Into<String>,
     ) -> Self {
+        let raw_target = target.into();
         Self {
             timestamp_utc: format_utc_now_iso8601(),
             trace_id: TraceId::current().as_str().to_string(),
             caller_pid,
             user_sid: user_sid.into(),
             action: action.into(),
-            target: target.into(),
+            target: sanitize_audit_target(&raw_target),
             outcome: outcome.into(),
             policy_tier: policy_tier.into(),
         }
@@ -57,6 +59,229 @@ impl AuditRecord {
         }
         self
     }
+}
+
+/// 脱敏审计日志 `target` 字段：
+/// 1. 对 `http://`/`https://` URL 剥离 `?query` 与 `#fragment`，并脱敏权威部 `userinfo@`；
+/// 2. 脱敏 `Bearer `、`sk-`、`AIza`、`AKIA`/`ASIA`、`ghp_`、`xox*`、JWT 及 `key=`/`token=` 等凭据模式；
+/// 3. 完整保留 `/general/item0` 等常规配置指针与本地路径。
+pub fn sanitize_audit_target(raw: &str) -> String {
+    let url_stripped = strip_urls_query_fragment_and_userinfo(raw);
+    let kv_redacted = redact_audit_kv_params(&url_stripped);
+    redact_audit_secret_tokens(&kv_redacted)
+}
+
+fn strip_urls_query_fragment_and_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        let lower_rest = rest.to_ascii_lowercase();
+        let next_https = lower_rest.find("https://");
+        let next_http = lower_rest.find("http://");
+        let rel_start = match (next_https, next_http) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        };
+        out.push_str(&rest[..rel_start]);
+        let url_start = cursor + rel_start;
+        let scheme_len = if input[url_start..].to_ascii_lowercase().starts_with("https://") {
+            8
+        } else {
+            7
+        };
+        let url_end_rel = input[url_start..]
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | '}'))
+            .unwrap_or(input.len() - url_start);
+        let url_slice = &input[url_start..url_start + url_end_rel];
+        let after_scheme = &url_slice[scheme_len..];
+        let path_or_query_rel = after_scheme
+            .find(['/', '?', '#', '\\'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..path_or_query_rel];
+        out.push_str(&url_slice[..scheme_len]);
+        if let Some((_, host_part)) = authority.rsplit_once('@') {
+            out.push_str("[REDACTED]@");
+            out.push_str(host_part);
+        } else {
+            out.push_str(authority);
+        }
+        let tail = &after_scheme[path_or_query_rel..];
+        let clean_tail = match tail.find(['?', '#']) {
+            Some(qf_idx) => &tail[..qf_idx],
+            None => tail,
+        };
+        out.push_str(clean_tail);
+        cursor = url_start + url_end_rel;
+    }
+    out
+}
+
+fn redact_audit_kv_params(input: &str) -> String {
+    let mut current = input.to_string();
+    for needle in [
+        "key=",
+        "api_key=",
+        "apikey=",
+        "token=",
+        "access_token=",
+        "secret=",
+        "password=",
+        "passphrase=",
+    ] {
+        let lower_needle = needle;
+        let mut next = String::with_capacity(current.len());
+        let mut cursor = 0usize;
+        while cursor < current.len() {
+            let lower_rest = current[cursor..].to_ascii_lowercase();
+            let Some(rel) = lower_rest.find(lower_needle) else {
+                next.push_str(&current[cursor..]);
+                break;
+            };
+            let match_start = cursor + rel;
+            let val_start = match_start + needle.len();
+            if match_start > 0 {
+                let prev = current.as_bytes()[match_start - 1];
+                if !matches!(prev, b'?' | b'&' | b' ' | b';' | b',' | b'"' | b'\'') {
+                    next.push_str(&current[cursor..val_start]);
+                    cursor = val_start;
+                    continue;
+                }
+            }
+            next.push_str(&current[cursor..val_start]);
+            let val_end_rel = current[val_start..]
+                .find(|c: char| {
+                    c.is_ascii_whitespace()
+                        || matches!(c, '&' | '#' | '"' | '\'' | ')' | '}' | ';' | ',')
+                })
+                .unwrap_or(current.len() - val_start);
+            if val_end_rel > 0 {
+                next.push_str("[REDACTED]");
+            }
+            cursor = val_start + val_end_rel;
+        }
+        current = next;
+    }
+    current
+}
+
+fn is_audit_word_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn is_audit_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'+' | b'=')
+}
+
+fn redact_audit_secret_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+
+    while i < n {
+        let at_boundary = i == 0 || !is_audit_word_char(bytes[i - 1]);
+
+        if at_boundary && i + 7 < n && bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ") {
+            let mut j = i + 7;
+            while j < n && bytes[j] == b' ' {
+                j += 1;
+            }
+            let tok_len = bytes[j..].iter().take_while(|&&b| is_audit_token_char(b)).count();
+            if tok_len >= 4 {
+                out.push_str(&input[i..j]);
+                out.push_str("[REDACTED]");
+                i = j + tok_len;
+                continue;
+            }
+        }
+
+        if at_boundary {
+            let matched_prefix_len = [
+                (b"sk_live_".as_slice(), 12usize),
+                (b"sk_test_".as_slice(), 12usize),
+                (b"sk-".as_slice(), 8usize),
+                (b"AIza".as_slice(), 10usize),
+                (b"github_pat_".as_slice(), 16usize),
+                (b"ghp_".as_slice(), 12usize),
+                (b"gho_".as_slice(), 12usize),
+                (b"ghu_".as_slice(), 12usize),
+                (b"ghs_".as_slice(), 12usize),
+                (b"xoxb-".as_slice(), 12usize),
+                (b"xoxp-".as_slice(), 12usize),
+                (b"xoxa-".as_slice(), 12usize),
+            ]
+            .into_iter()
+            .find_map(|(pfx, min_len)| {
+                if i + pfx.len() < n && &bytes[i..i + pfx.len()] == pfx {
+                    let tok_len = bytes[i..].iter().take_while(|&&b| is_audit_token_char(b)).count();
+                    if tok_len >= min_len {
+                        return Some(tok_len);
+                    }
+                }
+                None
+            });
+
+            if let Some(tok_len) = matched_prefix_len {
+                out.push_str("[REDACTED]");
+                i += tok_len;
+                continue;
+            }
+
+            if i + 20 <= n
+                && (&bytes[i..i + 4] == b"AKIA" || &bytes[i..i + 4] == b"ASIA")
+                && bytes[i + 4..i + 20]
+                    .iter()
+                    .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                && (i + 20 == n || !is_audit_word_char(bytes[i + 20]))
+            {
+                out.push_str("[REDACTED]");
+                i += 20;
+                continue;
+            }
+
+            if i + 10 < n && &bytes[i..i + 3] == b"eyJ" {
+                let mut idx = 0usize;
+                let mut ok = true;
+                for seg in 0..3 {
+                    let start = idx;
+                    while i + idx < n
+                        && (bytes[i + idx].is_ascii_alphanumeric()
+                            || bytes[i + idx] == b'-'
+                            || bytes[i + idx] == b'_')
+                    {
+                        idx += 1;
+                    }
+                    if idx - start < 4 {
+                        ok = false;
+                        break;
+                    }
+                    if seg < 2 {
+                        if i + idx >= n || bytes[i + idx] != b'.' {
+                            ok = false;
+                            break;
+                        }
+                        idx += 1;
+                    }
+                }
+                if ok && (i + idx == n || !is_audit_token_char(bytes[i + idx])) {
+                    out.push_str("[REDACTED]");
+                    i += idx;
+                    continue;
+                }
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// 审计日志写入器配置。
@@ -310,5 +535,47 @@ mod tests {
         assert!(!parsed.timestamp_utc.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_record_sanitizes_urls_and_secrets_while_preserving_pointers() {
+        let rec_ptr = AuditRecord::new(1, "S-1-5-21", "config.write", "/general/item0", "ok", "L2");
+        assert_eq!(rec_ptr.target, "/general/item0");
+
+        let rec_sec_ptr = AuditRecord::new(1, "S-1-5-21", "config.write", "/security/apiKey", "denied", "L2");
+        assert_eq!(rec_sec_ptr.target, "/security/apiKey");
+
+        let fake_gkey = concat!("AIza", "SySecret123");
+        let rec_url = AuditRecord::new(
+            1,
+            "S-1-5-21",
+            "translate.http",
+            format!("https://user:pass@translation.googleapis.com/v2?key={fake_gkey}&q=hello#frag"),
+            "E_AIRGAP_BLOCKED",
+            "L0",
+        );
+        assert_eq!(
+            rec_url.target,
+            "https://[REDACTED]@translation.googleapis.com/v2"
+        );
+        assert!(!rec_url.target.contains(fake_gkey));
+        assert!(!rec_url.target.contains("pass"));
+        assert!(!rec_url.target.contains("frag"));
+
+        let fake_oai = concat!("sk-", "proj-secret12345678");
+        let fake_gkey2 = concat!("AIza", "SyAbcdefghijk");
+        let rec_tok = AuditRecord::new(
+            1,
+            "S-1-5-21",
+            "auth.header",
+            format!("Authorization: Bearer {fake_oai} key=inline_secret {fake_gkey2}"),
+            "blocked",
+            "L1",
+        );
+        assert!(!rec_tok.target.contains(fake_oai));
+        assert!(!rec_tok.target.contains("inline_secret"));
+        assert!(!rec_tok.target.contains(fake_gkey2));
+        assert!(rec_tok.target.contains("Bearer [REDACTED]"));
+        assert!(rec_tok.target.contains("key=[REDACTED]"));
     }
 }

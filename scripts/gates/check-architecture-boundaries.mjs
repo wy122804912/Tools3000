@@ -118,9 +118,14 @@ const STRICT_SPLIT_FILES = new Set([
   'crates/t3k-app/src/supervisor.rs',
   'crates/t3k-app/src/cli_probe.rs',
   'crates/t3k-app/src/runtime_wiring.rs',
+  'crates/t3k-app/src/runtime_wiring_sync.rs',
   'crates/t3k-app/src/runtime_inbound/mod.rs',
+  'crates/t3k-app/src/runtime_inbound/dialog_sync.rs',
   'crates/t3k-app/src/runtime_inbound/hot_corner.rs',
+  'crates/t3k-app/src/runtime_inbound/lua_bridge.rs',
+  'crates/t3k-app/src/runtime_inbound/ocr_bridge.rs',
   'crates/t3k-app/src/runtime_inbound/selection_translate.rs',
+  'crates/t3k-app/src/runtime_inbound/superpanel_ctx.rs',
   'crates/t3k-config/src/domain_sync.rs',
   'crates/t3k-system/src/paths.rs',
   'crates/t3k-system/src/fs_atomic.rs',
@@ -131,6 +136,7 @@ const STRICT_SPLIT_FILES = new Set([
   'crates/t3k-overlay-host/src/main.rs',
   'crates/t3k-overlay-host/src/ipc_client.rs',
   'crates/t3k-overlay-host/src/ipc_dispatch.rs',
+  'crates/t3k-overlay-host/src/ipc_dispatch_extras.rs',
   'crates/t3k-overlay-host/src/ledger_restore.rs',
   'crates/t3k-overlay-host/src/native_win.rs',
   'crates/t3k-overlay-host/src/probe.rs',
@@ -153,6 +159,7 @@ const STRICT_SPLIT_FILES = new Set([
   'crates/t3k-overlay-host/src/overlays/dialog_and_tools/quick_translate.rs',
   'crates/t3k-overlay-host/src/overlays/dialog_and_tools/file_locksmith.rs',
   'crates/t3k-overlay-host/src/overlays/dialog_and_tools/window_picker_ql.rs',
+  'src/ui_gpui/gpui_host/src/views/settings_system/backup_page.rs',
   'src/ui_gpui/gpui_host/src/views/settings_view/mod.rs',
   'src/ui_gpui/gpui_host/src/views/settings_view/state.rs',
   'src/ui_gpui/gpui_host/src/views/settings_view/ipc_sync.rs',
@@ -160,83 +167,63 @@ const STRICT_SPLIT_FILES = new Set([
   'src/ui_gpui/gpui_host/src/views/settings_view/hotkeys_and_input.rs',
   'src/ui_gpui/gpui_host/src/views/settings_view/row_renderer.rs',
   'src/ui_gpui/gpui_host/src/views/settings_view/primitives.rs',
+  'src/ui_gpui/gpui_host/src/views/search_table/mod.rs',
+  'src/ui_gpui/gpui_host/src/views/search_table/columns.rs',
+  'src/ui_gpui/gpui_host/src/views/search_table/formatting.rs',
+  'src/ui_gpui/gpui_host/src/views/search_table/interaction.rs',
+  'src/ui_gpui/gpui_host/src/views/search_table/render_rows.rs',
+  'src/ui_gpui/gpui_host/src/views/search_table/render_table.rs',
+  'src/ui_gpui/gpui_host/src/views/search_table/tests.rs',
+  'src/ui_gpui/gpui_host/src/views/translator_view/mod.rs',
+  'src/ui_gpui/gpui_host/src/views/translator_view/actions.rs',
+  'src/ui_gpui/gpui_host/src/views/translator_view/model.rs',
+  'src/ui_gpui/gpui_host/src/views/translator_view/render.rs',
+  'src/ui_gpui/gpui_host/src/views/translator_view/render_cards.rs',
+  'src/ui_gpui/gpui_host/src/views/translator_view/tests.rs',
+  'src/ui_gpui/gpui_host/src/views/settings_control/gesture_rules/mod.rs',
+  'src/ui_gpui/gpui_host/src/views/settings_control/gesture_rules/rules_table.rs',
+  'src/ui_gpui/gpui_host/src/views/settings_control/gesture_rules/scope_and_triggers.rs',
+  'src/ui_gpui/gpui_host/src/views/settings_control/gesture_rules/target_tree.rs',
+  'src/ui_gpui/gpui_host/src/views/settings_control/window_manager.rs',
+  'src/ui_gpui/gpui_host/src/views/settings_control/window_manager_stage.rs',
+  'src/ui_gpui/gpui_host/src/views/search/query_pipeline/mod.rs',
+  'src/ui_gpui/gpui_host/src/views/search/query_pipeline/async_pump.rs',
+  'src/ui_gpui/gpui_host/src/views/search/query_pipeline/execution.rs',
+  'src/ui_gpui/gpui_host/src/ui_primitives/mod.rs',
+  'src/ui_gpui/gpui_host/src/ui_primitives/app_icons.rs',
+  'src/ui_gpui/gpui_host/src/ui_primitives/keycaps.rs',
+  'src/ui_gpui/gpui_host/src/ui_primitives/offline_models.rs',
+  'src/ui_gpui/gpui_host/src/ui_primitives/surface_and_badges.rs',
+  'src/viewer/src/renderer/mod.rs',
+  'src/viewer/src/renderer/helpers.rs',
+  'src/viewer/src/renderer/hud.rs',
+  'src/viewer/src/renderer/resources.rs',
+  'src/viewer/src/renderer/scene.rs',
+  'src/viewer/src/renderer/tests.rs',
+  'src/ui_shared/settings_model/src/schema/mod.rs',
+  'src/ui_shared/settings_model/src/schema/choices.rs',
+  'src/ui_shared/settings_model/src/schema/defs.rs',
+  'src/ui_shared/settings_model/src/schema/query.rs',
 ]);
 
-// 尚未彻底拆完的历史大文件基线表（只降不升，严禁超过登记上限）
+// 尚未彻底拆完的历史大文件基线表（只降不升，严禁超过登记上限，且每项必须真实存在）
 const LEGACY_LINE_CEILINGS = {
-  // GPUI 视图历史大文件（settings_view.rs 已拆分为 views/settings_view/ 7 模块并纳入 STRICT_SPLIT_FILES）
-  'src/ui_gpui/gpui_host/src/views/settings_view.rs': 8200,
-  'src/ui_gpui/gpui_host/src/views/search_table.rs': 5150,
-  'src/ui_gpui/gpui_host/src/views/todo/mod.rs': 5050,
-  'src/ui_gpui/gpui_host/src/views/settings_pages_wm_tabs.rs': 4800,
-  'src/ui_gpui/gpui_host/src/views/search_overlays.rs': 4600,
-  'src/ui_gpui/gpui_host/src/views/tray_view.rs': 4350,
-  'src/ui_gpui/gpui_host/src/views/translator_view.rs': 4100,
-  'src/ui_gpui/gpui_host/src/views/quicklook/mod.rs': 3600,
-  'src/ui_gpui/gpui_host/src/views/settings_control/gesture_rules.rs': 3400,
-  'src/ui_gpui/gpui_host/src/views/stats_studio.rs': 3350,
-  'src/ui_gpui/gpui_host/src/views/search/query_pipeline.rs': 3100,
-  'src/ui_gpui/gpui_host/src/views/settings_modals/feedback.rs': 3080,
-  'src/ui_gpui/gpui_host/src/views/search_web_rank.rs': 3050,
-  'src/ui_gpui/gpui_host/src/views/todo/popovers.rs': 3050,
-  'src/ui_gpui/gpui_host/src/views/settings_control/gesture_editor.rs': 2900,
-  'src/ui_gpui/gpui_host/src/views/settings_control/search.rs': 2850,
-  'src/ui_gpui/gpui_host/src/views/settings_system/general.rs': 2850,
-  'src/ui_gpui/gpui_host/src/views/settings_control/keyboard_remapper.rs': 2700,
-  'src/ui_gpui/gpui_host/src/ui_primitives.rs': 3900,
-  'src/ui_gpui/gpui_host/src/main.rs': 2850,
+  // GPUI 视图历史大文件
+  'src/ui_gpui/gpui_host/src/views/todo/mod.rs': 4950,
+  'src/ui_gpui/gpui_host/src/views/settings_pages_wm_tabs.rs': 4650,
+  'src/ui_gpui/gpui_host/src/views/search_overlays.rs': 4380,
+  'src/ui_gpui/gpui_host/src/views/tray_view.rs': 4300,
+  'src/ui_gpui/gpui_host/src/views/quicklook/mod.rs': 3580,
+  'src/ui_gpui/gpui_host/src/views/stats_studio.rs': 3300,
+  'src/ui_gpui/gpui_host/src/views/search_web_rank.rs': 3000,
+  'src/ui_gpui/gpui_host/src/views/todo/popovers.rs': 3010,
+  'src/ui_gpui/gpui_host/src/views/settings_control/search.rs': 2560,
+  'src/ui_gpui/gpui_host/src/views/settings_control/keyboard_remapper.rs': 2580,
 
-  // Rust 独立原生子程序、共享模型与 WindowManager 迁移文件
-  'crates/t3k-window-manager/src/features/layout_editor/win_host.rs': 2350,
-  'src/viewer/src/renderer.rs': 5450,
-  'src/viewer/src/app.rs': 5100,
-  'src/viewer/src/i18n.rs': 4100,
-  'src/ui_shared/todo_engine/src/import_export.rs': 3500,
-  'src/ui_shared/settings_model/src/schema.rs': 3200,
-
-  // C++ 主进程与核心层尚未拆分的既有大文件
-  'src/main.cpp': 6200,
-  'src/core/update/UpdateChecker.cpp': 5200,
-  'src/core/translate/TranslationService.cpp': 4050,
-  'src/core/ipc/WindowKitController.cpp': 3650,
-  'src/core/utils/OfficeAndPdfPreview.cpp': 3200,
-  'src/core/utils/DesignAndCadPreview.cpp': 2750,
-
-  // C++ 业务插件与搜索服务既有大文件
-  'src/gesture/GestureEngine.cpp': 5550,
-  'src/capture/PluginEntry.cpp': 4850,
-  'src/service/main.cpp': 4500,
-  'src/ocr/DeepOcrEngine.cpp': 4300,
-  'src/service/UnicodePinyinData.h': 4200,
-  'src/clipboard/ClipboardManager.cpp': 4300,
-  'src/ocr/OcrEngine.cpp': 4150,
-  'src/capture/PinWindow.cpp': 4080,
-  'src/capture/MarkupEngineEffects.cpp': 3900,
-  'src/service/SearchExpression.cpp': 3800,
-  'src/gesture/GestureTrailOverlay.cpp': 3800,
-  'src/search/SearchPlugin.cpp': 3780,
-  'src/ocr/OcrResultWindow.cpp': 3580,
-  'src/dialog/DialogRibbonOverlay.cpp': 3480,
-  'src/capture/TextReplaceEngine.cpp': 3450,
-  'src/capture/CaptureInputMouse.cpp': 3280,
-  'src/service/MftParserQuery.cpp': 3250,
-  'src/capture/ScreenRecorder.cpp': 3250,
-  'src/capture/ScrollCapture.cpp': 3250,
-  'src/ocr/OcrResultWindowWorkbench.cpp': 3150,
-  'src/capture/ScrollCaptureOverlay.cpp': 3120,
-  'src/capture/CaptureInput.cpp': 3120,
-  'src/capture/InPlaceTranslateEngine.cpp': 3080,
-  'src/capture/MarkupEngineShapes.cpp': 3060,
-  'src/capture/CaptureRendererMarkup.cpp': 3020,
-  'src/capture/PinWindowInput.cpp': 2880,
-  'src/capture/StudioVideoCompositorExport.cpp': 2800,
-  'src/capture/CaptureToolbarLayout.cpp': 2780,
-  'src/capture/CaptureRendererHud.cpp': 2740,
-  'src/capture/CaptureRendererToolbar.cpp': 2720,
-  'src/dialog/DialogNavigator.cpp': 2700,
-  'src/capture/CaptureInputCommands.cpp': 2680,
-  'src/capture/RecordingIndicator.cpp': 2660,
-  'src/capture/MarkupEngine.cpp': 2580,
+  // Rust 独立原生子程序与共享模型尚待拆分的既有大文件
+  'src/viewer/src/app.rs': 4750,
+  'src/viewer/src/i18n.rs': 3660,
+  'src/ui_shared/todo_engine/src/import_export.rs': 3450,
 };
 
 function toRelPosix(absPath) {
@@ -553,14 +540,15 @@ function checkRule4LineRatchet(allSourceFiles, violations) {
     }
   }
 
-  // 确认拆分核心文件真实存在（若旧 settings_view.rs 仍存在于未合并分支，则向后兼容放行 settings_view/*）
-  const hasLegacySettingsView = seenFiles.has('src/ui_gpui/gpui_host/src/views/settings_view.rs');
+  // 确认拆分核心文件与尚未拆完的历史基线文件均真实存在（Fail-Closed，杜绝僵尸豁免条目）
   for (const expectedSplit of STRICT_SPLIT_FILES) {
-    if (hasLegacySettingsView && expectedSplit.startsWith('src/ui_gpui/gpui_host/src/views/settings_view/')) {
-      continue;
-    }
     if (!seenFiles.has(expectedSplit)) {
       violations.push(`[Rule4-SplitMissing] 预期已拆分的核心模块文件不存在: ${expectedSplit}`);
+    }
+  }
+  for (const expectedLegacy of Object.keys(LEGACY_LINE_CEILINGS)) {
+    if (!seenFiles.has(expectedLegacy)) {
+      violations.push(`[Rule4-LegacyMissing] LEGACY_LINE_CEILINGS 登记的历史文件不存在（请移除僵尸条目）: ${expectedLegacy}`);
     }
   }
 
@@ -758,6 +746,333 @@ function checkRule6ProcessClipboardSafety(cppFiles, violations) {
   return { scannedClipboardFiles };
 }
 
+function parseTomlStatements(sectionLines) {
+  const stmts = [];
+  let buf = '';
+  let sq = 0;
+  let br = 0;
+  for (const rawLine of sectionLines) {
+    const line = rawLine.split('#')[0];
+    if (!line.trim()) continue;
+    buf = buf ? `${buf}\n${line}` : line;
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i];
+      if (ch === '"') {
+        i += 1;
+        while (i < line.length && line[i] !== '"') {
+          if (line[i] === '\\') i += 1;
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === '[') sq += 1;
+      else if (ch === ']') sq = Math.max(0, sq - 1);
+      else if (ch === '{') br += 1;
+      else if (ch === '}') br = Math.max(0, br - 1);
+    }
+    if (sq === 0 && br === 0) {
+      stmts.push(buf.trim());
+      buf = '';
+    }
+  }
+  if (buf.trim()) stmts.push(buf.trim());
+  return stmts;
+}
+
+function parseQuotedList(rawArray) {
+  return [...rawArray.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+}
+
+function parseWorkspaceCrateManifest(tomlPath) {
+  const raw = fs.readFileSync(tomlPath, 'utf8');
+  const lines = raw.split(/\r?\n/);
+  const sections = [];
+  let curHeader = '';
+  let curLines = [];
+  for (const line of lines) {
+    const trimmed = line.split('#')[0].trim();
+    if (/^\[.*\]$/.test(trimmed)) {
+      sections.push({ header: curHeader, lines: curLines });
+      curHeader = trimmed.slice(1, -1).trim();
+      curLines = [];
+    } else {
+      curLines.push(line);
+    }
+  }
+  sections.push({ header: curHeader, lines: curLines });
+
+  let pkgName = null;
+  const features = new Map();
+  const deps = new Map(); // depAlias -> { alias, pkgName, optional, defaultFeatures, features }
+
+  for (const sec of sections) {
+    if (sec.header === 'package') {
+      for (const stmt of parseTomlStatements(sec.lines)) {
+        const m = stmt.match(/^name\s*=\s*"([^"]+)"/);
+        if (m) pkgName = m[1];
+      }
+    } else if (sec.header === 'features') {
+      for (const stmt of parseTomlStatements(sec.lines)) {
+        const m = stmt.match(/^([A-Za-z0-9_.-]+)\s*=\s*\[([\s\S]*)\]$/);
+        if (m) {
+          features.set(m[1], parseQuotedList(m[2]));
+        }
+      }
+    } else if (
+      sec.header === 'dependencies' ||
+      (/^target\.(.+)\.dependencies$/.test(sec.header) && !sec.header.includes('not(windows)'))
+    ) {
+      for (const stmt of parseTomlStatements(sec.lines)) {
+        const eqIdx = stmt.indexOf('=');
+        if (eqIdx === -1) continue;
+        const lhs = stmt.slice(0, eqIdx).trim();
+        const rhs = stmt.slice(eqIdx + 1).trim();
+        const alias = lhs.endsWith('.workspace') ? lhs.slice(0, -'.workspace'.length).trim() : lhs;
+        if (!/^[A-Za-z0-9_-]+$/.test(alias)) continue;
+        const pkgMatch = rhs.match(/\bpackage\s*=\s*"([^"]+)"/);
+        const resolvedPkg = pkgMatch ? pkgMatch[1] : alias;
+        const optional = /\boptional\s*=\s*true\b/.test(rhs);
+        const defaultFeatures = !/\bdefault-features\s*=\s*false\b/.test(rhs);
+        const featsM = rhs.match(/\bfeatures\s*=\s*\[([\s\S]*?)\]/);
+        const depFeats = featsM ? parseQuotedList(featsM[1]) : [];
+        const prev = deps.get(alias);
+        if (prev) {
+          prev.optional = prev.optional && optional;
+          prev.defaultFeatures = prev.defaultFeatures || defaultFeatures;
+          for (const f of depFeats) {
+            if (!prev.features.includes(f)) prev.features.push(f);
+          }
+        } else {
+          deps.set(alias, {
+            alias,
+            pkgName: resolvedPkg,
+            optional,
+            defaultFeatures,
+            features: depFeats,
+          });
+        }
+      }
+    } else if (/^dependencies\.([A-Za-z0-9_-]+)$/.test(sec.header)) {
+      const alias = sec.header.slice('dependencies.'.length);
+      const kvText = parseTomlStatements(sec.lines).join('\n');
+      const pkgMatch = kvText.match(/\bpackage\s*=\s*"([^"]+)"/);
+      const resolvedPkg = pkgMatch ? pkgMatch[1] : alias;
+      const optional = /\boptional\s*=\s*true\b/.test(kvText);
+      const defaultFeatures = !/\bdefault-features\s*=\s*false\b/.test(kvText);
+      const featsM = kvText.match(/\bfeatures\s*=\s*\[([\s\S]*?)\]/);
+      const depFeats = featsM ? parseQuotedList(featsM[1]) : [];
+      deps.set(alias, { alias, pkgName: resolvedPkg, optional, defaultFeatures, features: depFeats });
+    }
+  }
+
+  return { pkgName, features, deps };
+}
+
+function computeAppFeatureTransitiveClosure(rootPkgName) {
+  const lockAbs = path.join(REPO_ROOT, 'Cargo.lock');
+  if (!fs.existsSync(lockAbs)) {
+    return { ok: false, error: '根目录缺少 Cargo.lock，无法计算传递依赖闭包', pkgNames: new Set(), parentTrail: new Map(), windowsFeatures: new Set() };
+  }
+  const rootTomlAbs = path.join(REPO_ROOT, 'Cargo.toml');
+  if (!fs.existsSync(rootTomlAbs)) {
+    return { ok: false, error: '根目录缺少 Cargo.toml', pkgNames: new Set(), parentTrail: new Map(), windowsFeatures: new Set() };
+  }
+
+  // 1. 解析根目录 [workspace] members 并加载全部 Workspace Cargo.toml
+  const rootToml = fs.readFileSync(rootTomlAbs, 'utf8');
+  const membersMatch = rootToml.match(/\bmembers\s*=\s*\[([\s\S]*?)\]/);
+  const memberDirs = membersMatch ? parseQuotedList(membersMatch[1]) : [];
+  const wsManifests = new Map();
+  for (const relDir of memberDirs) {
+    const manifestAbs = path.join(REPO_ROOT, relDir, 'Cargo.toml');
+    if (!fs.existsSync(manifestAbs)) continue;
+    const parsed = parseWorkspaceCrateManifest(manifestAbs);
+    if (parsed.pkgName) wsManifests.set(parsed.pkgName, parsed);
+  }
+  if (!wsManifests.has(rootPkgName)) {
+    return { ok: false, error: `Workspace 中未找到 ${rootPkgName}`, pkgNames: new Set(), parentTrail: new Map(), windowsFeatures: new Set() };
+  }
+
+  // 2. 解析 Cargo.lock 供非 Workspace 外部传递依赖展开与一致性断言
+  const lockRaw = fs.readFileSync(lockAbs, 'utf8');
+  const byNameVersion = new Map();
+  const byName = new Map();
+  for (const block of lockRaw.split(/\r?\n\[\[package\]\]\r?\n/)) {
+    const nameMatch = block.match(/^name = "([^"]+)"/m);
+    const verMatch = block.match(/^version = "([^"]+)"/m);
+    if (!nameMatch || !verMatch) continue;
+    const name = nameMatch[1];
+    const ver = verMatch[1];
+    const deps = [];
+    const depsMatch = block.match(/^dependencies = \[\r?\n([\s\S]*?)^\]/m);
+    if (depsMatch) {
+      for (const dm of depsMatch[1].matchAll(/"([^"]+)"/g)) {
+        const parts = dm[1].trim().split(/\s+/);
+        const depName = parts[0];
+        const depVer = parts[1] && /^\d/.test(parts[1]) ? parts[1] : null;
+        if (depName) deps.push({ name: depName, ver: depVer });
+      }
+    }
+    const key = `${name}@${ver}`;
+    byNameVersion.set(key, { name, ver, deps });
+    if (!byName.has(name)) byName.set(name, []);
+    byName.get(name).push(key);
+  }
+
+  // 3. 基于 Cargo.toml 特性图的精确闭包传播（区分 client vs full feature）
+  const activeWsCrates = new Set();
+  const activeWsFeats = new Map(); // pkg -> Set<feat>
+  const activeWsDeps = new Map(); // pkg -> Set<depAlias>
+  const pendingWeakEdges = new Map(); // `${pkg}::${alias}` -> string[] subfeats
+  const activeExternalDeps = new Set();
+  const activeWindowsFeatures = new Set();
+  const parentTrail = new Map(); // pkgName -> via string
+
+  const wsQueue = [];
+  const activateDepOnCrate = (parentPkg, depAlias) => {
+    const manifest = wsManifests.get(parentPkg);
+    if (!manifest) return;
+    const dep = manifest.deps.get(depAlias);
+    if (!dep) return;
+    let depSet = activeWsDeps.get(parentPkg);
+    if (!depSet) {
+      depSet = new Set();
+      activeWsDeps.set(parentPkg, depSet);
+    }
+    if (!depSet.has(depAlias)) {
+      depSet.add(depAlias);
+      if (dep.pkgName === 'windows') {
+        for (const wf of dep.features) activeWindowsFeatures.add(wf);
+      }
+      if (!parentTrail.has(dep.pkgName)) {
+        parentTrail.set(dep.pkgName, `${parentPkg} -> ${dep.pkgName}`);
+      }
+      if (wsManifests.has(dep.pkgName)) {
+        wsQueue.push({ pkg: dep.pkgName, feat: null, activateDefault: dep.defaultFeatures, extraFeats: dep.features });
+      } else {
+        activeExternalDeps.add(dep.pkgName);
+      }
+    }
+    const weakKey = `${parentPkg}::${depAlias}`;
+    const weakFeats = pendingWeakEdges.get(weakKey);
+    if (weakFeats && weakFeats.length > 0) {
+      pendingWeakEdges.delete(weakKey);
+      for (const sf of weakFeats) {
+        if (dep.pkgName === 'windows') activeWindowsFeatures.add(sf);
+        if (wsManifests.has(dep.pkgName)) {
+          wsQueue.push({ pkg: dep.pkgName, feat: sf });
+        }
+      }
+    }
+  };
+
+  wsQueue.push({ pkg: rootPkgName, feat: 'default', activateDefault: true, extraFeats: [] });
+
+  while (wsQueue.length > 0) {
+    const item = wsQueue.shift();
+    const manifest = wsManifests.get(item.pkg);
+    if (!manifest) continue;
+
+    if (!activeWsCrates.has(item.pkg)) {
+      activeWsCrates.add(item.pkg);
+      if (!byName.has(item.pkg)) {
+        return {
+          ok: false,
+          error: `Cargo.lock 缺失 reachable crate "${item.pkg}"，请更新锁文件`,
+          pkgNames: new Set(),
+          parentTrail,
+          windowsFeatures: activeWindowsFeatures,
+        };
+      }
+      for (const [alias, dep] of manifest.deps.entries()) {
+        if (!dep.optional) {
+          activateDepOnCrate(item.pkg, alias);
+        }
+      }
+    }
+
+    if (item.activateDefault && manifest.features.has('default')) {
+      wsQueue.push({ pkg: item.pkg, feat: 'default' });
+    }
+    if (item.extraFeats) {
+      for (const ef of item.extraFeats) {
+        wsQueue.push({ pkg: item.pkg, feat: ef });
+      }
+    }
+    if (!item.feat) continue;
+
+    let fSet = activeWsFeats.get(item.pkg);
+    if (!fSet) {
+      fSet = new Set();
+      activeWsFeats.set(item.pkg, fSet);
+    }
+    if (fSet.has(item.feat)) continue;
+    fSet.add(item.feat);
+
+    if (manifest.deps.has(item.feat) && manifest.deps.get(item.feat).optional) {
+      activateDepOnCrate(item.pkg, item.feat);
+    }
+    const rhs = manifest.features.get(item.feat) || [];
+    for (const tok of rhs) {
+      if (tok.startsWith('dep:')) {
+        activateDepOnCrate(item.pkg, tok.slice(4));
+      } else if (tok.includes('?/')) {
+        const [alias, sub] = tok.split('?/');
+        const depSet = activeWsDeps.get(item.pkg);
+        if (depSet && depSet.has(alias)) {
+          const targetPkg = manifest.deps.get(alias)?.pkgName;
+          if (targetPkg === 'windows') activeWindowsFeatures.add(sub);
+          if (targetPkg && wsManifests.has(targetPkg)) wsQueue.push({ pkg: targetPkg, feat: sub });
+        } else {
+          const wk = `${item.pkg}::${alias}`;
+          if (!pendingWeakEdges.has(wk)) pendingWeakEdges.set(wk, []);
+          pendingWeakEdges.get(wk).push(sub);
+        }
+      } else if (tok.includes('/')) {
+        const [alias, sub] = tok.split('/');
+        activateDepOnCrate(item.pkg, alias);
+        const targetPkg = manifest.deps.get(alias)?.pkgName;
+        if (targetPkg === 'windows') activeWindowsFeatures.add(sub);
+        if (targetPkg && wsManifests.has(targetPkg)) wsQueue.push({ pkg: targetPkg, feat: sub });
+      } else {
+        wsQueue.push({ pkg: item.pkg, feat: tok });
+      }
+    }
+  }
+
+  // 4. 沿着 Cargo.lock 展开全部可达外部包的传递闭包
+  const visitedExt = new Set();
+  const extQueue = [];
+  for (const extPkg of activeExternalDeps) {
+    for (const key of byName.get(extPkg) || []) {
+      extQueue.push(key);
+    }
+  }
+  while (extQueue.length > 0) {
+    const key = extQueue.shift();
+    if (visitedExt.has(key)) continue;
+    visitedExt.add(key);
+    const node = byNameVersion.get(key);
+    if (!node) continue;
+    for (const dep of node.deps) {
+      if (wsManifests.has(dep.name)) continue;
+      if (!parentTrail.has(dep.name)) {
+        parentTrail.set(dep.name, `${node.name} -> ${dep.name}`);
+      }
+      if (dep.ver && byNameVersion.has(`${dep.name}@${dep.ver}`)) {
+        extQueue.push(`${dep.name}@${dep.ver}`);
+      } else {
+        for (const candidateKey of byName.get(dep.name) || []) {
+          extQueue.push(candidateKey);
+        }
+      }
+    }
+  }
+
+  const pkgNames = new Set([...activeWsCrates, ...[...visitedExt].map((k) => k.split('@')[0])]);
+  return { ok: true, error: null, pkgNames, parentTrail, windowsFeatures: activeWindowsFeatures };
+}
+
 function checkRule1PureRustCoreBoundaries(violations) {
   const FOUNDATION_CRATES = [
     'crates/t3k-isolation/Cargo.toml',
@@ -766,6 +1081,8 @@ function checkRule1PureRustCoreBoundaries(violations) {
     'crates/t3k-system/Cargo.toml',
     'crates/t3k-config/Cargo.toml',
     'crates/t3k-protocol/Cargo.toml',
+    'crates/t3k-color/Cargo.toml',
+    'crates/t3k-i18n/Cargo.toml',
     'crates/t3k-screen-selector/Cargo.toml',
     'crates/t3k-window-manager/Cargo.toml',
   ];
@@ -774,7 +1091,10 @@ function checkRule1PureRustCoreBoundaries(violations) {
 
   for (const rel of FOUNDATION_CRATES) {
     const abs = path.join(REPO_ROOT, rel);
-    if (!fs.existsSync(abs)) continue;
+    if (!fs.existsSync(abs)) {
+      violations.push(`[Fail-Closed] 缺少底座 crate 清单: ${rel}`);
+      continue;
+    }
     checkedManifests += 1;
     const raw = fs.readFileSync(abs, 'utf8');
     const prodSection = raw.split(/^\[dev-dependencies\]/m)[0];
@@ -812,7 +1132,19 @@ function checkRule1PureRustCoreBoundaries(violations) {
       .map((l) => l.split('#')[0])
       .filter((l) => l.trim().length > 0)
       .join('\n');
-    for (const forbidden of ['worker-ort', 'onnxruntime', 'opencv', 'slint', 't3k-graphics']) {
+    for (const forbidden of [
+      'worker-ort',
+      'onnxruntime',
+      'opencv',
+      'slint',
+      't3k-graphics',
+      'Win32_Graphics_Direct2D',
+      'Win32_Graphics_Direct3D11',
+      'Win32_Graphics_Direct3D12',
+      'Win32_Graphics_DirectWrite',
+      'Win32_Graphics_DirectComposition',
+      'Win32_Graphics_Dxgi',
+    ]) {
       if (codeLines.includes(forbidden)) {
         violations.push(
           `[Rule1-AppZeroHeavyLeak] ${appTomlRel} 主宿主清单严禁包含重型/GPU或已退役依赖标识: "${forbidden}"`,
@@ -842,7 +1174,52 @@ function checkRule1PureRustCoreBoundaries(violations) {
       );
     }
   }
-  return { checkedManifests };
+
+  // Cargo.toml 特性解析 + Cargo.lock 传递依赖闭包守卫：严禁 t3k-app 传递引入任何图形/SIMD/AI/Slint/D3D/D2D 重型 crate
+  const closure = computeAppFeatureTransitiveClosure('t3k-app');
+  if (!closure.ok) {
+    violations.push(`[Fail-Closed] ${closure.error}`);
+  } else if (closure.pkgNames.size < 10) {
+    violations.push(
+      `[Fail-Closed] t3k-app 特性感知传递闭包节点异常偏少 (${closure.pkgNames.size})，请检查 Cargo.toml / Cargo.lock`,
+    );
+  } else {
+    const FORBIDDEN_TRANSITIVE_EXACT = new Set([
+      't3k-graphics',
+      't3k-overlay-host',
+      't3k-window-manager',
+      'tiny-skia',
+      'tiny-skia-path',
+      'rustfft',
+      'fast_image_resize',
+      'gif',
+      'onnxruntime',
+      'ort',
+      'opencv',
+      'slint',
+      'gpui-fast-d3d11',
+      'gpui_renderer_d3d11',
+    ]);
+    const FORBIDDEN_TRANSITIVE_RE = /^(?:d2d1|d3d11|d3d12|dxgi|direct2d|direct3d|directwrite|dcomp|wgpu|vello)(?:[-_].*)?$/i;
+    for (const pkgName of closure.pkgNames) {
+      if (FORBIDDEN_TRANSITIVE_EXACT.has(pkgName) || FORBIDDEN_TRANSITIVE_RE.test(pkgName)) {
+        const via = closure.parentTrail.get(pkgName);
+        violations.push(
+          `[Rule1-AppZeroHeavyLeak] t3k-app 特性传递依赖闭包严禁引入重型/GPU/图形/AI crate: "${pkgName}"${via ? ` (via ${via})` : ''}`,
+        );
+      }
+    }
+    const FORBIDDEN_WIN_GFX_RE = /^Win32_Graphics_(?:Direct2D|Direct3D|DirectWrite|DirectComposition|Dxgi)/;
+    for (const wf of closure.windowsFeatures) {
+      if (FORBIDDEN_WIN_GFX_RE.test(wf)) {
+        violations.push(
+          `[Rule1-AppZeroHeavyLeak] t3k-app 特性传递依赖闭包严禁引入图形渲染 Win32 绑定特征: "${wf}"`,
+        );
+      }
+    }
+  }
+
+  return { checkedManifests, appClosurePkgs: closure.pkgNames.size };
 }
 
 /**
@@ -996,6 +1373,20 @@ function main() {
   const r5 = checkRule5GpuiOverlaySafety(rsFiles, violations);
   const r6 = checkRule6ProcessClipboardSafety(cppFiles, violations);
 
+  if (
+    r1Rust.checkedManifests === 0 ||
+    r2b.dagNodes === 0 ||
+    p1Gpu.scannedP1Files === 0 ||
+    r3.scannedTomls === 0 ||
+    r3.scannedRsFiles === 0 ||
+    r4.checkedFiles === 0 ||
+    r5.scannedGpuiFiles === 0
+  ) {
+    violations.push(
+      `[Fail-Closed] 架构边界门禁扫描项为空 (rust_core=${r1Rust.checkedManifests}, dag=${r2b.dagNodes}, p1=${p1Gpu.scannedP1Files}, r3_toml=${r3.scannedTomls}, r3_rs=${r3.scannedRsFiles}, r4=${r4.checkedFiles}, r5=${r5.scannedGpuiFiles})，禁止空扫描放行`,
+    );
+  }
+
   const elapsedMs = Date.now() - startMs;
 
   if (violations.length > 0) {
@@ -1008,7 +1399,7 @@ function main() {
 
   console.log(
     `[OK] 架构反依赖与巨石行数棘轮门禁通过 (${elapsedMs}ms): ` +
-      `rust_core=${r1Rust.checkedManifests}Manifest(0反向/0重型泄漏), ` +
+      `rust_core=${r1Rust.checkedManifests}Manifest/${r1Rust.appClosurePkgs}ClosurePkgs(0反向/0重型泄漏), ` +
       `capture_dag=${r2b.dagNodes}节点/${r2b.dagEdges}边(0环/0逆向), ` +
       `p1_zero_gpu=${p1Gpu.scannedP1Files}文件(0GPU), ` +
       `ui_shared=${r3.scannedTomls}Manifest/${r3.scannedRsFiles}源码(0反向), ` +

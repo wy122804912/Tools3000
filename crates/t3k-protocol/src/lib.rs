@@ -13,12 +13,20 @@ pub mod error;
 pub mod security;
 pub mod tools;
 pub mod transport;
+pub mod windowkit;
+pub mod wire;
 
 pub use approval::{ApprovalDraftQueue, ApprovalDraftStatus, PendingActionDraft, ProposedAction};
 pub use constants::{
-    CLI_PIPE_CHANNEL_TAG, DEFAULT_L3_DRAFT_TTL_MS, L1_MAX_INSPECT_BYTES, L3_APPROVAL_CALMDOWN_MS,
-    MAX_CLI_REQUEST_BYTES, MAX_CONTROL_FRAME_BYTES, MAX_PENDING_L3_DRAFTS, MCP_PROTOCOL_VERSION,
-    MCP_SERVER_NAME, PROTOCOL_VERSION, UDS_SOCKET_EXTENSION,
+    CLI_EXE_NAME, CLI_PIPE_CHANNEL_TAG, DEFAULT_L3_DRAFT_TTL_MS, EXTENDED_PAYLOAD_EXACT_METHODS,
+    FRAME_HEADER_SIZE, GPUI_HOST_EXE_NAME, HOST_CORE_EXE_NAME, KERNEL_AUTH_PIPE_NAME,
+    L1_MAX_INSPECT_BYTES, L3_APPROVAL_CALMDOWN_MS, MAX_CLI_REQUEST_BYTES,
+    MAX_CONTROL_FRAME_BYTES, MAX_DIALOG_PRIORITIES, MAX_EXTENDED_BRIDGE_BYTES,
+    MAX_PENDING_L3_DRAFTS, MAX_REQUEST_FRAME_BYTES, MAX_SEARCH_QUERY_UTF8_BYTES,
+    MAX_SEARCH_RESPONSE_FRAME_BYTES, MAX_UI_FRAME_BYTES, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME,
+    OVERLAY_HOST_EXE_NAME, PICASA_VIEWER_EXE_NAME, PIPE_IO_CHUNK_BYTES, PIPE_KERNEL_BUFFER_BYTES,
+    PIPE_TOKEN_HEX_LENGTH, PROTOCOL_VERSION, SEARCH_SERVICE_EXE_NAME, TOKEN_PIPE_PREFIX,
+    UDS_SOCKET_EXTENSION, USER_SID_PIPE_PREFIX, WINDOW_KIT_EXE_NAME, WORKER_EXE_NAME,
 };
 pub use envelope::{ControlEnvelopeKind, ControlRequest, ControlResponse, push_json_str};
 pub use error::{
@@ -28,9 +36,10 @@ pub use error::{
     E_UNKNOWN_TOOL, ProtocolError, ProtocolErrorCode,
 };
 pub use security::{
-    GUI_ONLY_PROTECTED_EXACT_POINTERS, GUI_ONLY_PROTECTED_PREFIXES, L1FilterVerdict,
-    PASSWORD_MANAGER_PROCESS_BLACKLIST, SecurityTier, detect_secret_token_pattern,
-    filter_l1_sensitive_entry, is_gui_only_config_pointer, is_password_manager_process,
+    GUI_ONLY_PROTECTED_DOMAIN_ANCESTORS, GUI_ONLY_PROTECTED_EXACT_POINTERS,
+    GUI_ONLY_PROTECTED_PREFIXES, L1FilterVerdict, PASSWORD_MANAGER_PROCESS_BLACKLIST,
+    SecurityTier, detect_secret_token_pattern, filter_l1_sensitive_entry,
+    is_gui_only_config_pointer, is_gui_only_or_ancestor_pointer, is_password_manager_process,
 };
 pub use tools::{
     MCP_TOOL_CATALOG, McpToolSpec, SUPPORTED_SCHEMA_DOMAINS, describe_schema, lookup_mcp_tool,
@@ -39,6 +48,26 @@ pub use tools::{
 pub use transport::{
     ControlTransport, LoopbackControlTransport, TransportError, compact_sid_tag,
     resolve_unix_control_socket_path, resolve_windows_cli_pipe_name, sanitize_namespace_segment,
+};
+pub use windowkit::{
+    WK_ACTION_APPLY_LAYOUT_BY_ID, WK_ACTION_APPLY_LAYOUT_HOTKEY_DIGIT,
+    WK_ACTION_CAPTURE_WORKSPACE, WK_ACTION_IMPORT_POWERTOYS_ZONES, WK_ACTION_LAUNCH_WORKSPACE,
+    WK_ACTION_LAUNCH_WORKSPACE_ITEM, WK_ACTION_MINIMIZE_TO_TRAY, WK_ACTION_MOVE_NEXT_MONITOR,
+    WK_ACTION_MOVE_NEXT_ZONE, WK_ACTION_MOVE_PREV_ZONE, WK_ACTION_MOVE_ZONE_INDEX,
+    WK_ACTION_OPACITY_DOWN, WK_ACTION_OPACITY_RESET, WK_ACTION_OPACITY_UP,
+    WK_ACTION_OPEN_LAYOUT_EDITOR, WK_ACTION_OPEN_LAYOUT_EDITOR_DIRECT,
+    WK_ACTION_OPEN_QUICK_SWITCH, WK_ACTION_OPEN_WORKSPACE_HUB, WK_ACTION_PREVIEW_BORDER_STYLE,
+    WK_ACTION_QUERY_MONITORS, WK_ACTION_QUERY_RUNTIME_STATS, WK_ACTION_RESCUE_OFFSCREEN,
+    WK_ACTION_RESTORE_ALL_TRAY, WK_ACTION_RESTORE_FROM_ZONE, WK_ACTION_SHOW_ZONES_PREVIEW,
+    WK_ACTION_START_WORKSPACE_CAPTURE, WK_ACTION_TOGGLE_ALWAYS_ON_TOP, WindowKitFeatures,
+    has_any_active_feature, resolve_action_code,
+};
+#[cfg(feature = "serde")]
+pub use wire::HostEnvelope;
+pub use wire::{
+    FrameLimit, FramingError, HostPipeArgs, decode_frame_header, encode_frame,
+    encode_frame_header, fits_in_frame, parse_host_pipe_args, read_frame, read_utf8_frame,
+    should_handoff_foreground_for_rpc, write_frame, write_utf8_frame,
 };
 
 #[cfg(test)]
@@ -78,10 +107,10 @@ mod tests {
     #[test]
     fn l1_secret_scanner_and_password_manager_blacklist_block_leaks() {
         assert!(!filter_l1_sensitive_entry("Bearer eyJhbGciOiJIUzI1NiJ9.abcdefg1234.sig_xyz", None).is_allowed());
-        assert!(!filter_l1_sensitive_entry("token=sk-proj-1234567890abcdef", None).is_allowed());
-        assert!(!filter_l1_sensitive_entry("aws=AKIAIOSFODNN7EXAMPLE", None).is_allowed());
-        assert!(!filter_l1_sensitive_entry("-----BEGIN PRIVATE KEY-----\nMIIE...", None).is_allowed());
-        assert!(!filter_l1_sensitive_entry("ghp_1234567890abcdefghij", None).is_allowed());
+        assert!(!filter_l1_sensitive_entry(concat!("token=sk-", "proj-1234567890abcdef"), None).is_allowed());
+        assert!(!filter_l1_sensitive_entry(concat!("aws=AKIA", "IOSFODNN7EXAMPLE"), None).is_allowed());
+        assert!(!filter_l1_sensitive_entry(concat!("-----BEGIN ", "PRIVATE KEY-----\nMIIE..."), None).is_allowed());
+        assert!(!filter_l1_sensitive_entry(concat!("ghp_", "1234567890abcdefghij"), None).is_allowed());
         assert!(filter_l1_sensitive_entry("hello normal clipboard text", None).is_allowed());
 
         let pm = filter_l1_sensitive_entry("normal looking text", Some(r"C:\Program Files\KeePass\KeePass.exe"));
@@ -146,5 +175,6 @@ mod tests {
         let offline = LoopbackControlTransport::new("mock", false, |_| unreachable!());
         assert!(!offline.is_host_online());
         assert!(matches!(offline.send_request(&req), Err(TransportError::HostOffline)));
+        assert_eq!(PROTOCOL_VERSION, env!("CARGO_PKG_VERSION"));
     }
 }

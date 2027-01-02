@@ -6,7 +6,7 @@
 //! - 四向安全悬停桥接走廊判定（`is_point_in_safe_hover_corridor`），消除鼠标从贴图划向悬浮条途经间隙时的闪烁隐藏。
 
 use t3k_capture_markup::PointI;
-use t3k_graphics::RectI;
+use t3k_system::RectI;
 
 use crate::constants::{PIN_MAX_OPACITY, PIN_MIN_OPACITY};
 use crate::policy::{PinBorderStyle, PinToolbarTriggerMode};

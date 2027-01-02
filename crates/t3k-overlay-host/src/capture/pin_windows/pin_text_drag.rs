@@ -573,6 +573,7 @@ fn is_point_near_rect_px(pt: POINT, rc: RECT, pad: i32) -> bool {
 }
 
 fn window_dpi_scale(hwnd: HWND) -> f32 {
+    // dpi-ssot: external Explorer HWND physical rect hit-test padding
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi == 0 {
         1.0

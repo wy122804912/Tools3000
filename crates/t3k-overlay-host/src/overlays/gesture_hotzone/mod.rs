@@ -28,6 +28,7 @@ pub use trail_render::{
     clamp_standalone_toast_hold_ms, compute_banner_card_metrics, compute_hud_capsule_rect,
     compute_screen_record_banner_center, compute_standalone_toast_box_metrics,
     draw_screen_record_banner_v1725, draw_standalone_toast_v1725, parse_gesture_direction_icons,
+    resolve_standalone_toast_hud_position,
     render_gesture_trail_scene_d2d,
 };
 
@@ -65,6 +66,9 @@ pub const CLASS_GESTURE_TRAIL: &str = "Tools3000_GestureTrailOverlay";
 pub const CLASS_HOT_ZONE_INDICATOR: &str = "Tools3000_HotZoneIndicator";
 /// 热区触发脉冲高亮持续时长（毫秒，1:1 对齐 `HotZoneIndicatorOverlay.cpp:17`）。
 pub const HOTZONE_PULSE_DURATION_MS: u64 = 150;
+/// 热区指示条优雅淡出时长（毫秒，离开触发角/边时走硬件透明平滑收尾）。
+pub const HOTZONE_FADE_OUT_MS: u64 = 140;
+const HOTZONE_DEFAULT_ALPHA: u8 = 245;
 const HOTZONE_PULSE_TIMER_ID: usize = 1;
 
 #[inline]
@@ -455,6 +459,9 @@ impl GestureTrailOverlay {
             b.rect.left + b.rect.width().max(24),
             b.rect.top + b.rect.height().max(24),
         );
+        let hide_gesture = crate::capture_visibility::should_exclude_from_capture(
+            crate::capture_visibility::OverlayCaptureVisibilityCategory::GestureTrail,
+        );
         let hwnd = ensure_layered_popup_window(
             &mut self.hwnd_raw,
             CLASS_GESTURE_TRAIL,
@@ -464,9 +471,13 @@ impl GestureTrailOverlay {
             rect,
             true,
             true,
-            false,
+            hide_gesture,
             0,
         )?;
+        crate::capture_visibility::apply_category_display_affinity(
+            hwnd,
+            crate::capture_visibility::OverlayCaptureVisibilityCategory::GestureTrail,
+        );
         let pts = self.points.clone();
         let hud = self.hud_label.clone();
         let code = self.gesture_code.clone();
@@ -653,6 +664,8 @@ pub struct HotZoneIndicatorOverlay {
     pub dwell_progress: f32,
     pub pulsed: bool,
     pub pulse_expires_at_ms: Option<u64>,
+    pub fade_out_started_ms: Option<u64>,
+    last_alpha_byte: u8,
     pub action_label: String,
 }
 
@@ -668,6 +681,8 @@ impl Default for HotZoneIndicatorOverlay {
             dwell_progress: 0.0,
             pulsed: false,
             pulse_expires_at_ms: None,
+            fade_out_started_ms: None,
+            last_alpha_byte: HOTZONE_DEFAULT_ALPHA,
             action_label: String::new(),
         }
     }
@@ -720,11 +735,21 @@ impl HotZoneIndicatorOverlay {
         let zr = compute_clamped_zone_indicator_rect(&mon, zone, &params);
         let next_rect = RectI::new(zr.left, zr.top, zr.right, zr.bottom);
 
+        let was_fading_out = self.fade_out_started_ms.take().is_some();
         let same_target = self.visible
             && self.active_zone == zone
             && self.indicator_rect == next_rect
             && (self.dpi_scale - resolved_dpi).abs() <= 0.01;
         if same_target {
+            if was_fading_out {
+                self.last_alpha_byte = HOTZONE_DEFAULT_ALPHA;
+                if !crate::dcomp_surface::set_dcomp_window_opacity_fast(
+                    self.hwnd_raw,
+                    HOTZONE_DEFAULT_ALPHA,
+                ) {
+                    let _ = self.render_indicator();
+                }
+            }
             return;
         }
 
@@ -739,6 +764,7 @@ impl HotZoneIndicatorOverlay {
             self.pulsed = false;
             self.pulse_expires_at_ms = None;
         }
+        self.last_alpha_byte = HOTZONE_DEFAULT_ALPHA;
         self.visible = true;
         let _ = self.render_indicator();
     }
@@ -828,12 +854,84 @@ impl HotZoneIndicatorOverlay {
         self.pulsed && self.pulse_expires_at_ms.is_some()
     }
 
+    /// 当前是否正处于 140ms 平滑淡出期。
+    pub const fn is_fading_out(&self) -> bool {
+        self.visible && self.fade_out_started_ms.is_some()
+    }
+
+    /// 优雅退场：非减弱动画下启动 140ms 硬件透明平滑淡出；减弱动画或本就不可见时立即隐藏。
+    pub fn dismiss_graceful(&mut self) {
+        self.dismiss_graceful_at(now_epoch_ms());
+    }
+
+    /// 带显式时间戳的优雅淡出入口（供离线单测与主循环复用）。
+    pub fn dismiss_graceful_at(&mut self, now_ms: u64) {
+        if !self.visible {
+            self.hide();
+            return;
+        }
+        if crate::theme_sync::OverlayThemeHub::global()
+            .capabilities()
+            .reduced_motion
+        {
+            self.hide();
+            return;
+        }
+        if self.fade_out_started_ms.is_some() {
+            return;
+        }
+        if self.hwnd_raw != 0 {
+            unsafe {
+                let _ = KillTimer(
+                    Some(HWND(self.hwnd_raw as *mut c_void)),
+                    HOTZONE_PULSE_TIMER_ID,
+                );
+            }
+        }
+        self.pulse_expires_at_ms = None;
+        self.fade_out_started_ms = Some(now_ms);
+    }
+
+    /// 步进 140ms 平滑淡出动画（优先走 DComp 0 重绘硬件透明快车道）；返回 `true` 表示仍在淡出中。
+    pub fn tick_fade_out(&mut self, now_ms: u64) -> bool {
+        let Some(started) = self.fade_out_started_ms else {
+            return false;
+        };
+        if !self.visible {
+            self.fade_out_started_ms = None;
+            return false;
+        }
+        let elapsed = now_ms.saturating_sub(started);
+        if elapsed >= HOTZONE_FADE_OUT_MS {
+            self.hide();
+            return false;
+        }
+        let t = (elapsed as f32 / HOTZONE_FADE_OUT_MS as f32).clamp(0.0, 1.0);
+        let alpha = ((HOTZONE_DEFAULT_ALPHA as f32) * (1.0 - t) * (1.0 - t))
+            .round()
+            .clamp(1.0, HOTZONE_DEFAULT_ALPHA as f32) as u8;
+        if alpha != self.last_alpha_byte {
+            self.last_alpha_byte = alpha;
+            if !crate::dcomp_surface::set_dcomp_window_opacity_fast(self.hwnd_raw, alpha) {
+                let _ = self.render_indicator_with_alpha(alpha);
+            }
+        }
+        true
+    }
+
     fn render_indicator(&mut self) -> Result<(), String> {
+        self.render_indicator_with_alpha(self.last_alpha_byte.max(1))
+    }
+
+    fn render_indicator_with_alpha(&mut self, alpha_byte: u8) -> Result<(), String> {
         let rect = self.indicator_rect;
         if !rect.is_valid() {
             return Ok(());
         }
-        let hwnd = ensure_layered_popup_window(
+        let hide_gesture = crate::capture_visibility::should_exclude_from_capture(
+            crate::capture_visibility::OverlayCaptureVisibilityCategory::GestureTrail,
+        );
+        let hwnd = crate::dcomp_surface::ensure_dcomp_popup_window(
             &mut self.hwnd_raw,
             CLASS_HOT_ZONE_INDICATOR,
             "Tools3000 HotZone",
@@ -842,21 +940,26 @@ impl HotZoneIndicatorOverlay {
             rect,
             true,
             true,
-            true,
+            hide_gesture,
             0,
         )?;
+        crate::capture_visibility::apply_category_display_affinity(
+            hwnd,
+            crate::capture_visibility::OverlayCaptureVisibilityCategory::GestureTrail,
+        );
         let zone = self.active_zone;
         let dpi_scale = self.dpi_scale.clamp(1.0, 4.0);
         let dwell = self.dwell_progress;
         let pulsed = self.pulsed || self.state.hover_fired_for_entry;
         let action_label = self.action_label.clone();
 
-        present_layered_d2d_window(
+        crate::dcomp_surface::present_dcomp_or_layered_d2d_window(
+            crate::dcomp_surface::OverlaySurfaceTier::StaticSurface,
             "hot_zone_indicator",
             hwnd,
             rect,
             6,
-            245,
+            alpha_byte.max(1),
             true,
             None,
             |gfx, rt, palette, style| {
@@ -889,6 +992,8 @@ impl HotZoneIndicatorOverlay {
         self.state.hover_fired_for_entry = false;
         self.pulsed = false;
         self.pulse_expires_at_ms = None;
+        self.fade_out_started_ms = None;
+        self.last_alpha_byte = HOTZONE_DEFAULT_ALPHA;
         self.dwell_progress = 0.0;
         if self.visible {
             self.visible = false;
@@ -1191,6 +1296,10 @@ mod tests {
         trail.clear();
         crate::native_win::destroy_native_window("gesture_trail_overlay", &mut trail.hwnd_raw);
 
+        // 1. 开发测试默认策略：手势轨迹与热区指示均默认允许第三方截取 (WDA_NONE)
+        crate::capture_visibility::reset_policy_for_test(
+            crate::capture_visibility::OverlayCaptureVisibilityPolicy::default(),
+        );
         let mut hz = HotZoneIndicatorOverlay::default();
         hz.show_zone(HotZone::TopRight, RectI::new(0, 0, 1920, 1080));
         let mut hz_aff = 0xFFFFu32;
@@ -1201,6 +1310,21 @@ mod tests {
             )
             .expect("GetWindowDisplayAffinity(hot_zone_indicator)");
         }
+        assert_eq!(hz_aff, WDA_NONE.0);
+
+        // 2. 开启 /capture/hideGestureTrailInCapture 后实时热切换至安全防捕获亲和性
+        let hide_policy = crate::capture_visibility::OverlayCaptureVisibilityPolicy {
+            hide_gesture_trail: true,
+            ..Default::default()
+        };
+        crate::capture_visibility::set_policy_and_reapply(hide_policy);
+        unsafe {
+            GetWindowDisplayAffinity(
+                HWND(hz.hwnd_raw as *mut std::ffi::c_void),
+                &mut hz_aff,
+            )
+            .expect("GetWindowDisplayAffinity(hot_zone_indicator after toggle)");
+        }
         let caps = t3k_system::RuntimeCapabilitiesHub::global().snapshot();
         let expected = crate::native_win::resolve_safe_display_affinity(
             true,
@@ -1208,6 +1332,9 @@ mod tests {
             caps.os_build,
         );
         assert_eq!(hz_aff, expected.0);
+        crate::capture_visibility::reset_policy_for_test(
+            crate::capture_visibility::OverlayCaptureVisibilityPolicy::default(),
+        );
         hz.hide();
         crate::native_win::destroy_native_window("hot_zone_indicator", &mut hz.hwnd_raw);
     }
@@ -1248,6 +1375,37 @@ mod tests {
         assert!(!hz.visible);
         assert_eq!(hz.dwell_progress, 0.0);
         assert!(!hz.pulsed);
+        crate::native_win::destroy_native_window("hot_zone_indicator", &mut hz.hwnd_raw);
+    }
+
+    #[test]
+    fn hotzone_indicator_graceful_fade_out_and_reentry_cancel() {
+        let _ui_guard = crate::native_win::lock_test_ui();
+        if crate::theme_sync::OverlayThemeHub::global()
+            .capabilities()
+            .reduced_motion
+        {
+            return;
+        }
+        let mut hz = HotZoneIndicatorOverlay::default();
+        hz.show_zone_with_dpi(HotZone::TopRight, RectI::new(0, 0, 1920, 1080), Some(1.0));
+        assert!(hz.visible && !hz.is_fading_out());
+
+        // 启动 140ms 优雅淡出，半途不透明度平滑递减
+        hz.dismiss_graceful_at(10_000);
+        assert!(hz.is_fading_out());
+        assert!(hz.tick_fade_out(10_070));
+        assert!(hz.visible && hz.last_alpha_byte < HOTZONE_DEFAULT_ALPHA);
+
+        // 淡出中途再次回到同热区：必须立即取消淡出并恢复满不透明，绝不被残留淡出隐藏
+        hz.show_zone_with_dpi(HotZone::TopRight, RectI::new(0, 0, 1920, 1080), Some(1.0));
+        assert!(hz.visible && !hz.is_fading_out());
+        assert_eq!(hz.last_alpha_byte, HOTZONE_DEFAULT_ALPHA);
+
+        // 再次淡出至 140ms 完整结束自动隐藏
+        hz.dismiss_graceful_at(20_000);
+        assert!(!hz.tick_fade_out(20_140));
+        assert!(!hz.visible && !hz.is_fading_out());
         crate::native_win::destroy_native_window("hot_zone_indicator", &mut hz.hwnd_raw);
     }
 }

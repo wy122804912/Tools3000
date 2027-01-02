@@ -1,5 +1,7 @@
 //! Gate 2 永久回归测试：`t3k-capture-pin` 可复现算法与边界缺陷。
 
+#![cfg(feature = "full")]
+
 use t3k_capture_pin::{
     PinFoldThumbnailMode, PinFoldThumbnailPolicy, PinSpawnCalculator, PinZoomPolicy,
 };

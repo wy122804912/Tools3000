@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -21,10 +22,11 @@ use t3k_system::{
     BackdropTier, RuntimeCapabilitiesHub, RuntimeCapabilitiesSnapshot, SurfaceMaterialKind,
     VisualThemeSnapshot, clamp_text_scale_factor,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW,
-    DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
@@ -132,17 +134,95 @@ pub const fn evaluate_backdrop_transition(
 type FnDwmSetWindowAttribute =
     unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> HRESULT;
 
-fn load_dwm_set_attribute() -> Option<FnDwmSetWindowAttribute> {
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct NativeDwmMargins {
+    cx_left_width: i32,
+    cx_right_width: i32,
+    cy_top_height: i32,
+    cy_bottom_height: i32,
+}
+
+type FnDwmExtendFrameIntoClientArea =
+    unsafe extern "system" fn(HWND, *const NativeDwmMargins) -> HRESULT;
+
+fn load_dwm_proc(proc_name: &std::ffi::CStr) -> Option<unsafe extern "system" fn() -> isize> {
     let dll_w: Vec<u16> = "dwmapi.dll\0".encode_utf16().collect();
     let module = unsafe {
         GetModuleHandleW(PCWSTR(dll_w.as_ptr()))
             .or_else(|_| LoadLibraryW(PCWSTR(dll_w.as_ptr())))
             .ok()?
     };
-    let proc = unsafe { GetProcAddress(module, PCSTR(c"DwmSetWindowAttribute".as_ptr().cast())) }?;
+    unsafe { GetProcAddress(module, PCSTR(proc_name.as_ptr().cast())) }
+}
+
+fn load_dwm_set_attribute() -> Option<FnDwmSetWindowAttribute> {
+    let proc = load_dwm_proc(c"DwmSetWindowAttribute")?;
     Some(unsafe {
         std::mem::transmute::<unsafe extern "system" fn() -> isize, FnDwmSetWindowAttribute>(proc)
     })
+}
+
+fn load_dwm_extend_frame() -> Option<FnDwmExtendFrameIntoClientArea> {
+    let proc = load_dwm_proc(c"DwmExtendFrameIntoClientArea")?;
+    Some(unsafe {
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, FnDwmExtendFrameIntoClientArea>(
+            proc,
+        )
+    })
+}
+
+/// Win11 `DWMWA_COLOR_NONE` (`0xFFFF_FFFE`)：禁止系统将 Windows 强调色涂抹到无边框窗口标题栏/顶框。
+pub const DWMWA_COLOR_NONE_VALUE: u32 = 0xFFFF_FFFE;
+
+/// 为无边框 DComp 窗口写入一次 `MARGINS(0, 0, 0, 0)`：
+/// 永久禁绝 `MARGINS(-1)`（避免 Win11 DWM 在 `WS_THICKFRAME` + 激活态下重绘系统强调色顶部标题栏条带）。
+pub fn apply_dwm_zero_glass_margins(hwnd: HWND) {
+    if hwnd.is_invalid() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+        return;
+    }
+    let Some(func) = load_dwm_extend_frame() else {
+        return;
+    };
+    let margins = NativeDwmMargins {
+        cx_left_width: 0,
+        cx_right_width: 0,
+        cy_top_height: 0,
+        cy_bottom_height: 0,
+    };
+    unsafe {
+        let _ = func(hwnd, &margins);
+    }
+}
+
+/// 为无边框 DComp 原生窗锁死中性描边色并屏蔽系统标题栏着色（1:1 对齐 GPUI `win32_shell::chrome`）。
+pub fn apply_dwm_frameless_border_and_caption(hwnd: HWND, dark: bool) {
+    if hwnd.is_invalid() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+        return;
+    }
+    let Some(func) = load_dwm_set_attribute() else {
+        return;
+    };
+    let border_color: COLORREF = if dark {
+        COLORREF(0x0038_2E2B)
+    } else {
+        COLORREF(0x00DF_D7D4)
+    };
+    let caption_none: u32 = DWMWA_COLOR_NONE_VALUE;
+    unsafe {
+        let _ = func(
+            hwnd,
+            DWMWA_BORDER_COLOR.0 as u32,
+            (&border_color as *const COLORREF).cast(),
+            std::mem::size_of::<COLORREF>() as u32,
+        );
+        let _ = func(
+            hwnd,
+            DWMWA_CAPTION_COLOR.0 as u32,
+            (&caption_none as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
 }
 
 fn apply_dwm_dark_and_backdrop(hwnd: HWND, mode: DwmBackdropMode, dark: bool) {
@@ -176,6 +256,7 @@ fn apply_dwm_dark_and_backdrop(hwnd: HWND, mode: DwmBackdropMode, dark: bool) {
 #[derive(Default)]
 pub struct DwmBackdropCache {
     per_hwnd: Mutex<HashMap<isize, (DwmBackdropMode, bool)>>,
+    zero_margins_applied: Mutex<std::collections::HashSet<isize>>,
 }
 
 impl DwmBackdropCache {
@@ -185,6 +266,26 @@ impl DwmBackdropCache {
     }
 
     pub fn sync_window(&self, hwnd: HWND, snap: &VisualThemeSnapshot) -> BackdropTransitionPlan {
+        self.sync_window_internal(hwnd, snap, false)
+    }
+
+    /// 供无边框原生 DirectComposition 窗口（WindowKit 5 窗等）使用的零绿条完整同步入口：
+    /// - 首次调用写入 1 次 `MARGINS(0, 0, 0, 0)`（永久禁绝 `MARGINS(-1)`）；
+    /// - 状态变更时同步 `DWMWA_USE_IMMERSIVE_DARK_MODE`、`DWMWA_BORDER_COLOR`、`DWMWA_CAPTION_COLOR=NONE` 与 `DWMWA_SYSTEMBACKDROP_TYPE`。
+    pub fn sync_frameless_dcomp_window(
+        &self,
+        hwnd: HWND,
+        snap: &VisualThemeSnapshot,
+    ) -> BackdropTransitionPlan {
+        self.sync_window_internal(hwnd, snap, true)
+    }
+
+    fn sync_window_internal(
+        &self,
+        hwnd: HWND,
+        snap: &VisualThemeSnapshot,
+        frameless_dcomp: bool,
+    ) -> BackdropTransitionPlan {
         if hwnd.is_invalid() {
             return BackdropTransitionPlan::Unchanged;
         }
@@ -195,14 +296,32 @@ impl DwmBackdropCache {
             let guard = self.per_hwnd.lock().unwrap_or_else(|p| p.into_inner());
             evaluate_backdrop_transition(guard.get(&key).copied(), target_mode, target_dark)
         };
+        if frameless_dcomp {
+            let need_zero_margins = {
+                let mut zm = self
+                    .zero_margins_applied
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                zm.insert(key)
+            };
+            if need_zero_margins {
+                apply_dwm_zero_glass_margins(hwnd);
+            }
+        }
         match plan {
             BackdropTransitionPlan::Unchanged => {}
             BackdropTransitionPlan::ApplyDirect { mode, dark } => {
+                if frameless_dcomp {
+                    apply_dwm_frameless_border_and_caption(hwnd, dark);
+                }
                 apply_dwm_dark_and_backdrop(hwnd, mode, dark);
                 let mut guard = self.per_hwnd.lock().unwrap_or_else(|p| p.into_inner());
                 guard.insert(key, (mode, dark));
             }
             BackdropTransitionPlan::DeferAfterOpaqueFrame { dark } => {
+                if frameless_dcomp {
+                    apply_dwm_frameless_border_and_caption(hwnd, dark);
+                }
                 apply_dwm_dark_and_backdrop(hwnd, DwmBackdropMode::None, dark);
                 let mut guard = self.per_hwnd.lock().unwrap_or_else(|p| p.into_inner());
                 guard.insert(key, (DwmBackdropMode::None, dark));
@@ -213,10 +332,15 @@ impl DwmBackdropCache {
 
     pub fn forget_window(&self, hwnd: HWND) {
         if !hwnd.is_invalid() {
+            let key = hwnd.0 as isize;
             self.per_hwnd
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .remove(&(hwnd.0 as isize));
+                .remove(&key);
+            self.zero_margins_applied
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&key);
         }
     }
 }
@@ -224,6 +348,7 @@ impl DwmBackdropCache {
 /// P3 统一视觉主题中枢（接收 P1 `VisualThemeSnapshot` 并派生渲染令牌与字号缩放）。
 pub struct OverlayThemeHub {
     snapshot: RwLock<VisualThemeSnapshot>,
+    has_host_snapshot: AtomicBool,
 }
 
 impl OverlayThemeHub {
@@ -231,7 +356,14 @@ impl OverlayThemeHub {
         static GLOBAL: OnceLock<OverlayThemeHub> = OnceLock::new();
         GLOBAL.get_or_init(|| Self {
             snapshot: RwLock::new(RuntimeCapabilitiesHub::global().visual_theme_snapshot()),
+            has_host_snapshot: AtomicBool::new(false),
         })
+    }
+
+    /// 是否已收到来自 P1 主宿主的权威 `theme:snapshotChanged` 广播。
+    #[inline]
+    pub fn has_host_theme_snapshot(&self) -> bool {
+        self.has_host_snapshot.load(Ordering::Acquire)
     }
 
     pub fn snapshot(&self) -> VisualThemeSnapshot {
@@ -255,6 +387,7 @@ impl OverlayThemeHub {
             let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
             let changed = !g.same_semantics_as(&parsed);
             *g = parsed;
+            self.has_host_snapshot.store(true, Ordering::Release);
             return changed;
         }
         let Some(obj) = payload.as_object() else {
@@ -282,6 +415,7 @@ impl OverlayThemeHub {
         if g.capabilities.high_contrast {
             g.surface_material = SurfaceMaterialKind::Solid;
         }
+        self.has_host_snapshot.store(true, Ordering::Release);
         !prev.same_semantics_as(&g)
     }
 
@@ -489,6 +623,7 @@ mod tests {
     fn overlay_theme_hub_applies_snapshots_and_enforces_font_floor() {
         let hub = OverlayThemeHub {
             snapshot: RwLock::new(RuntimeCapabilitiesHub::global().visual_theme_snapshot()),
+            has_host_snapshot: AtomicBool::new(false),
         };
         let mut target = hub.snapshot();
         target.effective_dark = true;

@@ -17,6 +17,7 @@ windows-pal = ["dep:windows"]
 
 [dependencies]
 t3k-system = { path = "../t3k-system" }
+t3k-i18n = { path = "../t3k-i18n" }
 
 [dependencies.windows]
 workspace = true

@@ -134,6 +134,12 @@ function main() {
     }
   }
 
+  if (rustFeatureSet.size === 0 || workerEntries.size === 0 || workerUsageCodes.size === 0) {
+    errors.push(
+      `[Fail-Closed] 模块洞察目录解析结果为空 (rust=${rustFeatureSet.size}, worker=${workerEntries.size}, workerUsage=${workerUsageCodes.size})，禁止空扫描放行`,
+    );
+  }
+
   if (errors.length > 0) {
     console.error(`[ERROR] 模块洞察目录单一事实源门禁检出 ${errors.length} 处失步:`);
     for (const e of errors) console.error(`  - ${e}`);

@@ -35,6 +35,8 @@ tools3000_design_tokens = { path = "../../ui_shared/design_tokens" }
 tools3000_todo_engine = { path = "../../ui_shared/todo_engine" }
 tools3000_settings_model = { path = "../../ui_shared/settings_model" }
 t3k-clipboard-ui-core = { path = "../../../crates/t3k-clipboard-ui-core" }
+t3k-color.workspace = true
+t3k-i18n = { path = "../../../crates/t3k-i18n" }
 windows-core.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",

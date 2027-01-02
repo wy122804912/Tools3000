@@ -46,15 +46,34 @@ pub struct PipeClientAuthSession {
     pub is_same_user_process_sid: bool,
     pub authorized: bool,
     pub is_admin: bool,
+    pub is_system: bool,
     pub last_error: u32,
     pub client_sid: String,
     pub user_profile_prefix: String,
     pub users_root_prefix: String,
+    system_service_boundary_override: Option<bool>,
 }
 
 impl PipeClientAuthSession {
     pub fn token_raw(&self) -> Option<HANDLE> {
         self.client_token.as_ref().map(OwnedHandle::raw)
+    }
+
+    /// 判定客户端是否具备管理员或 `NT AUTHORITY\SYSTEM` 特权。
+    pub fn is_privileged_admin_or_system(&self) -> bool {
+        self.is_admin || self.is_system
+    }
+
+    /// 判定当前是否处于 `LocalSystem` 服务安全边界下（生产态由进程令牌实时决定，支持测试显式覆写）。
+    pub fn is_system_service_boundary(&self) -> bool {
+        self.system_service_boundary_override
+            .unwrap_or_else(is_current_process_local_system)
+    }
+
+    /// 供单元测试与集成测试模拟 SYSTEM 服务安全边界或便携单用户边界。
+    pub fn with_system_service_boundary_for_test(mut self, enabled: bool) -> Self {
+        self.system_service_boundary_override = Some(enabled);
+        self
     }
 
     /// 供离线安全策略单元测试构造指定权限/轮廓的模拟会话。
@@ -69,20 +88,62 @@ impl PipeClientAuthSession {
             is_same_user_process_sid: true,
             authorized: true,
             is_admin,
+            is_system: client_sid.eq_ignore_ascii_case("S-1-5-18"),
             last_error: 0,
             client_sid: client_sid.to_string(),
             user_profile_prefix: normalize_dir_prefix_lower(user_profile_prefix),
             users_root_prefix: normalize_dir_prefix_lower(users_root_prefix),
+            system_service_boundary_override: None,
         }
     }
 }
 
-/// 归一化目录前缀（统一小写、`\` 且末尾带 `\`）。
+/// 剥离 Win32 设备命名空间前缀（`\\?\`、`\\.\` 及对应 `UNC\` 变体，兼容 `/` 分隔符），零堆分配。
+#[inline]
+fn strip_win32_device_prefix(mut path: &str) -> (bool, &str) {
+    let mut prepend_unc_slashes = false;
+    loop {
+        let b = path.as_bytes();
+        let is_slash = |c: u8| c == b'\\' || c == b'/';
+        if b.len() >= 8
+            && is_slash(b[0])
+            && is_slash(b[1])
+            && (b[2] == b'?' || b[2] == b'.')
+            && is_slash(b[3])
+            && b[4..7].eq_ignore_ascii_case(b"unc")
+            && is_slash(b[7])
+        {
+            path = &path[8..];
+            prepend_unc_slashes = true;
+            continue;
+        }
+        if b.len() >= 4
+            && is_slash(b[0])
+            && is_slash(b[1])
+            && (b[2] == b'?' || b[2] == b'.')
+            && is_slash(b[3])
+        {
+            path = &path[4..];
+            continue;
+        }
+        break;
+    }
+    (prepend_unc_slashes, path)
+}
+
+/// 归一化目录前缀（剥离设备命名空间前缀、统一小写、`\` 且末尾带 `\`）。
 pub fn normalize_dir_prefix_lower(raw: &str) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    let mut norm: String = raw.chars().map(fold_path_char_lower).collect();
+    let (prepend_unc, stripped) = strip_win32_device_prefix(raw);
+    let mut norm = String::with_capacity(stripped.len() + if prepend_unc { 3 } else { 1 });
+    if prepend_unc {
+        norm.push_str(r"\\");
+    }
+    for ch in stripped.chars() {
+        norm.push(fold_path_char_lower(ch));
+    }
     while norm.len() > 3 && norm.ends_with('\\') {
         norm.pop();
     }
@@ -350,6 +411,8 @@ fn populate_isolation_metadata(session: &mut PipeClientAuthSession) {
     let sid_key = session.client_sid.to_ascii_uppercase();
     if let Some(tok) = session.token_raw() {
         session.is_admin = check_token_is_administrator(tok);
+        session.is_system = is_token_user_well_known_sid(tok, WinLocalSystemSid)
+            || session.client_sid.eq_ignore_ascii_case("S-1-5-18");
         if let Some(cached) = cached_user_profile_prefix_for_sid(&sid_key) {
             session.user_profile_prefix = cached;
             return;
@@ -369,6 +432,8 @@ fn populate_isolation_metadata(session: &mut PipeClientAuthSession) {
         }
     } else if session.is_same_user_process_sid {
         session.is_admin = check_current_process_is_administrator();
+        session.is_system = is_current_process_local_system()
+            || session.client_sid.eq_ignore_ascii_case("S-1-5-18");
         if let Some(cached) = cached_user_profile_prefix_for_sid(&sid_key) {
             session.user_profile_prefix = cached;
             return;
@@ -389,19 +454,23 @@ fn populate_isolation_metadata(session: &mut PipeClientAuthSession) {
     }
 }
 
-/// 零堆分配路径前缀比对（自动归一化 `/` -> `\` 与 ASCII/Unicode 大小写折叠）。
+/// 零堆分配路径前缀比对（自动剥离 `\\?\` / `\\?\UNC\` / `\\.\` 前缀并归一化 `/` -> `\` 与 ASCII/Unicode 大小写折叠）。
 fn strip_normalized_dir_prefix<'a>(full_path: &'a str, lower_prefix: &str) -> Option<&'a str> {
-    let mut path_chars = full_path.char_indices();
+    let (prepend_unc, effective_path) = strip_win32_device_prefix(full_path);
     let mut pref_chars = lower_prefix.chars();
+    if prepend_unc && (pref_chars.next() != Some('\\') || pref_chars.next() != Some('\\')) {
+        return None;
+    }
+    let mut path_chars = effective_path.char_indices();
     let mut end_byte = 0usize;
-    for pc in pref_chars.by_ref() {
+    for pc in pref_chars {
         let (idx, fc) = path_chars.next()?;
         if fold_path_char_lower(fc) != pc {
             return None;
         }
         end_byte = idx + fc.len_utf8();
     }
-    Some(&full_path[end_byte..])
+    Some(&effective_path[end_byte..])
 }
 
 /// 零堆分配单路径段与已小写目标段比对。
@@ -426,7 +495,7 @@ pub fn is_path_allowed_for_client(full_path: &str, auth: &PipeClientAuthSession)
     if !auth.authorized {
         return false;
     }
-    if auth.is_admin || auth.users_root_prefix.is_empty() {
+    if auth.is_privileged_admin_or_system() || auth.users_root_prefix.is_empty() {
         return true;
     }
     let Some(rest) = strip_normalized_dir_prefix(full_path, &auth.users_root_prefix) else {
@@ -577,7 +646,8 @@ pub fn authenticate_pipe_client_after_first_read(
         .is_ok()
     };
     let is_client_admin = check_token_is_administrator(thread_tok.raw());
-    if !is_client_admin && (!has_session_id || token_session_id == 0) {
+    let is_client_system = is_token_user_well_known_sid(thread_tok.raw(), WinLocalSystemSid);
+    if !(is_client_admin || is_client_system) && (!has_session_id || token_session_id == 0) {
         session.last_error = ERROR_ACCESS_DENIED.0;
         return session;
     }
@@ -801,4 +871,116 @@ pub fn is_sensitive_credential_path_external(raw_path: &str) -> bool {
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn privilege_and_system_boundary_helpers_work_consistently() {
+        let user = PipeClientAuthSession::synthetic_for_test(
+            "S-1-5-21-1-2-3-1001",
+            false,
+            r"C:\Users\",
+            r"C:\Users\Alice\",
+        );
+        assert!(!user.is_system);
+        assert!(!user.is_privileged_admin_or_system());
+        assert!(!user.is_system_service_boundary());
+        assert!(!is_path_allowed_for_client(
+            r"C:\Users\Bob\secret.txt",
+            &user
+        ));
+
+        let user_under_sys = user.with_system_service_boundary_for_test(true);
+        assert!(user_under_sys.is_system_service_boundary());
+        assert!(!user_under_sys.is_privileged_admin_or_system());
+
+        let admin = PipeClientAuthSession::synthetic_for_test(
+            "S-1-5-21-1-2-3-500",
+            true,
+            r"C:\Users\",
+            r"C:\Users\Admin\",
+        )
+        .with_system_service_boundary_for_test(true);
+        assert!(!admin.is_system);
+        assert!(admin.is_privileged_admin_or_system());
+        assert!(admin.is_system_service_boundary());
+        assert!(is_path_allowed_for_client(
+            r"C:\Users\Bob\secret.txt",
+            &admin
+        ));
+
+        let sys_client = PipeClientAuthSession::synthetic_for_test(
+            "S-1-5-18",
+            false,
+            r"C:\Users\",
+            r"C:\Windows\System32\config\systemprofile\",
+        )
+        .with_system_service_boundary_for_test(true);
+        assert!(sys_client.is_system);
+        assert!(sys_client.is_privileged_admin_or_system());
+        assert!(is_path_allowed_for_client(
+            r"C:\Users\Bob\secret.txt",
+            &sys_client
+        ));
+    }
+
+    #[test]
+    fn device_namespace_prefixes_cannot_bypass_user_isolation() {
+        let alice = PipeClientAuthSession::synthetic_for_test(
+            "S-1-5-21-1-2-3-1001",
+            false,
+            r"C:\Users\",
+            r"C:\Users\Alice\",
+        );
+        assert!(!is_path_allowed_for_client(
+            r"\\?\C:\Users\Bob\secret.txt",
+            &alice
+        ));
+        assert!(!is_path_allowed_for_client(
+            r"\\.\C:\Users\Bob\secret.txt",
+            &alice
+        ));
+        assert!(!is_path_allowed_for_client(
+            r"//?/c:/users/Bob/secret.txt",
+            &alice
+        ));
+        assert!(is_path_allowed_for_client(
+            r"\\?\C:\Users\Alice\notes.txt",
+            &alice
+        ));
+        assert!(is_path_allowed_for_client(
+            r"\\.\C:\Users\Public\shared.txt",
+            &alice
+        ));
+        assert!(is_path_allowed_for_client(
+            r"\\?\D:\Data\report.txt",
+            &alice
+        ));
+
+        let unc_alice = PipeClientAuthSession::synthetic_for_test(
+            "S-1-5-21-1-2-3-1002",
+            false,
+            r"\\fileserver\Users\",
+            r"\\fileserver\Users\Alice\",
+        );
+        assert!(!is_path_allowed_for_client(
+            r"\\?\UNC\fileserver\Users\Bob\secret.txt",
+            &unc_alice
+        ));
+        assert!(!is_path_allowed_for_client(
+            r"\\.\unc\fileserver\Users\Bob\secret.txt",
+            &unc_alice
+        ));
+        assert!(is_path_allowed_for_client(
+            r"\\?\UNC\fileserver\Users\Alice\notes.txt",
+            &unc_alice
+        ));
+        assert!(is_path_allowed_for_client(
+            r"\\?\UNC\fileserver\PublicShare\doc.txt",
+            &unc_alice
+        ));
+    }
 }

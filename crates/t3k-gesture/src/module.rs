@@ -16,7 +16,7 @@ use t3k_logging::t3k_info;
 
 use crate::action::GestureAction;
 use crate::constants::{
-    DEFAULT_NAMED_SHAPE_MATCH_THRESHOLD, GESTURE_CONFIG_POINTER, GESTURE_CONFIG_SCHEMA_VERSION,
+    DEFAULT_SHAPE_MATCH_THRESHOLD, GESTURE_CONFIG_POINTER, GESTURE_CONFIG_SCHEMA_VERSION,
     GESTURE_I18N_NAMESPACE, GESTURE_MODULE_ID, HOTCORNER_CONFIG_POINTER, MAX_CUSTOM_GESTURE_SHAPES,
     RPC_GESTURE_CANCEL_SCREEN_RECORD, RPC_GESTURE_DELETE_CUSTOM_SHAPE, RPC_GESTURE_EXPORT_PROFILE,
     RPC_GESTURE_GET_PROFILES, RPC_GESTURE_GET_SCOPE_RULES, RPC_GESTURE_GET_SETTINGS,
@@ -53,6 +53,16 @@ use crate::shapes::{
     format_shape_gesture_code, match_best_named_shape_template, normalize_raw_points_to_32,
     sanitize_custom_shape_id,
 };
+
+/// 一键「当前应用加入手势免打扰」操作结果（1:1 对齐 `v1.7.25` `QuickDisableAppResult::Status`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickDisableAppStatus {
+    Added,
+    Updated,
+    AlreadyDisabled,
+    ProtectedWindow,
+    UnknownWindow,
+}
 
 /// 手势引擎运行时配置与状态快照（与原版 `config.json` `/gesture` 节 1:1 字段对齐）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +118,8 @@ pub struct GestureSettingsSnapshot {
     pub web_search_engine: String,
     #[serde(default = "default_true")]
     pub replace_similar_tracks: bool,
+    #[serde(default)]
+    pub volume_feedback_sound: bool,
 }
 
 const fn default_true() -> bool {
@@ -153,7 +165,7 @@ impl Default for GestureSettingsSnapshot {
             screen_recording: false,
             trigger_mode: TriggerMode::RightOnly,
             min_segment_distance: 24,
-            shape_match_threshold: DEFAULT_NAMED_SHAPE_MATCH_THRESHOLD,
+            shape_match_threshold: DEFAULT_SHAPE_MATCH_THRESHOLD,
             enable_scribble_cancel: true,
             show_trail: true,
             trail_fade_enabled: true,
@@ -176,6 +188,7 @@ impl Default for GestureSettingsSnapshot {
             injected_mouse_policy: default_injected_mouse_policy(),
             web_search_engine: default_web_search_engine(),
             replace_similar_tracks: true,
+            volume_feedback_sound: false,
         }
     }
 }
@@ -189,6 +202,7 @@ pub struct GestureRuntimeEnvFlags {
 }
 
 type PersistHookFn = Arc<dyn Fn(&Value) + Send + Sync>;
+pub type HotCornerMonitorsProviderFn = Arc<dyn Fn() -> Vec<crate::hot_corner::MonitorRectInfo> + Send + Sync>;
 
 fn parse_trigger_mode_compat(v: &Value) -> Option<TriggerMode> {
     if let Ok(tm) = serde_json::from_value::<TriggerMode>(v.clone()) {
@@ -248,6 +262,7 @@ pub struct GestureSharedState {
     scope_engine: Arc<ScopeRuleEngine>,
     reinject_guard: Arc<ReinjectFailureGuard>,
     persist_hook: Mutex<Option<PersistHookFn>>,
+    hotcorner_monitors_provider: Mutex<Option<HotCornerMonitorsProviderFn>>,
     enabled_atomic: AtomicBool,
     paused_atomic: AtomicBool,
     pause_until_epoch_ms_atomic: AtomicU64,
@@ -268,6 +283,7 @@ impl GestureSharedState {
             scope_engine: Arc::new(ScopeRuleEngine::new()),
             reinject_guard: Arc::new(ReinjectFailureGuard::new()),
             persist_hook: Mutex::new(None),
+            hotcorner_monitors_provider: Mutex::new(None),
             enabled_atomic: AtomicBool::new(defaults.enabled),
             paused_atomic: AtomicBool::new(defaults.paused),
             pause_until_epoch_ms_atomic: AtomicU64::new(defaults.pause_until_epoch_ms),
@@ -278,6 +294,49 @@ impl GestureSharedState {
     /// 绑定持久化回写钩子：任意设置/规则/Profile 变更均实时落盘至 `ConfigStore` `/gesture`。
     pub fn set_persist_hook(&self, hook: PersistHookFn) {
         *self.persist_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// 绑定活跃显示器拓扑探针（供 `hotcorner.getSettings` 返回 `detectedMonitors`）。
+    pub fn set_hotcorner_monitors_provider(&self, provider: HotCornerMonitorsProviderFn) {
+        *self
+            .hotcorner_monitors_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(provider);
+    }
+
+    /// 采样已连接的显示器拓扑 JSON 数组（供 `hotcorner.getSettings` 返回 `detectedMonitors`）。
+    pub fn detected_monitors_json(&self) -> Vec<Value> {
+        let prov = self
+            .hotcorner_monitors_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(cb) = prov else {
+            return Vec::new();
+        };
+        cb().into_iter()
+            .map(|m| {
+                json!({
+                    "id": m.id,
+                    "deviceName": m.device_name,
+                    "displayName": m.display_name,
+                    "name": m.display_name,
+                    "index": m.index,
+                    "isPrimary": m.is_primary,
+                    "rect": {
+                        "x": m.rc_monitor.left,
+                        "y": m.rc_monitor.top,
+                        "w": m.rc_monitor.width(),
+                        "h": m.rc_monitor.height(),
+                        "left": m.rc_monitor.left,
+                        "top": m.rc_monitor.top,
+                        "right": m.rc_monitor.right,
+                        "bottom": m.rc_monitor.bottom,
+                    },
+                    "dpiScale": m.dpi_scale,
+                })
+            })
+            .collect()
     }
 
     /// 更新宿主环境状态标记（供 `gesture.getState` 向设置页回传）。
@@ -566,6 +625,122 @@ impl GestureSharedState {
         g.settings.paused = paused;
         g.settings.pause_until_epoch_ms = 0;
         self.sync_atomics(&g.settings);
+        self.bump_revision();
+    }
+
+    /// 切换会话级暂停状态（不修改持久化 `/gesture/enabled` 主开关），返回最新 `paused` 状态。
+    pub fn toggle_paused(&self) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let next = !g.settings.paused;
+        g.settings.paused = next;
+        g.settings.pause_until_epoch_ms = 0;
+        self.sync_atomics(&g.settings);
+        self.bump_revision();
+        next
+    }
+
+    /// 切换全屏手势直绘录制态（支持捕获完成或超时自动退出）。
+    pub fn set_screen_recording(&self, active: bool) {
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.settings.screen_recording == active {
+                return;
+            }
+            g.settings.screen_recording = active;
+        }
+        self.bump_revision();
+    }
+
+    /// 检查当前所有已启用预设中是否存在空白处左键双击 (`LDBL`) 规则。
+    pub fn has_any_enabled_empty_space_double_click(&self) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        crate::double_click::has_any_enabled_empty_space_double_click_preset(&g.profiles)
+    }
+
+    /// 为指定激活 Profile 计算 4/8 方向斜向识别提示掩码。
+    pub fn compute_profile_recognition_hints(
+        &self,
+        profile_name: Option<&str>,
+        required_prefix: &str,
+        trigger_mode: TriggerMode,
+    ) -> crate::recognizer::ProfileRecognitionHints {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let app_prof = profile_name.and_then(|n| g.profiles.get(n));
+        let def_prof = g.profiles.get("default");
+        let right_enabled = app_prof
+            .map(|p| p.get_trigger_state("right"))
+            .or_else(|| def_prof.map(|p| p.get_trigger_state("right")))
+            .unwrap_or(TriggerModeState::Enabled)
+            != TriggerModeState::Disabled;
+        let allow_bare = crate::input_policy::allows_bare_right_code_fallback(
+            required_prefix,
+            trigger_mode,
+            right_enabled,
+        );
+        crate::recognizer::compute_effective_profile_recognition_hints(
+            app_prof,
+            def_prof,
+            required_prefix,
+            allow_bare,
+        )
+    }
+
+    /// 将指定进程幂等写入 `/gesture/scopeRules` (`RuleEffect::Disable`) 并持久化落盘（1:1 对齐 `v1.7.25` 一键免打扰）。
+    pub fn disable_gestures_for_process(&self, process_name: &str) -> QuickDisableAppStatus {
+        let trimmed = process_name.trim();
+        if trimmed.is_empty() {
+            return QuickDisableAppStatus::UnknownWindow;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "explorer.exe"
+                | "shellexperiencehost.exe"
+                | "searchhost.exe"
+                | "startmenuexperiencehost.exe"
+                | "tools3000.exe"
+                | "tools3000_gpuihost.exe"
+                | "tools3000_overlay.exe"
+        ) {
+            return QuickDisableAppStatus::ProtectedWindow;
+        }
+
+        let mut rules = self.scope_engine.get_rules();
+        let mut status = QuickDisableAppStatus::Added;
+        if let Some(existing) = rules.iter_mut().find(|r| {
+            r.window_handle == 0
+                && r.window_class.trim().is_empty()
+                && r.window_title.trim().is_empty()
+                && r.process_name.eq_ignore_ascii_case(trimmed)
+        }) {
+            if existing.enabled && existing.effect == crate::scope_rule::RuleEffect::Disable {
+                return QuickDisableAppStatus::AlreadyDisabled;
+            }
+            existing.enabled = true;
+            existing.effect = crate::scope_rule::RuleEffect::Disable;
+            existing.profile_name.clear();
+            status = QuickDisableAppStatus::Updated;
+        } else {
+            rules.insert(
+                0,
+                ScopeRule {
+                    id: format!("quick_disable_{low}"),
+                    name: trimmed.to_string(),
+                    enabled: true,
+                    process_name: trimmed.to_string(),
+                    window_class: String::new(),
+                    window_title: String::new(),
+                    window_handle: 0,
+                    match_mode: crate::scope_rule::MatchMode::Exact,
+                    effect: crate::scope_rule::RuleEffect::Disable,
+                    profile_name: String::new(),
+                },
+            );
+        }
+        self.scope_engine.set_rules(rules);
+        self.bump_revision();
+        self.persist_now();
+        status
     }
 
     /// 若设置了 `ignoreNext`，原子递减计数并返回 `true` 以跳过本次手势。
@@ -805,6 +980,9 @@ fn apply_settings_patch_to_snapshot(
     }
     if let Some(v) = obj.get("replaceSimilarTracks").and_then(Value::as_bool) {
         s.replace_similar_tracks = v;
+    }
+    if let Some(v) = obj.get("volumeFeedbackSound").and_then(Value::as_bool) {
+        s.volume_feedback_sound = v;
     }
     if let Some(tm_val) = obj
         .get("triggerMode")
@@ -1111,10 +1289,12 @@ impl FeatureModule for GestureFeatureModule {
         {
             let shared = Arc::clone(&self.shared);
             router.register_fn(GESTURE_MODULE_ID, RPC_GESTURE_SAVE_CUSTOM_SHAPE, move |req| {
-                let raw_id = req.payload.get("id").and_then(Value::as_str).unwrap_or("shape");
-                let Some(id) = sanitize_custom_shape_id(raw_id) else {
-                    return Ok(json!({ "success": false, "error": "invalid shape id" }));
-                };
+                let explicit_id = req
+                    .payload
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let pts_arr = req
                     .payload
                     .get("points")
@@ -1124,35 +1304,57 @@ impl FeatureModule for GestureFeatureModule {
                 let Some(norm32) = normalize_raw_points_to_32(&pts_arr) else {
                     return Ok(json!({ "success": false, "error": "insufficient shape points" }));
                 };
-                let name = req
+                let raw_name = req
                     .payload
                     .get("name")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&id)
-                    .to_string();
-                let shape = CustomGestureShape {
-                    id: id.clone(),
-                    name,
-                    points: norm32.to_vec(),
-                    created_at: req
-                        .payload
-                        .get("createdAt")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0),
-                };
-                {
+                    .filter(|s| !s.is_empty());
+
+                let assigned_id = {
                     let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    g.custom_shapes.retain(|c| c.id != id);
+                    let id = if let Some(raw_id) = explicit_id {
+                        let Some(clean) = sanitize_custom_shape_id(raw_id) else {
+                            return Ok(json!({ "success": false, "error": "invalid shape id" }));
+                        };
+                        g.custom_shapes.retain(|c| c.id != clean);
+                        clean
+                    } else {
+                        let base = raw_name
+                            .and_then(sanitize_custom_shape_id)
+                            .unwrap_or_else(|| "shape".to_string());
+                        let mut seq = g.custom_shapes.len() + 1;
+                        let mut cand = format!("{base}_{seq}");
+                        while g.custom_shapes.iter().any(|c| c.id == cand) {
+                            seq += 1;
+                            cand = format!("{base}_{seq}");
+                        }
+                        cand
+                    };
                     if g.custom_shapes.len() >= MAX_CUSTOM_GESTURE_SHAPES {
                         return Ok(json!({ "success": false, "error": "custom shape limit reached" }));
                     }
+                    let final_name = raw_name.unwrap_or(&id).to_string();
+                    let shape = CustomGestureShape {
+                        id: id.clone(),
+                        name: final_name,
+                        points: norm32.to_vec(),
+                        created_at: req
+                            .payload
+                            .get("createdAt")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0),
+                    };
                     g.custom_shapes.push(shape);
-                }
+                    id
+                };
                 shared.bump_revision();
                 shared.persist_now();
-                Ok(json!({ "success": true, "id": id, "code": format_shape_gesture_code(&id) }))
+                Ok(json!({
+                    "success": true,
+                    "id": assigned_id,
+                    "code": format_shape_gesture_code(&assigned_id)
+                }))
             })?;
         }
 
@@ -1603,8 +1805,15 @@ impl FeatureModule for GestureFeatureModule {
         {
             let shared = Arc::clone(&self.shared);
             router.register_fn(GESTURE_MODULE_ID, RPC_HOTCORNER_GET_SETTINGS, move |_req| {
-                let g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-                Ok(g.hot_corner.to_settings_json())
+                let mut settings = {
+                    let g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    g.hot_corner.to_settings_json()
+                };
+                let detected = shared.detected_monitors_json();
+                if let Some(obj) = settings.as_object_mut() {
+                    obj.insert("detectedMonitors".to_string(), json!(detected));
+                }
+                Ok(settings)
             })?;
         }
         {
@@ -1612,7 +1821,7 @@ impl FeatureModule for GestureFeatureModule {
             router.register_fn(GESTURE_MODULE_ID, RPC_HOTCORNER_UPDATE_SETTINGS, move |req| {
                 {
                     let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    g.hot_corner.load_from_json(&req.payload);
+                    g.hot_corner.apply_patch_json(&req.payload);
                 }
                 shared.bump_revision();
                 shared.persist_now();
@@ -1746,5 +1955,143 @@ mod tests {
         assert!(shared.consume_ignore_next());
         assert!(shared.consume_ignore_next());
         assert!(!shared.consume_ignore_next());
+    }
+
+    #[test]
+    fn w4d_2d_hotcorner_incremental_ops_volume_feedback_and_unique_shape_ids() {
+        let shared = Arc::new(GestureSharedState::new());
+        shared.set_hotcorner_monitors_provider(Arc::new(|| {
+            vec![crate::hot_corner::MonitorRectInfo {
+                id: "DISPLAY#DEL#01".to_string(),
+                device_name: r"\\.\DISPLAY1".to_string(),
+                display_name: "Dell 4K".to_string(),
+                index: 1,
+                is_primary: true,
+                rc_monitor: crate::ScreenRect::new(0, 0, 1920, 1080),
+                dpi_scale: 1.5,
+            }]
+        }));
+        let module = GestureFeatureModule::with_shared_state(Arc::clone(&shared));
+        let mut reg = ModuleRegistry::new();
+        reg.register(Box::new(module)).unwrap();
+
+        // 1. volumeFeedbackSound 持久化读写
+        let g_upd = reg.dispatch_rpc(&RpcRequest {
+            method: RPC_GESTURE_UPDATE_SETTINGS.to_string(),
+            trace_id: "g-vol-1".to_string(),
+            payload: json!({ "volumeFeedbackSound": true }),
+        });
+        assert!(g_upd.ok && shared.settings_snapshot().volume_feedback_sound);
+
+        // 2. saveCustomShape 无 id 时自动分配互异 ID（绝不覆写首条）
+        let pts = json!([[0.0, 0.0], [50.0, 0.0], [50.0, 50.0], [0.0, 50.0]]);
+        let s1 = reg
+            .dispatch_rpc(&RpcRequest {
+                method: RPC_GESTURE_SAVE_CUSTOM_SHAPE.to_string(),
+                trace_id: "g-shape-1".to_string(),
+                payload: json!({ "name": "Square", "points": pts }),
+            })
+            .data
+            .unwrap();
+        let s2 = reg
+            .dispatch_rpc(&RpcRequest {
+                method: RPC_GESTURE_SAVE_CUSTOM_SHAPE.to_string(),
+                trace_id: "g-shape-2".to_string(),
+                payload: json!({ "name": "Square", "points": pts }),
+            })
+            .data
+            .unwrap();
+        assert_ne!(s1["id"], s2["id"]);
+
+        // 3. hotcorner.updateSettings RFC 7396 增量操作（绝不互相抹除）+ run/shell/lua + OpenSuperPanel=52
+        let u1 = reg.dispatch_rpc(&RpcRequest {
+            method: RPC_HOTCORNER_UPDATE_SETTINGS.to_string(),
+            trace_id: "hc-1".to_string(),
+            payload: json!({
+                "enabled": true,
+                "zoneUpdate": {
+                    "zone": "topRight",
+                    "trigger": "hover",
+                    "actionType": "builtin",
+                    "commandIndex": 52,
+                    "commandParam": "p1"
+                }
+            }),
+        });
+        assert!(u1.ok);
+        let u2 = reg.dispatch_rpc(&RpcRequest {
+            method: RPC_HOTCORNER_UPDATE_SETTINGS.to_string(),
+            trace_id: "hc-2".to_string(),
+            payload: json!({
+                "zoneUpdate": {
+                    "zone": "bottomLeft",
+                    "trigger": "leftClick",
+                    "actionType": "lua",
+                    "luaScript": "t3k.toast('hi')"
+                }
+            }),
+        });
+        assert!(u2.ok);
+        let u3 = reg.dispatch_rpc(&RpcRequest {
+            method: RPC_HOTCORNER_UPDATE_SETTINGS.to_string(),
+            trace_id: "hc-3".to_string(),
+            payload: json!({
+                "zoneBatchUpdate": {
+                    "zone": "topLeft",
+                    "triggers": {
+                        "hover": { "actionType": "run", "programPath": "notepad.exe" },
+                        "rightClick": { "actionType": "shell", "shellCommand": "echo ok" }
+                    }
+                }
+            }),
+        });
+        assert!(u3.ok);
+        let u4 = reg.dispatch_rpc(&RpcRequest {
+            method: RPC_HOTCORNER_UPDATE_SETTINGS.to_string(),
+            trace_id: "hc-4".to_string(),
+            payload: json!({
+                "monitorOverride": {
+                    "monitorId": "DISPLAY#DEL#01",
+                    "mode": "custom",
+                    "copyFromShared": true
+                }
+            }),
+        });
+        assert!(u4.ok);
+
+        let snap = reg
+            .dispatch_rpc(&RpcRequest {
+                method: RPC_HOTCORNER_GET_SETTINGS.to_string(),
+                trace_id: "hc-get".to_string(),
+                payload: json!({}),
+            })
+            .data
+            .unwrap();
+        assert_eq!(snap["enabled"], json!(true));
+        assert_eq!(snap["shared"]["topRight"]["hover"]["commandIndex"], json!(52));
+        assert_eq!(snap["shared"]["topRight"]["hover"]["commandParam"], json!("p1"));
+        assert_eq!(snap["shared"]["bottomLeft"]["leftClick"]["actionType"], json!("lua"));
+        assert_eq!(snap["shared"]["bottomLeft"]["leftClick"]["luaScript"], json!("t3k.toast('hi')"));
+        assert_eq!(snap["shared"]["topLeft"]["hover"]["actionType"], json!("run"));
+        assert_eq!(snap["shared"]["topLeft"]["rightClick"]["actionType"], json!("shell"));
+        assert_eq!(snap["monitors"]["DISPLAY#DEL#01"]["mode"], json!("custom"));
+        assert_eq!(snap["detectedMonitors"].as_array().unwrap().len(), 1);
+
+        // clearZone 仅清目标热区，绝不影响同级热区
+        let _ = reg.dispatch_rpc(&RpcRequest {
+            method: RPC_HOTCORNER_UPDATE_SETTINGS.to_string(),
+            trace_id: "hc-clear".to_string(),
+            payload: json!({ "clearZone": { "zone": "topLeft" } }),
+        });
+        let after_clear = reg
+            .dispatch_rpc(&RpcRequest {
+                method: RPC_HOTCORNER_GET_SETTINGS.to_string(),
+                trace_id: "hc-get2".to_string(),
+                payload: json!({}),
+            })
+            .data
+            .unwrap();
+        assert_eq!(after_clear["shared"]["topLeft"]["hover"]["actionType"], json!("none"));
+        assert_eq!(after_clear["shared"]["topRight"]["hover"]["commandIndex"], json!(52));
     }
 }

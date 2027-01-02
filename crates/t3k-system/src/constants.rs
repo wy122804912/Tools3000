@@ -109,3 +109,21 @@ pub const AUDIT_LOG_FILENAME: &str = "audit.jsonl";
 pub const AUDIT_DEFAULT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 /// 审计日志历史归档最大保留份数。
 pub const AUDIT_DEFAULT_MAX_BACKUPS: usize = 5;
+
+/// 自启动计划任务默认目录名与安全策略常量 (SSOT)。
+pub const AUTOSTART_TASK_FOLDER_NAME: &str = "Tools3000";
+pub const AUTOSTART_TEST_MODE_ENV: &str = "TOOLS3000_TEST_MODE";
+/// 开机自启注册表 Run 路径与值名（普通权限通道，Windows 任务管理器「启动应用」原生可见）。
+pub const AUTOSTART_HKCU_RUN_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Run";
+pub const AUTOSTART_HKCU_RUN_VALUE_NAME: &str = "Tools3000";
+/// Windows 10/11 任务管理器「启动应用」启用/禁用状态键路径。
+pub const AUTOSTART_STARTUP_APPROVED_RUN_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+/// 开机自启专属命令行标识（用于主宿主识别登录自启并执行两段式错峰调度）。
+pub const AUTOSTART_CLI_FLAG: &str = "--autostart";
+/// Task Scheduler 登录触发延迟（ISO-8601）：3 秒轻核入托盘，避开 Explorer 初始化峰值。
+pub const AUTOSTART_LOGON_DELAY_ISO8601: &str = "PT3S";
+pub const AUTOSTART_LOGON_DELAY_SECONDS: u32 = 3;
+/// 任务计划自定义 SDDL（已评审产品决策：允许当前交互用户非提权读取/管理自身任务）。
+pub const AUTOSTART_TASK_SDDL_EVERYONE_FA: &str = "D:(A;;FA;;;WD)";

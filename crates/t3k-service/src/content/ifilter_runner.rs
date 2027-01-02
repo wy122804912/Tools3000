@@ -40,7 +40,7 @@ use windows::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
@@ -825,18 +825,20 @@ fn spawn_isolated_worker(
 
     let try_launch = |tok: Option<HANDLE>| invoke(tok, true).or_else(|| invoke(tok, false));
 
-    // 路径 1：优先使用当前客户端模拟令牌转换为降权主令牌启动 Worker
-    let mut raw_thread_tok = HANDLE::default();
-    if unsafe {
-        OpenThreadToken(
-            GetCurrentThread(),
-            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_IMPERSONATE,
-            true,
-            &mut raw_thread_tok,
-        )
-        .is_ok()
-    } && let Some(thread_tok) = OwnedHandle::new(raw_thread_tok)
-    {
+    let open_thread_restricted = || -> Option<(OwnedHandle, OwnedHandle)> {
+        let mut raw_thread_tok = HANDLE::default();
+        if unsafe {
+            OpenThreadToken(
+                GetCurrentThread(),
+                TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_IMPERSONATE,
+                true,
+                &mut raw_thread_tok,
+            )
+            .is_err()
+        } {
+            return None;
+        }
+        let thread_tok = OwnedHandle::new(raw_thread_tok)?;
         let mut raw_primary = HANDLE::default();
         if unsafe {
             DuplicateTokenEx(
@@ -847,32 +849,28 @@ fn spawn_isolated_worker(
                 TokenPrimary,
                 &mut raw_primary,
             )
-            .is_ok()
-        } && let Some(primary) = OwnedHandle::new(raw_primary)
-        {
-            let mut raw_restricted = HANDLE::default();
-            let restricted = unsafe {
-                CreateRestrictedToken(
-                    primary.raw(),
-                    DISABLE_MAX_PRIVILEGE,
-                    None,
-                    None,
-                    None,
-                    &mut raw_restricted,
-                )
-                .ok()
-                .and_then(|()| OwnedHandle::new(raw_restricted))
-            };
-            let eff_tok = restricted.as_ref().unwrap_or(&primary).raw();
-            let _revert = ScopedRevertToSelfGuard::new(thread_tok.raw());
-            if let Some((hp, ht)) = try_launch(Some(eff_tok)) {
-                return Some((hp, ht, true));
-            }
+            .is_err()
+        } {
+            return None;
         }
-    }
+        let primary = OwnedHandle::new(raw_primary)?;
+        let mut raw_restricted = HANDLE::default();
+        unsafe {
+            CreateRestrictedToken(
+                primary.raw(),
+                DISABLE_MAX_PRIVILEGE,
+                None,
+                None,
+                None,
+                &mut raw_restricted,
+            )
+            .ok()?;
+        }
+        let restricted = OwnedHandle::new(raw_restricted)?;
+        Some((thread_tok, restricted))
+    };
 
-    // 路径 2：LocalSystem 降权受限令牌启动且关闭路径回退
-    if is_current_process_local_system() {
+    let open_process_restricted = || -> Option<OwnedHandle> {
         let mut raw_proc_tok = HANDLE::default();
         if unsafe {
             OpenProcessToken(
@@ -880,27 +878,62 @@ fn spawn_isolated_worker(
                 TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY,
                 &mut raw_proc_tok,
             )
-            .is_ok()
-        } && let Some(proc_tok) = OwnedHandle::new(raw_proc_tok)
-        {
-            let mut raw_restricted = HANDLE::default();
-            if unsafe {
-                CreateRestrictedToken(
-                    proc_tok.raw(),
-                    DISABLE_MAX_PRIVILEGE,
-                    None,
-                    None,
-                    None,
-                    &mut raw_restricted,
-                )
-                .is_ok()
-            } && let Some(restricted) = OwnedHandle::new(raw_restricted)
-                && let Some((hp, ht)) = try_launch(Some(restricted.raw()))
-            {
-                return Some((hp, ht, false));
-            }
+            .is_err()
+        } {
+            return None;
         }
-        return try_launch(None).map(|(hp, ht)| (hp, ht, false));
+        let proc_tok = OwnedHandle::new(raw_proc_tok)?;
+        let mut raw_restricted = HANDLE::default();
+        unsafe {
+            CreateRestrictedToken(
+                proc_tok.raw(),
+                DISABLE_MAX_PRIVILEGE,
+                None,
+                None,
+                None,
+                &mut raw_restricted,
+            )
+            .ok()?;
+        }
+        OwnedHandle::new(raw_restricted)
+    };
+
+    launch_worker_with_policy(
+        is_current_process_local_system(),
+        open_thread_restricted,
+        open_process_restricted,
+        try_launch,
+    )
+}
+
+fn launch_worker_with_policy<FOpenThread, FOpenProcessRestricted, FLaunch>(
+    is_local_system: bool,
+    open_thread_restricted: FOpenThread,
+    open_process_restricted: FOpenProcessRestricted,
+    mut try_launch: FLaunch,
+) -> Option<(OwnedHandle, OwnedHandle, bool)>
+where
+    FOpenThread: FnOnce() -> Option<(OwnedHandle, OwnedHandle)>,
+    FOpenProcessRestricted: FnOnce() -> Option<OwnedHandle>,
+    FLaunch: FnMut(Option<HANDLE>) -> Option<(OwnedHandle, OwnedHandle)>,
+{
+    // 路径 1：优先使用当前客户端模拟令牌转换为降权受限主令牌启动 Worker（绝不回退未降权主令牌）
+    if let Some((thread_tok, restricted)) = open_thread_restricted() {
+        let _revert = ScopedRevertToSelfGuard::new(thread_tok.raw());
+        if let Some((hp, ht)) = try_launch(Some(restricted.raw())) {
+            return Some((hp, ht, true));
+        }
+    }
+
+    // 路径 2：LocalSystem 安全边界必须使用降权受限令牌启动且关闭路径回退；
+    // 若获取或拉起降权令牌失败，强制 Fail-Closed 拒绝派生（严禁回退完整 NT AUTHORITY\SYSTEM）。
+    if is_local_system {
+        if let Some(restricted) = open_process_restricted()
+            && let Some((hp, ht)) = try_launch(Some(restricted.raw()))
+        {
+            return Some((hp, ht, false));
+        }
+        return None;
     }
 
     // 路径 3：非 SYSTEM 同用户便携模式
@@ -1087,11 +1120,7 @@ fn load_query_dll_in_worker_only() -> Option<windows::Win32::Foundation::HMODULE
         return None;
     }
     let dll_name = to_wide_null("query.dll");
-    unsafe {
-        LoadLibraryExW(PCWSTR(dll_name.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
-            .or_else(|_| LoadLibraryW(PCWSTR(dll_name.as_ptr())))
-            .ok()
-    }
+    unsafe { LoadLibraryExW(PCWSTR(dll_name.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok() }
 }
 
 /// 统一排空已绑定的 `IFilter` COM 接口正文（对照 `WindowsIFilterExtractor.cpp::drainInitializedIFilter`）。
@@ -1278,4 +1307,86 @@ fn try_load_ifilter_in_worker_only(file_path: &str, deadline_tick: u64) -> Optio
     // SAFETY: LoadIFilter 成功返回拥有 1 次引用计数的 IFilter COM 接口指针。
     let filter: IFilter = unsafe { <IFilter as Interface>::from_raw(raw_unk) };
     drain_ifilter_text(&filter, deadline_tick)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Threading::CreateEventW;
+
+    fn make_dummy_handle() -> OwnedHandle {
+        let h = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.unwrap();
+        OwnedHandle::new(h).unwrap()
+    }
+
+    #[test]
+    fn local_system_boundary_is_fail_closed_when_demoted_token_unavailable() {
+        let mut unrestricted_called = false;
+        let launched = launch_worker_with_policy(
+            true,
+            || None,
+            || None,
+            |tok| {
+                if tok.is_none() {
+                    unrestricted_called = true;
+                }
+                Some((make_dummy_handle(), make_dummy_handle()))
+            },
+        );
+        assert!(launched.is_none());
+        assert!(
+            !unrestricted_called,
+            "LocalSystem boundary must never fall back to unrestricted CreateProcessW"
+        );
+    }
+
+    #[test]
+    fn local_system_boundary_is_fail_closed_when_restricted_launch_fails() {
+        let mut unrestricted_called = false;
+        let mut restricted_called = false;
+        let launched = launch_worker_with_policy(
+            true,
+            || None,
+            || Some(make_dummy_handle()),
+            |tok| {
+                if tok.is_none() {
+                    unrestricted_called = true;
+                    Some((make_dummy_handle(), make_dummy_handle()))
+                } else {
+                    restricted_called = true;
+                    None
+                }
+            },
+        );
+        assert!(launched.is_none());
+        assert!(restricted_called);
+        assert!(
+            !unrestricted_called,
+            "LocalSystem boundary must refuse fallback to SYSTEM CreateProcessW when CreateProcessAsUserW fails"
+        );
+    }
+
+    #[test]
+    fn non_system_portable_mode_allows_same_user_create_process() {
+        let mut called_without_token = false;
+        let launched = launch_worker_with_policy(
+            false,
+            || None,
+            || None,
+            |tok| {
+                assert!(tok.is_none());
+                called_without_token = true;
+                Some((make_dummy_handle(), make_dummy_handle()))
+            },
+        );
+        let (_, _, allow_path_fallback) = launched.expect("portable mode should launch");
+        assert!(called_without_token);
+        assert!(allow_path_fallback);
+    }
+
+    #[test]
+    fn query_dll_cannot_be_loaded_outside_ifilter_worker() {
+        assert!(!is_inside_ifilter_worker_process());
+        assert!(load_query_dll_in_worker_only().is_none());
+    }
 }

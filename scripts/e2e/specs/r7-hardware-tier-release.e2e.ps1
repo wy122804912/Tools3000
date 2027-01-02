@@ -9,7 +9,7 @@
 # @t3k-e2e-depends: t3k-app, t3k-system, t3k-graphics, t3k-overlay-host, tools3000_gpui_host
 # @t3k-e2e-paths: crates/t3k-system, crates/t3k-graphics, crates/t3k-app/src/composition.rs, crates/t3k-app/src/settings_compat_rpc.rs, crates/t3k-overlay-host/src/overlays/gesture_hotzone, src/ui_gpui/gpui_host/src/views/settings_system/performance.rs, scripts/e2e/specs/r7-hardware-tier-release.e2e.ps1
 # @t3k-e2e-desktop: exclusive
-# @t3k-e2e-desc: R7 域8：验证主设置页性能与材质热切、TOOLS3000_TEST_SIMULATE_RAM_GB=8/16/32 三档释放时序与 GPU 引用计数归0探针及 keep_warm 存活
+# @t3k-e2e-desc: R7 域8：验证主设置页性能与材质热切、TOOLS3000_TEST_SIMULATE_RAM_GB=8/16/32 三档 L1 表面显存释放时序（保活核心 GPU 设备壳）与 keep_warm 存活
 # -----------------------------------------------------------------------------
 
 function Invoke-T3kE2ESpec {
@@ -59,8 +59,8 @@ function Invoke-T3kE2ESpec {
     }
     Write-Host "[OK] 材质切换 (solid / warm / acrylic) 实机渲染全部通过"
 
-    # 3. 验证 TOOLS3000_TEST_SIMULATE_RAM_GB=8|16|32 三档阶梯设备释放与 keep_warm 进程壳存活
-    Write-Host "[3/3] 域8/R1：实测 TOOLS3000_TEST_SIMULATE_RAM_GB=8/16/32 三档设备释放与 GPU 引用归0..."
+    # 3. 验证 TOOLS3000_TEST_SIMULATE_RAM_GB=8|16|32 三档阶梯 L1 表面显存释放（保活核心 GPU 设备壳）与 keep_warm 进程壳存活
+    Write-Host "[3/3] 域8/R1：实测 TOOLS3000_TEST_SIMULATE_RAM_GB=8/16/32 三档 L1 表面显存释放与 keep_warm 存活..."
     $tierSpecs = @(
         @{ RamGb = "8";  ExpectedSec = 15; WaitSec = 21; ExpectedTier = "constrained" },
         @{ RamGb = "16"; ExpectedSec = 25; WaitSec = 31; ExpectedTier = "balanced" },
@@ -179,37 +179,42 @@ function Invoke-T3kE2ESpec {
             $maxPollSec = $spec.ExpectedSec + 10
             $pollSw = [System.Diagnostics.Stopwatch]::StartNew()
             $hasTierMatch = $false
-            $hasZeroRefProbe = $false
+            $hasL1SurfaceTrim = $false
             $combinedTxt = ""
-            # 先等待至预期阈值时间附近（避免无效高频读盘），再在 +10s 宽限窗口内每 400ms 轮询确认释放探针
+            # 51600a15 两级 GPU 闲置释放契约：L1（8GB=15s / 16GB=25s / 32GB+=45s）执行表面显存归零并保活核心 GPU 设备壳；L2（90s）才销毁设备壳
+            # 先等待至预期阈值时间附近（避免无效高频读盘），再在 +10s 宽限窗口内每 400ms 轮询确认 L1 释放探针
             $preWaitSec = [Math]::Max(1, $spec.ExpectedSec - 1)
             Start-Sleep -Seconds $preWaitSec
             while ($pollSw.Elapsed.TotalSeconds -le $maxPollSec) {
                 $combinedTxt = & $readCombinedTierLogs
                 $hasTierMatch = $combinedTxt -match ("(?i)tier=" + $spec.ExpectedTier + "\s+overlay_idle_release_ms=" + $expectedMs)
-                $hasZeroRefProbe = ($combinedTxt -match "SharedGpuContext released devices.*has_live_devices=false.*all_zero=true") -and ($combinedTxt -match "GestureRenderEngine stage-2 release:.*gpu_devices_zeroed=true")
-                if ($hasTierMatch -and $hasZeroRefProbe) { break }
+                $hasL1SurfaceTrim = ($combinedTxt -match "surface_host L1 surface trim:\s*gpu_devices_kept_warm=true") -and
+                    ($combinedTxt -match ("P3 全部浮层关闭且空闲达\s*" + $expectedMs + "ms：已执行 L1 表面显存归零并保活核心 GPU 设备壳"))
+                if ($hasTierMatch -and $hasL1SurfaceTrim) { break }
                 Start-Sleep -Milliseconds 400
             }
+            $elapsedAfterFade = $pollSw.Elapsed.TotalSeconds
 
             # 1) 验证进程壳 keep_warm 依然存活
             $aliveAfter = Get-Process -Id $overlayPid -ErrorAction SilentlyContinue
             Assert-T3kCondition -Condition ($null -ne $aliveAfter -and -not $aliveAfter.HasExited) -Message "[3/3] RAM=$($spec.RamGb)GB 超时后 Tools3000_Overlay.exe 意外退出（违反 keep_warm 进程壳常驻契约）！"
 
             $memAfter = [T3kE2EWin32]::GetProcessMemoryMb([uint32]$overlayPid)
-            Write-Host ("[INFO] [Tier {0}GB] After Priv={1}MB (elapsed={2:N1}s after fade) | tierMatch={3} | zeroRefProbe={4}" -f $spec.RamGb, $memAfter[0], $pollSw.Elapsed.TotalSeconds, $hasTierMatch, $hasZeroRefProbe)
+            Write-Host ("[INFO] [Tier {0}GB] After Priv={1}MB (elapsed={2:N1}s after fade) | tierMatch={3} | l1SurfaceTrim={4}" -f $spec.RamGb, $memAfter[0], $elapsedAfterFade, $hasTierMatch, $hasL1SurfaceTrim)
             Assert-T3kCondition -Condition ($hasTierMatch) -Message "[3/3] RAM=$($spec.RamGb)GB 未命中预期硬件分档参数 (tier=$($spec.ExpectedTier), ms=$expectedMs)！"
-            Assert-T3kCondition -Condition ($hasZeroRefProbe) -Message "[3/3] RAM=$($spec.RamGb)GB 在 $($maxPollSec)s 内未观测到 SharedGpuContext all_zero=true 与 GestureRenderEngine stage-2 gpu_devices_zeroed=true 探针日志！"
+            Assert-T3kCondition -Condition ($hasL1SurfaceTrim) -Message "[3/3] RAM=$($spec.RamGb)GB 在 $($maxPollSec)s 内未观测到 L1 表面显存释放探针 (surface_host L1 surface trim: gpu_devices_kept_warm=true 与 已执行 L1 表面显存归零并保活核心 GPU 设备壳)！"
+            Assert-T3kCondition -Condition ($elapsedAfterFade -le $maxPollSec) -Message "[3/3] RAM=$($spec.RamGb)GB L1 释放耗时超出精度上限 ($([Math]::Round($elapsedAfterFade, 2))s > ${maxPollSec}s)！"
 
             $tierReport.Add([pscustomobject]@{
-                ramGb        = [int]$spec.RamGb
-                expectedSec  = $spec.ExpectedSec
-                overlayPid   = $overlayPid
+                ramGb         = [int]$spec.RamGb
+                expectedSec   = $spec.ExpectedSec
+                elapsedSec    = [Math]::Round($elapsedAfterFade, 2)
+                overlayPid    = $overlayPid
                 keepWarmAlive = $true
-                activePrivMB = $memActive[0]
-                afterPrivMB  = $memAfter[0]
-                tierMatched  = $hasTierMatch
-                zeroRefProbe = $hasZeroRefProbe
+                activePrivMB  = $memActive[0]
+                afterPrivMB   = $memAfter[0]
+                tierMatched   = $hasTierMatch
+                l1SurfaceTrim = $hasL1SurfaceTrim
             }) | Out-Null
         } finally {
             if ($gestForm) { try { $gestForm.Dispose() } catch {} }
@@ -226,5 +231,5 @@ function Invoke-T3kE2ESpec {
 
     $tierJsonPath = Join-Path $artDir "hardware_tier_release_report.json"
     [System.IO.File]::WriteAllText($tierJsonPath, ($tierReport | ConvertTo-Json -Depth 4), [System.Text.UTF8Encoding]::new($false))
-    Write-Host "[OK] R7 域8 (硬件分档治理 + 材质热切 + GPU 引用计数归0) 全部通过！"
+    Write-Host "[OK] R7 域8 (硬件分档治理 + 材质热切 + L1 表面显存释放) 全部通过！"
 }

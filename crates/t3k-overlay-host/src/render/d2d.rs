@@ -22,14 +22,18 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_FACTORY_OPTIONS,
-    D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES,
+    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
     D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
-    ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    ID2D1Bitmap, ID2D1Bitmap1, ID2D1DCRenderTarget, ID2D1DeviceContext, ID2D1Factory,
+    ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC,
@@ -41,7 +45,14 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISurface, IDXGISwapChain1,
+};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject,
@@ -665,18 +676,216 @@ impl SharedGraphics {
     }
 }
 
-/// 兼容 `DwmRegisterThumbnail` 与 3x ClearType 的不透明 `ID2D1HwndRenderTarget` 表面：
-/// - 像素格式固定为 `DXGI_FORMAT_B8G8R8A8_UNORM + D2D1_ALPHA_MODE_IGNORE`；
-/// - 启动读取 `RuntimeCapabilitiesHub::global().snapshot().render_tier`：`SoftwareWarp` 直接走软件渲染；
-/// - 硬件目标创建失败或运行期遇 `D2DERR_RECREATE_TARGET` 硬件重建失败时自动无损降级至 `SOFTWARE`；
-/// - 持有单个复用 `ID2D1SolidColorBrush`，通过 `SetColor` 零 COM 分配完成整帧绘制。
+/// DirectComposition 硬件合成子后端（严格按「子资源 -> 父设备」顺序声明，保证逆序归零 COM 引用）。
+struct DCompHwndBackend {
+    target_bitmap: Option<ID2D1Bitmap1>,
+    d2d_context: ID2D1DeviceContext,
+    visual: IDCompositionVisual,
+    _dcomp_target: IDCompositionTarget,
+    swap_chain: IDXGISwapChain1,
+    dcomp_dev: IDCompositionDevice,
+    gpu_generation: u64,
+    translucent: bool,
+}
+
+impl DCompHwndBackend {
+    fn try_create(
+        hwnd: HWND,
+        pixel_w: u32,
+        pixel_h: u32,
+        dpi: u32,
+        translucent: bool,
+    ) -> Result<Self, String> {
+        let gpu = t3k_graphics::SharedGpuContext::global();
+        let bundle = gpu
+            .acquire_d2d_device()
+            .map_err(|e| format!("acquire_d2d_device failed: {e}"))?;
+        let dcomp_dev = gpu
+            .acquire_dcomposition_device()
+            .map_err(|e| format!("acquire_dcomposition_device failed: {e}"))?;
+        let gpu_generation = gpu.device_generation();
+
+        let dxgi_alpha = if translucent {
+            DXGI_ALPHA_MODE_PREMULTIPLIED
+        } else {
+            DXGI_ALPHA_MODE_IGNORE
+        };
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: pixel_w.max(1),
+            Height: pixel_h.max(1),
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: dxgi_alpha,
+            Flags: 0,
+        };
+        let swap_chain = unsafe {
+            bundle
+                .dxgi_factory
+                .CreateSwapChainForComposition(&bundle.d3d_device, &desc, None)
+                .map_err(|e| format!("CreateSwapChainForComposition failed: {e}"))?
+        };
+        // 关键：topmost = false，使 DwmRegisterThumbnail 实时预览始终合成在 DComp 客户区之上，
+        // 同时保持 MARGINS(0,0,0,0) 透出 Win11 硬件 Mica/MicaAlt/Acrylic 并彻底杜绝顶部强调色条带！
+        let dcomp_target = unsafe {
+            dcomp_dev
+                .CreateTargetForHwnd(hwnd, false)
+                .map_err(|e| format!("CreateTargetForHwnd(topmost=false) failed: {e}"))?
+        };
+        let visual = unsafe {
+            dcomp_dev
+                .CreateVisual()
+                .map_err(|e| format!("CreateVisual failed: {e}"))?
+        };
+        unsafe {
+            visual
+                .SetContent(&swap_chain)
+                .map_err(|e| format!("Visual::SetContent failed: {e}"))?;
+            dcomp_target
+                .SetRoot(&visual)
+                .map_err(|e| format!("Target::SetRoot failed: {e}"))?;
+            dcomp_dev
+                .Commit()
+                .map_err(|e| format!("DComp::Commit failed: {e}"))?;
+        }
+        let d2d_context = unsafe {
+            bundle
+                .d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .map_err(|e| format!("CreateDeviceContext failed: {e}"))?
+        };
+        let target_bitmap = Self::bind_backbuffer(&swap_chain, &d2d_context, translucent, dpi)?;
+        Ok(Self {
+            target_bitmap: Some(target_bitmap),
+            d2d_context,
+            visual,
+            _dcomp_target: dcomp_target,
+            swap_chain,
+            dcomp_dev,
+            gpu_generation,
+            translucent,
+        })
+    }
+
+    fn bind_backbuffer(
+        swap_chain: &IDXGISwapChain1,
+        d2d_context: &ID2D1DeviceContext,
+        translucent: bool,
+        dpi: u32,
+    ) -> Result<ID2D1Bitmap1, String> {
+        let surface: IDXGISurface = unsafe {
+            swap_chain
+                .GetBuffer(0)
+                .map_err(|e| format!("SwapChain::GetBuffer(0) failed: {e}"))?
+        };
+        let d2d_alpha = if translucent {
+            D2D1_ALPHA_MODE_PREMULTIPLIED
+        } else {
+            D2D1_ALPHA_MODE_IGNORE
+        };
+        let safe_dpi = dpi.max(96) as f32;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: d2d_alpha,
+            },
+            dpiX: safe_dpi,
+            dpiY: safe_dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let bmp = unsafe {
+            d2d_context
+                .CreateBitmapFromDxgiSurface(&surface, Some(&props))
+                .map_err(|e| format!("CreateBitmapFromDxgiSurface failed: {e}"))?
+        };
+        unsafe {
+            d2d_context.SetTarget(&bmp);
+            d2d_context.SetDpi(safe_dpi, safe_dpi);
+        }
+        Ok(bmp)
+    }
+
+    fn resize(&mut self, pixel_w: u32, pixel_h: u32, dpi: u32) -> Result<(), String> {
+        // 严守 DXGI ResizeBuffers 铁律：必须先解绑并释放 BackBuffer 引用，否则必报 DXGI_ERROR_INVALID_CALL
+        unsafe {
+            self.d2d_context.SetTarget(None);
+        }
+        self.target_bitmap = None;
+        unsafe {
+            self.swap_chain
+                .ResizeBuffers(
+                    2,
+                    pixel_w.max(1),
+                    pixel_h.max(1),
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
+                )
+                .map_err(|e| format!("SwapChain::ResizeBuffers failed: {e}"))?;
+        }
+        let bmp = Self::bind_backbuffer(&self.swap_chain, &self.d2d_context, self.translucent, dpi)?;
+        self.target_bitmap = Some(bmp);
+        unsafe {
+            let _ = self.visual.SetContent(&self.swap_chain);
+            let _ = self.dcomp_dev.Commit();
+        }
+        Ok(())
+    }
+
+    fn set_dpi(&self, dpi: u32) {
+        let d = dpi.max(96) as f32;
+        unsafe {
+            self.d2d_context.SetDpi(d, d);
+        }
+    }
+
+    fn as_render_target(&self) -> Result<ID2D1RenderTarget, String> {
+        self.d2d_context
+            .cast()
+            .map_err(|e| format!("cast ID2D1DeviceContext -> ID2D1RenderTarget failed: {e}"))
+    }
+
+    fn present(&self) -> Result<(), windows::core::Error> {
+        unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)).ok() }
+    }
+}
+
+impl Drop for DCompHwndBackend {
+    fn drop(&mut self) {
+        unsafe {
+            self.d2d_context.SetTarget(None);
+        }
+        self.target_bitmap = None;
+    }
+}
+
+enum HwndSurfaceBackend {
+    DirectComposition(DCompHwndBackend),
+    LegacyHwnd(ID2D1HwndRenderTarget),
+}
+
+/// 兼容 `DwmRegisterThumbnail`、Win11 硬件五档材质零绿条透出与 3x ClearType 的通用原生窗口渲染表面：
+/// - 硬件 DComp 窗口 (`WS_EX_NOREDIRECTIONBITMAP`)：采用 `DirectComposition` + `CreateSwapChainForComposition`
+///   (`CreateTargetForHwnd(hwnd, false)` + `MARGINS{0,0,0,0}`)，彻底根除 `MARGINS(-1)` 诱发的系统强调色顶部标题栏条带，
+///   同时在实底材质下用 `ALPHA_MODE_IGNORE` 解锁 3x ClearType、半透明材质下用 `ALPHA_MODE_PREMULTIPLIED` 透出真实云母/亚克力；
+/// - 降级/无头/Win10/WARP 窗口：无缝使用不透明 `ID2D1HwndRenderTarget` (`ALPHA_MODE_IGNORE`)，零业务感知；
+/// - 持有单个复用 `ID2D1SolidColorBrush`，并自动检测全局 `SharedGpuContext` 设备代次变更与 `D2DERR_RECREATE_TARGET` 零损重建。
 pub struct HwndRenderSurface {
     hwnd: HWND,
-    target: Option<ID2D1HwndRenderTarget>,
+    backend: Option<HwndSurfaceBackend>,
     brush: Option<ID2D1SolidColorBrush>,
     pixel_w: u32,
     pixel_h: u32,
     dpi: u32,
+    use_dcomp: bool,
+    translucent: bool,
     force_software: bool,
     bitmap_epoch: u64,
 }
@@ -684,16 +893,41 @@ pub struct HwndRenderSurface {
 impl HwndRenderSurface {
     pub fn new(hwnd: HWND, pixel_w: u32, pixel_h: u32, dpi: u32) -> Self {
         let tier = RuntimeCapabilitiesHub::global().snapshot().render_tier;
+        let use_dcomp = crate::dcomp_surface::is_hwnd_dcomp_noredir(hwnd);
         Self {
             hwnd,
-            target: None,
+            backend: None,
             brush: None,
             pixel_w: pixel_w.max(1),
             pixel_h: pixel_h.max(1),
             dpi: dpi.max(96),
+            use_dcomp,
+            translucent: false,
             force_software: matches!(tier, RenderTier::SoftwareWarp),
             bitmap_epoch: 0,
         }
+    }
+
+    /// 热切换不透明 (`ALPHA_MODE_IGNORE`) 与预乘透明 (`ALPHA_MODE_PREMULTIPLIED`) 表面模式；
+    /// 仅在模式变化时释放重建渲染目标并递增 `bitmap_epoch`（确保零闪烁与图标位图自动重传）。
+    pub fn set_translucent(&mut self, translucent: bool) {
+        let effective = translucent && self.use_dcomp;
+        if self.translucent != effective {
+            self.translucent = effective;
+            self.release();
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn is_translucent(&self) -> bool {
+        self.translucent
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn uses_dcomp(&self) -> bool {
+        self.use_dcomp
     }
 
     #[inline]
@@ -733,35 +967,70 @@ impl HwndRenderSurface {
         self.pixel_w = w;
         self.pixel_h = h;
         self.dpi = d;
-        if let Some(ref rt) = self.target {
-            if dpi_changed {
-                unsafe {
-                    rt.SetDpi(d as f32, d as f32);
+        let mut need_release = false;
+        match self.backend.as_mut() {
+            Some(HwndSurfaceBackend::DirectComposition(dc)) => {
+                if size_changed {
+                    if dc.resize(w, h, d).is_err() {
+                        need_release = true;
+                    }
+                } else if dpi_changed {
+                    dc.set_dpi(d);
                 }
             }
-            if size_changed {
-                let sz = D2D_SIZE_U {
-                    width: w,
-                    height: h,
-                };
-                if unsafe { rt.Resize(&sz) }.is_err() {
-                    self.release();
+            Some(HwndSurfaceBackend::LegacyHwnd(rt)) => {
+                if dpi_changed {
+                    unsafe {
+                        rt.SetDpi(d as f32, d as f32);
+                    }
+                }
+                if size_changed {
+                    let sz = D2D_SIZE_U {
+                        width: w,
+                        height: h,
+                    };
+                    if unsafe { rt.Resize(&sz) }.is_err() {
+                        need_release = true;
+                    }
                 }
             }
+            None => {}
+        }
+        if need_release {
+            self.release();
         }
     }
 
-    /// 彻底释放 COM RenderTarget 与复用画刷（冷态 purge 或窗口隐藏/销毁时归还显存）
+    /// 彻底释放 COM RenderTarget/SwapChain 与复用画刷（冷态 purge 或窗口隐藏/销毁时归还显存）
     pub fn release(&mut self) {
         self.brush = None;
-        self.target = None;
+        self.backend = None;
         self.bitmap_epoch = self.bitmap_epoch.wrapping_add(1);
     }
 
     fn create_target_internal(
         &mut self,
         gfx: &SharedGraphics,
-    ) -> Result<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush), String> {
+    ) -> Result<(ID2D1RenderTarget, ID2D1SolidColorBrush), String> {
+        if self.use_dcomp {
+            let dc = DCompHwndBackend::try_create(
+                self.hwnd,
+                self.pixel_w,
+                self.pixel_h,
+                self.dpi,
+                self.translucent,
+            )?;
+            let rt = dc.as_render_target()?;
+            let brush = unsafe {
+                rt.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)
+                    .map_err(|e| format!("CreateSolidColorBrush(DComp) failed: {e}"))?
+            };
+            self.bitmap_epoch = self.bitmap_epoch.wrapping_add(1);
+            self.backend = Some(HwndSurfaceBackend::DirectComposition(dc));
+            self.brush = Some(brush.clone());
+            return Ok((rt, brush));
+        }
+
         let tier = RuntimeCapabilitiesHub::global().snapshot().render_tier;
         let primary_type = resolve_hwnd_target_type(tier, self.force_software);
 
@@ -803,37 +1072,43 @@ impl HwndRenderSurface {
             }
         };
 
+        let rt: ID2D1RenderTarget = target
+            .cast()
+            .map_err(|e| format!("cast HwndRenderTarget failed: {e}"))?;
         let brush = unsafe {
-            let base: ID2D1RenderTarget = target
-                .cast()
-                .map_err(|e| format!("cast HwndRenderTarget failed: {e}"))?;
-            base.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)
+            rt.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)
                 .map_err(|e| format!("CreateSolidColorBrush failed: {e}"))?
         };
         self.bitmap_epoch = self.bitmap_epoch.wrapping_add(1);
-        self.target = Some(target.clone());
+        self.backend = Some(HwndSurfaceBackend::LegacyHwnd(target));
         self.brush = Some(brush.clone());
-        Ok((target, brush))
+        Ok((rt, brush))
     }
 
     pub fn ensure_target(
         &mut self,
         gfx: &SharedGraphics,
     ) -> Result<(ID2D1RenderTarget, ID2D1SolidColorBrush), String> {
-        let (target, brush) = if let (Some(t), Some(b)) = (&self.target, &self.brush) {
-            (t.clone(), b.clone())
-        } else {
-            self.create_target_internal(gfx)?
-        };
-        let rt: ID2D1RenderTarget = target
-            .cast()
-            .map_err(|e| format!("cast ID2D1RenderTarget failed: {e}"))?;
-        Ok((rt, brush))
+        if let Some(HwndSurfaceBackend::DirectComposition(dc)) = &self.backend
+            && dc.gpu_generation != t3k_graphics::SharedGpuContext::global().device_generation()
+        {
+            self.release();
+        }
+        if let (Some(backend), Some(brush)) = (&self.backend, &self.brush) {
+            let rt = match backend {
+                HwndSurfaceBackend::DirectComposition(dc) => dc.as_render_target()?,
+                HwndSurfaceBackend::LegacyHwnd(t) => t
+                    .cast()
+                    .map_err(|e| format!("cast ID2D1RenderTarget failed: {e}"))?,
+            };
+            return Ok((rt, brush.clone()));
+        }
+        self.create_target_internal(gfx)
     }
 
     /// 在单帧内安全执行 Direct2D 绘制：
-    /// - 自动设置 96 DPI ClearType / 高分屏 Grayscale 抗锯齿；
-    /// - 若遇 `D2DERR_RECREATE_TARGET`，释放并自动重建（硬件重建失败时降级 SOFTWARE）后重绘一次！
+    /// - 实底表面自动按 96 DPI 启用 3x ClearType，半透明 DComp 表面使用 Grayscale 防彩边；
+    /// - 若遇设备丢失 (`D2DERR_RECREATE_TARGET` / Present 失败)，自动释放重建并无损重绘一次！
     pub fn render<F>(
         &mut self,
         gfx: &SharedGraphics,
@@ -846,7 +1121,9 @@ impl HwndRenderSurface {
         for attempt in 0..2 {
             let (rt, brush) = self.ensure_target(gfx)?;
             let epoch = self.bitmap_epoch;
-            let aa_mode = if should_use_cleartype_for_scale(effective_scale) {
+            let aa_mode = if self.translucent {
+                D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
+            } else if should_use_cleartype_for_scale(effective_scale) {
                 D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
             } else {
                 D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
@@ -856,10 +1133,29 @@ impl HwndRenderSurface {
                 rt.BeginDraw();
                 draw_fn(&rt, &brush, epoch);
                 match rt.EndDraw(None, None) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        if let Some(HwndSurfaceBackend::DirectComposition(dc)) = &self.backend
+                            && let Err(pe) = dc.present()
+                        {
+                            self.release();
+                            t3k_graphics::SharedGpuContext::global().invalidate_device();
+                            if attempt == 0 {
+                                continue;
+                            }
+                            return Err(format!("HwndRenderSurface DComp Present failed: {pe}"));
+                        }
+                        return Ok(());
+                    }
                     Err(e) => {
                         let need_recreate = e.code() == D2DERR_RECREATE_TARGET;
                         self.release();
+                        if self.use_dcomp {
+                            t3k_graphics::SharedGpuContext::global().invalidate_device();
+                            if attempt == 0 {
+                                continue;
+                            }
+                            return Err(format!("HwndRenderSurface DComp EndDraw failed: {e}"));
+                        }
                         if need_recreate && attempt == 0 {
                             if !self.force_software && self.create_target_internal(gfx).is_err() {
                                 self.force_software = true;

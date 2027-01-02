@@ -2,7 +2,7 @@
 // ui_native/layout_hub_paint.rs — SnapZones v2 LayoutHub 纯 Direct2D 渲染管线
 // ─────────────────────────────────────────────────────────────────────────────
 
-use crate::render::d2d::{SharedGraphics, TextAlign, TextParaAlign, TextWeight};
+use crate::render::d2d::{SharedGraphics, TextAlign, TextParaAlign, TextWeight, rgba};
 use crate::render::svg_path::{IconCache, LucideIcon};
 use crate::ui_native::layout_hub_win::{HubHit, HubLayout, HubSliderKind};
 use crate::ui_native::text_input::NativeTextInput;
@@ -376,8 +376,13 @@ pub(crate) fn paint_layout_hub_frame(
     let root = RectF::new(0.0, 0.0, w, h);
     let outer_r = if ctx.is_max { 0.0 } else { 8.0 };
 
+    let clear_col = if pal.translucent_backdrop {
+        rgba(0.0, 0.0, 0.0, 0.0)
+    } else {
+        pal.canvas_bg
+    };
     unsafe {
-        rt.Clear(Some(&pal.canvas_bg));
+        rt.Clear(Some(&clear_col));
     }
     fill_rounded_rect(rt, brush, root, outer_r, pal.canvas_bg);
 

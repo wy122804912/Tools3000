@@ -193,6 +193,156 @@ pub fn resolve_split_pane_layout(
     }
 }
 
+/// 通用预览舞台与检查器栏布局模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageLayoutMode {
+    /// 三栏居中舞台 + 右侧检查器（不堆叠且左侧保留对称留白）
+    ThreeColumnCentered,
+    /// 双栏舞台 + 右侧检查器（取消左侧对称 spacer 避免左推右侧挤压/重叠）
+    TwoColumnSplit,
+    /// 上下堆叠（舞台居上，检查器居下全宽）
+    Stacked,
+}
+
+/// 通用预览舞台与侧边检查器几何求解输入（所有尺寸均为 GPUI 当前窗口逻辑像素 `px`）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StageInspectorSpec {
+    pub container_width: f32,
+    pub effective_ui_scale: f32,
+    pub aspect_ratio: f32,
+    pub max_stage_width: f32,
+    pub min_stage_width: f32,
+    pub max_stage_height: f32,
+    pub bezel_chrome_width: f32,
+    pub inspector_width: f32,
+    pub min_inspector_width: f32,
+    pub column_gap: f32,
+    pub min_side_balance: f32,
+}
+
+/// 通用预览舞台与检查器栏几何求解输出（恒保证 `total_row_width <= container_width + 0.01`）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StageInspectorLayout {
+    pub mode: StageLayoutMode,
+    pub stage_inner_width: f32,
+    pub stage_inner_height: f32,
+    pub stage_outer_width: f32,
+    pub inspector_width: f32,
+    pub side_balance_width: f32,
+    pub total_row_width: f32,
+}
+
+#[inline]
+fn sanitize_nonneg(v: f32) -> f32 {
+    if v.is_finite() {
+        v.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// 纯数学求解器：依据真实宿主容器净宽、有效 UI 缩放、显示比例及检查器栏约束，
+/// 求解三栏居中 / 双栏紧贴 / 垂直堆叠模式及严格等比舞台尺寸，彻底消除重叠与边框截断。
+pub fn resolve_stage_inspector_layout(spec: StageInspectorSpec) -> StageInspectorLayout {
+    let raw_container = sanitize_nonneg(spec.container_width);
+    let w_avail = raw_container.max(120.0);
+    let bezel = sanitize_nonneg(spec.bezel_chrome_width);
+    let gap = sanitize_nonneg(spec.column_gap);
+    let insp_w = sanitize_nonneg(spec.inspector_width);
+    let scale = if spec.effective_ui_scale.is_finite() {
+        spec.effective_ui_scale.max(1.0)
+    } else {
+        1.0
+    };
+    let ar = if spec.aspect_ratio.is_finite() {
+        spec.aspect_ratio.clamp(0.35, 3.5)
+    } else {
+        16.0 / 9.0
+    };
+    let max_stage_w = sanitize_nonneg(spec.max_stage_width).max(1.0);
+    let min_stage_w = sanitize_nonneg(spec.min_stage_width);
+    let max_stage_h = sanitize_nonneg(spec.max_stage_height).max(1.0);
+    let min_insp_w = sanitize_nonneg(spec.min_inspector_width);
+    let min_balance = sanitize_nonneg(spec.min_side_balance);
+    let metrics = ContainerMetrics::from_logical(w_avail, scale);
+
+    let clamp_stage = |max_inner_w: f32| -> (f32, f32) {
+        let safe_max_inner = max_inner_w.max(1.0);
+        let inner_w = safe_max_inner
+            .min(max_stage_w)
+            .min(max_stage_h * ar)
+            .max(1.0);
+        let inner_h = (inner_w / ar).min(max_stage_h).max(1.0);
+        let inner_w = (inner_h * ar).min(inner_w).max(1.0);
+        (inner_w, inner_h)
+    };
+
+    if insp_w <= 0.0 {
+        let max_inner_w = (w_avail - bezel).max(1.0);
+        let (inner_w, inner_h) = clamp_stage(max_inner_w);
+        let outer_w = inner_w + bezel;
+        return StageInspectorLayout {
+            mode: StageLayoutMode::TwoColumnSplit,
+            stage_inner_width: inner_w,
+            stage_inner_height: inner_h,
+            stage_outer_width: outer_w,
+            inspector_width: 0.0,
+            side_balance_width: 0.0,
+            total_row_width: outer_w,
+        };
+    }
+
+    let center_wing = insp_w.max(min_balance);
+    let three_col_threshold = min_stage_w + bezel + 2.0 * (center_wing + gap);
+    let two_col_threshold = min_stage_w + bezel + insp_w + gap;
+
+    if w_avail >= three_col_threshold && !metrics.is_compact_or_narrower() {
+        let side_balance_width = center_wing;
+        let max_inner_w = (w_avail - bezel - center_wing - insp_w - 2.0 * gap).max(1.0);
+        let (inner_w, inner_h) = clamp_stage(max_inner_w);
+        let outer_w = inner_w + bezel;
+        let total_row_width = side_balance_width + gap + outer_w + gap + insp_w;
+        StageInspectorLayout {
+            mode: StageLayoutMode::ThreeColumnCentered,
+            stage_inner_width: inner_w,
+            stage_inner_height: inner_h,
+            stage_outer_width: outer_w,
+            inspector_width: insp_w,
+            side_balance_width,
+            total_row_width,
+        }
+    } else if w_avail >= two_col_threshold && !metrics.is_ultra_compact() {
+        let max_inner_w = (w_avail - bezel - insp_w - gap).max(1.0);
+        let (inner_w, inner_h) = clamp_stage(max_inner_w);
+        let outer_w = inner_w + bezel;
+        let total_row_width = outer_w + gap + insp_w;
+        StageInspectorLayout {
+            mode: StageLayoutMode::TwoColumnSplit,
+            stage_inner_width: inner_w,
+            stage_inner_height: inner_h,
+            stage_outer_width: outer_w,
+            inspector_width: insp_w,
+            side_balance_width: 0.0,
+            total_row_width,
+        }
+    } else {
+        let max_inner_w = (w_avail - bezel).max(1.0);
+        let (inner_w, inner_h) = clamp_stage(max_inner_w);
+        let outer_w = inner_w + bezel;
+        let stacked_insp_w = w_avail.max(min_insp_w.min(w_avail));
+        let total_row_width = outer_w.max(stacked_insp_w);
+        StageInspectorLayout {
+            mode: StageLayoutMode::Stacked,
+            stage_inner_width: inner_w,
+            stage_inner_height: inner_h,
+            stage_outer_width: outer_w,
+            inspector_width: stacked_insp_w,
+            side_balance_width: 0.0,
+            total_row_width,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,5 +394,163 @@ mod tests {
         assert!(clamped.show_secondary);
         assert!(clamped.secondary_width >= 240.0);
         assert!(clamped.primary_width >= 240.0);
+    }
+
+    #[test]
+    fn stage_inspector_solver_matrix_guarantees_monotonic_modes_and_zero_overlap() {
+        let widths = [480.0_f32, 680.0, 820.0, 980.0, 1150.0, 1440.0];
+        let scales = [1.0_f32, 1.25, 1.5];
+        let ratios = [16.0_f32 / 9.0, 21.0 / 9.0, 9.0 / 16.0];
+
+        // 1. 基准 SnapZones 三态边界精确单调性 (1.0x)
+        assert_eq!(
+            resolve_stage_inspector_layout(StageInspectorSpec {
+                container_width: 505.0,
+                effective_ui_scale: 1.0,
+                aspect_ratio: 16.0 / 9.0,
+                max_stage_width: 600.0,
+                min_stage_width: 240.0,
+                max_stage_height: 350.0,
+                bezel_chrome_width: 10.0,
+                inspector_width: 236.0,
+                min_inspector_width: 210.0,
+                column_gap: 20.0,
+                min_side_balance: 48.0,
+            })
+            .mode,
+            StageLayoutMode::Stacked
+        );
+        assert_eq!(
+            resolve_stage_inspector_layout(StageInspectorSpec {
+                container_width: 506.0,
+                effective_ui_scale: 1.0,
+                aspect_ratio: 16.0 / 9.0,
+                max_stage_width: 600.0,
+                min_stage_width: 240.0,
+                max_stage_height: 350.0,
+                bezel_chrome_width: 10.0,
+                inspector_width: 236.0,
+                min_inspector_width: 210.0,
+                column_gap: 20.0,
+                min_side_balance: 48.0,
+            })
+            .mode,
+            StageLayoutMode::TwoColumnSplit
+        );
+        assert_eq!(
+            resolve_stage_inspector_layout(StageInspectorSpec {
+                container_width: 761.0,
+                effective_ui_scale: 1.0,
+                aspect_ratio: 16.0 / 9.0,
+                max_stage_width: 600.0,
+                min_stage_width: 240.0,
+                max_stage_height: 350.0,
+                bezel_chrome_width: 10.0,
+                inspector_width: 236.0,
+                min_inspector_width: 210.0,
+                column_gap: 20.0,
+                min_side_balance: 48.0,
+            })
+            .mode,
+            StageLayoutMode::TwoColumnSplit
+        );
+        assert_eq!(
+            resolve_stage_inspector_layout(StageInspectorSpec {
+                container_width: 762.0,
+                effective_ui_scale: 1.0,
+                aspect_ratio: 16.0 / 9.0,
+                max_stage_width: 600.0,
+                min_stage_width: 240.0,
+                max_stage_height: 350.0,
+                bezel_chrome_width: 10.0,
+                inspector_width: 236.0,
+                min_inspector_width: 210.0,
+                column_gap: 20.0,
+                min_side_balance: 48.0,
+            })
+            .mode,
+            StageLayoutMode::ThreeColumnCentered
+        );
+
+        // 2. 全矩阵：widths x scales x aspect ratios -> 零重叠、等比锁、无 NaN/负值
+        for &w in &widths {
+            for &scale in &scales {
+                for &ar in &ratios {
+                    let res = resolve_stage_inspector_layout(StageInspectorSpec {
+                        container_width: w,
+                        effective_ui_scale: scale,
+                        aspect_ratio: ar,
+                        max_stage_width: 600.0,
+                        min_stage_width: 240.0,
+                        max_stage_height: 350.0,
+                        bezel_chrome_width: 10.0,
+                        inspector_width: 236.0,
+                        min_inspector_width: 210.0,
+                        column_gap: 20.0,
+                        min_side_balance: 48.0,
+                    });
+                    assert!(res.stage_inner_width.is_finite() && res.stage_inner_width > 0.0);
+                    assert!(res.stage_inner_height.is_finite() && res.stage_inner_height > 0.0);
+                    assert!(
+                        res.total_row_width <= w + 1e-3,
+                        "w={w} scale={scale} ar={ar} overflowed: total={}",
+                        res.total_row_width
+                    );
+                    assert!(res.stage_inner_width <= 600.0 + 1e-3);
+                    assert!(res.stage_inner_height <= 350.0 + 1e-3);
+                    let got_ar = res.stage_inner_width / res.stage_inner_height;
+                    assert!(
+                        (got_ar - ar).abs() <= 1e-2,
+                        "aspect mismatch: expected={ar}, got={got_ar}"
+                    );
+                    if w < 506.0 {
+                        assert_eq!(res.mode, StageLayoutMode::Stacked);
+                        assert_eq!(res.side_balance_width, 0.0);
+                    } else if w < 762.0 {
+                        assert_eq!(res.mode, StageLayoutMode::TwoColumnSplit);
+                        assert_eq!(res.side_balance_width, 0.0);
+                    } else {
+                        assert_eq!(res.mode, StageLayoutMode::ThreeColumnCentered);
+                        assert_eq!(res.side_balance_width, 236.0);
+                    }
+
+                    // 3. 无独立检查器单舞台 (insp_w = 0.0)
+                    let solo = resolve_stage_inspector_layout(StageInspectorSpec {
+                        container_width: w,
+                        effective_ui_scale: scale,
+                        aspect_ratio: ar,
+                        max_stage_width: 560.0,
+                        min_stage_width: 220.0,
+                        max_stage_height: 336.0,
+                        bezel_chrome_width: 10.0,
+                        inspector_width: 0.0,
+                        min_inspector_width: 0.0,
+                        column_gap: 0.0,
+                        min_side_balance: 0.0,
+                    });
+                    assert!(solo.total_row_width <= w + 1e-3);
+                    assert_eq!(solo.inspector_width, 0.0);
+                    assert_eq!(solo.side_balance_width, 0.0);
+                }
+            }
+        }
+
+        // 4. min_side_balance 大于 inspector_width 时生效
+        let balanced = resolve_stage_inspector_layout(StageInspectorSpec {
+            container_width: 900.0,
+            effective_ui_scale: 1.0,
+            aspect_ratio: 16.0 / 9.0,
+            max_stage_width: 600.0,
+            min_stage_width: 240.0,
+            max_stage_height: 350.0,
+            bezel_chrome_width: 10.0,
+            inspector_width: 120.0,
+            min_inspector_width: 120.0,
+            column_gap: 16.0,
+            min_side_balance: 180.0,
+        });
+        assert_eq!(balanced.mode, StageLayoutMode::ThreeColumnCentered);
+        assert_eq!(balanced.side_balance_width, 180.0);
+        assert!(balanced.total_row_width <= 900.0 + 1e-3);
     }
 }

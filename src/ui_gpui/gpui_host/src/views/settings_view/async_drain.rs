@@ -38,6 +38,103 @@ use tools3000_todo_engine::{
 
 use crate::assets_icons::{lucide_svg, nav_icon_name};
 use crate::host_router::is_ipc_connected;
+
+fn extract_rpc_error_raw(val: &Value) -> Option<String> {
+    if let Some(s) = val.get("errorMessage").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(s.to_string());
+    }
+    if let Some(err) = val.get("error") {
+        if let Some(s) = err.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(s.to_string());
+        }
+        if let Some(s) = err
+            .get("message")
+            .or_else(|| err.get("errorMessage"))
+            .or_else(|| err.get("code"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    val.get("errorCode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn resolve_action_toast_entry(val: &Value) -> Option<(String, bool)> {
+    let explicit_err = val.get("isError").and_then(Value::as_bool).unwrap_or(false)
+        || val.get("success").and_then(Value::as_bool) == Some(false)
+        || val.get("ok").and_then(Value::as_bool) == Some(false);
+    let err_raw = extract_rpc_error_raw(val);
+    let is_err = explicit_err || err_raw.is_some();
+    let msg = val
+        .get("toast")
+        .or_else(|| val.get("message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| err_raw.map(|raw| friendly_backend_error(&raw)))
+        .or_else(|| {
+            if is_err {
+                Some(friendly_backend_error("operation_failed"))
+            } else {
+                None
+            }
+        })?;
+    Some((msg, is_err))
+}
+
+fn extract_shell_dialog_outcome(val: &Value) -> (bool, Option<String>, Option<String>) {
+    let cancelled = val
+        .get("cancelled")
+        .or_else(|| val.get("canceled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || (val.get("accepted").and_then(Value::as_bool) == Some(false)
+            && val.get("error").is_none()
+            && val.get("errorCode").is_none()
+            && val.get("errorMessage").is_none()
+            && val.get("success").and_then(Value::as_bool) != Some(false));
+    let path_opt = val
+        .as_str()
+        .or_else(|| val.get("selectedPath").and_then(Value::as_str))
+        .or_else(|| val.get("path").and_then(Value::as_str))
+        .or_else(|| val.get("exePath").and_then(Value::as_str))
+        .or_else(|| val.get("filePath").and_then(Value::as_str))
+        .or_else(|| {
+            val.get("selectedPaths")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            val.get("paths")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if cancelled {
+        return (true, None, None);
+    }
+    let failed = val.get("success").and_then(Value::as_bool) == Some(false)
+        || val.get("ok").and_then(Value::as_bool) == Some(false);
+    let err_opt = extract_rpc_error_raw(val).or_else(|| {
+        if failed && path_opt.is_none() {
+            Some("operation_failed".to_string())
+        } else {
+            None
+        }
+    });
+    (false, path_opt, err_opt)
+}
 use crate::i18n::{self, h_dir, is_rtl, ltr_isolate, RtlStyledExt};
 use crate::ipc_errors::friendly_backend_error;
 use crate::theme_bridge::{
@@ -147,17 +244,46 @@ impl SettingsAppView {
                             if let Some(name) = item.get("name").and_then(Value::as_str) {
                                 let sc = item.get("shortcut").and_then(Value::as_str).unwrap_or("");
                                 hk_map.insert(name.to_string(), json!(sc));
-                                if item.get("conflict").and_then(Value::as_bool).unwrap_or(false) {
+                                let registered = item.get("registered").and_then(Value::as_bool);
+                                let armed = item.get("armed").and_then(Value::as_bool).unwrap_or(true);
+                                let is_conflict = item.get("conflict").and_then(Value::as_bool).unwrap_or(false)
+                                    || (registered == Some(false) && armed && !sc.is_empty());
+                                if is_conflict {
+                                    let ctype = item
+                                        .get("conflictType")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let occupant = item
+                                        .get("suspectedOccupant")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty());
                                     let with = item
                                         .get("conflictWith")
                                         .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
                                         .map(str::to_string)
                                         .unwrap_or_else(|| {
-                                            i18n::t_or_str(
-                                                "",
-                                                "其他程序快捷键冲突",
-                                                "Conflicts with another app shortcut",
-                                            )
+                                            if ctype.eq_ignore_ascii_case("internal") {
+                                                i18n::t_or_str(
+                                                    "",
+                                                    "软件内部快捷键冲突",
+                                                    "Internal shortcut conflict",
+                                                )
+                                            } else if let Some(occ) = occupant {
+                                                fmt_bilingual(
+                                                    "可能被 {{occ}} 占用",
+                                                    "Possibly occupied by {{occ}}",
+                                                    &[("occ", occ)],
+                                                )
+                                            } else {
+                                                i18n::t_or_str(
+                                                    "",
+                                                    "其他程序快捷键冲突",
+                                                    "Conflicts with another app shortcut",
+                                                )
+                                            }
                                         });
                                     self.hotkey_conflicts.insert(name.to_string(), with);
                                 }
@@ -579,15 +705,52 @@ impl SettingsAppView {
             .unwrap_or_default();
 
         for (tag, val) in actions {
-            if tag == "_todo_import_file" {
+            if tag == "_hotkey_reconciled" {
+                let ok = val
+                    .get("success")
+                    .or_else(|| val.get("ok"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if let Some(err) = extract_rpc_error_raw(&val).filter(|_| !ok || val.get("error").is_some()) {
+                    self.toast_text = Some((friendly_backend_error(&err), true));
+                } else {
+                    let recovered = val.get("recovered").and_then(Value::as_u64).unwrap_or(0);
+                    let failed = val.get("failed").and_then(Value::as_u64).unwrap_or(0);
+                    if failed > 0 {
+                        let rec_s = recovered.to_string();
+                        let fail_s = failed.to_string();
+                        self.toast_text = Some((
+                            fmt_bilingual(
+                                "已重新扫描全部全局热键：恢复 {{rec}} 项，{{fail}} 项仍存在占用冲突",
+                                "Re-scanned all global hotkeys: {{rec}} recovered, {{fail}} still conflicted",
+                                &[("rec", rec_s.as_str()), ("fail", fail_s.as_str())],
+                            ),
+                            true,
+                        ));
+                    } else if recovered > 0 {
+                        let rec_s = recovered.to_string();
+                        self.toast_text = Some((
+                            fmt_bilingual(
+                                "已重新扫描并恢复 {{rec}} 项全局热键注册",
+                                "Re-scanned and recovered {{rec}} global hotkey registrations",
+                                &[("rec", rec_s.as_str())],
+                            ),
+                            false,
+                        ));
+                    } else {
+                        self.toast_text = Some((
+                            i18n::tr_zh_str("已重新扫描全部全局热键注册状态"),
+                            false,
+                        ));
+                    }
+                    self.fetch_rpc_into("_hotkeys", "hotkey.getAll", json!({}), cx);
+                }
+            } else if tag == "_todo_import_file" {
                 self.todo_importing = false;
-                let path_opt = val
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .or_else(|| val.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
+                let (cancelled, path_opt, err_opt) = extract_shell_dialog_outcome(&val);
+                if cancelled {
+                    continue;
+                }
                 if let Some(p) = path_opt {
                     match TodoStore::open(TodoStore::default_data_dir()) {
                         Ok(mut store) => match import_from_file(&mut store, std::path::Path::new(&p)) {
@@ -634,6 +797,8 @@ impl SettingsAppView {
                             ));
                         }
                     }
+                } else if let Some(err) = err_opt {
+                    self.toast_text = Some((friendly_backend_error(&err), true));
                 }
             } else if matches!(
                 tag.as_str(),
@@ -645,18 +810,22 @@ impl SettingsAppView {
             ) {
                 self.handle_backup_async_action(&tag, &val, window, cx);
             } else if tag == "_backup_browse_folder" {
-                if let Some(p) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    let owned = p.to_string();
-                    let inp = self.ensure_lazy_input(LazyInputSlot::BackupFolder, window, cx);
-                    inp.update(cx, |s, cx| s.set_value(owned, window, cx));
-                    self.toast_text = Some((
-                        i18n::t_or_str(
-                            "",
-                            "已选择同步盘备份目录，点击「保存备份配置」即可持久化",
-                            "Selected local backup folder. Click 'Save Backup Config' to persist.",
-                        ),
-                        false,
-                    ));
+                let (cancelled, path_opt, err_opt) = extract_shell_dialog_outcome(&val);
+                if !cancelled {
+                    if let Some(owned) = path_opt {
+                        let inp = self.ensure_lazy_input(LazyInputSlot::BackupFolder, window, cx);
+                        inp.update(cx, |s, cx| s.set_value(owned, window, cx));
+                        self.toast_text = Some((
+                            i18n::t_or_str(
+                                "",
+                                "已选择同步盘备份目录，点击「保存备份配置」即可持久化",
+                                "Selected local backup folder. Click 'Save Backup Config' to persist.",
+                            ),
+                            false,
+                        ));
+                    } else if let Some(err) = err_opt {
+                        self.toast_text = Some((friendly_backend_error(&err), true));
+                    }
                 }
             } else if tag == "_feedback_submit" {
                 self.feedback_submitting = false;
@@ -693,68 +862,72 @@ impl SettingsAppView {
                     self.toast_text = Some((friendly_backend_error(err), true));
                 }
             } else if tag == "_file_locksmith_browse" {
-                let path_opt = val
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .or_else(|| val.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                if let Some(p) = path_opt {
-                    if let Some(inp) = self.text_inputs.get("fl-manual-path").cloned() {
-                        let p_fill = p.clone();
-                        inp.update(cx, |s, cx| s.set_value(p_fill, window, cx));
+                let (cancelled, path_opt, err_opt) = extract_shell_dialog_outcome(&val);
+                if !cancelled {
+                    if let Some(p) = path_opt {
+                        if let Some(inp) = self.text_inputs.get("fl-manual-path").cloned() {
+                            let p_fill = p.clone();
+                            inp.update(cx, |s, cx| s.set_value(p_fill, window, cx));
+                        }
+                        self.invoke_host_action(
+                            "system.openFileLocksmith",
+                            json!({ "path": p }),
+                            i18n::t_or_str(
+                                "",
+                                "已打开文件占用解锁检测器",
+                                "Opened File Locksmith inspector",
+                            ),
+                            cx,
+                        );
+                    } else if let Some(err) = err_opt {
+                        self.toast_text = Some((friendly_backend_error(&err), true));
                     }
-                    self.invoke_host_action(
-                        "system.openFileLocksmith",
-                        json!({ "path": p }),
-                        i18n::t_or_str(
-                            "",
-                            "已打开文件占用解锁检测器",
-                            "Opened File Locksmith inspector",
-                        ),
-                        cx,
-                    );
-                } else if !val.get("cancelled").and_then(Value::as_bool).unwrap_or(false)
-                    && let Some(err) = val.get("error").and_then(Value::as_str) {
-                        self.toast_text = Some((friendly_backend_error(err), true));
-                    }
+                }
             } else if tag == "_search_browse_excl" {
-                if let Some(p) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    let owned = p.to_string();
-                    let inp = self.ensure_lazy_input(LazyInputSlot::SearchExcl, window, cx);
-                    inp.update(cx, |s, cx| s.set_value(owned, window, cx));
+                let (cancelled, path_opt, err_opt) = extract_shell_dialog_outcome(&val);
+                if !cancelled {
+                    if let Some(owned) = path_opt {
+                        let inp = self.ensure_lazy_input(LazyInputSlot::SearchExcl, window, cx);
+                        inp.update(cx, |s, cx| s.set_value(owned, window, cx));
+                    } else if let Some(err) = err_opt {
+                        self.toast_text = Some((friendly_backend_error(&err), true));
+                    }
                 }
             } else if tag == "_fm_browse_exe" {
-                if val.get("accepted").and_then(Value::as_bool).unwrap_or(false)
-                    && let Some(exe) = val.get("exePath").and_then(Value::as_str) {
+                let (cancelled, path_opt, err_opt) = extract_shell_dialog_outcome(&val);
+                if !cancelled {
+                    let explicit_reject = val.get("accepted").and_then(Value::as_bool) == Some(false)
+                        || val.get("success").and_then(Value::as_bool) == Some(false);
+                    if !explicit_reject && let Some(exe) = path_opt {
                         self.invoke_host_action_and_refresh(
                             "general.updateFileManagerConfig",
                             json!({ "mode": "custom", "customExePath": exe }),
                             fmt_bilingual(
                                 "已设为自定义文件管理器：{{path}}",
                                 "Set custom file manager: {{path}}",
-                                &[("path", exe)],
+                                &[("path", exe.as_str())],
                             ),
                             "general",
                             cx,
                         );
+                    } else if let Some(err) = err_opt {
+                        self.toast_text = Some((friendly_backend_error(&err), true));
                     }
+                }
             } else if let Some(setting_id) = tag.strip_prefix("_path_pick:") {
-                let path_opt = val
-                    .as_str()
-                    .or_else(|| val.get("path").and_then(Value::as_str))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                if let Some(p) = path_opt
-                    && let Some(def) = tools3000_settings_model::find_setting_by_id(setting_id) {
-                        if let Some(inp) = self.text_inputs.get(setting_id).cloned() {
-                            let pv = p.clone();
-                            inp.update(cx, |s, cx| s.set_value(pv, window, cx));
+                let (cancelled, path_opt, err_opt) = extract_shell_dialog_outcome(&val);
+                if !cancelled {
+                    if let Some(p) = path_opt
+                        && let Some(def) = tools3000_settings_model::find_setting_by_id(setting_id) {
+                            if let Some(inp) = self.text_inputs.get(setting_id).cloned() {
+                                let pv = p.clone();
+                                inp.update(cx, |s, cx| s.set_value(pv, window, cx));
+                            }
+                            self.commit_setting(def, json!(p), cx);
+                        } else if let Some(err) = err_opt {
+                            self.toast_text = Some((friendly_backend_error(&err), true));
                         }
-                        self.commit_setting(def, json!(p), cx);
-                    }
+                }
             } else if tag == "_refresh_dev_plugins" {
                 self.fetch_rpc_into("_plugins", "plugins.getAll", json!({}), cx);
             } else if let Some(rest) = tag.strip_prefix("_rollback:") {
@@ -902,19 +1075,9 @@ impl SettingsAppView {
                     }
                 }
             } else if tag == "rm_browse_program" || tag == "_rm_browse_program" {
-                let cancelled = val
-                    .get("cancelled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if !cancelled
-                    && let Some(p) = val
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .or_else(|| val.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        let owned = p.to_string();
+                let (cancelled, path_opt, err_opt) = extract_shell_dialog_outcome(&val);
+                if !cancelled {
+                    if let Some(owned) = path_opt {
                         if let Some(inp) = self.text_inputs.get("rm-new-prog-path").cloned() {
                             let pv = owned.clone();
                             inp.update(cx, |s, cx| s.set_value(pv, window, cx));
@@ -930,7 +1093,10 @@ impl SettingsAppView {
                             ),
                             false,
                         ));
+                    } else if let Some(err) = err_opt {
+                        self.toast_text = Some((friendly_backend_error(&err), true));
                     }
+                }
             } else if tag == "open_windows_list" || tag == "_open_windows_list" {
                 let arr = val
                     .as_array()
@@ -944,6 +1110,12 @@ impl SettingsAppView {
             } else if tag == "wf_script_dry_run" || tag == "_wf_script_dry_run" {
                 self.ui_flags.insert("wf_script_dry_run_loading".into(), false);
                 self.ui_values.insert("wf_script_dry_run_result".into(), val);
+            } else if tag == "_action_toast" || tag == "action_toast" {
+                if let Some(entry) = resolve_action_toast_entry(&val)
+                    && let Ok(mut g) = self.pending_toasts.lock()
+                {
+                    g.push(entry);
+                }
             } else if let Some(page_to_refresh) = tag.strip_prefix("_refresh_page:") {
                 self.fetch_domain_for_page(page_to_refresh, cx);
             }
@@ -1036,14 +1208,12 @@ impl SettingsAppView {
                 .or_else(|| val.get("ok"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let err_raw = val
-                .get("error")
-                .or_else(|| val.get("errorCode"))
-                .or_else(|| val.get("errorMessage"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let msg = if !ok || !err_raw.is_empty() {
-                (friendly_backend_error(err_raw), true)
+            let err_opt = extract_rpc_error_raw(&val);
+            let msg = if !ok || err_opt.is_some() {
+                (
+                    friendly_backend_error(err_opt.as_deref().unwrap_or("operation_failed")),
+                    true,
+                )
             } else {
                 (success_msg, false)
             };
@@ -1096,14 +1266,12 @@ impl SettingsAppView {
                 .or_else(|| val.get("ok"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let err_raw = val
-                .get("error")
-                .or_else(|| val.get("errorCode"))
-                .or_else(|| val.get("errorMessage"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let msg = if !ok || !err_raw.is_empty() {
-                (friendly_backend_error(err_raw), true)
+            let err_opt = extract_rpc_error_raw(&val);
+            let msg = if !ok || err_opt.is_some() {
+                (
+                    friendly_backend_error(err_opt.as_deref().unwrap_or("operation_failed")),
+                    true,
+                )
             } else {
                 (success_msg, false)
             };
@@ -1386,4 +1554,38 @@ impl SettingsAppView {
     }
 
     // ── 工业级快捷键真实录制状态机（WH_KEYBOARD_LL nativeCapture + 双击修饰键 + 内联录键） ──
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_toast_resolver_handles_success_error_and_rpc_error_fallback() {
+        let ok_res = resolve_action_toast_entry(&json!({
+            "toast": "已保存并预览聚光高亮",
+            "isError": false
+        }))
+        .expect("success toast should resolve");
+        assert_eq!(ok_res.0, "已保存并预览聚光高亮");
+        assert!(!ok_res.1);
+
+        let err_res = resolve_action_toast_entry(&json!({
+            "toast": "执行失败",
+            "isError": true
+        }))
+        .expect("error toast should resolve");
+        assert_eq!(err_res.0, "执行失败");
+        assert!(err_res.1);
+
+        let fallback_res = resolve_action_toast_entry(&json!({
+            "success": false,
+            "error": { "code": "E_POLICY_LOCKED", "message": "policy locked by admin" }
+        }))
+        .expect("structured error fallback should resolve");
+        assert!(!fallback_res.0.is_empty());
+        assert!(fallback_res.1);
+
+        assert!(resolve_action_toast_entry(&json!({})).is_none());
+    }
 }

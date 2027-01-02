@@ -1,56 +1,28 @@
-//! 2048 槽无锁缓存行对齐单写单读环形缓冲 (`SpscRingBuffer`)。
+//! 2048 槽严格 Wait-Free 缓存行对齐单写单读环形缓冲 (`SpscRingBuffer`)。
 //!
 //! 设计不变量：
-//! - 1000Hz–8000Hz 热路径零堆分配、零 `trimWorkingSet`、零系统调用；
-//! - 独立 64 字节缓存行对齐 (`#[repr(C, align(64))]`) 彻底消除伪共享；
-//! - 滑动窗口 `push` 在满载时自动推进 `tail` 覆盖最旧样本，永不死锁并确保消费最新数据；
-//! - `try_push` 在满载时不覆盖并返回 `false`。
+//! - 1000Hz–8000Hz 热路径严格 Wait-Free（零锁、零自旋、零堆分配、零 `trimWorkingSet`、零系统调用）；
+//! - 独立 64 字节缓存行对齐 (`#[repr(C, align(64))]`) 彻底消除 `head`/`tail`/数据槽伪共享；
+//! - 单生产者独占推进 `head`、单消费者独占推进 `tail`；
+//! - 满载时采用 drop-newest 策略不覆盖未消费样本并返回 `false`，`try_push` 与 `push` 语义完全一致。
 
 use std::cell::UnsafeCell;
-use std::hint::spin_loop;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::constants::SPSC_DEFAULT_CAPACITY;
 
 #[repr(C, align(64))]
 struct CachePadded<T>(T);
 
-struct SpinGuard<'a> {
-    lock: &'a AtomicBool,
-}
-
-impl<'a> SpinGuard<'a> {
-    #[inline]
-    fn acquire(lock: &'a AtomicBool) -> Self {
-        while lock
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            while lock.load(Ordering::Relaxed) {
-                spin_loop();
-            }
-        }
-        Self { lock }
-    }
-}
-
-impl Drop for SpinGuard<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        self.lock.store(false, Ordering::Release);
-    }
-}
-
-/// 2048 槽缓存行对齐无堆分配环形缓冲（支持任意 2 的幂容量 `CAPACITY >= 2`）。
+/// 2048 槽缓存行对齐无堆分配严格 Wait-Free SPSC 环形缓冲（支持任意 2 的幂容量 `CAPACITY >= 2`）。
 pub struct SpscRingBuffer<T: Copy + Default, const CAPACITY: usize = SPSC_DEFAULT_CAPACITY> {
-    spin: CachePadded<AtomicBool>,
     head: CachePadded<AtomicUsize>,
     tail: CachePadded<AtomicUsize>,
     buffer: CachePadded<UnsafeCell<[T; CAPACITY]>>,
 }
 
-// SAFETY: 内部通过缓存行隔离原子自旋与 Acquire/Release 内存序严格保护槽位读写，
-// 且 `T: Copy + Send` 保证跨线程值语义拷贝安全无别名。
+// SAFETY: 严格单生产者仅写 `head` 与 `buffer[head & MASK]`、单消费者仅写 `tail` 与读 `buffer[tail & MASK]`，
+// 经独立缓存行隔离与 Acquire/Release 内存序建立严格 happens-before；`T: Copy + Send` 保证跨线程值拷贝无别名。
 unsafe impl<T: Copy + Default + Send, const CAPACITY: usize> Send for SpscRingBuffer<T, CAPACITY> {}
 unsafe impl<T: Copy + Default + Send, const CAPACITY: usize> Sync for SpscRingBuffer<T, CAPACITY> {}
 
@@ -70,7 +42,6 @@ impl<T: Copy + Default, const CAPACITY: usize> SpscRingBuffer<T, CAPACITY> {
     pub fn new() -> Self {
         let _ = Self::MASK;
         Self {
-            spin: CachePadded(AtomicBool::new(false)),
             head: CachePadded(AtomicUsize::new(0)),
             tail: CachePadded(AtomicUsize::new(0)),
             buffer: CachePadded(UnsafeCell::new([T::default(); CAPACITY])),
@@ -83,18 +54,16 @@ impl<T: Copy + Default, const CAPACITY: usize> SpscRingBuffer<T, CAPACITY> {
         Box::new(Self::new())
     }
 
-    /// 滑动窗口非阻塞推入：若队列满则自动跨过最旧元素并覆写，永不死锁。
+    /// 严格 Wait-Free 非阻塞推入（drop-newest）：满载时安全丢弃新样本并返回 `false`。
     #[inline]
     pub fn push(&self, item: T) -> bool {
-        let _guard = SpinGuard::acquire(&self.spin.0);
         let head = self.head.0.load(Ordering::Relaxed);
         let tail = self.tail.0.load(Ordering::Acquire);
         if head.wrapping_sub(tail) >= CAPACITY {
-            self.tail
-                .0
-                .store(head.wrapping_sub(CAPACITY).wrapping_add(1), Ordering::Release);
+            return false;
         }
-        // SAFETY: 持有原子自旋保护，保证不会出现非原子并发读写同一槽位。
+        // SAFETY: 仅单生产者写 `head & MASK` 槽位，且 `head - tail < CAPACITY` 保证消费者尚未到达该槽位；
+        // 随后 `Release` 发布 `head + 1` 使消费者经 `Acquire` 读取可见完整写入。
         unsafe {
             (*self.buffer.0.get())[head & Self::MASK] = item;
         }
@@ -105,34 +74,19 @@ impl<T: Copy + Default, const CAPACITY: usize> SpscRingBuffer<T, CAPACITY> {
     /// 不覆盖非阻塞推入：满载时安全丢弃并返回 `false`。
     #[inline]
     pub fn try_push(&self, item: T) -> bool {
-        let _guard = SpinGuard::acquire(&self.spin.0);
-        let head = self.head.0.load(Ordering::Relaxed);
-        let tail = self.tail.0.load(Ordering::Acquire);
-        if head.wrapping_sub(tail) >= CAPACITY {
-            return false;
-        }
-        unsafe {
-            (*self.buffer.0.get())[head & Self::MASK] = item;
-        }
-        self.head.0.store(head.wrapping_add(1), Ordering::Release);
-        true
+        self.push(item)
     }
 
-    /// 弹出最旧的未消费元素。队列为空时快速无锁早退。
+    /// 严格 Wait-Free 弹出最旧的未消费元素。队列为空时返回 `None`。
     #[inline]
     pub fn pop(&self) -> Option<T> {
-        if self.tail.0.load(Ordering::Acquire) == self.head.0.load(Ordering::Acquire) {
-            return None;
-        }
-        let _guard = SpinGuard::acquire(&self.spin.0);
+        let tail = self.tail.0.load(Ordering::Relaxed);
         let head = self.head.0.load(Ordering::Acquire);
-        let mut tail = self.tail.0.load(Ordering::Relaxed);
         if head == tail {
             return None;
         }
-        if head.wrapping_sub(tail) > CAPACITY {
-            tail = head.wrapping_sub(CAPACITY);
-        }
+        // SAFETY: 仅单消费者读 `tail & MASK` 槽位，且 `head` 的 `Acquire` 保证生产者写入已完成；
+        // 随后 `Release` 发布 `tail + 1` 才允许生产者复用该槽位。
         let item = unsafe { (*self.buffer.0.get())[tail & Self::MASK] };
         self.tail.0.store(tail.wrapping_add(1), Ordering::Release);
         Some(item)
@@ -163,11 +117,9 @@ impl<T: Copy + Default, const CAPACITY: usize> SpscRingBuffer<T, CAPACITY> {
     /// 获取当前队列中待处理元素数量。
     #[inline]
     pub fn len(&self) -> usize {
-        let _guard = SpinGuard::acquire(&self.spin.0);
         let head = self.head.0.load(Ordering::Acquire);
         let tail = self.tail.0.load(Ordering::Acquire);
-        let diff = head.wrapping_sub(tail);
-        diff.min(CAPACITY)
+        head.wrapping_sub(tail).min(CAPACITY)
     }
 
     /// 队列最大容量。
@@ -176,10 +128,9 @@ impl<T: Copy + Default, const CAPACITY: usize> SpscRingBuffer<T, CAPACITY> {
         CAPACITY
     }
 
-    /// 清空队列。
+    /// 清空队列（消费者侧推进 `tail` 至当前已发布 `head`）。
     #[inline]
     pub fn clear(&self) {
-        let _guard = SpinGuard::acquire(&self.spin.0);
         let head = self.head.0.load(Ordering::Acquire);
         self.tail.0.store(head, Ordering::Release);
     }
@@ -189,21 +140,27 @@ impl<T: Copy + Default, const CAPACITY: usize> SpscRingBuffer<T, CAPACITY> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use std::thread;
 
     #[test]
-    fn default_capacity_is_2048_and_sliding_window_overwrites_oldest() {
+    fn default_capacity_is_2048_and_full_ring_drops_newest_wait_free() {
         let ring: SpscRingBuffer<u32> = SpscRingBuffer::new();
         assert_eq!(ring.capacity(), 2048);
         assert!(ring.is_empty());
 
-        // 连续推入 2100 条，最老的 52 条被滑动窗口安全覆盖，保留 52..2100
-        for i in 0..2100u32 {
+        // 连续推入 2048 条全部成功，第 2048..2100 条触发 drop-newest 返回 false
+        for i in 0..2048u32 {
             assert!(ring.push(i));
         }
+        for i in 2048..2100u32 {
+            assert!(!ring.push(i));
+        }
         assert_eq!(ring.len(), 2048);
-        assert_eq!(ring.pop(), Some(52));
+        assert_eq!(ring.pop(), Some(0));
         assert_eq!(ring.len(), 2047);
+        assert!(ring.push(9999));
+        assert_eq!(ring.len(), 2048);
 
         ring.clear();
         assert!(ring.is_empty());
@@ -227,25 +184,56 @@ mod tests {
     fn high_frequency_producer_consumer_preserves_monotonic_order() {
         let ring = Arc::new(SpscRingBuffer::<u64, 2048>::new());
         let prod_ring = Arc::clone(&ring);
+        let done = Arc::new(AtomicBool::new(false));
+        let prod_done = Arc::clone(&done);
 
         let producer = thread::spawn(move || {
             for seq in 1..=20_000u64 {
-                prod_ring.push(seq);
+                let _ = prod_ring.push(seq);
             }
+            prod_done.store(true, Ordering::Release);
         });
 
         let mut last = 0u64;
         let mut received = 0usize;
-        while last < 20_000 {
+        loop {
             if let Some(v) = ring.pop() {
                 assert!(v > last, "non-monotonic value {v} <= {last}");
                 last = v;
                 received += 1;
+            } else if done.load(Ordering::Acquire) && ring.is_empty() {
+                break;
             } else {
                 thread::yield_now();
             }
         }
         producer.join().expect("producer join");
         assert!(received > 0);
+    }
+
+    #[test]
+    fn high_frequency_spsc_with_backpressure_delivers_every_item_in_order() {
+        let ring = Arc::new(SpscRingBuffer::<u64, 256>::new());
+        let prod_ring = Arc::clone(&ring);
+
+        let producer = thread::spawn(move || {
+            for seq in 1..=20_000u64 {
+                while !prod_ring.push(seq) {
+                    thread::yield_now();
+                }
+            }
+        });
+
+        let mut expected = 1u64;
+        while expected <= 20_000 {
+            if let Some(v) = ring.pop() {
+                assert_eq!(v, expected);
+                expected += 1;
+            } else {
+                thread::yield_now();
+            }
+        }
+        producer.join().expect("producer join");
+        assert!(ring.is_empty());
     }
 }

@@ -7,7 +7,7 @@
 //! 4. 1000Hz 高回报率鼠标步调合批 (`PointerCoalescer`) + `EndDraw()` 后二次采集与上一帧并集补绘副屏。
 
 use serde::{Deserialize, Serialize};
-use t3k_graphics::{MonitorWorkArea, RectF, RectI};
+use t3k_system::{MonitorWorkArea, RectF, RectI};
 
 /// 单块物理显示器完整拓扑描述符（严格拆分真实物理 `physical_dpi_scale` 与有效 UI `effective_ui_scale`，
 /// 且同时保留完整 `monitor_rect (rcMonitor)` 与工作区 `work_rect (rcWork)` 以杜绝任务栏区跨屏传送）。
@@ -178,7 +178,9 @@ pub fn resolve_monitor_work_for_rect_with_rects(
     )
 }
 
+#[cfg(feature = "full")]
 use crate::dirty_bounds::{CaptureOverlaySceneState, collect_dynamic_hud_bounds, merge_visual_bounds};
+#[cfg(feature = "full")]
 use crate::traits::{OverlayRenderOutput, OverlaySceneContext, OverlaySceneRenderer};
 
 pub const WS_EX_TOPMOST_FLAG: u32 = 0x0000_0008;
@@ -807,6 +809,7 @@ impl PointerCoalescer {
 }
 
 /// 单块物理视口运行时状态。
+#[cfg(feature = "full")]
 #[derive(Debug, Clone)]
 pub struct MultiMonitorViewportRuntime {
     pub spec: CaptureMonitorViewportSpec,
@@ -819,6 +822,7 @@ pub struct MultiMonitorViewportRuntime {
 }
 
 /// 单帧呈现审计报告（验证无关副屏 0 Present、局部 `Present1` 与 `EndDraw()` 二次采集并集）。
+#[cfg(feature = "full")]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostFramePresentReport {
     pub rendered_viewports: Vec<usize>,
@@ -828,6 +832,7 @@ pub struct HostFramePresentReport {
 }
 
 /// `#501` 多屏 DirectComposition / Software 回退统一宿主控制器。
+#[cfg(feature = "full")]
 #[derive(Debug, Clone)]
 pub struct MultiMonitorOverlayHost {
     plan: CaptureMultiMonitorPlan,
@@ -841,6 +846,7 @@ pub struct MultiMonitorOverlayHost {
     fallback_rebuild_plan: Option<SoftwareFallbackRebuildPlan>,
 }
 
+#[cfg(feature = "full")]
 impl MultiMonitorOverlayHost {
     pub fn new(
         plan: CaptureMultiMonitorPlan,
@@ -1106,9 +1112,12 @@ impl MultiMonitorOverlayHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "full")]
     use crate::dirty_bounds::OverlayLifecycleState;
+    #[cfg(feature = "full")]
     use crate::traits::NoopOverlaySceneRenderer;
 
+    #[cfg(feature = "full")]
     #[test]
     fn issue_501_can_use_partial_present1_hard_lock_and_software_fallback() {
         let partial_plan = CaptureViewportDirtyPlan {
@@ -1173,6 +1182,7 @@ mod tests {
         assert_eq!(host.viewports()[0].ex_style & WS_EX_NOREDIRECTIONBITMAP_FLAG, 0);
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn post_end_draw_spillover_and_1000hz_pointer_coalescing() {
         let virt = RectI::new(0, 0, 3840, 1080);

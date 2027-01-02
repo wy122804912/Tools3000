@@ -21,8 +21,8 @@
   #error Tools3000UiAccess must be true or false
 #endif
 #if Tools3000UiAccess == "true"
-  #ifndef Tools3000SignedBuild
-    #error uiAccess=true is strictly forbidden for unsigned or local builds (define Tools3000SignedBuild only in cloud release-signing pipeline)
+  #ifndef Tools3000AllowUiAccess
+    #error uiAccess=true is strictly forbidden for unsigned or local builds (define Tools3000AllowUiAccess only in cloud release-signing pipeline)
   #endif
 #endif
 
@@ -95,7 +95,7 @@ SolidCompression=yes
 ; 开启 LZMA2 多线程分块并行压缩（16MB 分块 x 8 线程），在保持 ultra64 高压缩率的同时将安装包压缩提速 3.4x
 LZMANumBlockThreads={#LZMABlockThreads}
 LZMABlockSize={#LZMABlockSizeKB}
-#ifdef Tools3000SignedBuild
+#ifdef Tools3000UseSignTool
 SignTool=tools3000
 SignedUninstaller=yes
 #endif
@@ -799,7 +799,6 @@ Name: "autostart"; Description: "{cm:AutoStartProgram}"; GroupDescription: "{cm:
 ; 彻底修复管理员权限安装后 runasoriginaluser 降权启动触发 CreateProcess 代码 5（拒绝访问）
 Name: "{app}"; Permissions: users-readexec
 Name: "{app}\resources"; Permissions: users-readexec
-Name: "{app}\i18n\locales"; Permissions: users-readexec
 
 [Files]
 ; 纯 Rust 2024 终局 7 大可执行产物（静态链接 CRT，0 C++ / 0 vcpkg / 0 Slint / 0 WindowKit 依赖；禁用 restartreplace，改由全目录清场 + NTFS Rename-Aside 实现 100% 物理零重启覆盖）
@@ -814,18 +813,17 @@ Source: "{#DeployDir}\tools3000-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DeployDir}\resources\fonts\noto-sans-sc-500.woff2"; DestDir: "{app}\resources\fonts"; Flags: ignoreversion uninsrestartdelete
 ; 离线简繁互转 OpenCC 压缩词典包（必选分发资产）
 Source: "{#DeployDir}\resources\opencc\t3k_opencc.bin"; DestDir: "{app}\resources\opencc"; Flags: ignoreversion uninsrestartdelete
-; 运行期 16 语种词典（必选分发资产）
-Source: "{#DeployDir}\i18n\locales\*.json"; DestDir: "{app}\i18n\locales"; Flags: ignoreversion uninsrestartdelete
-; 其余全量资源与许可证文件（排除已明确声明的 EXE/字体/词典/语种 JSON 及历史测试/调试/废弃产物，且绝不配置 ProgramData users-modify）
-Source: "{#DeployDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs uninsrestartdelete; Excludes: "*.pdb,Tools3000Tests*.*,*Preview.*,*Integration.*,*.flag,debug.flag,*.dll,*.plugin.json,Tools3000.exe,Tools3000_GpuiHost.exe,Tools3000_Overlay.exe,Tools3000_Worker.exe,Tools3000_Service.exe,Tools3000_Picasa_Viewer.exe,tools3000-cli.exe,Tools3000_WindowKit.exe,Tools3000_MediaWorker.exe,noto-sans-sc-500.woff2,t3k_opencc.bin,i18n\locales\*.json"
+; 其余全量资源与许可证文件（16 语种词典与更新日志均已编译期 flate2 压缩内嵌，彻底免除 15MB+ 冗余磁盘明文；排除历史测试/调试/废弃产物，且绝不配置 ProgramData users-modify）
+Source: "{#DeployDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs uninsrestartdelete; Excludes: "*.pdb,Tools3000Tests*.*,*Preview.*,*Integration.*,*.flag,debug.flag,*.dll,*.plugin.json,Tools3000.exe,Tools3000_GpuiHost.exe,Tools3000_Overlay.exe,Tools3000_Worker.exe,Tools3000_Service.exe,Tools3000_Picasa_Viewer.exe,tools3000-cli.exe,Tools3000_WindowKit.exe,Tools3000_MediaWorker.exe,noto-sans-sc-500.woff2,t3k_opencc.bin,i18n\locales\*.json,resources\generated\*.json"
 
 [InstallDelete]
-; 覆盖升级时强制清零已退役 C++ / Slint / WindowKit / MediaWorker 二进制与旧插件目录
+; 覆盖升级时强制清零已退役 C++ / Slint / WindowKit / MediaWorker 二进制、旧插件目录与旧版冗余磁盘明文多语种/更新日志
+Type: filesandordirs; Name: "{app}\i18n"
+Type: filesandordirs; Name: "{app}\resources\generated"
 Type: files; Name: "{app}\Tools3000Core.dll"
 Type: files; Name: "{app}\Tools3000_ClipboardUi.dll"
 Type: files; Name: "{app}\Tools3000_WindowKit.exe"
 Type: files; Name: "{app}\Tools3000_MediaWorker.exe"
-Type: files; Name: "{app}\*gtest*.dll"
 Type: files; Name: "{app}\*gmock*.dll"
 Type: files; Name: "{app}\Plugin_*.dll"
 Type: files; Name: "{app}\Tools3000Tests*.*"
@@ -1047,6 +1045,7 @@ const
   INVALID_HANDLE_VALUE_U32 = $FFFFFFFF;
   PROCESS_TERMINATE_ACCESS = $0001;
   PROCESS_SYNCHRONIZE_ACCESS = $00100000;
+  FILE_ATTRIBUTE_REPARSE_POINT_ATTR = $00000400;
 
 type
   TServiceStatus = record
@@ -1118,6 +1117,40 @@ function WaitForSingleObject(hHandle: THandle; dwMilliseconds: DWORD): DWORD;
 
 function ServiceExists(): Boolean; forward;
 function TerminateTools3000ProcessesNative(IncludeMainApp, IncludeAuxiliary, IncludeService: Boolean; const TargetAppDir: String; AllowTaskkillFallback: Boolean): Integer; forward;
+function IsSafeCustomDataDirPath(const RawDir: String): Boolean; forward;
+
+function GetFileAttributesW(lpFileName: String): DWORD;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
+function IsReparsePointPath(const PathStr: String): Boolean;
+var
+  Attrs: DWORD;
+begin
+  Result := False;
+  if PathStr = '' then Exit;
+  Attrs := GetFileAttributesW(PathStr);
+  if Attrs <> INVALID_HANDLE_VALUE_U32 then
+    Result := (Attrs and FILE_ATTRIBUTE_REPARSE_POINT_ATTR) <> 0;
+end;
+
+function HasReparsePointInTree(const DirPath: String): Boolean;
+var
+  Cur, ParentDir: String;
+begin
+  Result := False;
+  Cur := RemoveBackslashUnlessRoot(Trim(DirPath));
+  while Length(Cur) > 3 do
+  begin
+    if IsReparsePointPath(Cur) then
+    begin
+      Result := True;
+      Exit;
+    end;
+    ParentDir := RemoveBackslashUnlessRoot(ExtractFileDir(Cur));
+    if (ParentDir = '') or (CompareText(ParentDir, Cur) = 0) then Break;
+    Cur := ParentDir;
+  end;
+end;
 
 function IsFileLocked(const Filename: String): Boolean;
 var
@@ -1844,8 +1877,9 @@ begin
       Exec(ExpandConstant('{sys}\schtasks.exe'), '/delete /tn "Tools3000\Autorun for ' + InteractiveUser + '" /f', '', SW_HIDE, ewWaitUntilTerminated, Dummy);
   end;
 
-  // 清除当前用户及多账户 UAC 场景下所有已加载用户配置单元的自启动项 (HKCU / HKU Run)、全部受管右键菜单与 Picasa 看图器全部 41 格式关联
+  // 清除当前用户及多账户 UAC 场景下所有已加载用户配置单元的自启动项 (HKCU / HKU Run + StartupApproved)、全部受管右键菜单与 Picasa 看图器全部 41 格式关联
   RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Tools3000');
+  RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', 'Tools3000');
   CleanTools3000ShellMenusInHive(HKCU, '');
   CleanPicasaAssocInHive(HKCU, '');
   if RegGetSubkeyNames(HKU, '', SubKeys) then
@@ -1856,6 +1890,7 @@ begin
          (CompareText(Copy(SubKeys[I], Length(SubKeys[I]) - 7, 8), '_Classes') = 0) then
         Continue;
       RegDeleteValue(HKU, SubKeys[I] + '\Software\Microsoft\Windows\CurrentVersion\Run', 'Tools3000');
+      RegDeleteValue(HKU, SubKeys[I] + '\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', 'Tools3000');
       CleanTools3000ShellMenusInHive(HKU, SubKeys[I]);
       CleanPicasaAssocInHive(HKU, SubKeys[I]);
     end;
@@ -3153,11 +3188,17 @@ begin
     end;
   end;
 
-  // 恢复自启动任务勾选状态：若系统中已存在自启动任务或注册表项，自动保持勾选！
+  // 恢复自启动任务勾选状态：若系统中已存在有效自启动项则保持勾选；
+  // 覆盖升级时若当前无有效自启动项（例如用户已在软件内关闭或任务管理器禁用），主动清除 Inno Setup 历史记忆防升级复活！
   if AutoStartTaskExists() then
   begin
     WizardSelectTasks('autostart');
     Log('InitializeWizard: Existing AutoStart task/registry detected, preserved autostart selection');
+  end
+  else if HasPreviousInstallRecord(WizardDirValue) and (not HasCommandLinePrefix('/tasks=')) then
+  begin
+    WizardSelectTasks('!autostart');
+    Log('InitializeWizard: No active AutoStart detected on upgrade, cleared remembered autostart task.');
   end;
 
   // 创建详细信息展开/收起按钮
@@ -3299,16 +3340,28 @@ end;
 
 procedure RepairInstallDirReadExecAcl(const TargetDir: String);
 var
-  IcaclsExe, Params: String;
+  IcaclsExe, CleanTarget, Params: String;
   ResultCode: Integer;
 begin
   IcaclsExe := ExpandConstant('{sys}\icacls.exe');
   if not FileExists(IcaclsExe) then Exit;
+  CleanTarget := RemoveBackslashUnlessRoot(Trim(TargetDir));
+  StringChangeEx(CleanTarget, '/', '\', True);
+  if (Length(CleanTarget) <= 3) or (Pos('"', CleanTarget) > 0) or (Pos('\\', CleanTarget) = 1) then
+  begin
+    Log('RepairInstallDirReadExecAcl: skipped unsafe/root target dir -> ' + TargetDir);
+    Exit;
+  end;
+  if (not DirExists(CleanTarget)) or IsReparsePointPath(CleanTarget) then
+  begin
+    Log('RepairInstallDirReadExecAcl: target missing or reparse point -> ' + CleanTarget);
+    Exit;
+  end;
   // 仅向 Builtin Users (*S-1-5-32-545) 授予只读+执行权限 (OI)(CI)RX（与 Program Files 安全基线一致，严禁写权限），
-  // 自愈自定义非系统盘目录（如 E:\Tools3000）禁用继承或 ACL 异常导致的降权启动错误 5。
-  Params := '"' + TargetDir + '" /grant *S-1-5-32-545:(OI)(CI)RX /T /C /Q';
+  // 彻底去除末尾反斜杠并通过双引号包裹含空格目录，消除 CommandLineToArgvW 引号吞噬边界缺陷。
+  Params := '"' + CleanTarget + '" /grant *S-1-5-32-545:(OI)(CI)RX /T /C /Q';
   if Exec(IcaclsExe, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-    Log(Format('RepairInstallDirReadExecAcl: icacls exited with %d for %s', [ResultCode, TargetDir]))
+    Log(Format('RepairInstallDirReadExecAcl: icacls exited with %d for %s', [ResultCode, CleanTarget]))
   else
     Log(Format('RepairInstallDirReadExecAcl: failed to invoke icacls (err=%d)', [ResultCode]));
 end;
@@ -3326,12 +3379,11 @@ begin
   AppendUniquePathItem(Files, 'tools3000-cli.exe');
   AppendUniquePathItem(Files, 'resources\fonts\noto-sans-sc-500.woff2');
   AppendUniquePathItem(Files, 'resources\opencc\t3k_opencc.bin');
-  AppendUniquePathItem(Files, 'i18n\locales\en.json');
-  AppendUniquePathItem(Files, 'i18n\locales\zh.json');
+  AppendUniquePathItem(Files, 'resources\locales\native\zh-CN.json');
   AppendUniquePathItem(Files, 'LICENSE');
   AppendUniquePathItem(Files, 'VERSION');
 end;
-#pragma message "[OK] Pure Rust SSOT payload integrity manifest verified (7 final executables + runtime assets/i18n)"
+#pragma message "[OK] Pure Rust SSOT payload integrity manifest verified (7 final executables + runtime assets)"
 
 function IsInstalledPayloadFileHealthy(const FullPath: String; var FailureReason: String): Boolean;
 var
@@ -3670,6 +3722,22 @@ begin
     Result := RegKeyExists(HKLM, SubKeyPath);
 end;
 
+function IsHkcuRunAutoStartActive(): Boolean;
+var
+  ApprovedBytes: AnsiString;
+begin
+  Result := False;
+  if not RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Tools3000') then
+    Exit;
+  // 检查 Windows 10/11 任务管理器 StartupApproved 禁用位（首字节奇数表示已手动禁用）
+  if RegQueryBinaryValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', 'Tools3000', ApprovedBytes) then
+  begin
+    if (Length(ApprovedBytes) >= 4) and ((Ord(ApprovedBytes[1]) and 1) <> 0) then
+      Exit;
+  end;
+  Result := True;
+end;
+
 function AutoStartTaskExists(): Boolean;
 var
   ResultCode: Integer;
@@ -3697,8 +3765,8 @@ begin
     end;
   end;
 
-  // 3. 检测注册表 Run 键 (HKCU Run 键)
-  if RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Tools3000') then
+  // 3. 检测注册表 Run 键 (HKCU Run 键，同时校验 StartupApproved 未被任务管理器禁用)
+  if IsHkcuRunAutoStartActive() then
   begin
     Result := True;
     Exit;
@@ -3728,40 +3796,38 @@ end;
 procedure CreateAutoStartTask();
 var
   ResultCode: Integer;
-  TargetExe, InteractiveUser, TaskName: String;
+  TargetExe, InteractiveUser, RegParams: String;
 begin
   TargetExe := ExpandConstant('{app}\Tools3000.exe');
   InteractiveUser := GetInteractiveUserHint();
 
-  // 若处于跨账户 UAC 提权上下文（管理员账户与桌面登录账户不同），为交互桌面用户精准注册登录触发任务并写入 Run 兜底
+  // 统一委托主程序原生 COM / Win32 API 注册（含跨账户 UAC 的 --for-user 目标用户 SID 与数据目录解析），
+  // 100% 保证电池运行、无超时 PT0S、工作目录、PT3S 延迟与 config.json 同源一致！
+  RegParams := '--register-autostart';
   if (InteractiveUser <> '') and (CompareText(InteractiveUser, GetUserNameString()) <> 0) then
-  begin
-    TaskName := 'Tools3000\Autorun for ' + InteractiveUser;
-    if Exec(ExpandConstant('{sys}\schtasks.exe'),
-      '/create /tn "' + TaskName + '" /tr "\"' + TargetExe + '\" --silent" /sc onlogon /ru "' + InteractiveUser + '" /rl highest /f',
-      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
-    begin
-      Log('Registered AutoStart task for original interactive user: ' + InteractiveUser);
-      Exit;
-    end;
-  end;
+    RegParams := RegParams + ' --for-user "' + InteractiveUser + '"';
 
-  // 直接委托原生注册，100% 保证安装包与软件设置页同源、同逻辑、同配置
-  if Exec(TargetExe, '--register-autostart', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
-    Log('Registered AutoStart task via native COM API')
+  if Exec(TargetExe, RegParams, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+    Log('Registered AutoStart task via native COM/Win32 API (' + RegParams + ')')
   else
-    Log(Format('Failed to register AutoStart task, exit code %d', [ResultCode]));
+    Log(Format('Failed to register AutoStart task (%s), exit code %d', [RegParams, ResultCode]));
 end;
 
 procedure RemoveAutoStartTask();
 var
   ResultCode: Integer;
-  InteractiveUser: String;
+  InteractiveUser, UnregParams: String;
 begin
-  if FileExists(ExpandConstant('{app}\Tools3000.exe')) then
-    Exec(ExpandConstant('{app}\Tools3000.exe'), '--unregister-autostart', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\schtasks.exe'), '/delete /tn "Tools3000\Autorun for ' + GetUserNameString() + '" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   InteractiveUser := GetInteractiveUserHint();
+  UnregParams := '--unregister-autostart';
+  if (InteractiveUser <> '') and (CompareText(InteractiveUser, GetUserNameString()) <> 0) then
+    UnregParams := UnregParams + ' --for-user "' + InteractiveUser + '"';
+
+  if FileExists(ExpandConstant('{app}\Tools3000.exe')) then
+    Exec(ExpandConstant('{app}\Tools3000.exe'), UnregParams, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Tools3000');
+  RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', 'Tools3000');
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/delete /tn "Tools3000\Autorun for ' + GetUserNameString() + '" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   if (InteractiveUser <> '') and (CompareText(InteractiveUser, GetUserNameString()) <> 0) then
     Exec(ExpandConstant('{sys}\schtasks.exe'), '/delete /tn "Tools3000\Autorun for ' + InteractiveUser + '" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
@@ -3818,11 +3884,15 @@ begin
   // 优先检测 HKCU 自定义数据目录中的已有配置（升级安装严格保留 DataDir 注册表指针与用户模块开关）
   if RegQueryStringValue(HKCU, 'Software\Tools3000', 'DataDir', CustomDir) then
   begin
-    CustomDir := RemoveBackslashUnlessRoot(Trim(CustomDir));
-    if (Length(CustomDir) > 3) and (Pos('\\', CustomDir) <> 1) then
+    if IsSafeCustomDataDirPath(CustomDir) then
     begin
+      CustomDir := RemoveBackslashUnlessRoot(ExpandFileName(Trim(CustomDir)));
       Candidate := CustomDir + '\config\config.json';
-      if FileExists(Candidate) then begin Result := Candidate; Exit; end;
+      if FileExists(Candidate) and (not IsReparsePointPath(Candidate)) then
+      begin
+        Result := Candidate;
+        Exit;
+      end;
     end;
   end;
 
@@ -4243,30 +4313,70 @@ begin
   Result := (Length(CandidateLower) = Length(BaseLower)) or (CandidateLower[Length(BaseLower) + 1] = '\');
 end;
 
+function ContainsDotDotOrInvalidPathSegment(const NormDir: String): Boolean;
+var
+  TestStr, TailStr: String;
+  I: Integer;
+  Ch: Char;
+begin
+  Result := True;
+  if NormDir = '' then Exit;
+  for I := 1 to Length(NormDir) do
+  begin
+    Ch := NormDir[I];
+    if (Ord(Ch) < 32) or (Ch = '"') or (Ch = '*') or (Ch = '?') or (Ch = '<') or (Ch = '>') or (Ch = '|') then
+      Exit;
+    if (I > 2) and (Ch = ':') then
+      Exit;
+  end;
+  TestStr := NormDir + '\';
+  if (Pos('\..\', TestStr) > 0) or (Pos('\.\', TestStr) > 0) then
+    Exit;
+  if Length(NormDir) >= 3 then
+  begin
+    TailStr := Copy(NormDir, Length(NormDir) - 2, 3);
+    if (TailStr = '\..') or (Copy(NormDir, Length(NormDir) - 1, 2) = '\.') then
+      Exit;
+  end;
+  Result := False;
+end;
+
 function IsSafeCustomDataDirPath(const RawDir: String): Boolean;
 var
-  CleanDir, LowerDir, WinDir, PfDir, Pf32Dir, CommonAppDir, AppDir, UserHome, InteractiveUser: String;
+  RawNorm, CleanDir, LowerDir, WinDir, PfDir, Pf32Dir, CommonAppDir, AppDir, LocalAppDir, UserAppDir, UserHome, InteractiveUser: String;
 begin
   Result := False;
-  CleanDir := RemoveBackslashUnlessRoot(Trim(RawDir));
+  RawNorm := Trim(RawDir);
+  StringChangeEx(RawNorm, '"', '', True);
+  StringChangeEx(RawNorm, '/', '\', True);
+  RawNorm := RemoveBackslashUnlessRoot(RawNorm);
+  if Length(RawNorm) <= 3 then Exit;
+  if Pos('\\', RawNorm) = 1 then Exit;
+  if (RawNorm[2] <> ':') or (RawNorm[3] <> '\') then Exit;
+  if ContainsDotDotOrInvalidPathSegment(RawNorm) then Exit;
+
+  CleanDir := RemoveBackslashUnlessRoot(ExpandFileName(RawNorm));
   if Length(CleanDir) <= 3 then Exit;
-  if (Pos('\\', CleanDir) = 1) or (Pos('//', CleanDir) = 1) then Exit;
-  if (CleanDir[2] <> ':') or ((CleanDir[3] <> '\') and (CleanDir[3] <> '/')) then Exit;
+  if Pos('\\', CleanDir) = 1 then Exit;
+  if (CleanDir[2] <> ':') or (CleanDir[3] <> '\') then Exit;
 
   LowerDir := Lowercase(CleanDir);
-  StringChangeEx(LowerDir, '/', '\', True);
 
   WinDir := Lowercase(RemoveBackslashUnlessRoot(ExpandConstant('{win}')));
   PfDir := Lowercase(RemoveBackslashUnlessRoot(ExpandConstant('{autopf}')));
   Pf32Dir := Lowercase(RemoveBackslashUnlessRoot(ExpandConstant('{commonpf32}')));
   CommonAppDir := Lowercase(RemoveBackslashUnlessRoot(ExpandConstant('{commonappdata}')));
   AppDir := Lowercase(RemoveBackslashUnlessRoot(ExpandConstant('{app}')));
+  LocalAppDir := Lowercase(RemoveBackslashUnlessRoot(ExpandConstant('{localappdata}')));
+  UserAppDir := Lowercase(RemoveBackslashUnlessRoot(ExpandConstant('{userappdata}')));
 
   if IsUnderOrEqualDirPath(LowerDir, WinDir) then Exit;
   if IsUnderOrEqualDirPath(LowerDir, PfDir) then Exit;
   if (Pf32Dir <> '') and IsUnderOrEqualDirPath(LowerDir, Pf32Dir) then Exit;
   if IsUnderOrEqualDirPath(LowerDir, CommonAppDir) then Exit;
   if (AppDir <> '') and IsUnderOrEqualDirPath(LowerDir, AppDir) then Exit;
+  if (LocalAppDir <> '') and (LowerDir = LocalAppDir) then Exit;
+  if (UserAppDir <> '') and (LowerDir = UserAppDir) then Exit;
 
   UserHome := Lowercase(ExtractFileDrive(ExpandConstant('{win}')) + '\Users\' + GetUserNameString());
   if LowerDir = UserHome then Exit;
@@ -4277,7 +4387,21 @@ begin
     if LowerDir = UserHome then Exit;
   end;
 
+  if HasReparsePointInTree(CleanDir) then Exit;
+
   Result := True;
+end;
+
+procedure SafeDelTreeIfNotReparse(const TargetSub: String);
+begin
+  if DirExists(TargetSub) and (not IsReparsePointPath(TargetSub)) then
+    DelTree(TargetSub, True, True, True);
+end;
+
+procedure SafeDeleteFileIfNotReparse(const TargetFile: String);
+begin
+  if FileExists(TargetFile) and (not IsReparsePointPath(TargetFile)) then
+    DeleteFile(TargetFile);
 end;
 
 procedure CleanWhitelistedCustomDataDir(const RawCustomDir: String);
@@ -4289,61 +4413,61 @@ begin
     Log('CleanWhitelistedCustomDataDir: Skipped unsafe custom data dir -> ' + RawCustomDir);
     Exit;
   end;
-  CustomDir := RemoveBackslashUnlessRoot(Trim(RawCustomDir));
-  if not DirExists(CustomDir) then Exit;
+  CustomDir := RemoveBackslashUnlessRoot(ExpandFileName(Trim(RawCustomDir)));
+  if (not DirExists(CustomDir)) or HasReparsePointInTree(CustomDir) then Exit;
 
   if DeleteSettingsHistory then
   begin
-    DelTree(CustomDir + '\config', True, True, True);
-    DelTree(CustomDir + '\stats', True, True, True);
-    DelTree(CustomDir + '\clipboard', True, True, True);
-    DelTree(CustomDir + '\todo', True, True, True);
-    DelTree(CustomDir + '\pins', True, True, True);
-    DelTree(CustomDir + '\gestures', True, True, True);
-    DelTree(CustomDir + '\translate', True, True, True);
-    DelTree(CustomDir + '\ocr', True, True, True);
-    DelTree(CustomDir + '\models', True, True, True);
-    DelTree(CustomDir + '\backups', True, True, True);
-    DelTree(CustomDir + '\exports', True, True, True);
-    DelTree(CustomDir + '\search', True, True, True);
-    DelTree(CustomDir + '\plugins', True, True, True);
-    DelTree(CustomDir + '\history', True, True, True);
-    DelTree(CustomDir + '\thumbnails', True, True, True);
-    DelTree(CustomDir + '\studio', True, True, True);
-    DelTree(CustomDir + '\data', True, True, True);
-    DelTree(CustomDir + '\locales', True, True, True);
-    DelTree(CustomDir + '\updates', True, True, True);
-    DelTree(CustomDir + '\feedback', True, True, True);
-    DelTree(CustomDir + '\folder_indexes', True, True, True);
-    DelTree(CustomDir + '\studio_recovery', True, True, True);
-    DeleteFile(CustomDir + '\feedback_history.json');
-    DeleteFile(CustomDir + '\search_history.json');
-    DeleteFile(CustomDir + '\run_history.json');
-    DeleteFile(CustomDir + '\todo_layout.json');
-    DeleteFile(CustomDir + '\config.json');
-    DeleteFile(CustomDir + '\config.json.bak');
-    DeleteFile(CustomDir + '\launcher_frecency.json');
-    DeleteFile(CustomDir + '\Run History.csv');
-    DeleteFile(CustomDir + '\Search History.csv');
+    SafeDelTreeIfNotReparse(CustomDir + '\config');
+    SafeDelTreeIfNotReparse(CustomDir + '\stats');
+    SafeDelTreeIfNotReparse(CustomDir + '\clipboard');
+    SafeDelTreeIfNotReparse(CustomDir + '\todo');
+    SafeDelTreeIfNotReparse(CustomDir + '\pins');
+    SafeDelTreeIfNotReparse(CustomDir + '\gestures');
+    SafeDelTreeIfNotReparse(CustomDir + '\translate');
+    SafeDelTreeIfNotReparse(CustomDir + '\ocr');
+    SafeDelTreeIfNotReparse(CustomDir + '\models');
+    SafeDelTreeIfNotReparse(CustomDir + '\backups');
+    SafeDelTreeIfNotReparse(CustomDir + '\exports');
+    SafeDelTreeIfNotReparse(CustomDir + '\search');
+    SafeDelTreeIfNotReparse(CustomDir + '\plugins');
+    SafeDelTreeIfNotReparse(CustomDir + '\history');
+    SafeDelTreeIfNotReparse(CustomDir + '\thumbnails');
+    SafeDelTreeIfNotReparse(CustomDir + '\studio');
+    SafeDelTreeIfNotReparse(CustomDir + '\data');
+    SafeDelTreeIfNotReparse(CustomDir + '\locales');
+    SafeDelTreeIfNotReparse(CustomDir + '\updates');
+    SafeDelTreeIfNotReparse(CustomDir + '\feedback');
+    SafeDelTreeIfNotReparse(CustomDir + '\folder_indexes');
+    SafeDelTreeIfNotReparse(CustomDir + '\studio_recovery');
+    SafeDeleteFileIfNotReparse(CustomDir + '\feedback_history.json');
+    SafeDeleteFileIfNotReparse(CustomDir + '\search_history.json');
+    SafeDeleteFileIfNotReparse(CustomDir + '\run_history.json');
+    SafeDeleteFileIfNotReparse(CustomDir + '\todo_layout.json');
+    SafeDeleteFileIfNotReparse(CustomDir + '\config.json');
+    SafeDeleteFileIfNotReparse(CustomDir + '\config.json.bak');
+    SafeDeleteFileIfNotReparse(CustomDir + '\launcher_frecency.json');
+    SafeDeleteFileIfNotReparse(CustomDir + '\Run History.csv');
+    SafeDeleteFileIfNotReparse(CustomDir + '\Search History.csv');
   end;
   if DeleteDiagnostics then
   begin
-    DelTree(CustomDir + '\logs', True, True, True);
-    DelTree(CustomDir + '\crashdumps', True, True, True);
-    DelTree(CustomDir + '\crashes', True, True, True);
+    SafeDelTreeIfNotReparse(CustomDir + '\logs');
+    SafeDelTreeIfNotReparse(CustomDir + '\crashdumps');
+    SafeDelTreeIfNotReparse(CustomDir + '\crashes');
   end;
   if DeleteCachesIndexes then
   begin
-    DelTree(CustomDir + '\cache', True, True, True);
-    DelTree(CustomDir + '\temp', True, True, True);
-    DelTree(CustomDir + '\webview2_data', True, True, True);
-    DeleteFile(CustomDir + '\Tools3000.db');
-    DeleteFile(CustomDir + '\Tools3000.db.delta');
+    SafeDelTreeIfNotReparse(CustomDir + '\cache');
+    SafeDelTreeIfNotReparse(CustomDir + '\temp');
+    SafeDelTreeIfNotReparse(CustomDir + '\webview2_data');
+    SafeDeleteFileIfNotReparse(CustomDir + '\Tools3000.db');
+    SafeDeleteFileIfNotReparse(CustomDir + '\Tools3000.db.delta');
   end;
   if DeleteCaptures then
   begin
-    DelTree(CustomDir + '\Screenshots', True, True, True);
-    DelTree(CustomDir + '\Recordings', True, True, True);
+    SafeDelTreeIfNotReparse(CustomDir + '\Screenshots');
+    SafeDelTreeIfNotReparse(CustomDir + '\Recordings');
   end;
   // 仅当自定义数据目录已完全清空时才移除空目录本身，绝对保护用户无关文件
   RemoveDir(CustomDir);

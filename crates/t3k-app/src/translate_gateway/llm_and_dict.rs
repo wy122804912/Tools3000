@@ -53,6 +53,9 @@ impl LlmCompletionExecutor for WinHttpLlmExecutor {
                 ..Default::default()
             };
         }
+        if let Err(err) = parse_safe_endpoint_url(&req.url, true) {
+            return llm_err(spec, "invalid_endpoint", err, started);
+        }
 
         let effective_kind = if spec.is_claude {
             LlmEndpointKind::Claude
@@ -181,6 +184,16 @@ pub fn execute_dictionary_lookup(
             is_word: true,
             word: cleaned.to_string(),
             error: "E_AIRGAP_BLOCKED".to_string(),
+            ..Default::default()
+        };
+    }
+    if let Err(err) = parse_safe_endpoint_url(&url, true) {
+        return WordLookupResult {
+            success: false,
+            is_word: true,
+            word: cleaned.to_string(),
+            source: "dictionaryapi".to_string(),
+            error: format!("invalid_endpoint: {err}"),
             ..Default::default()
         };
     }

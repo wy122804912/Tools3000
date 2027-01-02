@@ -11,13 +11,21 @@
 //! Copyright (c) 2026 Yy1 (yuan278501381) & Tools3000 contributors. GPL-3.0 License.
 
 pub mod collage;
+#[cfg(feature = "full")]
 pub mod distance_transform;
+#[cfg(feature = "full")]
 pub mod fft_phase;
 pub mod module;
 pub mod scroll_1d;
+#[cfg(feature = "full")]
 pub mod scroll_pan_2d;
+#[cfg(feature = "full")]
 pub mod sidebar;
+#[cfg(feature = "full")]
+pub mod spill_store;
+#[cfg(feature = "full")]
 pub mod stitch_guards;
+#[cfg(feature = "full")]
 pub mod zncc_match;
 
 pub use collage::{
@@ -27,33 +35,45 @@ pub use collage::{
     collage_dark_bg_rgb, collage_diagonal_gradient_t, collage_gradient_stops_rgb,
     collage_swatch_rgb, cycle_collage_preset,
 };
+#[cfg(feature = "full")]
 pub use distance_transform::{
     compute_seam_feather_weights, edt_1d_squared, euclidean_distance_transform,
     euclidean_distance_transform_sq,
 };
+#[cfg(feature = "full")]
 pub use fft_phase::{
     PhaseCorrelateOptions, PhasePeak, create_hann_window, fft_2d_inplace, optimal_fft_dim,
     phase_correlate_f32_multi_peak, phase_correlate_images, phase_correlate_shift,
 };
 pub use module::{CAPTURE_SCROLL_MODULE_ID, CaptureScrollFeatureModule};
+pub use scroll_1d::{ManualResyncDecision, ManualResyncGuard, ManualResyncPolicy};
+#[cfg(feature = "full")]
 pub use scroll_1d::{
-    FrameAbsDiffStats, LONG_DUP_SEGMENT_ROWS, MIN_SHORT_DUP_SEGMENT_ROWS, ManualResyncDecision,
-    ManualResyncGuard, ManualResyncPolicy, OverlapVerification, ScrollFrameTransition,
-    StickyBottomVerifyResult, VerticalScrollStitcher, analyze_frame_transition,
-    compute_absdiff_stats, compute_content_horiz_roi, compute_frame_texture_std,
-    compute_row_activity, detect_dynamic_anomaly_regions, detect_sticky_vertical_margins,
-    evaluate_overlap_at_delta, is_duplicate_segment_in_tail, is_short_duplicate_segment_in_tail,
-    stitch_vertical_frames, verify_and_clamp_sticky_bottom_trim,
+    FrameAbsDiffStats, LONG_DUP_SEGMENT_ROWS, MIN_SHORT_DUP_SEGMENT_ROWS, OverlapVerification,
+    ScrollFrameTransition, StickyBottomVerifyResult, VerticalScrollStitcher,
+    analyze_frame_transition, compute_absdiff_stats, compute_content_horiz_roi,
+    compute_frame_texture_std, compute_row_activity, detect_dynamic_anomaly_regions,
+    detect_sticky_vertical_margins, evaluate_overlap_at_delta, is_duplicate_segment_in_tail,
+    is_short_duplicate_segment_in_tail, stitch_vertical_frames,
+    verify_and_clamp_sticky_bottom_trim,
 };
+#[cfg(feature = "full")]
 pub use scroll_pan_2d::{
     PAN_DEFAULT_BUDGET_BYTES, PanAddResult, ScrollPanCanvas, estimate_pan_displacement,
     resize_image_high_quality,
 };
+#[cfg(feature = "full")]
 pub use sidebar::{
     SIDEBAR_BLEND_ROWS, STATIC_LEFT_MIN_COLS, STATIC_RIGHT_MIN_COLS,
     ScrollStaticHorizontalMargins, SidebarSuppressionConfig, detect_static_horizontal_margins,
     detect_vertical_divider_cols, sample_dominant_region_color, suppress_sidebars_in_patch,
 };
+#[cfg(feature = "full")]
+pub use spill_store::{
+    SCROLL_SPILL_THRESHOLD_BYTES, ScrollDiskSpillStore, ScrollSpillChunkHandle,
+    ScrollSpillImageHandle,
+};
+#[cfg(feature = "full")]
 pub use zncc_match::{
     IntegralImage, SelfRepetitionReport, ZnccPeakAnalysis, ZnccResponseMap, detect_self_repetition,
     find_primary_and_secondary_peaks, zncc_match_gray_u8, zncc_match_template,

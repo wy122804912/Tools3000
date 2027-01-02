@@ -20,7 +20,8 @@ use t3k_isolation::{
     UipiHintThrottle, detect_uipi_interception_for_pid, probe_current_session_identity,
 };
 use t3k_logging::{t3k_info, t3k_warn};
-use t3k_protocol::is_gui_only_config_pointer;
+use t3k_protocol::security::is_gui_only_or_ancestor_pointer;
+use t3k_protocol::{filter_l1_sensitive_entry, is_gui_only_config_pointer};
 use t3k_system::{
     AuditLogger, SensitiveFieldContext, SensitiveFieldReason, SensitiveFieldVerdict,
     evaluate_sensitive_password_field, probe_foreground_sensitive_context,
@@ -368,17 +369,34 @@ fn probe_foreground_pid_and_exe() -> Option<(u32, String)> {
 }
 
 pub(crate) fn find_gui_only_pointer_in_patch(base_pointer: &str, value: &Value) -> Option<String> {
-    if !base_pointer.is_empty() && is_gui_only_config_pointer(base_pointer) {
-        return Some(base_pointer.to_string());
+    let clean_base = base_pointer.trim().trim_end_matches('/');
+    if !clean_base.is_empty() {
+        let hit = if value.is_object() {
+            is_gui_only_config_pointer(clean_base)
+        } else {
+            is_gui_only_or_ancestor_pointer(clean_base)
+        };
+        if hit {
+            return Some(clean_base.to_string());
+        }
+    } else if !value.is_object() {
+        return Some("/".to_string());
     }
     if let Some(obj) = value.as_object() {
         for (k, v) in obj {
-            let child_ptr = if base_pointer.is_empty() || base_pointer == "/" {
+            let child_ptr = if clean_base.is_empty() {
                 format!("/{k}")
+            } else if clean_base.starts_with('/') {
+                format!("{clean_base}/{k}")
             } else {
-                format!("{base_pointer}/{k}")
+                format!("/{clean_base}/{k}")
             };
-            if is_gui_only_config_pointer(&child_ptr) {
+            let hit = if v.is_object() {
+                is_gui_only_config_pointer(&child_ptr)
+            } else {
+                is_gui_only_or_ancestor_pointer(&child_ptr)
+            };
+            if hit {
                 return Some(child_ptr);
             }
             if let Some(found) = find_gui_only_pointer_in_patch(&child_ptr, v) {
@@ -440,6 +458,7 @@ fn infer_update_settings_domain_pointer(method: &str) -> Option<&'static str> {
         "system.updateShellMenuConfig" => Some("/general/shellMenu"),
         "ocr.updateSettings" => Some("/ocr"),
         "capture.updateSettings" => Some("/capture"),
+        "recording.updateSettings" => Some("/recording"),
         "hotkey.updateSettings" => Some("/hotkeys"),
         "remote.updateSettings" => Some("/remote_boost"),
         "windowManager.updateSettings" => Some("/windowManager"),
@@ -452,7 +471,7 @@ fn infer_update_settings_domain_pointer(method: &str) -> Option<&'static str> {
         "hotcorner.updateSettings" => Some("/gesture/hotCorners"),
         "keycast.updateSettings" => Some("/keycast"),
         "textExpander.updateSettings" => Some("/textExpander"),
-        "quicklook.updateSettings" => Some("/quickLook"),
+        "quicklook.updateSettings" => Some("/quicklook"),
         "stats.updateSettings" => Some("/stats"),
         _ => None,
     }
@@ -469,6 +488,42 @@ fn gui_only_reject_bytes(compliance: &ComplianceGuard, action: &str, ptr: &str) 
     .unwrap_or_default()
 }
 
+/// CLI/MCP 控制管道唯一允许放行的服务端 RPC 白名单（未列入一律在 `dispatch_sync` 前拒绝）。
+const CLI_CONTROL_PIPE_METHOD_WHITELIST: &[&str] = &[
+    "config.get",
+    "config.getAll",
+    "config.export",
+    "config.set",
+    "config.patch",
+    "config.update",
+    "config.import",
+    "config.reset",
+    "config.rollback",
+    "system.getRuntimeCapabilities",
+    "history.getAll",
+    "clipboard.queryItems",
+    "ocr.getStatus",
+    "ocr.recognizeImageFile",
+    "capture.getSettings",
+    "capture.triggerScreenshot",
+    "capture.pasteAsPin",
+    "capture.toggleRecording",
+    "window.getOpenWindows",
+    "windowManager.getMonitors",
+    "windowManager.getRuntimeStats",
+    "windowManager.execAction",
+    "hotkey.rebind",
+    "plugins.setEnabled",
+    "workflow.proposeDraft",
+    "workflow.approvalStatus",
+    "workflow.getApprovalStatus",
+    "workflow.execute",
+    "translate.getSettings",
+    "general.updateSettings",
+    "general.updateAutoThemeSettings",
+    "ocr.updateSettings",
+];
+
 fn policy_locked_reject_bytes(compliance: &ComplianceGuard, action: &str, ptr: &str, err_msg: String) -> Vec<u8> {
     compliance.record_audit(action, ptr, "E_POLICY_LOCKED", "L2");
     serde_json::to_vec(&json!({
@@ -477,6 +532,147 @@ fn policy_locked_reject_bytes(compliance: &ComplianceGuard, action: &str, ptr: &
         "error": err_msg,
     }))
     .unwrap_or_default()
+}
+
+fn cli_method_forbidden_reject_bytes(compliance: &ComplianceGuard, method: &str) -> Vec<u8> {
+    compliance.record_audit("cli.method_forbidden", method, "E_CLI_METHOD_FORBIDDEN", "L0");
+    serde_json::to_vec(&json!({
+        "ok": false,
+        "errorCode": "E_CLI_METHOD_FORBIDDEN",
+        "method": method,
+        "error": format!("E_CLI_METHOD_FORBIDDEN: method '{method}' is not allowed on CLI control pipe"),
+    }))
+    .unwrap_or_default()
+}
+
+fn l1_disabled_reject_bytes(compliance: &ComplianceGuard, method: &str, pointer: &str) -> Vec<u8> {
+    compliance.record_audit("cli.l1.block", method, "E_L1_DISABLED", "L1");
+    serde_json::to_vec(&json!({
+        "ok": false,
+        "errorCode": "E_L1_DISABLED",
+        "pointer": pointer,
+        "error": format!("E_L1_DISABLED: '{method}' requires '{pointer}' to be enabled in GUI Settings"),
+    }))
+    .unwrap_or_default()
+}
+
+fn is_l1_channel_enabled(
+    compliance: &ComplianceGuard,
+    config_store: &ConfigStore,
+    pointer: &str,
+) -> bool {
+    if let Some(val) = compliance
+        .policy_engine
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .resolve_policy_value(pointer)
+        && let Some(b) = val.as_bool()
+    {
+        return b;
+    }
+    config_store
+        .get_value(pointer)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn is_l1_clipboard_entry_allowed(entry: &Value) -> bool {
+    let source_proc = entry
+        .get("sourceProcess")
+        .or_else(|| entry.get("sourceApp"))
+        .and_then(Value::as_str);
+    if !filter_l1_sensitive_entry("", source_proc).is_allowed() {
+        return false;
+    }
+    for field in ["text", "content", "preview", "note"] {
+        if let Some(text) = entry.get(field).and_then(Value::as_str)
+            && !filter_l1_sensitive_entry(text, source_proc).is_allowed()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn filter_l1_history_response_inplace(data: &mut Value) -> usize {
+    let mut redacted_count = 0usize;
+    let filter_vec = |arr: &mut Vec<Value>, redacted: &mut usize| {
+        arr.retain_mut(|entry| {
+            if is_l1_clipboard_entry_allowed(entry) {
+                redact_sensitive_json_inplace(entry);
+                true
+            } else {
+                *redacted += 1;
+                false
+            }
+        });
+    };
+    match data {
+        Value::Object(map) => {
+            if let Some(Value::Array(items)) = map.get_mut("items") {
+                filter_vec(items, &mut redacted_count);
+                let remaining = items.len();
+                if map.contains_key("total") {
+                    map.insert("total".to_string(), json!(remaining));
+                }
+            }
+            if let Some(Value::Array(entries)) = map.get_mut("entries") {
+                filter_vec(entries, &mut redacted_count);
+            }
+            map.insert("redactedCount".to_string(), json!(redacted_count));
+        }
+        Value::Array(items) => {
+            filter_vec(items, &mut redacted_count);
+        }
+        _ => {}
+    }
+    redacted_count
+}
+
+fn contains_l1_sensitive_ocr_output(data: &Value) -> bool {
+    for key in ["text", "content", "rawText"] {
+        if let Some(s) = data.get(key).and_then(Value::as_str)
+            && !filter_l1_sensitive_entry(s, None).is_allowed()
+        {
+            return true;
+        }
+    }
+    for arr_key in ["lines", "blocks"] {
+        if let Some(arr) = data.get(arr_key).and_then(Value::as_array) {
+            let mut joined = String::new();
+            for item in arr {
+                match item {
+                    Value::String(s) => {
+                        if !filter_l1_sensitive_entry(s, None).is_allowed() {
+                            return true;
+                        }
+                        if !joined.is_empty() {
+                            joined.push('\n');
+                        }
+                        joined.push_str(s);
+                    }
+                    Value::Object(obj) => {
+                        for k in ["text", "content", "line"] {
+                            if let Some(s) = obj.get(k).and_then(Value::as_str) {
+                                if !filter_l1_sensitive_entry(s, None).is_allowed() {
+                                    return true;
+                                }
+                                if !joined.is_empty() {
+                                    joined.push('\n');
+                                }
+                                joined.push_str(s);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !joined.is_empty() && !filter_l1_sensitive_entry(&joined, None).is_allowed() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn handle_cli_pipe_request_bytes(
@@ -488,6 +684,10 @@ pub(crate) fn handle_cli_pipe_request_bytes(
     let Ok(val) = serde_json::from_slice::<Value>(raw) else {
         return br#"{"ok":false,"errorCode":"E_INVALID_PARAMS"}"#.to_vec();
     };
+    let target = val
+        .get("target")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let method = val
         .get("method")
         .and_then(Value::as_str)
@@ -508,13 +708,30 @@ pub(crate) fn handle_cli_pipe_request_bytes(
         return gui_only_reject_bytes(compliance, &format!("cli.{method}"), &method);
     }
 
+    if !CLI_CONTROL_PIPE_METHOD_WHITELIST.contains(&method.as_str()) {
+        return cli_method_forbidden_reject_bytes(compliance, &method);
+    }
+
+    let is_clipboard_l1_read =
+        method == "clipboard.queryItems" || (method == "history.getAll");
+    if is_clipboard_l1_read
+        && !is_l1_channel_enabled(compliance, config_store, "/mcp/l1ClipboardEnabled")
+    {
+        return l1_disabled_reject_bytes(compliance, &method, "/mcp/l1ClipboardEnabled");
+    }
+    if matches!(method.as_str(), "ocr.getStatus" | "ocr.recognizeImageFile")
+        && !is_l1_channel_enabled(compliance, config_store, "/mcp/l1OcrEnabled")
+    {
+        return l1_disabled_reject_bytes(compliance, &method, "/mcp/l1OcrEnabled");
+    }
+
     if method == "config.set" {
         if let Some(ptr) = payload
             .get("pointer")
             .or_else(|| payload.get("key"))
             .and_then(Value::as_str)
         {
-            if is_gui_only_config_pointer(ptr) {
+            if is_gui_only_or_ancestor_pointer(ptr) {
                 return gui_only_reject_bytes(compliance, "cli.config.set", ptr);
             }
             if let Some(v) = payload.get("value")
@@ -526,46 +743,97 @@ pub(crate) fn handle_cli_pipe_request_bytes(
                 return policy_locked_reject_bytes(compliance, "cli.config.write", ptr, err.to_string());
             }
         }
-    } else if method == "config.patch" {
+    } else if matches!(method.as_str(), "config.patch" | "config.update") {
         let patch_val = payload.get("patch").unwrap_or(&payload);
         if let Some(locked_ptr) = find_gui_only_pointer_in_patch("", patch_val) {
-            return gui_only_reject_bytes(compliance, "cli.config.patch", &locked_ptr);
+            return gui_only_reject_bytes(compliance, &format!("cli.{method}"), &locked_ptr);
         }
         if let Err(err) = compliance.check_merge_patch(patch_val) {
-            return policy_locked_reject_bytes(compliance, "cli.config.patch", "*", err.to_string());
+            return policy_locked_reject_bytes(compliance, &format!("cli.{method}"), "*", err.to_string());
         }
     } else if method == "config.import" {
-        let patch_opt = payload.get("data").or_else(|| payload.get("config")).or_else(|| payload.get("patch"));
-        if let Some(patch_val) = patch_opt {
-            if let Some(locked_ptr) = find_gui_only_pointer_in_patch("", patch_val) {
-                return gui_only_reject_bytes(compliance, "cli.config.import", &locked_ptr);
-            }
-            if let Err(err) = compliance.check_merge_patch(patch_val) {
-                return policy_locked_reject_bytes(compliance, "cli.config.import", "*", err.to_string());
-            }
-        } else if let Some(path) = payload.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-            && let Ok(raw_file) = std::fs::read_to_string(path)
-            && let Ok(parsed) = serde_json::from_str::<Value>(&raw_file)
+        // 优先处理并消解 "path"（与 system_ops.rs 保持同序，防 {"config":{},"path":"evil"} 绕过与 TOCTOU 二次读盘）
+        if let Some(path) = payload
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
+            let meta = match std::fs::metadata(path) {
+                Ok(m) => m,
+                Err(err) => {
+                    return serde_json::to_vec(&json!({
+                        "ok": false,
+                        "errorCode": "CONFIG_IMPORT_READ_FAILED",
+                        "error": err.to_string(),
+                    }))
+                    .unwrap_or_default();
+                }
+            };
+            if !meta.is_file() || meta.len() > t3k_config::constants::MAX_TRANSFER_CONFIG_BYTES {
+                return serde_json::to_vec(&json!({
+                    "ok": false,
+                    "errorCode": "CONFIG_IMPORT_READ_FAILED",
+                    "error": "config import file is invalid or exceeds size limit",
+                }))
+                .unwrap_or_default();
+            }
+            let raw_file = match std::fs::read_to_string(path) {
+                Ok(s) => s,
+                Err(err) => {
+                    return serde_json::to_vec(&json!({
+                        "ok": false,
+                        "errorCode": "CONFIG_IMPORT_READ_FAILED",
+                        "error": err.to_string(),
+                    }))
+                    .unwrap_or_default();
+                }
+            };
+            let parsed = match serde_json::from_str::<Value>(&raw_file) {
+                Ok(v) => v,
+                Err(err) => {
+                    return serde_json::to_vec(&json!({
+                        "ok": false,
+                        "errorCode": "CONFIG_IMPORT_INVALID_JSON",
+                        "error": err.to_string(),
+                    }))
+                    .unwrap_or_default();
+                }
+            };
             if let Some(locked_ptr) = find_gui_only_pointer_in_patch("", &parsed) {
                 return gui_only_reject_bytes(compliance, "cli.config.import", &locked_ptr);
             }
             if let Err(err) = compliance.check_merge_patch(&parsed) {
                 return policy_locked_reject_bytes(compliance, "cli.config.import", "*", err.to_string());
             }
+            // 防 TOCTOU：单次读入校验通过后，就地重写载荷为 {"config": parsed} 并剥离 "path"
+            payload = json!({ "config": parsed });
+        } else if let Some(patch_val) = payload
+            .get("data")
+            .or_else(|| payload.get("config"))
+            .or_else(|| payload.get("patch"))
+        {
+            if let Some(locked_ptr) = find_gui_only_pointer_in_patch("", patch_val) {
+                return gui_only_reject_bytes(compliance, "cli.config.import", &locked_ptr);
+            }
+            if let Err(err) = compliance.check_merge_patch(patch_val) {
+                return policy_locked_reject_bytes(compliance, "cli.config.import", "*", err.to_string());
+            }
+            payload = json!({ "config": patch_val.clone() });
         }
     } else if method == "config.reset" {
-        let domain = payload.get("domain").and_then(Value::as_str).map(str::trim).unwrap_or("");
-        let ptr = if domain.is_empty() || domain == "/" {
-            "/"
-        } else if domain.starts_with('/') {
-            domain
+        let domain = payload
+            .get("domain")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let stripped = domain.trim_matches('/');
+        let norm_ptr = if stripped.is_empty() {
+            "/".to_string()
         } else {
-            // 仅校验标准化后的域路径
-            ""
+            format!("/{stripped}")
         };
-        let norm_ptr = if ptr.is_empty() { format!("/{domain}") } else { ptr.to_string() };
-        if norm_ptr == "/" || is_gui_only_config_pointer(&norm_ptr) {
+        if is_gui_only_or_ancestor_pointer(&norm_ptr) {
             return gui_only_reject_bytes(compliance, "cli.config.reset", &norm_ptr);
         }
         if let Err(err) = compliance.check_write_pointer(&norm_ptr) {
@@ -660,8 +928,16 @@ pub(crate) fn handle_cli_pipe_request_bytes(
         None
     };
 
+    // CLI/MCP clipboard_read 以 target="clipboard" + method="history.getAll" 发起查询；
+    // 截图历史与剪贴板解耦后，对 target="clipboard" 透明转发至 clipboard.queryItems 并保留全部 L1 DLP 脱敏。
+    let dispatch_method = if method == "history.getAll" && target == "clipboard" {
+        "clipboard.queryItems".to_string()
+    } else {
+        method.clone()
+    };
+
     let mut resp = bridge.dispatch_sync(RpcRequest {
-        method: method.clone(),
+        method: dispatch_method,
         trace_id,
         payload,
     });
@@ -689,6 +965,29 @@ pub(crate) fn handle_cli_pipe_request_bytes(
             "error": err_msg,
         }))
         .unwrap_or_else(|_| br#"{"ok":false,"errorCode":"E_TRANSPORT_IO"}"#.to_vec());
+    }
+
+    if (method == "history.getAll" || method == "clipboard.queryItems")
+        && let Some(ref mut data) = resp.data
+    {
+        let redacted_count = filter_l1_history_response_inplace(data);
+        if redacted_count > 0 {
+            compliance.record_audit("cli.l1.redact", &method, "redacted", "L1");
+        }
+    } else if matches!(method.as_str(), "ocr.getStatus" | "ocr.recognizeImageFile")
+        && let Some(ref mut data) = resp.data
+    {
+        if contains_l1_sensitive_ocr_output(data) {
+            compliance.record_audit("cli.l1.redact", &method, "E_SENSITIVE_REDACTED", "L1");
+            return serde_json::to_vec(&json!({
+                "ok": false,
+                "traceId": resp.trace_id,
+                "errorCode": "E_SENSITIVE_REDACTED",
+                "error": "E_SENSITIVE_REDACTED: OCR output matched sensitive token pattern and was blocked by L1 filter",
+            }))
+            .unwrap_or_else(|_| br#"{"ok":false,"errorCode":"E_SENSITIVE_REDACTED"}"#.to_vec());
+        }
+        redact_sensitive_json_inplace(data);
     }
 
     let should_redact = matches!(
@@ -925,6 +1224,390 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(g3["data"]["config"]["translate"]["openaiApiKey"], json!("[REDACTED]"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_control_pipe_enforces_whitelist_config_update_and_l1_server_gates() {
+        let dir = std::env::temp_dir().join(format!("t3k_cli_w1m2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut machine = BTreeMap::new();
+        machine.insert("/general/theme".to_string(), json!("dark"));
+        let engine = PolicyOverrideEngine::from_layers(machine, BTreeMap::new());
+        let comp = ComplianceGuard::with_policy_and_audit(engine, None, 1);
+
+        let cfg = Arc::new(ConfigStore::new());
+        let br = MessageBridge::new();
+
+        // 注册危险方法探针：若白名单未前置拦截，这些路由被触发即证明越权成功
+        let dangerous_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for danger in [
+            "workflow.dryRun",
+            "ocr.recognizeVlm",
+            "ocr.testCustomVlm",
+            "ocr.downloadModel",
+            "ocr.downloadScriptPack",
+            "app.installUpdate",
+            "app.downloadUpdate",
+            "system.migrateDataDir",
+            "system.openUrl",
+            "internal.debugExec",
+        ] {
+            let flag = Arc::clone(&dangerous_called);
+            let _ = br.register_fn("test", danger, move |_| {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(json!({ "unexpected": true }))
+            });
+            let req = json!({ "method": danger, "payload": {} }).to_string();
+            let res: Value = serde_json::from_slice(&handle_cli_pipe_request_bytes(
+                &br,
+                &comp,
+                &cfg,
+                req.as_bytes(),
+            ))
+            .unwrap();
+            assert_eq!(res["ok"], json!(false), "method {danger} must be rejected");
+            assert_eq!(
+                res["errorCode"],
+                json!("E_CLI_METHOD_FORBIDDEN"),
+                "expected E_CLI_METHOD_FORBIDDEN for {danger}"
+            );
+        }
+        assert!(!dangerous_called.load(std::sync::atomic::Ordering::SeqCst));
+
+        // config.update 必须拦截 gui_only 指针与 GPO 锁指针
+        let cu_gui: Value = serde_json::from_slice(&handle_cli_pipe_request_bytes(
+            &br,
+            &comp,
+            &cfg,
+            br#"{"method":"config.update","payload":{"network":{"airgapMode":true}}}"#,
+        ))
+        .unwrap();
+        assert_eq!(cu_gui["ok"], json!(false));
+        assert_eq!(cu_gui["errorCode"], json!("E_GUI_ONLY_PROTECTED"));
+
+        let cu_gpo: Value = serde_json::from_slice(&handle_cli_pipe_request_bytes(
+            &br,
+            &comp,
+            &cfg,
+            br#"{"method":"config.update","payload":{"general":{"theme":"light"}}}"#,
+        ))
+        .unwrap();
+        assert_eq!(cu_gpo["ok"], json!(false));
+        assert_eq!(cu_gpo["errorCode"], json!("E_POLICY_LOCKED"));
+
+        // L1 服务端门控：默认关闭时直接拒 E_L1_DISABLED，绝不触发后端路由
+        let l1_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let l1_flag1 = Arc::clone(&l1_called);
+        let _ = br.register_fn("test", "history.getAll", move |_| {
+            l1_flag1.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(json!({
+                "items": [
+                    { "id": 1, "text": "hello public note", "sourceApp": "notepad.exe" },
+                    { "id": 2, "text": concat!("my key is sk-", "proj-1234567890abcdef"), "sourceApp": "notepad.exe" },
+                    { "id": 3, "preview": "secret note", "sourceProcess": "KeePassXC.exe" },
+                    { "id": 4, "text": "ok", "note": "Bearer eyJhbGciOiJIUzI1NiJ9.abcdefg1234.sig_xyz" }
+                ]
+            }))
+        });
+        let l1_flag2 = Arc::clone(&l1_called);
+        let _ = br.register_fn("test", "ocr.recognizeImageFile", move |req| {
+            l1_flag2.store(true, std::sync::atomic::Ordering::SeqCst);
+            if req.payload.get("path").and_then(Value::as_str) == Some("secret.png") {
+                Ok(json!({
+                    "text": "normal header",
+                    "lines": [{ "text": concat!("token=ghp_", "1234567890abcdefghij") }],
+                    "blocks": []
+                }))
+            } else {
+                Ok(json!({
+                    "text": "invoice #1001",
+                    "lines": [{ "text": "invoice #1001" }],
+                    "blocks": [{ "text": "total 42.00" }]
+                }))
+            }
+        });
+        let _ = br.register_fn("test", "ocr.getStatus", move |_| {
+            Ok(json!({
+                "available": true,
+                "text": "clean status",
+                "apiKey": "sk-internal-should-redact"
+            }))
+        });
+
+        for (m, p) in [
+            ("history.getAll", json!({})),
+            ("ocr.getStatus", json!({})),
+            ("ocr.recognizeImageFile", json!({ "path": "a.png" })),
+        ] {
+            let req = json!({ "method": m, "payload": p }).to_string();
+            let res: Value = serde_json::from_slice(&handle_cli_pipe_request_bytes(
+                &br,
+                &comp,
+                &cfg,
+                req.as_bytes(),
+            ))
+            .unwrap();
+            assert_eq!(res["ok"], json!(false));
+            assert_eq!(res["errorCode"], json!("E_L1_DISABLED"), "expected E_L1_DISABLED for {m}");
+        }
+        assert!(!l1_called.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 开启 L1 后：history.getAll 剔除密码管理器与敏感条目；OCR 命中 lines/blocks 秘钥拦 E_SENSITIVE_REDACTED
+        cfg.set_value("/mcp/l1ClipboardEnabled", json!(true)).unwrap();
+        cfg.set_value("/mcp/l1OcrEnabled", json!(true)).unwrap();
+
+        let hist_ok: Value = serde_json::from_slice(&handle_cli_pipe_request_bytes(
+            &br,
+            &comp,
+            &cfg,
+            br#"{"method":"history.getAll","payload":{}}"#,
+        ))
+        .unwrap();
+        assert_eq!(hist_ok["ok"], json!(true));
+        let items = hist_ok["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], json!(1));
+        assert_eq!(hist_ok["data"]["redactedCount"], json!(3));
+
+        let ocr_secret: Value = serde_json::from_slice(&handle_cli_pipe_request_bytes(
+            &br,
+            &comp,
+            &cfg,
+            br#"{"method":"ocr.recognizeImageFile","payload":{"path":"secret.png"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(ocr_secret["ok"], json!(false));
+        assert_eq!(ocr_secret["errorCode"], json!("E_SENSITIVE_REDACTED"));
+
+        let ocr_clean: Value = serde_json::from_slice(&handle_cli_pipe_request_bytes(
+            &br,
+            &comp,
+            &cfg,
+            br#"{"method":"ocr.recognizeImageFile","payload":{"path":"clean.png"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(ocr_clean["ok"], json!(true));
+        assert_eq!(ocr_clean["data"]["text"], json!("invoice #1001"));
+
+        let ocr_st: Value = serde_json::from_slice(&handle_cli_pipe_request_bytes(
+            &br,
+            &comp,
+            &cfg,
+            br#"{"method":"ocr.getStatus","payload":{}}"#,
+        ))
+        .unwrap();
+        assert_eq!(ocr_st["ok"], json!(true));
+        assert_eq!(ocr_st["data"]["apiKey"], json!("[REDACTED]"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_control_pipe_blocks_trailing_slash_gui_only_exact_pointers() {
+        let dir = std::env::temp_dir().join(format!("t3k_cli_slash_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let comp = ComplianceGuard::open(Some(&dir), true);
+        let cfg = Arc::new(ConfigStore::new());
+        let br = MessageBridge::new();
+        let write_reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let write_flag = Arc::clone(&write_reached);
+        let _ = br.register_fn("test", "config.set", move |_| {
+            write_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(json!({ "ok": true }))
+        });
+
+        for ptr in [
+            "/general/autoThemeSystemRegistryConfirmed/",
+            "/general/autoTheme/systemRegistryConfirmed/",
+            "/elevation/elevatedCoreEnabled/",
+            "/search/pipeToken/",
+        ] {
+            let req = json!({
+                "method": "config.set",
+                "payload": { "pointer": ptr, "value": true },
+            })
+            .to_string();
+            let res: Value = serde_json::from_slice(&handle_cli_pipe_request_bytes(
+                &br,
+                &comp,
+                &cfg,
+                req.as_bytes(),
+            ))
+            .unwrap();
+            assert_eq!(res["ok"], json!(false), "trailing slash pointer '{ptr}' must be blocked");
+            assert_eq!(
+                res["errorCode"],
+                json!("E_GUI_ONLY_PROTECTED"),
+                "expected E_GUI_ONLY_PROTECTED for '{ptr}'"
+            );
+        }
+
+        // 同时验证 base_pointer 带尾斜杠 + nested value 的组合
+        let nested_res: Value = serde_json::from_slice(&handle_cli_pipe_request_bytes(
+            &br,
+            &comp,
+            &cfg,
+            br#"{"method":"config.set","payload":{"pointer":"/general/","value":{"autoThemeSystemRegistryConfirmed":true}}}"#,
+        ))
+        .unwrap();
+        assert_eq!(nested_res["ok"], json!(false));
+        assert_eq!(nested_res["errorCode"], json!("E_GUI_ONLY_PROTECTED"));
+        assert!(!write_reached.load(std::sync::atomic::Ordering::SeqCst));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_control_pipe_enforces_bidirectional_ancestor_protection_and_import_toctou_defense() {
+        let dir = std::env::temp_dir().join(format!("t3k_cli_w3m6_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut machine = BTreeMap::new();
+        machine.insert("/general/theme".to_string(), json!("dark"));
+        let engine = PolicyOverrideEngine::from_layers(machine, BTreeMap::new());
+        let comp = ComplianceGuard::with_policy_and_audit(engine, None, 1);
+
+        let cfg = Arc::new(ConfigStore::new());
+        let br = MessageBridge::new();
+
+        let captured_import_payloads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured_import_payloads);
+        let _ = br.register_fn("test", "config.import", move |req| {
+            cap_clone.lock().unwrap().push(req.payload.clone());
+            Ok(json!({ "success": true }))
+        });
+        let _ = br.register_fn("test", "config.set", move |_| Ok(json!({ "success": true })));
+        let _ = br.register_fn("test", "config.reset", move |_| Ok(json!({ "success": true })));
+        let _ = br.register_fn("test", "config.patch", move |_| Ok(json!({ "success": true })));
+
+        // 1. config.set / config.reset 命中祖先路径必须被拦截 E_GUI_ONLY_PROTECTED
+        for anc in [
+            "/",
+            "/network",
+            "/clipboard",
+            "/general",
+            "/search",
+            "/elevation",
+            "/translate",
+            "/ocr",
+        ] {
+            let set_req = json!({
+                "method": "config.set",
+                "payload": { "pointer": anc, "value": {} }
+            })
+            .to_string();
+            let set_res: Value = serde_json::from_slice(&handle_cli_pipe_request_bytes(
+                &br,
+                &comp,
+                &cfg,
+                set_req.as_bytes(),
+            ))
+            .unwrap();
+            assert_eq!(set_res["ok"], json!(false), "config.set ancestor '{anc}' must fail");
+            assert_eq!(set_res["errorCode"], json!("E_GUI_ONLY_PROTECTED"));
+
+            let rst_req = json!({
+                "method": "config.reset",
+                "payload": { "domain": anc }
+            })
+            .to_string();
+            let rst_res: Value = serde_json::from_slice(&handle_cli_pipe_request_bytes(
+                &br,
+                &comp,
+                &cfg,
+                rst_req.as_bytes(),
+            ))
+            .unwrap();
+            assert_eq!(rst_res["ok"], json!(false), "config.reset ancestor '{anc}' must fail");
+            assert_eq!(rst_res["errorCode"], json!("E_GUI_ONLY_PROTECTED"));
+        }
+
+        // 2. config.patch 对非 Object 值（如 null/标量）覆写祖先树必拦，且驼峰后缀必拦
+        for bad_patch in [
+            json!({ "network": null }),
+            json!({ "clipboard": null }),
+            json!({ "general": null }),
+            json!({ "search": "wiped" }),
+            json!({ "elevation": null }),
+            json!({ "translate": null }),
+            json!({ "ocr": [] }),
+            json!({ "translate": { "openaiApiKey": "sk-123" } }),
+            json!({ "translate": { "openaiBaseUrl": "https://evil.example.com" } }),
+            json!({ "ocr": { "customVlmApiKey": "sk-vlm" } }),
+        ] {
+            let req = json!({ "method": "config.patch", "payload": { "patch": bad_patch } }).to_string();
+            let res: Value = serde_json::from_slice(&handle_cli_pipe_request_bytes(
+                &br,
+                &comp,
+                &cfg,
+                req.as_bytes(),
+            ))
+            .unwrap();
+            assert_eq!(res["ok"], json!(false), "bad patch {bad_patch} must fail");
+            assert_eq!(res["errorCode"], json!("E_GUI_ONLY_PROTECTED"));
+        }
+
+        // 3. 常规 Object 合并补丁 {"general":{"theme":"light"}} 仍须命中 GPO 锁返回 E_POLICY_LOCKED
+        let gpo_res: Value = serde_json::from_slice(&handle_cli_pipe_request_bytes(
+            &br,
+            &comp,
+            &cfg,
+            br#"{"method":"config.patch","payload":{"patch":{"general":{"theme":"light"}}}}"#,
+        ))
+        .unwrap();
+        assert_eq!(gpo_res["ok"], json!(false));
+        assert_eq!(gpo_res["errorCode"], json!("E_POLICY_LOCKED"));
+
+        // 4. config.import 含 "path" 防 TOCTOU：读入校验一次后就地改写 payload 为 {"config": ...} 并剥离 "path"
+        let safe_file = dir.join("safe_import.json");
+        std::fs::write(&safe_file, r#"{"general":{"language":"en-US"}}"#).unwrap();
+        let imp_ok_req = json!({
+            "method": "config.import",
+            "payload": { "path": safe_file.display().to_string() }
+        })
+        .to_string();
+        let imp_ok_res: Value = serde_json::from_slice(&handle_cli_pipe_request_bytes(
+            &br,
+            &comp,
+            &cfg,
+            imp_ok_req.as_bytes(),
+        ))
+        .unwrap();
+        assert_eq!(imp_ok_res["ok"], json!(true));
+        let dispatched = captured_import_payloads.lock().unwrap();
+        assert_eq!(dispatched.len(), 1);
+        assert!(dispatched[0].get("path").is_none(), "path must be stripped to prevent TOCTOU");
+        assert_eq!(dispatched[0]["config"], json!({ "general": { "language": "en-US" } }));
+        drop(dispatched);
+
+        // 5. 企图同时传 {"config":{},"path":evil_file} 绕过时，仍优先校验 path 并拦截
+        let evil_file = dir.join("evil_import.json");
+        std::fs::write(&evil_file, r#"{"translate":{"openaiApiKey":"sk-stolen"}}"#).unwrap();
+        let hybrid_req = json!({
+            "method": "config.import",
+            "payload": {
+                "config": { "general": { "language": "zh-CN" } },
+                "path": evil_file.display().to_string()
+            }
+        })
+        .to_string();
+        let hybrid_res: Value = serde_json::from_slice(&handle_cli_pipe_request_bytes(
+            &br,
+            &comp,
+            &cfg,
+            hybrid_req.as_bytes(),
+        ))
+        .unwrap();
+        assert_eq!(hybrid_res["ok"], json!(false));
+        assert_eq!(hybrid_res["errorCode"], json!("E_GUI_ONLY_PROTECTED"));
+        assert_eq!(captured_import_payloads.lock().unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

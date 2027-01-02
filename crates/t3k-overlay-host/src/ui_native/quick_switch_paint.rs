@@ -2,7 +2,7 @@
 // ui_native/quick_switch_paint.rs — QuickSwitch v2 纯 Direct2D 帧渲染管线
 // ─────────────────────────────────────────────────────────────────────────────
 
-use crate::render::d2d::{SharedGraphics, TextAlign, TextParaAlign, TextWeight};
+use crate::render::d2d::{SharedGraphics, TextAlign, TextParaAlign, TextWeight, rgba};
 use crate::render::svg_path::{IconCache, LucideIcon};
 use crate::ui_native::QuickSwitchViewState;
 use crate::ui_native::quick_switch_win::{QsHit, QsLayout};
@@ -156,6 +156,7 @@ pub(crate) struct QsPaintContext<'a> {
     pub dragging_splitter: bool,
     pub has_live_thumb: bool,
     pub scroll: ScrollState,
+    pub anim_sel_y: Option<f32>,
     pub row_bitmaps: &'a [Option<ID2D1Bitmap>],
     pub selected_bitmap: &'a Option<ID2D1Bitmap>,
 }
@@ -178,8 +179,13 @@ pub(crate) fn paint_quick_switch_frame(
     let (w, h) = (ctx.w, ctx.h);
     let root = RectF::new(0.0, 0.0, w, h);
 
+    let clear_col = if pal.translucent_backdrop {
+        rgba(0.0, 0.0, 0.0, 0.0)
+    } else {
+        pal.qs_bg
+    };
     unsafe {
-        rt.Clear(Some(&pal.qs_bg));
+        rt.Clear(Some(&clear_col));
     }
     fill_rounded_rect(rt, brush, root, 8.0, pal.qs_bg);
 
@@ -259,6 +265,18 @@ pub(crate) fn paint_quick_switch_frame(
             (((ctx.scroll.offset + vp.h) / layout.row_stride.max(1.0)).ceil() as usize + 1)
                 .min(state.items.len());
 
+        // 丝滑选中高亮胶囊（支持 120/144Hz 指数阻尼平滑滑移，静止即零 CPU）
+        if state.selected_index >= 0 && (state.selected_index as usize) < state.items.len() {
+            let content_y = ctx
+                .anim_sel_y
+                .unwrap_or((state.selected_index as f32) * layout.row_stride);
+            let pill_r = RectF::new(vp.x, vp.y + content_y - ctx.scroll.offset, vp.w, layout.row_h);
+            fill_rounded_rect(rt, brush, pill_r, 8.0, pal.qs_selected_bg);
+            if pal.high_contrast {
+                stroke_rounded_rect(rt, brush, pill_r, 8.0, 1.0, pal.accent);
+            }
+        }
+
         for idx in first_vis..last_vis {
             let item = &state.items[idx];
             let ry = vp.y + (idx as f32) * layout.row_stride - ctx.scroll.offset;
@@ -266,12 +284,7 @@ pub(crate) fn paint_quick_switch_frame(
             let is_sel = idx as i32 == state.selected_index;
             let is_row_hover =
                 ctx.hover == QsHit::Row(idx) || ctx.hover == QsHit::RowClose(idx);
-            if is_sel {
-                fill_rounded_rect(rt, brush, row_r, 8.0, pal.qs_selected_bg);
-                if pal.high_contrast {
-                    stroke_rounded_rect(rt, brush, row_r, 8.0, 1.0, pal.accent);
-                }
-            } else if is_row_hover {
+            if !is_sel && is_row_hover {
                 fill_rounded_rect(rt, brush, row_r, 8.0, pal.qs_hover_bg);
             }
 

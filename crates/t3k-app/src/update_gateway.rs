@@ -1,8 +1,8 @@
 //! Portable fork updates. Query only the personal GitHub repository.
 //! A public redirect identifies a release, never an authenticated binary.
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::compliance_guard::ComplianceGuard;
 use crate::http_client::{self, DownloadCancelToken, HttpRequestOptions};
@@ -15,6 +15,7 @@ use crate::rpc_domains::update_ops::{
 use serde_json::{Value, json};
 use t3k_config::ConfigStore;
 use t3k_logging::{t3k_info, t3k_warn};
+use t3k_system::fs_atomic::atomic_write_str;
 use t3k_update::trust_policy::{
     AuthoritativeManifestState, HostAuthenticodeTier, ManifestFetchStatus, TargetAuthenticodeState,
     UpdateTrustPolicyInput, classify_manifest_http_fetch, evaluate_update_trust_policy,
@@ -23,7 +24,7 @@ use t3k_update::trust_policy::{
 use t3k_update::{
     CURRENT_APP_VERSION, UpdateCheckProvider, UpdateStateSnapshot, compute_file_sha256_hex,
     extract_expected_sha256_for_asset, is_newer_strict_release_semver,
-    normalize_strict_release_tag, personal,
+    is_strict_prerelease_semver, normalize_strict_release_tag, personal,
 };
 
 pub(crate) struct HttpUpdateCheckProvider {
@@ -232,6 +233,7 @@ impl UpdateCheckProvider for HttpUpdateCheckProvider {
             max_response_bytes: 1024 * 1024,
             user_agent: Some("Tools3000/1.7 (UpdateChecker)".to_string()),
             proxy_url: proxy_url.clone(),
+            ..Default::default()
         };
 
         let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -403,6 +405,132 @@ impl UpdateCheckProvider for HttpUpdateCheckProvider {
         next.normalize_status();
         next
     }
+}
+
+fn parse_strict_semver_tuple(raw: &str) -> Option<(String, u64, u64, u64, bool)> {
+    let norm = normalize_strict_release_tag(raw);
+    if norm.is_empty() {
+        return None;
+    }
+    let clean = norm.trim_start_matches(['v', 'V']).to_string();
+    let core = clean.split('-').next()?;
+    let mut parts = core.split('.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = parts.next()?.parse().ok()?;
+    let patch: u64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let is_pre = is_strict_prerelease_semver(&clean);
+    Some((clean, major, minor, patch, is_pre))
+}
+
+pub(crate) fn should_create_pre_upgrade_backup(
+    previous_version: &str,
+    current_version: &str,
+) -> bool {
+    let Some((prev_clean, prev_major, prev_minor, _, _)) = parse_strict_semver_tuple(previous_version)
+    else {
+        return false;
+    };
+    let Some((cur_clean, cur_major, cur_minor, _, cur_is_pre)) =
+        parse_strict_semver_tuple(current_version)
+    else {
+        return false;
+    };
+    if prev_clean == cur_clean {
+        return false;
+    }
+    cur_major != prev_major || cur_minor != prev_minor || cur_is_pre
+}
+
+pub(crate) fn ensure_pre_upgrade_cold_backup_for_versions(
+    data_dir: &Path,
+    previous_version: &str,
+    current_version: &str,
+) {
+    if !should_create_pre_upgrade_backup(previous_version, current_version) {
+        return;
+    }
+    let Some((prev_clean, ..)) = parse_strict_semver_tuple(previous_version) else {
+        return;
+    };
+    let Some((cur_clean, ..)) = parse_strict_semver_tuple(current_version) else {
+        return;
+    };
+
+    let backup_dir = data_dir
+        .join("backups")
+        .join(format!("pre-upgrade-v{prev_clean}-to-v{cur_clean}"));
+    let meta_path = backup_dir.join("backup_meta.json");
+    if meta_path.is_file() {
+        return;
+    }
+
+    const MAX_BACKUP_FILE_BYTES: u64 = 32 * 1024 * 1024;
+    const CANDIDATE_FILES: &[&str] = &[
+        "config/config.json",
+        "config.json",
+        "clipboard/clipboard.db",
+        "clipboard/history.bin",
+        "clipboard/index.json",
+        "todo/todo.db",
+    ];
+
+    let mut copied_files = Vec::new();
+    for &rel in CANDIDATE_FILES {
+        let src = data_dir.join(rel);
+        let Ok(meta) = std::fs::metadata(&src) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_BACKUP_FILE_BYTES {
+            continue;
+        }
+        let dst = backup_dir.join(rel);
+        if let Some(parent) = dst.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            continue;
+        }
+        if std::fs::copy(&src, &dst).is_ok() {
+            copied_files.push(rel.to_string());
+        }
+    }
+
+    if copied_files.is_empty() {
+        let _ = std::fs::remove_dir_all(&backup_dir);
+        return;
+    }
+
+    let created_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let meta_doc = json!({
+        "schemaVersion": 1,
+        "previousVersion": prev_clean,
+        "currentVersion": cur_clean,
+        "createdUnix": created_unix,
+        "files": copied_files,
+    });
+    if let Ok(raw) = serde_json::to_string_pretty(&meta_doc)
+        && let Err(err) = atomic_write_str(&meta_path, &raw)
+    {
+        t3k_warn!("[WARN] 写入预升级冷备份元数据失败: {err}");
+    } else {
+        t3k_info!(
+            "[OK] 已生成跨版本预升级冷备份: {}",
+            backup_dir.display()
+        );
+    }
+}
+
+pub(crate) fn ensure_startup_pre_upgrade_cold_backup(data_dir: &Path, config: &ConfigStore) {
+    let prev = config.get_or(t3k_update::constants::CFG_LAST_SEEN_VERSION, String::new());
+    if prev.trim().is_empty() {
+        return;
+    }
+    ensure_pre_upgrade_cold_backup_for_versions(data_dir, &prev, CURRENT_APP_VERSION);
 }
 
 #[cfg(test)]

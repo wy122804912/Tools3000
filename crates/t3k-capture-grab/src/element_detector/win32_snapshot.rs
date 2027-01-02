@@ -19,7 +19,9 @@ use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     MonitorFromWindow,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -54,7 +56,9 @@ fn resolve_dwm_get_window_attribute() -> Option<FnDwmGetWindowAttribute> {
         let dll_w: Vec<u16> = "dwmapi.dll\0".encode_utf16().collect();
         let hmod = unsafe {
             GetModuleHandleW(PCWSTR(dll_w.as_ptr()))
-                .or_else(|_| LoadLibraryW(PCWSTR(dll_w.as_ptr())))
+                .or_else(|_| {
+                    LoadLibraryExW(PCWSTR(dll_w.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                })
                 .ok()?
         };
         let proc =

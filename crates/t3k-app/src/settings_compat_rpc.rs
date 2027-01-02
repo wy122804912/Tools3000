@@ -742,6 +742,60 @@ fn resolve_get_dpi_for_monitor() -> Option<GetDpiForMonitorFn> {
 }
 
 #[cfg(windows)]
+#[repr(C)]
+struct DisplayDeviceW {
+    cb: u32,
+    device_name: [u16; 32],
+    device_string: [u16; 128],
+    state_flags: u32,
+    device_id: [u16; 128],
+    device_key: [u16; 128],
+}
+
+#[cfg(windows)]
+fn query_monitor_friendly_meta(device_name: &str, idx: usize) -> (String, Option<String>) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumDisplayDevicesW(
+            lp_device: *const u16,
+            i_dev_num: u32,
+            lp_display_device: *mut DisplayDeviceW,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    let fallback_name = if device_name.trim().is_empty() {
+        format!("Display {}", idx + 1)
+    } else {
+        format!("Display {} ({device_name})", idx + 1)
+    };
+    if device_name.trim().is_empty() {
+        return (fallback_name, None);
+    }
+    let dev_w = to_wide_null(device_name);
+    let mut dd = DisplayDeviceW {
+        cb: std::mem::size_of::<DisplayDeviceW>() as u32,
+        device_name: [0; 32],
+        device_string: [0; 128],
+        state_flags: 0,
+        device_id: [0; 128],
+        device_key: [0; 128],
+    };
+    let ok = unsafe { EnumDisplayDevicesW(dev_w.as_ptr(), 0, &mut dd, 0) } != 0;
+    if !ok {
+        return (fallback_name, None);
+    }
+    let str_len = dd.device_string.iter().position(|&c| c == 0).unwrap_or(dd.device_string.len());
+    let friendly = String::from_utf16_lossy(&dd.device_string[..str_len]).trim().to_string();
+    let id_len = dd.device_id.iter().position(|&c| c == 0).unwrap_or(dd.device_id.len());
+    let pnp_id = String::from_utf16_lossy(&dd.device_id[..id_len]).trim().to_string();
+    let is_generic = friendly.is_empty()
+        || friendly.eq_ignore_ascii_case("Generic PnP Monitor")
+        || friendly.eq_ignore_ascii_case("Generic Non-PnP Monitor");
+    let final_name = if is_generic { fallback_name } else { friendly };
+    (final_name, (!pnp_id.is_empty()).then_some(pnp_id))
+}
+
+#[cfg(windows)]
 unsafe extern "system" fn enum_monitors_proc(
     hmon: *mut c_void,
     _hdc: *mut c_void,
@@ -770,9 +824,11 @@ unsafe extern "system" fn enum_monitors_proc(
     let width = (mi.rc_monitor.right - mi.rc_monitor.left).max(0);
     let height = (mi.rc_monitor.bottom - mi.rc_monitor.top).max(0);
     let idx = out.len();
-    out.push(json!({
+    let (friendly_name, pnp_id) = query_monitor_friendly_meta(&device_name, idx);
+    let mut item = json!({
         "id": if device_name.is_empty() { format!("monitor-{idx}") } else { device_name.clone() },
         "index": idx,
+        "name": friendly_name,
         "deviceName": device_name,
         "isPrimary": is_primary,
         "width": width,
@@ -791,7 +847,12 @@ unsafe extern "system" fn enum_monitors_proc(
             "w": (mi.rc_work.right - mi.rc_work.left).max(0),
             "h": (mi.rc_work.bottom - mi.rc_work.top).max(0),
         },
-    }));
+    });
+    if let (Some(pid), Some(obj)) = (pnp_id, item.as_object_mut()) {
+        obj.insert("pnpId".to_string(), json!(pid));
+        obj.insert("monitorId".to_string(), json!(pid));
+    }
+    out.push(item);
     BOOL(1)
 }
 
@@ -817,7 +878,7 @@ pub(crate) fn query_virtual_desktops() -> Value {
     t3k_system::VirtualDesktopController::query_virtual_desktops_json(None)
 }
 
-fn pid_working_set_bytes(pid: u32) -> u64 {
+pub(crate) fn pid_working_set_bytes(pid: u32) -> u64 {
     if pid == 0 {
         return 0;
     }
@@ -859,41 +920,111 @@ fn current_process_working_set_bytes() -> u64 {
 }
 
 fn pin_group_palette_presets() -> Vec<Value> {
-    const HEXES: [(&str, &str); 8] = [
-        ("#3B82F6", "Blue"),
-        ("#10B981", "Emerald"),
-        ("#F59E0B", "Amber"),
-        ("#EF4444", "Coral"),
-        ("#8B5CF6", "Violet"),
-        ("#EC4899", "Rose"),
-        ("#06B6D4", "Cyan"),
-        ("#64748B", "Slate"),
+    const NAMES: [&str; 12] = [
+        "Sapphire", "Emerald", "Amber", "Rose", "Violet", "Cyan",
+        "Coral", "Lime", "Indigo", "Crimson", "Teal", "Magenta",
     ];
-    HEXES
+    t3k_capture_pin::GROUP_PALETTE_HEXES
         .iter()
         .enumerate()
-        .map(|(i, (hex, name))| {
+        .map(|(i, &hex)| {
             json!({
                 "slot": i + 1,
                 "hex": hex,
-                "name": name,
+                "colorHex": hex,
+                "name": NAMES[i],
             })
         })
         .collect()
+}
+
+fn normalize_pin_group_bar_mode_input(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "never" => Some("off"),
+        "auto_peek" | "autopeek" | "auto" => Some("auto_peek"),
+        "always" => Some("always"),
+        _ => None,
+    }
+}
+
+fn read_normalized_pin_group_bar_mode(cfg: &ConfigStore) -> &'static str {
+    cfg.get_value("/capture/pinGroupBarMode")
+        .and_then(|v| v.as_str().and_then(normalize_pin_group_bar_mode_input))
+        .unwrap_or("off")
+}
+
+fn extract_pin_group_id_from_obj(obj: &Map<String, Value>) -> Result<i32, RpcError> {
+    let raw = obj
+        .get("id")
+        .or_else(|| obj.get("groupId"))
+        .and_then(Value::as_i64)
+        .ok_or_else(|| RpcError::new("INVALID_PARAMS", "missing integer 'id' or 'groupId'"))?;
+    if !(1..=32).contains(&raw) {
+        return Err(RpcError::new(
+            "INVALID_PARAMS",
+            format!("group id out of range 1..=32: {raw}"),
+        ));
+    }
+    Ok(raw as i32)
+}
+
+fn collect_custom_pin_group_ids(cfg: &ConfigStore) -> BTreeSet<i32> {
+    let mut out = BTreeSet::new();
+    let custom = get_domain_object(cfg, "/capture/pinGroups");
+    if let Some(map) = custom.as_object() {
+        for (k, v) in map {
+            if v.is_object()
+                && let Ok(gid) = k.trim().parse::<i32>()
+                && (1..=32).contains(&gid)
+            {
+                out.insert(gid);
+            }
+        }
+    }
+    out
 }
 
 /// 注册全部 39 条 GPUI 设置中心与诊断面板前后端兼容 RPC 路由（确保 0 冲突、100% 实装闭环）。
 pub(crate) fn register_settings_compat_routes(root: &HostCompositionRoot) -> Result<(), String> {
     // ── 1. autoStart.{get,set} ───────────────────────────────────────────────
     let cfg = root.config();
-    root.register_host_fn("autoStart.get", move |_req| {
-        let enabled = cfg
+    let ns_auto_get = root.namespace().prefix.clone();
+    root.register_host_fn("autoStart.get", move |req| {
+        let cfg_enabled = cfg
             .get_value("/general/autoStart")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let user = std::env::var("USERNAME").unwrap_or_else(|_| "CurrentUser".to_string());
-        let task_path = t3k_ipc::AutoStartPolicy::full_task_path_for_user(&user);
-        Ok(json!({ "enabled": enabled, "mode": "scheduled_task", "taskPath": task_path }))
+        let want_admin = cfg
+            .get_value("/general/runAsAdmin")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let force_refresh = req
+            .payload
+            .get("forceRefresh")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let exe_path = std::env::current_exe().unwrap_or_else(|_| {
+            resolve_host_bin_dir().join(crate::constants::EXE_HOST_CORE)
+        });
+        let status = crate::autostart_manager::query_autostart_status(
+            &exe_path,
+            &ns_auto_get,
+            false,
+            cfg_enabled,
+            want_admin,
+            force_refresh,
+        );
+        Ok(json!({
+            "enabled": status.enabled,
+            "mode": status.channel.as_str(),
+            "health": status.health.as_str(),
+            "taskPath": status.task_path,
+            "targetExe": status.target_exe,
+            "disabledByOs": status.disabled_by_os,
+            "pathMismatch": status.path_mismatch,
+            "privilegeMismatch": status.privilege_mismatch,
+            "delaySeconds": status.delay_seconds,
+        }))
     })?;
 
     let cfg = root.config();
@@ -908,6 +1039,7 @@ pub(crate) fn register_settings_compat_routes(root: &HostCompositionRoot) -> Res
         let enabled = req
             .payload
             .get("enabled")
+            .or_else(|| req.payload.get("autoStart"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let dry_run = req
@@ -922,20 +1054,26 @@ pub(crate) fn register_settings_compat_routes(root: &HostCompositionRoot) -> Res
             .get_value("/general/runAsAdmin")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        let outcome = crate::input_exec::apply_windows_autostart_with_privilege(
+        let outcome = crate::autostart_manager::apply_autostart(
             enabled,
             &exe_path,
             &ns_auto,
             dry_run,
             run_as_admin,
+            true,
+            None,
         )
-        .map_err(|e| RpcError::new("AUTOSTART_APPLY_FAILED", e))?;
+        .map_err(|e| {
+            comp.record_audit("autoStart.set", "/general/autoStart", e.error_code(), "L2");
+            RpcError::new(e.error_code(), e.to_string())
+        })?;
         cfg.set_value("/general/autoStart", json!(enabled))
             .map_err(|e| RpcError::new("AUTOSTART_SET_FAILED", e))?;
         sync.on_config_key_changed("/general/autoStart");
         comp.record_audit("autoStart.set", "/general/autoStart", outcome.mode, "L2");
         Ok(json!({
             "ok": true,
+            "success": true,
             "enabled": enabled,
             "appliedToOs": outcome.applied_to_os,
             "mode": outcome.mode,
@@ -954,121 +1092,388 @@ pub(crate) fn register_settings_compat_routes(root: &HostCompositionRoot) -> Res
         Ok(query_inpaint_model_status_value_with_profile(&data_dir_inpaint, &profile))
     })?;
 
-    let bridge_ref = root.bridge();
-    root.register_host_fn("capture.getRegionHistory", move |req| {
-        let resp = bridge_ref.dispatch_sync(RpcRequest {
-            method: "captureGrab.listRegionHistory".to_string(),
-            trace_id: req.trace_id.clone(),
-            payload: req.payload.clone(),
-        });
-        if resp.ok {
-            Ok(resp.data.unwrap_or_else(|| json!({ "items": [] })))
-        } else {
-            Err(resp
-                .error
-                .unwrap_or_else(|| RpcError::new("REGION_HISTORY_FAILED", "listRegionHistory failed")))
-        }
-    })?;
-
     let bridge_pin = root.bridge();
     let cfg_pin = root.config();
     let sync_pin = root.domain_sync();
     let ledger_pin = root.ledger();
     let reg_pin = root.registry();
     root.register_host_fn("capture.pinGroupControl", move |req| {
+        const ALLOWED_KEYS: &[&str] = &[
+            "action",
+            "createNewGroup",
+            "autoGroupUngrouped",
+            "arrangeGroup",
+            "dissolveGroup",
+            "closeGroup",
+            "filterGroup",
+            "arrangeAll",
+            "toggleHideAll",
+            "hideAll",
+            "closeAll",
+            "resetGroupMeta",
+            "resetAllGroupMeta",
+            "updateGroupMeta",
+            "renameGroup",
+            "recolorGroup",
+            "setGroupBarMode",
+        ];
+
+        let payload_obj = req.payload.as_object().ok_or_else(|| {
+            RpcError::new("INVALID_PARAMS", "capture.pinGroupControl payload must be an object")
+        })?;
+        for k in payload_obj.keys() {
+            if !ALLOWED_KEYS.contains(&k.as_str()) {
+                return Err(RpcError::new(
+                    "INVALID_PARAMS",
+                    format!("unknown capture.pinGroupControl key: {k}"),
+                ));
+            }
+        }
+        if let Some(act_val) = payload_obj.get("action") {
+            let act = act_val.as_str().unwrap_or("");
+            if act != "status" {
+                return Err(RpcError::new(
+                    "INVALID_PARAMS",
+                    format!("unsupported capture.pinGroupControl action: {act}"),
+                ));
+            }
+        }
+
         let mut meta_changed = false;
         let mut affected_count = 0usize;
+        let mut forward_to_overlay = false;
+        let mut forward_payload = req.payload.clone();
+        let now_ms = crate::runtime_wiring::monotonic_ms();
+        let custom_ids = collect_custom_pin_group_ids(&cfg_pin);
 
-        if let Some(meta) = req.payload.get("updateGroupMeta").and_then(Value::as_object)
-            && let Some(gid) = meta.get("id").and_then(Value::as_i64)
-            && gid > 0
-        {
+        // 1. createNewGroup
+        if let Some(v) = payload_obj.get("createNewGroup") {
+            let flag = v.as_bool().ok_or_else(|| {
+                RpcError::new("INVALID_PARAMS", "'createNewGroup' must be boolean")
+            })?;
+            if flag {
+                let gid = ledger_pin.next_available_group_id(&custom_ids);
+                let ptr = format!("/capture/pinGroups/{gid}");
+                let mut cur = get_domain_object(&cfg_pin, &ptr);
+                if let Some(dst) = cur.as_object_mut() {
+                    dst.insert("id".to_string(), json!(gid));
+                }
+                let _ = cfg_pin.set_value(&ptr, cur);
+                sync_pin.on_config_key_changed(&ptr);
+                meta_changed = true;
+                forward_to_overlay = true;
+                if let Some(obj) = forward_payload.as_object_mut() {
+                    obj.insert("resolvedCreateGroupId".to_string(), json!(gid));
+                }
+            }
+        }
+
+        // 2. autoGroupUngrouped
+        if let Some(v) = payload_obj.get("autoGroupUngrouped") {
+            let flag = v.as_bool().ok_or_else(|| {
+                RpcError::new("INVALID_PARAMS", "'autoGroupUngrouped' must be boolean")
+            })?;
+            if flag {
+                let (gid, moved) = ledger_pin.auto_group_ungrouped(&custom_ids, now_ms);
+                affected_count += moved;
+                if moved > 0 && (1..=32).contains(&gid) {
+                    let ptr = format!("/capture/pinGroups/{gid}");
+                    let mut cur = get_domain_object(&cfg_pin, &ptr);
+                    if let Some(dst) = cur.as_object_mut() {
+                        dst.insert("id".to_string(), json!(gid));
+                    }
+                    let _ = cfg_pin.set_value(&ptr, cur);
+                    sync_pin.on_config_key_changed(&ptr);
+                    meta_changed = true;
+                }
+                forward_to_overlay = true;
+            }
+        }
+
+        // 3. updateGroupMeta (主认 "id"，兼容 "groupId")
+        if let Some(v) = payload_obj.get("updateGroupMeta") {
+            let meta = v.as_object().ok_or_else(|| {
+                RpcError::new("INVALID_PARAMS", "'updateGroupMeta' must be an object")
+            })?;
+            let gid = extract_pin_group_id_from_obj(meta)?;
             let ptr = format!("/capture/pinGroups/{gid}");
             let mut cur = get_domain_object(&cfg_pin, &ptr);
             if let Some(dst) = cur.as_object_mut() {
                 dst.insert("id".to_string(), json!(gid));
                 if let Some(n) = meta.get("name").and_then(Value::as_str) {
-                    dst.insert("name".to_string(), json!(n));
+                    let trimmed = n.trim();
+                    if trimmed.is_empty() {
+                        dst.remove("name");
+                    } else {
+                        dst.insert("name".to_string(), json!(trimmed));
+                    }
                 }
                 if let Some(c) = meta.get("colorHex").and_then(Value::as_str) {
-                    dst.insert("colorHex".to_string(), json!(c));
+                    let trimmed = c.trim();
+                    if trimmed.is_empty() {
+                        dst.remove("colorHex");
+                    } else {
+                        dst.insert("colorHex".to_string(), json!(trimmed));
+                    }
                 }
             }
             let _ = cfg_pin.set_value(&ptr, cur);
             sync_pin.on_config_key_changed(&ptr);
             meta_changed = true;
+            forward_to_overlay = true;
+            if let Some(mobj) = forward_payload
+                .get_mut("updateGroupMeta")
+                .and_then(Value::as_object_mut)
+            {
+                mobj.insert("id".to_string(), json!(gid));
+            }
         }
-        if let Some(rn) = req.payload.get("renameGroup").and_then(Value::as_object)
-            && let Some(gid) = rn.get("id").and_then(Value::as_i64)
-            && let Some(name) = rn.get("name").and_then(Value::as_str)
-        {
-            let ptr = format!("/capture/pinGroups/{gid}/name");
-            let _ = cfg_pin.set_value(&ptr, json!(name));
+
+        // 4. renameGroup
+        if let Some(v) = payload_obj.get("renameGroup") {
+            let rn = v.as_object().ok_or_else(|| {
+                RpcError::new("INVALID_PARAMS", "'renameGroup' must be an object")
+            })?;
+            let gid = extract_pin_group_id_from_obj(rn)?;
+            let name = rn.get("name").and_then(Value::as_str).ok_or_else(|| {
+                RpcError::new("INVALID_PARAMS", "missing string 'name' in 'renameGroup'")
+            })?;
+            let ptr = format!("/capture/pinGroups/{gid}");
+            let mut cur = get_domain_object(&cfg_pin, &ptr);
+            if let Some(dst) = cur.as_object_mut() {
+                dst.insert("id".to_string(), json!(gid));
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    dst.remove("name");
+                } else {
+                    dst.insert("name".to_string(), json!(trimmed));
+                }
+            }
+            let _ = cfg_pin.set_value(&ptr, cur);
             sync_pin.on_config_key_changed(&ptr);
             meta_changed = true;
+            forward_to_overlay = true;
+            if let Some(robj) = forward_payload
+                .get_mut("renameGroup")
+                .and_then(Value::as_object_mut)
+            {
+                robj.insert("id".to_string(), json!(gid));
+            }
         }
-        if let Some(rc) = req.payload.get("recolorGroup").and_then(Value::as_object)
-            && let Some(gid) = rc.get("id").and_then(Value::as_i64)
-            && let Some(hex) = rc.get("colorHex").and_then(Value::as_str)
-        {
-            let ptr = format!("/capture/pinGroups/{gid}/colorHex");
-            let _ = cfg_pin.set_value(&ptr, json!(hex));
+
+        // 5. recolorGroup
+        if let Some(v) = payload_obj.get("recolorGroup") {
+            let rc = v.as_object().ok_or_else(|| {
+                RpcError::new("INVALID_PARAMS", "'recolorGroup' must be an object")
+            })?;
+            let gid = extract_pin_group_id_from_obj(rc)?;
+            let hex = rc.get("colorHex").and_then(Value::as_str).ok_or_else(|| {
+                RpcError::new("INVALID_PARAMS", "missing string 'colorHex' in 'recolorGroup'")
+            })?;
+            let ptr = format!("/capture/pinGroups/{gid}");
+            let mut cur = get_domain_object(&cfg_pin, &ptr);
+            if let Some(dst) = cur.as_object_mut() {
+                dst.insert("id".to_string(), json!(gid));
+                let trimmed = hex.trim();
+                if trimmed.is_empty() {
+                    dst.remove("colorHex");
+                } else {
+                    dst.insert("colorHex".to_string(), json!(trimmed));
+                }
+            }
+            let _ = cfg_pin.set_value(&ptr, cur);
             sync_pin.on_config_key_changed(&ptr);
             meta_changed = true;
+            forward_to_overlay = true;
+            if let Some(robj) = forward_payload
+                .get_mut("recolorGroup")
+                .and_then(Value::as_object_mut)
+            {
+                robj.insert("id".to_string(), json!(gid));
+            }
         }
-        if let Some(gid) = req.payload.get("resetGroupMeta").and_then(Value::as_i64) {
-            let _ = cfg_pin.set_value(&format!("/capture/pinGroups/{gid}"), Value::Null);
+
+        // 6. resetGroupMeta
+        if let Some(v) = payload_obj.get("resetGroupMeta") {
+            let gid = v
+                .as_i64()
+                .filter(|&g| (1..=32).contains(&g))
+                .ok_or_else(|| {
+                    RpcError::new("INVALID_PARAMS", "'resetGroupMeta' must be integer in 1..=32")
+                })?;
+            let _ = cfg_pin.remove(&format!("/capture/pinGroups/{gid}"));
+            sync_pin.on_config_key_changed("/capture/pinGroups");
             meta_changed = true;
+            forward_to_overlay = true;
         }
-        if req.payload.get("resetAllGroupMeta").and_then(Value::as_bool).unwrap_or(false) {
-            let _ = cfg_pin.set_value("/capture/pinGroups", json!({}));
-            meta_changed = true;
+
+        // 7. resetAllGroupMeta
+        if let Some(v) = payload_obj.get("resetAllGroupMeta") {
+            let flag = v.as_bool().ok_or_else(|| {
+                RpcError::new("INVALID_PARAMS", "'resetAllGroupMeta' must be boolean")
+            })?;
+            if flag {
+                let _ = cfg_pin.set_value("/capture/pinGroups", json!({}));
+                sync_pin.on_config_key_changed("/capture/pinGroups");
+                meta_changed = true;
+                forward_to_overlay = true;
+            }
         }
-        if let Some(mode) = req.payload.get("setGroupBarMode").and_then(Value::as_str) {
-            let _ = cfg_pin.set_value("/capture/pinGroupBarMode", json!(mode));
+
+        // 8. setGroupBarMode
+        if let Some(v) = payload_obj.get("setGroupBarMode") {
+            let raw_mode = v.as_str().ok_or_else(|| {
+                RpcError::new("INVALID_PARAMS", "'setGroupBarMode' must be string")
+            })?;
+            let norm_mode = normalize_pin_group_bar_mode_input(raw_mode).ok_or_else(|| {
+                RpcError::new(
+                    "INVALID_PARAMS",
+                    format!("invalid 'setGroupBarMode': {raw_mode}"),
+                )
+            })?;
+            let _ = cfg_pin.set_value("/capture/pinGroupBarMode", json!(norm_mode));
             sync_pin.on_config_key_changed("/capture/pinGroupBarMode");
             meta_changed = true;
+            forward_to_overlay = true;
+            if let Some(obj) = forward_payload.as_object_mut() {
+                obj.insert("setGroupBarMode".to_string(), json!(norm_mode));
+            }
         }
-        if let Some(gid) = req.payload.get("filterGroup").and_then(Value::as_i64) {
+
+        // 9. arrangeGroup
+        if let Some(v) = payload_obj.get("arrangeGroup") {
+            let gid = v
+                .as_i64()
+                .filter(|&g| (1..=32).contains(&g))
+                .ok_or_else(|| {
+                    RpcError::new("INVALID_PARAMS", "'arrangeGroup' must be integer in 1..=32")
+                })? as i32;
+            let gid_str = gid.to_string();
+            affected_count += ledger_pin
+                .snapshot()
+                .pins
+                .iter()
+                .filter(|p| p.group_id.trim() == gid_str)
+                .count();
+            forward_to_overlay = true;
+        }
+
+        // 10. dissolveGroup
+        if let Some(v) = payload_obj.get("dissolveGroup") {
+            let gid = v
+                .as_i64()
+                .filter(|&g| (1..=32).contains(&g))
+                .ok_or_else(|| {
+                    RpcError::new("INVALID_PARAMS", "'dissolveGroup' must be integer in 1..=32")
+                })? as i32;
+            affected_count += ledger_pin.dissolve_group(gid, now_ms);
+            let _ = cfg_pin.remove(&format!("/capture/pinGroups/{gid}"));
+            sync_pin.on_config_key_changed("/capture/pinGroups");
+            meta_changed = true;
+            forward_to_overlay = true;
+        }
+
+        // 11. closeGroup
+        if let Some(v) = payload_obj.get("closeGroup") {
+            let gid = v
+                .as_i64()
+                .filter(|&g| (1..=32).contains(&g))
+                .ok_or_else(|| {
+                    RpcError::new("INVALID_PARAMS", "'closeGroup' must be integer in 1..=32")
+                })? as i32;
+            affected_count += ledger_pin.close_group(gid, now_ms);
+            forward_to_overlay = true;
+        }
+
+        // 12. filterGroup
+        if let Some(v) = payload_obj.get("filterGroup") {
+            let gid = v
+                .as_i64()
+                .filter(|&g| g == -1 || g == 0 || (1..=32).contains(&g))
+                .ok_or_else(|| {
+                    RpcError::new(
+                        "INVALID_PARAMS",
+                        "'filterGroup' must be integer -1, 0, or 1..=32",
+                    )
+                })? as i32;
+            let norm_filter = ledger_pin.set_filter(gid, now_ms);
             let _ = bridge_pin.dispatch_sync(RpcRequest {
                 method: "pin.setGroupFilter".to_string(),
                 trace_id: req.trace_id.clone(),
-                payload: json!({ "groupId": gid }),
+                payload: json!({ "groupId": norm_filter }),
             });
-        }
-        if req.payload.get("arrangeAll").and_then(Value::as_bool).unwrap_or(false) {
-            let _ = bridge_pin.dispatch_sync(RpcRequest {
-                method: "pin.arrangeGrid".to_string(),
-                trace_id: req.trace_id.clone(),
-                payload: json!({}),
-            });
-        }
-        if req.payload.get("toggleHideAll").and_then(Value::as_bool).unwrap_or(false) {
-            let _ = bridge_pin.dispatch_sync(RpcRequest {
-                method: "pin.toggleVisibilityAll".to_string(),
-                trace_id: req.trace_id.clone(),
-                payload: json!({}),
-            });
-        }
-        if req.payload.get("closeAll").and_then(Value::as_bool).unwrap_or(false) {
-            let resp = bridge_pin.dispatch_sync(RpcRequest {
-                method: "pin.closeAll".to_string(),
-                trace_id: req.trace_id.clone(),
-                payload: json!({}),
-            });
-            affected_count = resp
-                .data
-                .as_ref()
-                .and_then(|d| d.get("closedCount").and_then(Value::as_u64))
-                .unwrap_or(0) as usize;
+            forward_to_overlay = true;
         }
 
-        // 同步广播给已活跃的 P3 OverlayHost
-        let _ = reg_pin.send_resident_envelope(
-            ResidentRole::OverlayHost,
-            &t3k_ipc::HostEnvelope::cmd("capture", "pinGroupControl", req.payload.clone()),
-            t3k_ipc::OutboundPriority::Normal,
-        );
+        // 13. arrangeAll
+        if let Some(v) = payload_obj.get("arrangeAll") {
+            let flag = v.as_bool().ok_or_else(|| {
+                RpcError::new("INVALID_PARAMS", "'arrangeAll' must be boolean")
+            })?;
+            if flag {
+                let _ = bridge_pin.dispatch_sync(RpcRequest {
+                    method: "pin.arrangeGrid".to_string(),
+                    trace_id: req.trace_id.clone(),
+                    payload: json!({}),
+                });
+                forward_to_overlay = true;
+            }
+        }
+
+        // 14. hideAll / toggleHideAll
+        if let Some(v) = payload_obj.get("hideAll") {
+            let hide = v.as_bool().ok_or_else(|| {
+                RpcError::new("INVALID_PARAMS", "'hideAll' must be boolean")
+            })?;
+            let _ = ledger_pin.set_all_hidden(hide, now_ms);
+            forward_to_overlay = true;
+        } else if let Some(v) = payload_obj.get("toggleHideAll") {
+            let flag = v.as_bool().ok_or_else(|| {
+                RpcError::new("INVALID_PARAMS", "'toggleHideAll' must be boolean")
+            })?;
+            if flag {
+                let next_hidden = ledger_pin.toggle_all_hidden(now_ms);
+                let _ = bridge_pin.dispatch_sync(RpcRequest {
+                    method: "pin.toggleVisibilityAll".to_string(),
+                    trace_id: req.trace_id.clone(),
+                    payload: json!({ "hideAll": next_hidden }),
+                });
+                forward_to_overlay = true;
+            }
+        }
+
+        // 15. closeAll
+        if let Some(v) = payload_obj.get("closeAll") {
+            let flag = v.as_bool().ok_or_else(|| {
+                RpcError::new("INVALID_PARAMS", "'closeAll' must be boolean")
+            })?;
+            if flag {
+                let ledger_closed = ledger_pin.close_all_pins(now_ms);
+                let resp = bridge_pin.dispatch_sync(RpcRequest {
+                    method: "pin.closeAll".to_string(),
+                    trace_id: req.trace_id.clone(),
+                    payload: json!({}),
+                });
+                let mod_closed = resp
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("closedCount").and_then(Value::as_u64))
+                    .unwrap_or(0) as usize;
+                affected_count += ledger_closed.max(mod_closed);
+                forward_to_overlay = true;
+            }
+        }
+
+        // 仅当存在变更动作且 OverlayHost 已处于活跃态时广播同步，0 贴图离线建组绝不唤醒 OverlayHost
+        if forward_to_overlay
+            && reg_pin.resident_pid(ResidentRole::OverlayHost).is_some()
+        {
+            let _ = reg_pin.send_resident_envelope(
+                ResidentRole::OverlayHost,
+                &t3k_ipc::HostEnvelope::cmd("capture", "pinGroupControl", forward_payload),
+                t3k_ipc::OutboundPriority::Normal,
+            );
+        }
 
         let stats_resp = bridge_pin.dispatch_sync(RpcRequest {
             method: "pin.getStats".to_string(),
@@ -1078,36 +1483,72 @@ pub(crate) fn register_settings_compat_routes(root: &HostCompositionRoot) -> Res
         let ledger_snap = ledger_pin.snapshot();
         let mut group_counts: BTreeMap<String, usize> = BTreeMap::new();
         for p in &ledger_snap.pins {
-            let key = if p.group_id.trim().is_empty() {
-                "0".to_string()
-            } else {
-                p.group_id.clone()
-            };
-            *group_counts.entry(key).or_insert(0) += 1;
+            let trimmed = p.group_id.trim();
+            let key = if trimmed.is_empty() { "0" } else { trimmed };
+            *group_counts.entry(key.to_string()).or_insert(0) += 1;
         }
 
         let presets = pin_group_palette_presets();
         let custom_groups = get_domain_object(&cfg_pin, "/capture/pinGroups");
+        let final_custom_ids = collect_custom_pin_group_ids(&cfg_pin);
         let mut groups = Vec::new();
-        let mut catalog = Vec::new();
-        for idx in 1..=8usize {
+        let mut catalog = Vec::with_capacity(32);
+        for idx in 1..=32usize {
             let gid_str = idx.to_string();
             let custom = custom_groups.get(&gid_str).and_then(Value::as_object);
-            let name = custom
+            let custom_name = custom
                 .and_then(|o| o.get("name").and_then(Value::as_str))
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("Group {idx}"));
-            let hex = custom
-                .and_then(|o| o.get("colorHex").and_then(Value::as_str))
-                .or_else(|| presets[idx - 1].get("hex").and_then(Value::as_str))
-                .unwrap_or("#3B82F6")
+                .map(str::trim)
+                .unwrap_or("")
                 .to_string();
+            let custom_color_hex = custom
+                .and_then(|o| o.get("colorHex").and_then(Value::as_str))
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let preset = &presets[(idx - 1) % presets.len()];
+            let default_hex = preset
+                .get("hex")
+                .and_then(Value::as_str)
+                .unwrap_or("#0EA5E9")
+                .to_string();
+            let preset_name = preset
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Sapphire");
+            let effective_hex = if custom_color_hex.is_empty() {
+                default_hex.clone()
+            } else {
+                custom_color_hex.clone()
+            };
+            let has_customization = !custom_name.is_empty() || !custom_color_hex.is_empty();
+            let short_label = if !custom_name.is_empty() {
+                custom_name.clone()
+            } else {
+                format!("G{idx}")
+            };
+            let full_label = if !custom_name.is_empty() {
+                format!("{custom_name} (#{idx})")
+            } else {
+                format!("Group {idx} ({preset_name})")
+            };
+            let compat_name = if !custom_name.is_empty() {
+                custom_name.clone()
+            } else {
+                format!("Group {idx}")
+            };
             let cnt = group_counts.get(&gid_str).copied().unwrap_or(0);
             let entry = json!({
                 "id": idx,
-                "name": name,
-                "colorHex": hex,
                 "count": cnt,
+                "shortLabel": short_label,
+                "fullLabel": full_label,
+                "name": compat_name,
+                "customName": custom_name,
+                "customColorHex": custom_color_hex,
+                "defaultColorHex": default_hex,
+                "colorHex": effective_hex,
+                "hasCustomization": has_customization,
             });
             if cnt > 0 || custom.is_some() {
                 groups.push(entry.clone());
@@ -1115,22 +1556,28 @@ pub(crate) fn register_settings_compat_routes(root: &HostCompositionRoot) -> Res
             catalog.push(entry);
         }
 
+        let total_count = ledger_snap.pins.len();
+        let ungrouped_count = group_counts.get("0").copied().unwrap_or(0);
         let active_count = stats_resp
             .data
             .as_ref()
             .and_then(|d| d.get("activeCount").and_then(Value::as_u64))
-            .unwrap_or(ledger_snap.pins.len() as u64);
+            .unwrap_or(0)
+            .max(total_count as u64);
+        let next_available_group_id = ledger_pin.next_available_group_id(&final_custom_ids);
 
         Ok(json!({
             "success": true,
             "activeCount": active_count,
-            "activeFilter": 0,
+            "totalCount": total_count,
+            "ungroupedCount": ungrouped_count,
+            "activeFilter": ledger_snap.active_pin_filter,
+            "allHidden": ledger_snap.all_pins_hidden,
+            "nextAvailableGroupId": next_available_group_id,
+            "maxGroupId": 32,
             "metaChanged": meta_changed,
             "affectedCount": affected_count,
-            "groupBarMode": cfg_pin
-                .get_value("/capture/pinGroupBarMode")
-                .and_then(|v| v.as_str().map(str::to_string))
-                .unwrap_or_else(|| "auto".to_string()),
+            "groupBarMode": read_normalized_pin_group_bar_mode(&cfg_pin),
             "groups": groups,
             "catalog": catalog,
             "palettePresets": presets,
@@ -1167,137 +1614,7 @@ pub(crate) fn register_settings_compat_routes(root: &HostCompositionRoot) -> Res
     let cfg = root.config();
     let hk = root.hotkeys();
     root.register_host_fn("hotkey.getAll", move |_req| {
-        const PRIORITY_ORDER: &[&str] = &[
-            "Screenshot",
-            "Repeat Last Capture",
-            "Quick Fullscreen Capture",
-            "Quick Window Capture",
-            "Toggle Clipboard",
-            "Toggle Search",
-            "Search In Current Folder",
-            "Takeover Win+S Search",
-            "Paste Queue Next",
-            "Toggle Paste Queue Recording",
-            "Paste Queue Auto-Fill Tab",
-            "Pin Paste",
-            "Pin Toggle",
-            "Pin Hide All",
-            "Pin Arrange",
-            "OCR",
-            "Translate Selection",
-            "Record",
-            "Record Pause",
-            "Record Snapshot",
-            "Mute System Audio",
-            "Mute Microphone",
-            "Dialog Quick Jump",
-            "Dialog Inline Search",
-            "WindowKit: Open Workspace Hub",
-            "Toggle Spotlight",
-            "Toggle Screen Annotator",
-            "Toggle Keycast",
-            "Quick Add Todo",
-            "Pause Gestures",
-        ];
-        let snap = hk.snapshot_all();
-        let mut advisor_procs: Option<Vec<String>> = None;
-        let internal_used: Vec<HotkeyDef> = snap
-            .iter()
-            .filter(|e| !e.def.is_empty())
-            .map(|e| e.def)
-            .collect();
-        let prefer_zh = cfg
-            .get_value("/general/language")
-            .and_then(|v| v.as_str().map(|s| s.to_ascii_lowercase().starts_with("zh") || s == "auto"))
-            .unwrap_or(true);
-        let mut rows: Vec<Value> = if !snap.is_empty() {
-            snap.into_iter()
-                .filter(|e| !(e.name == "Takeover Win+S Search" && e.def.to_display_string().is_empty()))
-                .map(|e| {
-                    let shortcut_str = e.def.to_display_string();
-                    let is_conflict = !e.registered
-                        && !shortcut_str.is_empty()
-                        && e.armed
-                        && !e.suspended_by_pause
-                        && !e.suspended_by_remote
-                        && !e.suspended_by_fullscreen
-                        && !e.suspended_by_capture_modal
-                        && !e.suspended_by_app;
-                    let mut row = json!({
-                        "name": e.name,
-                        "shortcut": shortcut_str,
-                        "registered": e.registered,
-                        "armed": e.armed,
-                        "scope": if e.scope.is_empty() { "global".to_string() } else { e.scope },
-                        "suspendedByApp": e.suspended_by_app,
-                        "excludedApps": e.excluded_apps,
-                        "fullscreenExempt": e.fullscreen_exempt,
-                        "userFullscreenExempt": e.user_fullscreen_exempt,
-                        "forceHook": e.force_hook,
-                        "conflict": is_conflict,
-                        "conflictType": if is_conflict { "external" } else { "" },
-                        "conflictWith": "",
-                    });
-                    if is_conflict && !e.def.is_empty() {
-                        let procs = advisor_procs.get_or_insert_with(
-                            t3k_hooks::snapshot_running_process_names_lower,
-                        );
-                        let advice = t3k_hooks::diagnose_external_conflict_default(
-                            &e.def,
-                            &internal_used,
-                            procs,
-                            |_cand| false,
-                            prefer_zh,
-                        );
-                        if let Some(obj) = row.as_object_mut() {
-                            obj.insert("suspectedOccupant".to_string(), json!(advice.suspected_occupant));
-                            obj.insert("suggestedAlternatives".to_string(), json!(advice.suggested_alternatives));
-                        }
-                    }
-                    row
-                })
-                .collect()
-        } else {
-            t3k_hooks::NAMED_GLOBAL_HOTKEY_CATALOG
-                .iter()
-                .filter_map(|spec| {
-                    let shortcut = cfg
-                        .get_value(&format!("/hotkeys/{}", spec.name))
-                        .and_then(|v| v.as_str().map(str::to_string))
-                        .unwrap_or_else(|| spec.default_shortcut.to_string());
-                    if spec.name == "Takeover Win+S Search" && shortcut.trim().is_empty() {
-                        return None;
-                    }
-                    Some(json!({
-                        "name": spec.name,
-                        "shortcut": shortcut,
-                        "registered": !shortcut.trim().is_empty(),
-                        "armed": !shortcut.trim().is_empty(),
-                        "scope": "global",
-                        "suspendedByApp": false,
-                        "excludedApps": [],
-                        "fullscreenExempt": false,
-                        "userFullscreenExempt": false,
-                        "forceHook": spec.prefer_hook,
-                        "conflict": false,
-                        "conflictType": "",
-                        "conflictWith": "",
-                    }))
-                })
-                .collect()
-        };
-        let rank_of = |name: &str| -> usize {
-            PRIORITY_ORDER
-                .iter()
-                .position(|p| *p == name)
-                .unwrap_or(10_000)
-        };
-        rows.sort_by(|a, b| {
-            let na = a.get("name").and_then(Value::as_str).unwrap_or("");
-            let nb = b.get("name").and_then(Value::as_str).unwrap_or("");
-            rank_of(na).cmp(&rank_of(nb)).then_with(|| na.cmp(nb))
-        });
-        Ok(Value::Array(rows))
+        Ok(Value::Array(build_hotkey_get_all_rows(&cfg, &hk)))
     })?;
 
     let cfg = root.config();
@@ -1326,8 +1643,7 @@ pub(crate) fn register_settings_compat_routes(root: &HostCompositionRoot) -> Res
 
     crate::rpc_domains::hotkey_i18n_stats::register_hotkey_rebind(root)?;
 
-    // ── 5. ocr.{getSettings,updateSettings,getStatus} ────────────────────────
-    register_domain_get_update(root, "ocr.getSettings", "ocr.updateSettings", "/ocr")?;
+    // ── 5. ocr.getStatus（ocr.{getSettings,updateSettings} 由 rpc_domains::ocr_rpc 注册并负责 DPAPI 密钥脱敏）──
 
     let bridge_ref = root.bridge();
     let dir_ocr_st = root.supervisor().data_dir().to_path_buf();
@@ -1382,15 +1698,14 @@ pub(crate) fn register_settings_compat_routes(root: &HostCompositionRoot) -> Res
 
     // ── 7. picasaViewer.{getStatus,updateSettings} ───────────────────────────
     let cfg = root.config();
-    root.register_host_fn("picasaViewer.getStatus", move |_req| {
-        let settings = get_domain_object(&cfg, "/picasa_viewer");
-        let viewer_exists = resolve_host_bin_dir().join("Tools3000_Picasa_Viewer.exe").is_file();
-        Ok(json!({
-            "available": viewer_exists,
-            "installed": viewer_exists,
-            "binary": "Tools3000_Picasa_Viewer.exe",
-            "settings": settings,
-        }))
+    let ns_pgs = root.namespace().clone();
+    root.register_host_fn("picasaViewer.getStatus", move |req| {
+        let dry_override = req.payload.get("dryRunForTest").and_then(Value::as_bool);
+        Ok(crate::rpc_domains::window_picasa_rpc::build_picasa_status_json(
+            &cfg,
+            &ns_pgs.prefix,
+            dry_override,
+        ))
     })?;
 
     let cfg = root.config();
@@ -1398,19 +1713,32 @@ pub(crate) fn register_settings_compat_routes(root: &HostCompositionRoot) -> Res
     let comp_pv = root.compliance();
     let ns_pv = root.namespace().clone();
     root.register_host_fn("picasaViewer.updateSettings", move |req| {
-        let mut res = patch_domain_object(&comp_pv, &cfg, &sync, "/picasa_viewer", &req.payload)?;
+        let (flat_patch, ctx_open_opt) =
+            crate::rpc_domains::window_picasa_rpc::flatten_picasa_update_payload(&req.payload);
+        let mut res = patch_domain_object(&comp_pv, &cfg, &sync, "/picasa_viewer", &flat_patch)?;
+        if let Some(ctx_open) = ctx_open_opt
+            && comp_pv.check_write_pointer("/picasa/contextMenuOpenImage").is_ok()
+        {
+            let _ = cfg.set_value("/picasa/contextMenuOpenImage", json!(ctx_open));
+            sync.on_config_key_changed("/picasa/contextMenuOpenImage");
+        }
         let dry_run = req
             .payload
             .get("dryRunForTest")
             .and_then(Value::as_bool)
             .unwrap_or(false)
             || ns_pv.prefix != t3k_isolation::constants::PROD_NAMESPACE_PREFIX;
+        let full = get_domain_object(&cfg, "/picasa_viewer");
         if !dry_run {
-            let full = get_domain_object(&cfg, "/picasa_viewer");
             crate::rpc_domains::window_picasa_rpc::sync_picasa_preferences_to_hkcu(&full);
         }
-        if (req.payload.get("contextMenuEnabled").is_some()
-            || req.payload.get("shellContextMenu").is_some())
+        if let (Some(out_obj), Some(full_map)) = (res.as_object_mut(), full.as_object()) {
+            for (k, v) in full_map {
+                out_obj.insert(k.clone(), v.clone());
+            }
+            out_obj.insert("settings".to_string(), full.clone());
+        }
+        if ctx_open_opt.is_some()
             && let Ok(report) = crate::rpc_domains::shell_menu_ops::sync_shell_integration_from_config(
                 &cfg,
                 &ns_pv.prefix,
@@ -1500,6 +1828,7 @@ pub(crate) fn register_settings_compat_routes(root: &HostCompositionRoot) -> Res
     root.register_host_fn("quicklook.getSettings", move |_req| {
         let mut merged = get_domain_object(&cfg, "/quickLook");
         let lower = get_domain_object(&cfg, "/quicklook");
+        deep_merge_json(&mut merged, &lower);
         let enabled = cfg
             .get_value("/plugins/quick_look/enabled")
             .or_else(|| cfg.get_value("/quicklook/enabled"))
@@ -1514,17 +1843,13 @@ pub(crate) fn register_settings_compat_routes(root: &HostCompositionRoot) -> Res
         let ctx_preview = if ns_ql.prefix == t3k_isolation::constants::PROD_NAMESPACE_PREFIX {
             ctx_reg
         } else {
-            cfg.get_value("/quickLook/adapters/contextMenuPreview")
+            cfg.get_value("/quicklook/adapters/contextMenuPreview")
+                .or_else(|| cfg.get_value("/quickLook/adapters/contextMenuPreview"))
                 .or_else(|| cfg.get_value("/general/shellMenu/quickLookPreview"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(ctx_reg)
         };
         if let Some(obj) = merged.as_object_mut() {
-            if let Some(lmap) = lower.as_object() {
-                for (k, v) in lmap {
-                    obj.entry(k.clone()).or_insert_with(|| v.clone());
-                }
-            }
             obj.insert("enabled".to_string(), json!(enabled));
             let adapters_val = obj
                 .entry("adapters".to_string())
@@ -1549,15 +1874,27 @@ pub(crate) fn register_settings_compat_routes(root: &HostCompositionRoot) -> Res
     })?;
 
     // ── 9. remote.{getSettings,updateSettings,getState} ──────────────────────
-    register_domain_get_update(root, "remote.getSettings", "remote.updateSettings", "/remote_boost")?;
+    let coord_rmg = root.coordinator();
+    root.register_host_fn("remote.getSettings", move |_req| {
+        Ok(crate::runtime_inbound::input_bridges::build_remote_settings_json(&coord_rmg))
+    })?;
 
+    let coord_rmu = root.coordinator();
+    let sync_rmu = root.domain_sync();
+    let comp_rmu = root.compliance();
+    root.register_host_fn("remote.updateSettings", move |req| {
+        crate::runtime_inbound::input_bridges::update_remote_settings_from_rpc(
+            &coord_rmu,
+            &sync_rmu,
+            &comp_rmu,
+            &req.payload,
+        )
+    })?;
+
+    let coord_rms = root.coordinator();
     let caps = root.capabilities();
     root.register_host_fn("remote.getState", move |_req| {
-        let snap = caps.snapshot();
-        Ok(json!({
-            "isRemoteSession": snap.is_remote_session,
-            "renderTier": snap.render_tier.as_str(),
-        }))
+        Ok(crate::runtime_inbound::input_bridges::build_remote_state_json(&coord_rms, &caps))
     })?;
 
     // ── 10. search.{getDrives,getExternalCliInfo} ────────────────────────────
@@ -1585,55 +1922,23 @@ pub(crate) fn register_settings_compat_routes(root: &HostCompositionRoot) -> Res
         Ok(json!({ "windows": enumerate_open_windows() }))
     })?;
 
-    let cfg_wmg = root.config();
-    let reg_wmg = root.registry();
+    let coord_wmg = root.coordinator();
     root.register_host_fn("windowManager.getSettings", move |_req| {
-        let mut raw = get_domain_object(&cfg_wmg, "/windowManager");
-        let enabled = raw
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .or_else(|| {
-                cfg_wmg
-                    .get_value("/plugins/window_manager/enabled")
-                    .and_then(|v| v.as_bool())
-            })
-            .unwrap_or(false);
-        let running = reg_wmg.resident_pid(ResidentRole::OverlayHost).is_some() && enabled;
-        let exe_available = resolve_host_bin_dir()
-            .join("Tools3000_Overlay.exe")
-            .is_file();
-        if let Some(obj) = raw.as_object_mut() {
-            obj.insert("enabled".to_string(), json!(enabled));
-            obj.insert("running".to_string(), json!(running));
-            obj.insert("exeAvailable".to_string(), json!(exe_available));
-            if !obj.contains_key("settings") {
-                let mut inner = Map::new();
-                for key in ["features", "snapZones", "workspaces", "altDrag", "focusBorder", "multiMonitor", "quickSwitch", "hotkeys"] {
-                    if let Some(v) = obj.get(key) {
-                        inner.insert(key.to_string(), v.clone());
-                    }
-                }
-                obj.insert("settings".to_string(), Value::Object(inner));
-            }
-        }
-        Ok(raw)
+        Ok(crate::window_manager_ctrl::build_get_settings_response(
+            &coord_wmg,
+        ))
     })?;
 
-    let cfg_wmu = root.config();
+    let coord_wmu = root.coordinator();
     let sync_wmu = root.domain_sync();
     let comp_wmu = root.compliance();
-    let reg_wmu = root.registry();
     root.register_host_fn("windowManager.updateSettings", move |req| {
-        let resp = patch_domain_object(&comp_wmu, &cfg_wmu, &sync_wmu, "/windowManager", &req.payload)?;
-        if let Some(en) = req.payload.get("enabled").and_then(Value::as_bool) {
-            let _ = cfg_wmu.set_value("/plugins/window_manager/enabled", json!(en));
-        }
-        let _ = reg_wmu.send_resident_envelope(
-            ResidentRole::GpuiHost,
-            &t3k_ipc::HostEnvelope::event("settings", "windowManager:stateChanged", resp.clone()),
-            t3k_ipc::OutboundPriority::Normal,
-        );
-        Ok(resp)
+        crate::window_manager_ctrl::update_window_manager_settings(
+            &coord_wmu,
+            &comp_wmu,
+            &sync_wmu,
+            &req.payload,
+        )
     })?;
 
     // ── 14. tray.getStatus（tray.getSnapshot 已归口 TrayModule 单一事实源，零重复路由）──
@@ -1647,40 +1952,9 @@ pub(crate) fn register_settings_compat_routes(root: &HostCompositionRoot) -> Res
         }))
     })?;
 
-    let cfg_wms = root.config();
-    let reg_wms = root.registry();
-    let ledger_wms = root.ledger();
+    let coord_wms = root.coordinator();
     root.register_host_fn("windowManager.getRuntimeStats", move |_req| {
-        let wm = get_domain_object(&cfg_wms, "/windowManager");
-        let overlay_pid = reg_wms.resident_pid(ResidentRole::OverlayHost);
-        let overlay_ws = overlay_pid.map(pid_working_set_bytes).unwrap_or(0);
-        let snap = ledger_wms.snapshot();
-        let monitors = enumerate_system_monitors();
-        let vds = query_virtual_desktops();
-        let layouts_cnt = wm
-            .pointer("/snapZones/layouts")
-            .and_then(Value::as_array)
-            .map(Vec::len)
-            .unwrap_or(0);
-        let ws_cnt = wm
-            .pointer("/workspaces/items")
-            .and_then(Value::as_array)
-            .map(Vec::len)
-            .unwrap_or(0);
-        Ok(json!({
-            "running": overlay_pid.is_some(),
-            "pid": overlay_pid.unwrap_or(0),
-            "workingSetBytes": overlay_ws,
-            "workingSetMb": (overlay_ws as f64) / (1024.0 * 1024.0),
-            "managedWindows": snap.always_on_top_hwnds.len() + snap.tray_minimized_hwnds.len(),
-            "alwaysOnTopCount": snap.always_on_top_hwnds.len(),
-            "trayMinimizedCount": snap.tray_minimized_hwnds.len(),
-            "activeProfiles": layouts_cnt + ws_cnt,
-            "layoutCount": layouts_cnt,
-            "workspaceCount": ws_cnt,
-            "monitorCount": monitors.len(),
-            "virtualDesktopCount": vds.get("count").and_then(Value::as_u64).unwrap_or(1),
-        }))
+        Ok(crate::window_manager_ctrl::build_runtime_stats(&coord_wms))
     })?;
 
     root.register_host_fn("windowManager.getMonitors", move |_req| {
@@ -1691,437 +1965,225 @@ pub(crate) fn register_settings_compat_routes(root: &HostCompositionRoot) -> Res
         Ok(query_virtual_desktops())
     })?;
 
-    let cfg_audit = root.config();
-    let hk_audit = root.hotkeys();
+    let coord_audit = root.coordinator();
     root.register_host_fn("windowManager.auditBindings", move |_req| {
-        let monitors = enumerate_system_monitors();
-        let active_mon_ids: BTreeSet<String> = monitors
-            .iter()
-            .filter_map(|m| m.get("id").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()))
-            .collect();
-        let vds = query_virtual_desktops();
-        let active_vd_ids: BTreeSet<String> = vds
-            .get("desktops")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|d| d.get("id").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let wm = get_domain_object(&cfg_audit, "/windowManager");
-        let mut offline_monitor_ids = Vec::new();
-        let mut removed_desktop_ids = Vec::new();
-        let mut total_bindings = 0usize;
-
-        if let Some(mon_map) = wm.pointer("/snapZones/monitorBindings").and_then(Value::as_object) {
-            for mon_id in mon_map.keys() {
-                total_bindings += 1;
-                if !active_mon_ids.contains(&mon_id.to_ascii_lowercase()) {
-                    offline_monitor_ids.push(mon_id.clone());
-                }
-            }
-        }
-        if let Some(vd_map) = wm.pointer("/snapZones/desktopBindings").and_then(Value::as_object) {
-            for key in vd_map.keys() {
-                total_bindings += 1;
-                // 严格按 "monitorId|desktopId" 双段拆分核验
-                if let Some((mon_part, vd_part)) = key.split_once('|') {
-                    if !mon_part.is_empty() && !active_mon_ids.contains(&mon_part.to_ascii_lowercase()) {
-                        offline_monitor_ids.push(mon_part.to_string());
-                    }
-                    if !vd_part.is_empty()
-                        && !active_vd_ids.is_empty()
-                        && !active_vd_ids.contains(&vd_part.to_ascii_lowercase())
-                    {
-                        removed_desktop_ids.push(key.clone());
-                    }
-                } else if !key.is_empty()
-                    && !active_vd_ids.is_empty()
-                    && !active_vd_ids.contains(&key.to_ascii_lowercase())
-                {
-                    removed_desktop_ids.push(key.clone());
-                }
-            }
-        }
-
-        let mut conflicts = Vec::new();
-        let mut shortcut_owners: BTreeMap<String, String> = BTreeMap::new();
-        for hk in hk_audit.snapshot_all() {
-            let disp = hk.def.to_display_string();
-            if disp.is_empty() {
-                continue;
-            }
-            let norm = disp.to_ascii_lowercase();
-            if let Some(prev) = shortcut_owners.get(&norm) {
-                conflicts.push(json!({
-                    "shortcut": disp,
-                    "first": prev,
-                    "second": hk.name,
-                }));
-            } else {
-                shortcut_owners.insert(norm, hk.name);
-            }
-        }
-
-        Ok(json!({
-            "offlineMonitorCount": offline_monitor_ids.len(),
-            "removedDesktopCount": removed_desktop_ids.len(),
-            "offlineMonitorIds": offline_monitor_ids,
-            "removedDesktopIds": removed_desktop_ids,
-            "conflicts": conflicts,
-            "totalBindings": total_bindings,
-        }))
+        Ok(crate::window_manager_ctrl::audit_window_manager_bindings(
+            &coord_audit,
+        ))
     })?;
 
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    use t3k_isolation::RuntimeNamespace;
-
-    pub(crate) fn make_test_root(tag: &str) -> HostCompositionRoot {
-        let mut ns = RuntimeNamespace::from_lookup(|_| None);
-        ns.prefix = format!("T3kCompatRpc_{tag}_{}", std::process::id());
-        ns.allow_scm_service = false;
-        let data_dir = std::env::temp_dir().join(&ns.prefix);
-        HostCompositionRoot::bootstrap(crate::composition::HostBootConfig::for_probe(ns, data_dir))
-            .expect("bootstrap")
-    }
-
-    #[test]
-    fn real_system_queries_return_live_hardware_and_stats_data() {
-        let root = make_test_root("Live");
-        // 真实磁盘卷应至少包含系统盘
-        let drives_resp = root.dispatch_rpc(RpcRequest {
-            method: "search.getDrives".to_string(),
-            trace_id: "t-drives".to_string(),
-            payload: json!({}),
-        });
-        assert!(drives_resp.ok);
-        let drives = drives_resp.data.unwrap();
-        assert!(!drives.as_array().unwrap().is_empty());
-
-        // 真实显示器枚举至少 1 屏且宽高 > 0
-        let mon_resp = root.dispatch_rpc(RpcRequest {
-            method: "windowManager.getMonitors".to_string(),
-            trace_id: "t-mon".to_string(),
-            payload: json!({}),
-        });
-        assert!(mon_resp.ok);
-        let mons = mon_resp.data.unwrap()["monitors"].as_array().unwrap().clone();
-        assert!(!mons.is_empty());
-        assert!(mons[0]["width"].as_i64().unwrap() > 0);
-
-        // 真实虚拟桌面至少 1 个
-        let vd_resp = root.dispatch_rpc(RpcRequest {
-            method: "windowManager.getVirtualDesktops".to_string(),
-            trace_id: "t-vd".to_string(),
-            payload: json!({}),
-        });
-        assert!(vd_resp.ok);
-        assert!(vd_resp.data.unwrap()["count"].as_u64().unwrap() >= 1);
-
-        // AtomicInputStats 增量实时汇聚到 stats.getToday & stats.getTotal
-        root.stats().record_key_down(b'A' as usize);
-        root.stats().record_left_click();
-        let today_resp = root.dispatch_rpc(RpcRequest {
-            method: "stats.getToday".to_string(),
-            trace_id: "t-today".to_string(),
-            payload: json!({}),
-        });
-        assert!(today_resp.ok);
-        assert!(today_resp.data.unwrap()["totalKeys"].as_u64().unwrap() >= 1);
-
-        let locks_resp = root.dispatch_rpc(RpcRequest {
-            method: "stats.getKeyboardLockStates".to_string(),
-            trace_id: "t-locks".to_string(),
-            payload: json!({}),
-        });
-        assert!(locks_resp.ok);
-        assert!(locks_resp.data.unwrap().get("capsLock").is_some());
-
-        // Inpaint 状态真实字段齐全且与硬件分档执行计划 1:1 一致
-        let inp_resp = root.dispatch_rpc(RpcRequest {
-            method: "capture.getInpaintModelStatus".to_string(),
-            trace_id: "t-inpaint".to_string(),
-            payload: json!({}),
-        });
-        assert!(inp_resp.ok);
-        let inp_data = inp_resp.data.unwrap();
-        assert_eq!(
-            inp_data["usingGpu"],
-            json!(root.resource_profile().budgets.inpaint_use_directml_gpu)
-        );
-        assert!(inp_data["maxInferSide"].as_u64().unwrap_or(0) >= 256);
-
-        // perf.getResourceProfile 与 perf.getMetrics 返回完整硬件分级治理字段
-        let rp_resp = root.dispatch_rpc(RpcRequest {
-            method: "perf.getResourceProfile".to_string(),
-            trace_id: "t-rp".to_string(),
-            payload: json!({}),
-        });
-        assert!(rp_resp.ok);
-        let rp = rp_resp.data.unwrap();
-        assert!(rp["hardware"]["memoryTier"].is_string());
-        assert!(rp["hardware"]["totalMemoryGB"].as_u64().unwrap_or(0) >= 1);
-        assert!(rp["hardware"]["storageType"].is_string());
-        assert!(rp["hardware"]["osGeneration"].is_string());
-        assert!(rp["hardware"]["gpuClass"].is_string());
-        for field in [
-            "pinHotPixelBudgetMB",
-            "captureHistoryMaxMemoryMB",
-            "ocrWorkerIdleExitSec",
-            "clipboardIdleDestroyMin",
-            "idlePrivateWsWatermarkMB",
-            "hddPagefileGuardActive",
-            "inpaintUseDirectMlGpu",
-            "inpaintMaxInferSide",
-            "overlayCompositorIdleReleaseSec",
-            "gpuiMemoryPolicy",
-            "gpuiIdleExitSsdSec",
-            "gpuiIdleExitHddSec",
-            "gpuiPopupIdleDestroySsdSec",
-            "gpuiPopupIdleDestroyHddSec",
-            "gpuiSearchIdleDestroySsdSec",
-            "gpuiSearchIdleDestroyHddSec",
-            "gpuiQuickLookIdleDestroySsdSec",
-            "gpuiQuickLookIdleDestroyHddSec",
+pub(crate) fn build_hotkey_get_all_rows(
+    cfg: &ConfigStore,
+    hk: &t3k_hooks::HotkeyManager,
+) -> Vec<Value> {
+    const PRIORITY_ORDER: &[&str] = &[
+        "Screenshot",
+        "Repeat Last Capture",
+        "Quick Fullscreen Capture",
+        "Quick Window Capture",
+        "Toggle Clipboard",
+        "Toggle Search",
+        "Search In Current Folder",
+        "Takeover Win+S Search",
+        "Paste Queue Next",
+        "Toggle Paste Queue Recording",
+        "Paste Queue Auto-Fill Tab",
+        "Pin Paste",
+        "Pin Toggle",
+        "Pin Hide All",
+        "Pin Arrange",
+        "OCR",
+        "Translate Selection",
+        "Record",
+        "Record Pause",
+        "Record Snapshot",
+        "Mute System Audio",
+        "Mute Microphone",
+        "Dialog Quick Jump",
+        "Dialog Inline Search",
+        "WindowKit: Open Workspace Hub",
+        "Toggle Spotlight",
+        "Toggle Screen Annotator",
+        "Toggle Keycast",
+        "Quick Add Todo",
+        "Pause Gestures",
+    ];
+    let snap = hk.snapshot_all();
+    let mut advisor_procs: Option<Vec<String>> = None;
+    let internal_used: Vec<HotkeyDef> = snap
+        .iter()
+        .filter(|e| !e.def.is_empty())
+        .map(|e| e.def)
+        .collect();
+    let snap_peers: Vec<(String, HotkeyDef, String, bool, bool)> = snap
+        .iter()
+        .map(|e| {
+            (
+                e.name.clone(),
+                e.def,
+                if e.scope.is_empty() { "global".to_string() } else { e.scope.clone() },
+                e.feature_enabled,
+                e.armed,
+            )
+        })
+        .collect();
+    let force_hook_set: std::collections::HashSet<String> = cfg
+        .get_value(t3k_hooks::constants::FORCE_HOOK_HOTKEYS_CONFIG_KEY)
+        .and_then(|v| v.as_array().cloned())
+        .map(|arr| arr.into_iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let prefer_zh = cfg
+        .get_value("/general/language")
+        .and_then(|v| v.as_str().map(|s| s.to_ascii_lowercase().starts_with("zh") || s == "auto"))
+        .unwrap_or(true);
+    let mut rows: Vec<Value> = if !snap.is_empty() {
+        snap.into_iter()
+            .filter(|e| !(e.name == "Takeover Win+S Search" && e.def.to_display_string().is_empty()))
+            .map(|e| {
+                let shortcut_str = e.def.to_display_string();
+                let scope_str = if e.scope.is_empty() { "global".to_string() } else { e.scope };
+                let scope_enum = match scope_str.to_ascii_lowercase().as_str() {
+                    "recording" => t3k_hooks::ShortcutScope::RecordingActive,
+                    "dialog" => t3k_hooks::ShortcutScope::DialogModal,
+                    _ => t3k_hooks::ShortcutScope::Global,
+                };
+                let suspended = e.suspended_by_pause
+                    || e.suspended_by_remote
+                    || e.suspended_by_fullscreen
+                    || e.suspended_by_capture_modal
+                    || e.suspended_by_app;
+                let internal_conflicts: Vec<String> = if !e.def.is_empty() && e.armed && !suspended {
+                    snap_peers
+                        .iter()
+                        .filter(|(oname, odef, oscope, ofeat, oarmed)| {
+                            *oname != e.name
+                                && !odef.is_empty()
+                                && odef.chord_equals_ignore_side(&e.def)
+                                && t3k_hooks::ShortcutScopeArbiter::should_check_against_hotkey_manager_entry(
+                                    scope_enum, oscope, *ofeat, *oarmed,
+                                )
+                        })
+                        .map(|(oname, ..)| oname.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let is_internal = !internal_conflicts.is_empty();
+                let is_unregistered_conflict =
+                    !e.registered && !shortcut_str.is_empty() && e.armed && !suspended;
+                let is_conflict = is_internal || is_unregistered_conflict;
+                let (conflict_type, conflict_with) = if is_internal {
+                    ("internal", internal_conflicts.join(", "))
+                } else if is_unregistered_conflict {
+                    if e.last_os_error == 1409 || e.last_os_error == 0 {
+                        ("external", String::new())
+                    } else {
+                        ("os_error", format!("OS_ERR_{}", e.last_os_error))
+                    }
+                } else {
+                    ("", String::new())
+                };
+                let mut row = json!({
+                    "name": e.name,
+                    "shortcut": shortcut_str,
+                    "registered": e.registered,
+                    "armed": e.armed,
+                    "scope": scope_str,
+                    "suspendedByApp": e.suspended_by_app,
+                    "excludedApps": e.excluded_apps,
+                    "fullscreenExempt": e.fullscreen_exempt,
+                    "userFullscreenExempt": e.user_fullscreen_exempt,
+                    "forceHook": e.force_hook,
+                    "lastOsError": e.last_os_error,
+                    "conflict": is_conflict,
+                    "conflictType": conflict_type,
+                    "conflictWith": conflict_with,
+                });
+                if conflict_type == "external" && !e.def.is_empty() {
+                    let procs = advisor_procs.get_or_insert_with(
+                        t3k_hooks::snapshot_running_process_names_lower,
+                    );
+                    let advice = t3k_hooks::diagnose_external_conflict_default(
+                        &e.def,
+                        &internal_used,
+                        procs,
+                        |cand| hk.check_conflict(cand, &e.name, scope_enum, false).has_conflict,
+                        prefer_zh,
+                    );
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.insert("suspectedOccupant".to_string(), json!(advice.suspected_occupant));
+                        obj.insert("suggestedAlternatives".to_string(), json!(advice.suggested_alternatives));
+                    }
+                }
+                row
+            })
+            .collect()
+    } else {
+        let make_fallback_row = |name: &str, shortcut: String| -> Value {
+            let non_empty = !shortcut.trim().is_empty();
+            let is_fh = force_hook_set.contains(name)
+                || (name == "Toggle Screen Annotator" && force_hook_set.contains("Screen Annotator"));
+            json!({
+                "name": name,
+                "shortcut": shortcut,
+                "registered": non_empty,
+                "armed": non_empty,
+                "scope": "global",
+                "suspendedByApp": false,
+                "excludedApps": [],
+                "fullscreenExempt": false,
+                "userFullscreenExempt": false,
+                "forceHook": is_fh,
+                "conflict": false,
+                "conflictType": "",
+                "conflictWith": "",
+            })
+        };
+        let mut list: Vec<Value> = t3k_hooks::NAMED_GLOBAL_HOTKEY_CATALOG
+            .iter()
+            .filter_map(|spec| {
+                let shortcut = cfg
+                    .get_value(&format!("/hotkeys/{}", spec.name))
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_else(|| spec.default_shortcut.to_string());
+                if spec.name == "Takeover Win+S Search" && shortcut.trim().is_empty() {
+                    return None;
+                }
+                Some(make_fallback_row(spec.name, shortcut))
+            })
+            .collect();
+        for &(ext_name, fb_ptr, def_str) in &[
+            ("Toggle Screen Annotator", Some("/hotkeys/Screen Annotator"), ""),
+            (t3k_hooks::HOTKEY_QUICK_TRANSLATE_ZH_CONVERT, None, ""),
+            (t3k_hooks::HOTKEY_DIALOG_QUICK_JUMP, Some("/dialog/quickJumpHotkey"), "Ctrl+Alt+G"),
+            (t3k_hooks::HOTKEY_DIALOG_INLINE_SEARCH, Some("/dialog/inlineSearchHotkey"), ""),
         ] {
-            assert!(rp["budgets"].get(field).is_some(), "missing budget field: {field}");
+            let shortcut = cfg
+                .get_value(&format!("/hotkeys/{ext_name}"))
+                .and_then(|v| v.as_str().map(str::to_string))
+                .or_else(|| fb_ptr.and_then(|p| cfg.get_value(p).and_then(|v| v.as_str().map(str::to_string))))
+                .unwrap_or_else(|| def_str.to_string());
+            list.push(make_fallback_row(ext_name, shortcut));
         }
-
-        let pm_resp = root.dispatch_rpc(RpcRequest {
-            method: "perf.getMetrics".to_string(),
-            trace_id: "t-pm".to_string(),
-            payload: json!({}),
-        });
-        assert!(pm_resp.ok);
-        let pm = pm_resp.data.unwrap();
-        assert!(pm["workingSetBytes"].as_u64().unwrap_or(0) > 0);
-        assert!(pm["memoryMB"].as_f64().unwrap_or(0.0) > 0.0);
-        assert!(pm["privateMemoryMB"].as_f64().unwrap_or(0.0) > 0.0);
-        assert!(pm["cpuUsage"].is_number());
-        assert!(pm["cpuPercent"].is_number());
-
-        // 清理测试账本状态
-        clear_stats_all_in_ledger(root.supervisor().data_dir(), &root.stats());
-    }
-
-    #[test]
-    fn gpui_settings_and_tray_rpc_contracts_match_e3fb5d09_shapes() {
-        let root = make_test_root("Contracts");
-
-        // 1. plugins.getAll 返回 15 模块标准数组，plugins.setEnabled 同步别名且回显生效
-        let p_resp = root.dispatch_rpc(RpcRequest {
-            method: "plugins.getAll".to_string(),
-            trace_id: "c-1".to_string(),
-            payload: json!({}),
-        });
-        assert!(p_resp.ok);
-        let plugins = p_resp.data.unwrap();
-        let arr = plugins.as_array().expect("plugins.getAll must return JSON array");
-        assert_eq!(arr.len(), 16);
-        assert!(arr.iter().any(|p| p["id"] == "capture" && p["enabled"] == true));
-        let wm_plug = arr.iter().find(|p| p["id"] == "window_manager").unwrap();
-        assert_eq!(wm_plug["fileName"], json!("Tools3000_Overlay.exe"));
-        assert!(!plugins.to_string().contains("Tools3000_WindowKit.exe"));
-        let kr_plug = arr.iter().find(|p| p["id"] == "keyboard_remapper").unwrap();
-        assert_eq!(kr_plug["enabled"], json!(false));
-
-        // quicklook.getSettings 在 plugins.setEnabled 写入 /quicklook/enabled 后仍保留 /quickLook/adapters
-        let _ = root.dispatch_rpc(RpcRequest {
-            method: "quicklook.updateSettings".to_string(),
-            trace_id: "c-1q0".to_string(),
-            payload: json!({ "adapters": { "totalCommander": false } }),
-        });
-        let _ = root.dispatch_rpc(RpcRequest {
-            method: "plugins.setEnabled".to_string(),
-            trace_id: "c-1q".to_string(),
-            payload: json!({ "id": "quick_look", "enabled": false }),
-        });
-        let ql_resp = root.dispatch_rpc(RpcRequest {
-            method: "quicklook.getSettings".to_string(),
-            trace_id: "c-1q2".to_string(),
-            payload: json!({}),
-        });
-        assert!(ql_resp.ok);
-        let ql = ql_resp.data.unwrap();
-        assert_eq!(ql["enabled"], json!(false));
-        assert_eq!(ql.pointer("/adapters/fileDialog"), Some(&json!(true)));
-        assert_eq!(ql.pointer("/adapters/totalCommander"), Some(&json!(false)));
-
-        // 2. hotkey.getAll 返回数组；hotkey.rebind 兼容 "hotkey" 键；hotkey.getExclusions 返回 global/globalApps/perHotkey/fullscreenExempt
-        let hk_resp = root.dispatch_rpc(RpcRequest {
-            method: "hotkey.getAll".to_string(),
-            trace_id: "c-2".to_string(),
-            payload: json!({}),
-        });
-        assert!(hk_resp.ok);
-        let hk_arr = hk_resp.data.unwrap();
-        assert!(hk_arr.as_array().expect("hotkey.getAll must return JSON array").len() >= 10);
-
-        let rebind_resp = root.dispatch_rpc(RpcRequest {
-            method: "hotkey.rebind".to_string(),
-            trace_id: "c-3".to_string(),
-            payload: json!({ "name": "Screenshot", "hotkey": "Ctrl+Shift+A" }),
-        });
-        assert!(rebind_resp.ok);
-        assert_eq!(rebind_resp.data.unwrap()["shortcut"], "Ctrl+Shift+A");
-
-        let ex_resp = root.dispatch_rpc(RpcRequest {
-            method: "hotkey.getExclusions".to_string(),
-            trace_id: "c-4".to_string(),
-            payload: json!({}),
-        });
-        assert!(ex_resp.ok);
-        let ex = ex_resp.data.unwrap();
-        assert!(ex["global"].is_array());
-        assert!(ex["globalApps"].is_array());
-        assert!(ex["perHotkey"].is_object());
-        assert!(ex["fullscreenExempt"].is_array());
-
-        // 3. general.getSettings 含完整默认值 + elevated + dark + resolvedLanguage
-        let gen_resp = root.dispatch_rpc(RpcRequest {
-            method: "general.getSettings".to_string(),
-            trace_id: "c-5".to_string(),
-            payload: json!({}),
-        });
-        assert!(gen_resp.ok);
-        let general_data = gen_resp.data.unwrap();
-        assert!(general_data.get("elevated").and_then(Value::as_bool).is_some());
-        assert!(general_data.get("dark").and_then(Value::as_bool).is_some());
-        assert!(general_data.get("surfaceMaterial").and_then(Value::as_str).is_some());
-        assert!(general_data.get("resolvedLanguage").and_then(Value::as_str).is_some());
-
-        // 4. windowManager.updateSettings 必须深合并，绝不擦除同级兄弟键
-        let _ = root.dispatch_rpc(RpcRequest {
-            method: "windowManager.updateSettings".to_string(),
-            trace_id: "c-6a".to_string(),
-            payload: json!({ "settings": { "snapZones": { "gap": 12 }, "features": { "snapZones": true } } }),
-        });
-        let _ = root.dispatch_rpc(RpcRequest {
-            method: "windowManager.updateSettings".to_string(),
-            trace_id: "c-6b".to_string(),
-            payload: json!({ "settings": { "features": { "focusBorder": true } } }),
-        });
-        let wm_resp = root.dispatch_rpc(RpcRequest {
-            method: "windowManager.getSettings".to_string(),
-            trace_id: "c-6c".to_string(),
-            payload: json!({}),
-        });
-        assert!(wm_resp.ok);
-        let wm = wm_resp.data.unwrap();
-        assert_eq!(wm.pointer("/settings/snapZones/gap"), Some(&json!(12)));
-        assert_eq!(wm.pointer("/settings/features/snapZones"), Some(&json!(true)));
-        assert_eq!(wm.pointer("/settings/features/focusBorder"), Some(&json!(true)));
-        assert!(wm.get("exeAvailable").and_then(Value::as_bool).is_some());
-
-        // 5. gesture.getProfiles 必须返回数组；tray.getSnapshot 聚合 8 域；config.update 可用
-        let gp_resp = root.dispatch_rpc(RpcRequest {
-            method: "gesture.getProfiles".to_string(),
-            trace_id: "c-7".to_string(),
-            payload: json!({}),
-        });
-        assert!(gp_resp.ok);
-        assert!(gp_resp.data.unwrap().is_array());
-
-        let snap_resp = root.dispatch_rpc(RpcRequest {
-            method: "tray.getSnapshot".to_string(),
-            trace_id: "c-8".to_string(),
-            payload: json!({}),
-        });
-        assert!(snap_resp.ok);
-        let snap = snap_resp.data.unwrap();
-        assert_eq!(snap["success"], json!(true));
-        assert!(snap["plugins"].is_array());
-        assert!(snap["hotkeys"].is_array());
-        assert!(snap["general"].is_object());
-
-        let cu_resp = root.dispatch_rpc(RpcRequest {
-            method: "config.update".to_string(),
-            trace_id: "c-9".to_string(),
-            payload: json!({ "patch": { "general": { "surfaceMaterial": "acrylic" } } }),
-        });
-        assert!(cu_resp.ok);
-        assert_eq!(root.config().get_value("/general/surfaceMaterial"), Some(json!("acrylic")));
-
-        // 6. tray.action("exit") 必须立即可触发 manual_quit
-        let exit_resp = root.dispatch_rpc(RpcRequest {
-            method: "tray.action".to_string(),
-            trace_id: "c-10".to_string(),
-            payload: json!({ "action": "exit" }),
-        });
-        assert!(exit_resp.ok);
-        assert!(root.shutdown().is_manual_quit_requested());
-    }
-
-    #[test]
-    fn stats_ledger_persists_to_stats_json_and_falls_back_to_legacy_input_stats() {
-        let dir = std::env::temp_dir().join(format!("t3k_stats_json_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let stats = t3k_system::AtomicInputStats::new();
-        assert!(stats.record_key_down(133));
-        stats.record_key_up(133);
-        stats.record_left_click();
-        let mut ledger = StatsLedger::default();
-        let today = current_local_date_ymd();
-        let synced = ensure_stats_ledger_synced(&mut ledger, &dir, &stats);
-        assert_eq!(synced.days.get(&today).map(|d| d.left_clicks), Some(1));
-        assert_eq!(synced.days.get(&today).and_then(|d| d.key_map.get("133")).copied(), Some(1));
-        let sub_file = dir.join("stats").join("stats.json");
-        assert!(sub_file.is_file());
-        assert!(!dir.join("stats.json").is_file());
-        assert!(!dir.join("input_stats.json").is_file());
-        let written: Value = serde_json::from_str(&std::fs::read_to_string(&sub_file).unwrap()).unwrap();
-        assert!(written.get(&today).is_some(), "top-level date key missing");
-        assert!(written.get("days").is_none(), "must not wrap with top-level days");
-        assert_eq!(written.pointer(&format!("/{today}/keyMap/133")), Some(&json!(1)));
-
-        // 顶层日期 Schema、根目录旧 stats.json（含旧 days 包装）、legacy input_stats.json 三级兼容加载
-        let top_dir = dir.join("top_date_schema");
-        std::fs::create_dir_all(top_dir.join("stats")).unwrap();
-        std::fs::write(top_dir.join("stats").join("stats.json"), serde_json::to_string(&json!({
-            today.clone(): { "totalKeys": 9, "leftClicks": 4, "keyMap": { "133": 2 } },
-            "_meta": { "version": 2 }
-        })).unwrap()).unwrap();
-        let mut top_ledger = StatsLedger::default();
-        let top_synced = ensure_stats_ledger_synced(&mut top_ledger, &top_dir, &t3k_system::AtomicInputStats::new());
-        assert_eq!(top_synced.days.get(&today).and_then(|d| d.key_map.get("133")).copied(), Some(2));
-        persist_stats_ledger(&top_dir, top_synced);
-        let preserved: Value = serde_json::from_str(&std::fs::read_to_string(top_dir.join("stats").join("stats.json")).unwrap()).unwrap();
-        assert_eq!(preserved.pointer("/_meta/version"), Some(&json!(2)));
-
-        let root_fb = dir.join("root_stats_only");
-        std::fs::create_dir_all(&root_fb).unwrap();
-        std::fs::write(root_fb.join("stats.json"), serde_json::to_string(&json!({
-            "days": { today.clone(): { "totalKeys": 15, "leftClicks": 3, "keyMap": {} } }
-        })).unwrap()).unwrap();
-        let mut rf_ledger = StatsLedger::default();
-        assert_eq!(ensure_stats_ledger_synced(&mut rf_ledger, &root_fb, &t3k_system::AtomicInputStats::new()).days.get(&today).map(|d| d.total_keys), Some(15));
-
-        let legacy_dir = dir.join("legacy_only");
-        std::fs::create_dir_all(&legacy_dir).unwrap();
-        std::fs::write(legacy_dir.join("input_stats.json"), serde_json::to_string(&json!({
-            "days": { today.clone(): { "totalKeys": 42, "leftClicks": 7, "keyMap": { "65": 42 } } }
-        })).unwrap()).unwrap();
-        let mut legacy_ledger = StatsLedger::default();
-        let lb = ensure_stats_ledger_synced(&mut legacy_ledger, &legacy_dir, &t3k_system::AtomicInputStats::new()).days.get(&today).expect("legacy");
-        assert_eq!((lb.total_keys, lb.left_clicks), (42, 7));
-
-        let flush_dir = dir.join("flush_entry");
-        let fs_stats = t3k_system::AtomicInputStats::new();
-        assert!(fs_stats.record_key_down(133));
-        fs_stats.record_key_up(133);
-        flush_stats_ledger_to_disk(&flush_dir, &fs_stats);
-        let flushed: Value = serde_json::from_str(&std::fs::read_to_string(flush_dir.join("stats").join("stats.json")).unwrap()).unwrap();
-        assert_eq!(flushed.pointer(&format!("/{today}/keyMap/133")), Some(&json!(1)));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+        list
+    };
+    let rank_of = |name: &str| -> usize {
+        PRIORITY_ORDER
+            .iter()
+            .position(|p| *p == name)
+            .unwrap_or(10_000)
+    };
+    rows.sort_by(|a, b| {
+        let na = a.get("name").and_then(Value::as_str).unwrap_or("");
+        let nb = b.get("name").and_then(Value::as_str).unwrap_or("");
+        rank_of(na).cmp(&rank_of(nb)).then_with(|| na.cmp(nb))
+    });
+    rows
 }
+
+#[cfg(test)]
+#[path = "settings_compat_rpc_tests.rs"]
+pub(crate) mod tests;

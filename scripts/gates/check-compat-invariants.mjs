@@ -1010,6 +1010,11 @@ export function runCompatInvariantsAudit(repoRoot, options = {}) {
     ...g3.violations,
     ...g4.violations,
   ];
+  if (g1.checkedContracts < 5 || g2.scannedViews === 0 || g3.scannedFiles === 0 || g4.scannedFiles === 0) {
+    violations.push(
+      `[Fail-Closed] 兼容红线扫描覆盖不足 (g1=${g1.checkedContracts}, g2=${g2.scannedViews}, g3=${g3.scannedFiles}, g4=${g4.scannedFiles})，禁止空扫描放行`,
+    );
+  }
   const infos = [...g2.infos, ...g3.infos, ...g4.infos];
 
   return {

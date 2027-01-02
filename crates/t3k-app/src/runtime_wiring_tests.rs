@@ -306,7 +306,7 @@
         Arc::new(P1RuntimeCoordinator {
             namespace: ns, data_dir: dir.clone(), probe_mode: true, config_store: Arc::new(ConfigStore::new()), persisted_config: None,
             capabilities: Arc::new(RuntimeCapabilitiesHub::new_from_host()), resource_profile: profile, idle_watermark_guard,
-            force_no_keep_warm: AtomicBool::new(false), bridge: Arc::new(MessageBridge::new()),
+            force_no_keep_warm: AtomicBool::new(false), autostart_launch: AtomicBool::new(false), bridge: Arc::new(MessageBridge::new()),
             compliance: Arc::new(ComplianceGuard::open(Some(&dir), true)), registry, ledger, arbitrator,
             coherence: Arc::clone(&coherence), mouse_stream: Arc::clone(&mouse_stream),
             keyboard_hook: Arc::new(KeyboardHookEngine::with_arbitrator(Some(coherence), Arc::new(InputArbitrator::default()))),
@@ -318,16 +318,604 @@
             mouse_remapper: Arc::new(MouseRemapperController::new(MouseRemapperSettings::default())), text_expander_mgr: Arc::new(TextExpanderManager::default()),
             text_expander_matcher: Arc::new(Mutex::new((0, TextExpanderMatcher::new()))), gesture_shared: Arc::new(GestureSharedState::new()),
             gesture_runtime: Mutex::new(None), input_hook_thread: Mutex::new(None), keycast_state: Arc::new(Mutex::new(KeycastStateMachine::new(KeycastSettings::default()))),
-            keycast_kb_tracker: Arc::new(Mutex::new(crate::keycast_bridge::KeycastKeyboardTracker::new())),
+            keycast_docked: AtomicBool::new(false),
+            keycast_worker: crate::keycast_bridge::KeycastKeyboardWorker::new(false),
             cached_fg_context: Arc::new(Mutex::new((0, String::new(), String::new()))), cached_fg_fullscreen: Arc::new(AtomicBool::new(false)),
             keycast_mouse_wake_enabled: Arc::new(AtomicBool::new(true)), keycast_mouse_wake_inflight: Arc::new(AtomicBool::new(false)),
             keycast_mouse_wake_last_ms: Arc::new(AtomicU64::new(0)), overlay_host_running: Arc::new(AtomicBool::new(false)),
             input_stream_ring: Mutex::new(None), cli_pipe_server: Mutex::new(None), update_service: RwLock::new(None),
-            dialog_module: RwLock::new(None), search_module: RwLock::new(None), dialog_win32_host: Mutex::new(None),
+            dialog_module: RwLock::new(None), search_module: RwLock::new(None),
+            domain_sync: RwLock::new(None), domain_sync_scheduler: Mutex::new(None),
+            overlays_module: RwLock::new(None), lua_execute_handler: RwLock::new(None),
+            dialog_win32_host: Mutex::new(None),
             todo_reminder_daemon: Mutex::new(None),
             app_volume: Arc::new(t3k_capture_record::AppVolumeController::new()), audio_bridge: Arc::new(crate::audio_bridge::RecordingAudioBridge::new()),
             gesture_packet_count: Arc::new(AtomicU64::new(0)), latest_cursor_xy: Mutex::new(None), hot_corner_tracker: Mutex::new(HotCornerRuntimeTracker::default()),
             cached_monitors: Mutex::new((0, Vec::new())), bound_hwnd: AtomicIsize::new(0), clipboard_listener_installed: AtomicBool::new(false),
             last_visual_rev: AtomicU64::new(0), overlay_watcher_gen: AtomicU64::new(0), shutting_down: AtomicBool::new(false),
+            probe_clip_dir: Mutex::new(None),
         })
+    }
+
+    #[test]
+    fn p0_g1_g2_and_overlays_bridges_persist_sync_and_drive_ipc() {
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+        use t3k_extension_sdk::RpcRequest;
+        use super::super::composition::{HostBootConfig, HostCompositionRoot};
+        use super::super::managed_registry::{
+            ManagedProcessBackend, ManagedSpawnOutcome, ManagedSpawnRequest,
+        };
+
+        let dir = std::env::temp_dir().join(format!("t3k_p0_bridges_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        // 写入磁盘配置，验证启动时 OverlaysFeatureModule 水合 + QuickLook 统一默认值
+        std::fs::write(
+            dir.join("config").join("config.json"),
+            r#"{"spotlight":{"doubleCtrlMode":"cinema_zoom","zoomFactor":2.4},"quickLook":{"adapters":{"totalCommander":false}},"tempDelete":{"flag":true}}"#,
+        )
+        .unwrap();
+
+        let mut ns = RuntimeNamespace::from_lookup(|_| None);
+        ns.prefix = format!("T3kBridgesTest_{}", std::process::id());
+        ns.allow_scm_service = false;
+
+        let root = HostCompositionRoot::bootstrap(HostBootConfig {
+            namespace: ns.clone(),
+            data_dir: dir.clone(),
+            bin_dir: dir.clone(),
+            probe_mode: false,
+        })
+        .expect("bootstrap non-probe root");
+
+        // 1. P0-25: 启动统一 /quicklook 与 /plugins/quick_look/enabled 默认 true，且保留历史适配器字段
+        assert_eq!(
+            root.config().get_value("/plugins/quick_look/enabled"),
+            Some(json!(true))
+        );
+        assert_eq!(
+            root.config().get_value("/quicklook/enabled"),
+            Some(json!(true))
+        );
+        assert_eq!(
+            root.config().get_value("/quicklook/adapters/totalCommander"),
+            Some(json!(false))
+        );
+
+        // 2. P0-A1: 启动后 OverlaysFeatureModule 已同步磁盘 /spotlight 配置
+        let sp_get = root.dispatch_rpc(RpcRequest {
+            method: "spotlight.getSettings".to_string(),
+            trace_id: "ov-1".to_string(),
+            payload: json!({}),
+        });
+        assert!(sp_get.ok);
+        assert_eq!(sp_get.data.unwrap()["doubleCtrlMode"], json!("cinema_zoom"));
+
+        // 3. P0-G2: remove() 与通配 replace_root 必须真落盘并在重载后保持一致
+        let _ = root.config().remove("/tempDelete/flag").unwrap();
+        let upd_sp = root.dispatch_rpc(RpcRequest {
+            method: "spotlight.updateSettings".to_string(),
+            trace_id: "ov-2".to_string(),
+            payload: json!({ "doubleCtrlMode": "cinema_zoom_ring" }),
+        });
+        assert!(upd_sp.ok);
+        root.coordinator().flush_persisted_config_now();
+
+        let _ = root.config().replace_root(
+            json!({
+                "spotlight": { "doubleCtrlMode": "cinema_zoom_ring", "zoomFactor": 3.0 },
+                "general": { "theme": "dark" }
+            }),
+            WILDCARD_NOTIFICATION_KEY,
+        );
+        root.coordinator().flush_persisted_config_now();
+        root.coordinator().shutdown_and_flush(false);
+
+        let (reloaded, _) = PersistedConfigManager::open(&dir.join("config")).unwrap();
+        assert_eq!(reloaded.store().get_value("/tempDelete/flag"), None);
+        assert_eq!(
+            reloaded.store().get_value("/spotlight/doubleCtrlMode"),
+            Some(json!("cinema_zoom_ring"))
+        );
+        assert_eq!(
+            reloaded.store().get_value("/general/theme"),
+            Some(json!("dark"))
+        );
+        drop(reloaded);
+
+        // 4. P0-G1 & P0-A2 & P0-23: 经真实命名管道客户端连接 Mock GpuiHost 与 OverlayHost，校验 domainsInvalidated / translate:settingsChanged / SpotlightShow / AnnotatorToggle 真实发包
+        use t3k_extension_sdk::FeatureModule;
+        let captured_gpui: Arc<Mutex<Vec<HostEnvelope>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_ov: Arc<Mutex<Vec<HostEnvelope>>> = Arc::new(Mutex::new(Vec::new()));
+        struct MockUiBackend {
+            next_pid: AtomicU32,
+            gpui_sink: Arc<Mutex<Vec<HostEnvelope>>>,
+            ov_sink: Arc<Mutex<Vec<HostEnvelope>>>,
+        }
+        impl ManagedProcessBackend for MockUiBackend {
+            fn is_current_process_elevated(&self) -> bool { false }
+            fn spawn(&self, req: &ManagedSpawnRequest) -> Result<ManagedSpawnOutcome, String> {
+                let pid = self.next_pid.fetch_add(1, AtomicOrdering::Relaxed);
+                let pipe_prefix = req
+                    .args
+                    .windows(2)
+                    .find(|w| w[0] == "--pipe")
+                    .map(|w| w[1].clone());
+                if let Some(prefix) = pipe_prefix {
+                    let sink = if req.executable.to_string_lossy().contains("GpuiHost") {
+                        Arc::clone(&self.gpui_sink)
+                    } else {
+                        Arc::clone(&self.ov_sink)
+                    };
+                    let names = t3k_ipc::DuplexPipeNames {
+                        prefix: prefix.clone(),
+                        c2h_pipe: format!("{prefix}_c2h"),
+                        h2c_pipe: format!("{prefix}_h2c"),
+                        sddl: String::new(),
+                    };
+                    std::thread::spawn(move || {
+                        if let Ok(client) = t3k_ipc::DuplexPipeClient::connect(
+                            &names,
+                            std::time::Duration::from_secs(2),
+                        ) {
+                            while let Ok(env) = client.recv(t3k_ipc::FrameLimit::Ui32MiB) {
+                                sink.lock().unwrap().push(env);
+                            }
+                        }
+                    });
+                }
+                Ok(ManagedSpawnOutcome {
+                    pid,
+                    launched_demoted_medium_il: false,
+                    bound_to_job_object: false,
+                    foreground_granted: false,
+                })
+            }
+            fn is_pid_alive(&self, _pid: u32) -> bool { true }
+            fn terminate_pid(&self, _pid: u32) -> bool { true }
+            fn allow_set_foreground(&self, _pid: u32) -> bool { true }
+        }
+        let reg = Arc::new(ManagedChildRegistry::with_backend(
+            ns.clone(),
+            dir.clone(),
+            dir.clone(),
+            Arc::new(MockUiBackend {
+                next_pid: AtomicU32::new(6100),
+                gpui_sink: Arc::clone(&captured_gpui),
+                ov_sink: Arc::clone(&captured_ov),
+            }),
+        ));
+        let bridge = Arc::new(MessageBridge::new());
+        let gpui_pid = reg
+            .ensure_resident(ResidentRole::GpuiHost, Some(Arc::clone(&bridge)), None, true, 100)
+            .unwrap();
+        let ov_pid = reg
+            .ensure_resident(ResidentRole::OverlayHost, Some(Arc::clone(&bridge)), None, true, 100)
+            .unwrap();
+        assert!(gpui_pid > 0 && ov_pid > 0);
+        // 短暂等待命名管道读取线程就绪
+        std::thread::sleep(std::time::Duration::from_millis(60));
+
+        let ds = Arc::new(t3k_config::ConfigDomainSyncBridge::new());
+        let tr = Arc::new(t3k_translate::TranslateService::new(Arc::new(ConfigStore::new())));
+        let hk_sw = Arc::new(SwitchableOsHotkeyBackend::with_deferred());
+        let coord = make_test_coord(
+            ns,
+            dir.clone(),
+            Arc::clone(&reg),
+            Arc::new(OverlaySessionLedger::new("Test", std::process::id(), Some(&dir), true)),
+            Arc::new(SharedInputCoherence::new()),
+            Arc::new(InputArbitrator::default()),
+            Arc::new(MouseStreamCore::new()),
+            hk_sw,
+        );
+        runtime_wiring_sync::attach_foundation_sync_bridges(&ds, &tr, &coord);
+        let ov_mod = runtime_wiring_sync::build_overlays_module_with_bridges(&coord, &ds);
+        let mut ov_router = t3k_extension_sdk::RpcRouter::new();
+        ov_mod.register_rpc(&mut ov_router).unwrap();
+
+        // P0-G1: domain_sync.start() 已激活，on_config_key_changed + flush_pending 发出 settings:domainsInvalidated
+        ds.on_config_key_changed("/capture/format");
+        ds.flush_pending();
+
+        // P0-23: TranslateService::update_settings_from_ui_json 触发 translate:settingsChanged & settings:domainsInvalidated
+        let _ = tr.update_settings_from_ui_json(&json!({ "promptPreset": "fluent" })).unwrap();
+
+        // P0-A2: spotlight.trigger / dismiss / screenAnnotator.toggle 真实推送 P3 OverlayHost
+        let sp_trig = ov_router.dispatch(&RpcRequest {
+            method: "spotlight.trigger".to_string(),
+            trace_id: "ov-t".to_string(),
+            payload: json!({ "x": 120, "y": 240, "nowMs": 1000 }),
+        });
+        assert!(sp_trig.ok);
+        let sp_dis = ov_router.dispatch(&RpcRequest {
+            method: "spotlight.dismiss".to_string(),
+            trace_id: "ov-d".to_string(),
+            payload: json!({ "nowMs": 1200 }),
+        });
+        assert!(sp_dis.ok);
+        let ann_tog = ov_router.dispatch(&RpcRequest {
+            method: "screenAnnotator.toggle".to_string(),
+            trace_id: "an-t".to_string(),
+            payload: json!({}),
+        });
+        assert!(ann_tog.ok);
+
+        // 等待命名管道异步消费到达
+        for _ in 0..40 {
+            let g_len = captured_gpui.lock().unwrap().len();
+            let o_len = captured_ov.lock().unwrap().len();
+            if g_len >= 3 && o_len >= 4 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        {
+            let gpui_msgs = captured_gpui.lock().unwrap();
+            assert!(
+                gpui_msgs.iter().any(|e| {
+                    e.method == "settings:domainsInvalidated"
+                        && e.payload["domains"] == json!(["capture"])
+                }),
+                "missing capture domainsInvalidated: {:?}",
+                *gpui_msgs
+            );
+            assert!(
+                gpui_msgs.iter().any(|e| e.method == "translate:settingsChanged"),
+                "missing translate:settingsChanged: {:?}",
+                *gpui_msgs
+            );
+            assert!(
+                gpui_msgs.iter().any(|e| {
+                    e.method == "settings:domainsInvalidated"
+                        && e.payload["domains"] == json!(["translate"])
+                }),
+                "missing translate domainsInvalidated: {:?}",
+                *gpui_msgs
+            );
+        }
+        {
+            let ov_msgs = captured_ov.lock().unwrap();
+            assert!(
+                ov_msgs.iter().any(|e| e.target == "spotlight" && e.method == "show"),
+                "missing spotlight.show: {:?}",
+                *ov_msgs
+            );
+            assert!(
+                ov_msgs.iter().any(|e| e.target == "spotlight" && e.method == "hide"),
+                "missing spotlight.hide: {:?}",
+                *ov_msgs
+            );
+            assert!(
+                ov_msgs.iter().any(|e| e.target == "screenAnnotator" && e.method == "toggle"),
+                "missing screenAnnotator.toggle: {:?}",
+                *ov_msgs
+            );
+        }
+
+        reg.shutdown_all();
+        coord.shutdown_and_flush(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tray_update_settings_persists_general_keys_and_emits_general_domain_invalidated() {
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+        use t3k_extension_sdk::{FeatureModule, RpcRequest};
+        use super::super::composition::{HostBootConfig, HostCompositionRoot};
+        use super::super::managed_registry::{
+            ManagedProcessBackend, ManagedSpawnOutcome, ManagedSpawnRequest,
+        };
+
+        let dir = std::env::temp_dir().join(format!("t3k_tray_persist_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+
+        let mut ns = RuntimeNamespace::from_lookup(|_| None);
+        ns.prefix = format!("T3kTrayPersistTest_{}", std::process::id());
+        ns.allow_scm_service = false;
+
+        // 1. 完整 HostCompositionRoot::bootstrap 下调用 tray.updateSettings：
+        //    持久化 /general/tray* 至 ConfigStore 与磁盘，且回声抑制不覆写 tooltipClearDelayMs
+        let root = HostCompositionRoot::bootstrap(HostBootConfig {
+            namespace: ns.clone(),
+            data_dir: dir.clone(),
+            bin_dir: dir.clone(),
+            probe_mode: false,
+        })
+        .expect("bootstrap non-probe root for tray persist");
+
+        let upd = root.dispatch_rpc(RpcRequest {
+            method: "tray.updateSettings".to_string(),
+            trace_id: "tray-upd-1".to_string(),
+            payload: json!({
+                "leftClickAction": "trigger_feature",
+                "leftClickFeature": "clipboard",
+                "iconTheme": "dark",
+                "tooltipClearDelayMs": 220,
+            }),
+        });
+        assert!(upd.ok, "tray.updateSettings should succeed: {:?}", upd.error);
+        assert_eq!(
+            root.config().get_value("/general/trayLeftClickAction"),
+            Some(json!("trigger_feature"))
+        );
+        assert_eq!(
+            root.config().get_value("/general/trayLeftClickFeature"),
+            Some(json!("clipboard"))
+        );
+        assert_eq!(
+            root.config().get_value("/general/trayIconTheme"),
+            Some(json!("dark"))
+        );
+        assert_eq!(
+            root.config().get_value("/general/trayTooltipClearDelayMs"),
+            Some(json!(220))
+        );
+
+        let got = root.dispatch_rpc(RpcRequest {
+            method: "tray.getSettings".to_string(),
+            trace_id: "tray-get-1".to_string(),
+            payload: json!({}),
+        });
+        assert!(got.ok);
+        let got_data = got.data.unwrap();
+        assert_eq!(got_data["leftClickAction"], json!("trigger_feature"));
+        assert_eq!(got_data["leftClickFeature"], json!("clipboard"));
+        assert_eq!(got_data["iconTheme"], json!("dark"));
+        assert_eq!(got_data["tooltipClearDelayMs"], json!(220));
+
+        root.coordinator().flush_persisted_config_now();
+        root.coordinator().shutdown_and_flush(false);
+        drop(root);
+
+        let (reloaded, _) = PersistedConfigManager::open(&dir.join("config")).unwrap();
+        assert_eq!(
+            reloaded.store().get_value("/general/trayLeftClickAction"),
+            Some(json!("trigger_feature"))
+        );
+        assert_eq!(
+            reloaded.store().get_value("/general/trayLeftClickFeature"),
+            Some(json!("clipboard"))
+        );
+        assert_eq!(
+            reloaded.store().get_value("/general/trayIconTheme"),
+            Some(json!("dark"))
+        );
+        assert_eq!(
+            reloaded.store().get_value("/general/trayTooltipClearDelayMs"),
+            Some(json!(220))
+        );
+        drop(reloaded);
+
+        // 2. 验证连接活跃 Mock GpuiHost 管道时，tray.updateSettings 通过 domain_sync 发出 settings:domainsInvalidated (["general"])
+        let captured_gpui: Arc<Mutex<Vec<HostEnvelope>>> = Arc::new(Mutex::new(Vec::new()));
+        struct MockGpuiBackend {
+            next_pid: AtomicU32,
+            gpui_sink: Arc<Mutex<Vec<HostEnvelope>>>,
+        }
+        impl ManagedProcessBackend for MockGpuiBackend {
+            fn is_current_process_elevated(&self) -> bool { false }
+            fn spawn(&self, req: &ManagedSpawnRequest) -> Result<ManagedSpawnOutcome, String> {
+                let pid = self.next_pid.fetch_add(1, AtomicOrdering::Relaxed);
+                if let Some(prefix) = req
+                    .args
+                    .windows(2)
+                    .find(|w| w[0] == "--pipe")
+                    .map(|w| w[1].clone())
+                {
+                    let sink = Arc::clone(&self.gpui_sink);
+                    let names = t3k_ipc::DuplexPipeNames {
+                        prefix: prefix.clone(),
+                        c2h_pipe: format!("{prefix}_c2h"),
+                        h2c_pipe: format!("{prefix}_h2c"),
+                        sddl: String::new(),
+                    };
+                    std::thread::spawn(move || {
+                        if let Ok(client) = t3k_ipc::DuplexPipeClient::connect(
+                            &names,
+                            std::time::Duration::from_secs(2),
+                        ) {
+                            while let Ok(env) = client.recv(t3k_ipc::FrameLimit::Ui32MiB) {
+                                sink.lock().unwrap().push(env);
+                            }
+                        }
+                    });
+                }
+                Ok(ManagedSpawnOutcome {
+                    pid,
+                    launched_demoted_medium_il: false,
+                    bound_to_job_object: false,
+                    foreground_granted: false,
+                })
+            }
+            fn is_pid_alive(&self, _pid: u32) -> bool { true }
+            fn terminate_pid(&self, _pid: u32) -> bool { true }
+            fn allow_set_foreground(&self, _pid: u32) -> bool { true }
+        }
+        let pipe_dir = std::env::temp_dir().join(format!("t3k_tray_ipc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pipe_dir);
+        std::fs::create_dir_all(&pipe_dir).unwrap();
+        let mut ns_pipe = RuntimeNamespace::from_lookup(|_| None);
+        ns_pipe.prefix = format!("T3kTrayIpcTest_{}", std::process::id());
+        ns_pipe.allow_scm_service = false;
+
+        let reg = Arc::new(ManagedChildRegistry::with_backend(
+            ns_pipe.clone(),
+            pipe_dir.clone(),
+            pipe_dir.clone(),
+            Arc::new(MockGpuiBackend {
+                next_pid: AtomicU32::new(7100),
+                gpui_sink: Arc::clone(&captured_gpui),
+            }),
+        ));
+        let bridge = Arc::new(MessageBridge::new());
+        let gpui_pid = reg
+            .ensure_resident(ResidentRole::GpuiHost, Some(Arc::clone(&bridge)), None, true, 100)
+            .unwrap();
+        assert!(gpui_pid > 0);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+
+        let ds = Arc::new(t3k_config::ConfigDomainSyncBridge::new());
+        let tr = Arc::new(t3k_translate::TranslateService::new(Arc::new(ConfigStore::new())));
+        let hk_sw = Arc::new(SwitchableOsHotkeyBackend::with_deferred());
+        let coord = make_test_coord(
+            ns_pipe,
+            pipe_dir.clone(),
+            Arc::clone(&reg),
+            Arc::new(OverlaySessionLedger::new("TestTray", std::process::id(), Some(&pipe_dir), true)),
+            Arc::new(SharedInputCoherence::new()),
+            Arc::new(InputArbitrator::default()),
+            Arc::new(MouseStreamCore::new()),
+            hk_sw,
+        );
+        runtime_wiring_sync::attach_foundation_sync_bridges(&ds, &tr, &coord);
+        let tray_mod = t3k_tray::TrayModule::with_controller(Arc::clone(coord.tray()));
+        runtime_wiring_sync::attach_tray_settings_persist_handler(
+            &tray_mod,
+            &coord,
+            &ds,
+            Arc::clone(coord.compliance()),
+        );
+        let mut tray_router = t3k_extension_sdk::RpcRouter::new();
+        tray_mod.register_rpc(&mut tray_router).unwrap();
+
+        let res = tray_router.dispatch(&RpcRequest {
+            method: "tray.updateSettings".to_string(),
+            trace_id: "tray-ipc-1".to_string(),
+            payload: json!({
+                "leftClickAction": "trigger_feature",
+                "leftClickFeature": "search",
+                "iconTheme": "light",
+                "tooltipClearDelayMs": 150,
+            }),
+        });
+        assert!(res.ok);
+        assert_eq!(
+            coord.config_store().get_value("/general/trayLeftClickFeature"),
+            Some(json!("search"))
+        );
+
+        for _ in 0..40 {
+            let hit = captured_gpui.lock().unwrap().iter().any(|e| {
+                e.method == "settings:domainsInvalidated"
+                    && e.payload["domains"] == json!(["general"])
+            });
+            if hit {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        {
+            let msgs = captured_gpui.lock().unwrap();
+            assert!(
+                msgs.iter().any(|e| {
+                    e.method == "settings:domainsInvalidated"
+                        && e.payload["domains"] == json!(["general"])
+                }),
+                "missing general domainsInvalidated after tray.updateSettings: {:?}",
+                *msgs
+            );
+        }
+
+        reg.shutdown_all();
+        coord.shutdown_and_flush(false);
+        let _ = std::fs::remove_dir_all(&pipe_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn general_update_settings_merges_patch_before_broadcasting_language_and_appearance() {
+        use t3k_extension_sdk::RpcRequest;
+        use super::super::composition::{HostBootConfig, HostCompositionRoot};
+
+        struct ScopedObserverReset;
+        impl Drop for ScopedObserverReset {
+            fn drop(&mut self) {
+                runtime_wiring_sync::set_general_broadcast_observer_for_test(None);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("t3k_gen_order_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::write(
+            dir.join("config").join("config.json"),
+            r#"{"general":{"language":"zh-CN","theme":"light","accentColor":"blue","uiScale":1.0}}"#,
+        )
+        .unwrap();
+
+        let mut ns = RuntimeNamespace::from_lookup(|_| None);
+        ns.prefix = format!("T3kGenOrderTest_{}", std::process::id());
+        ns.allow_scm_service = false;
+
+        let root = HostCompositionRoot::bootstrap(HostBootConfig {
+            namespace: ns,
+            data_dir: dir.clone(),
+            bin_dir: dir.clone(),
+            probe_mode: false,
+        })
+        .expect("bootstrap non-probe root for general ordering");
+
+        type BroadcastSnap = (
+            Option<serde_json::Value>,
+            Option<serde_json::Value>,
+            Option<serde_json::Value>,
+            Option<serde_json::Value>,
+            String,
+            bool,
+        );
+        let observed: Arc<Mutex<Vec<BroadcastSnap>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_cb = Arc::clone(&observed);
+        runtime_wiring_sync::set_general_broadcast_observer_for_test(Some(Box::new(
+            move |coord, resolved_lang, is_rtl| {
+                let cfg = coord.config_store();
+                observed_cb.lock().unwrap().push((
+                    cfg.get_value("/general/language"),
+                    cfg.get_value("/general/theme"),
+                    cfg.get_value("/general/accentColor"),
+                    cfg.get_value("/general/uiScale"),
+                    resolved_lang.to_string(),
+                    is_rtl,
+                ));
+            },
+        )));
+        let _reset_guard = ScopedObserverReset;
+
+        let resp = root.dispatch_rpc(RpcRequest {
+            method: "general.updateSettings".to_string(),
+            trace_id: "gen-order-1".to_string(),
+            payload: json!({
+                "language": "ar",
+                "theme": "dark",
+                "accentColor": "emerald",
+                "uiScale": 1.25,
+            }),
+        });
+        assert!(resp.ok, "general.updateSettings should succeed: {:?}", resp.error);
+
+        let snap = observed.lock().unwrap();
+        assert_eq!(snap.len(), 1, "broadcast_general_language_update should be called once");
+        assert_eq!(snap[0].0, Some(json!("ar")), "广播时刻 /general/language 必须已落库合并");
+        assert_eq!(snap[0].1, Some(json!("dark")), "广播时刻 /general/theme 必须已更新，严禁读到旧 light");
+        assert_eq!(snap[0].2, Some(json!("emerald")), "广播时刻 /general/accentColor 必须已更新");
+        assert_eq!(snap[0].3, Some(json!(1.25)), "广播时刻 /general/uiScale 必须已更新");
+        assert_eq!(snap[0].4, "ar-SA");
+        assert!(snap[0].5);
+        drop(snap);
+
+        let i18n_state = root.dispatch_rpc(RpcRequest {
+            method: "i18n.getLanguage".to_string(),
+            trace_id: "gen-order-i18n".to_string(),
+            payload: json!({}),
+        });
+        assert!(i18n_state.ok, "i18n.getLanguage failed: {:?}", i18n_state.error);
+        let i18n_data = i18n_state.data.unwrap();
+        assert_eq!(i18n_data["language"], json!("ar-SA"));
+        assert_eq!(i18n_data["rtl"], json!(true));
+        assert!(root.capabilities().visual_theme_snapshot().effective_dark);
+
+        root.coordinator().shutdown_and_flush(false);
+        drop(root);
+        let _ = std::fs::remove_dir_all(&dir);
     }

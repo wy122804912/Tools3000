@@ -15,23 +15,26 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use t3k_gesture::constants::{
+    DESKTOP_SPECIAL_PROFILE_NAME, EMPTY_SPACE_DOUBLE_CLICK_CODE, MOUSE_MOD_ALT, MOUSE_MOD_CTRL,
+    MOUSE_MOD_SHIFT, MOUSE_MOD_WIN, TASKBAR_SPECIAL_PROFILE_NAME,
+};
 use t3k_gesture::module::GestureSharedState;
 use t3k_gesture::{
-    ActionType, BuiltinCommand, CloseTabFallbackPolicy, CompiledDirectionTemplate,
-    CompiledNamedShapeTemplate, Direction, GESTURE_SPEECHLESS_MARKER,
-    GESTURE_SPEECHLESS_THRESHOLD_MS, GestureAction, GestureHookFilter, GestureMapping,
-    GestureRecognizer, GestureSpatialContext, GestureTargetMode, LIVE_GESTURE_MATCH_HOLD_MS,
-    MouseEventType, PAUSE_CANCEL_JITTER_RADIUS_SQ, ProfileRecognitionHints,
-    ROCKER_CODE_LEFT_MIDDLE, ROCKER_CODE_LEFT_RIGHT, ROCKER_CODE_RIGHT_LEFT,
-    ROCKER_CODE_RIGHT_MIDDLE, RecognizerConfig, ScreenEdgeZone, TrackPoint,
-    TrackingSecondaryButtonDecision, TrackingWheelDecision, TriggerMode,
-    allows_bare_right_code_fallback, builtin_gesture_shapes, cancels_gesture_tracking,
-    compile_direction_templates, compile_named_shape_template,
+    ActionType, BuiltinCommand, CloseTabFallbackPolicy, CompiledNamedShapeTemplate,
+    CompiledShapeTemplate, Direction, EmptySpaceDoubleClickMatcher, EmptySpaceHitTarget,
+    GESTURE_SPEECHLESS_MARKER, GESTURE_SPEECHLESS_THRESHOLD_MS, GestureAction, GestureHookFilter,
+    GestureMapping, GestureRecognizer, GestureSpatialContext, GestureTargetMode,
+    LIVE_GESTURE_MATCH_HOLD_MS, MouseEventType, PAUSE_CANCEL_JITTER_RADIUS_SQ,
+    ProfileRecognitionHints, ROCKER_CODE_LEFT_MIDDLE, ROCKER_CODE_LEFT_RIGHT,
+    ROCKER_CODE_RIGHT_LEFT, ROCKER_CODE_RIGHT_MIDDLE, RecognizedSegmentInfo, RecognizerConfig,
+    ScreenEdgeZone, ShapeMatchCandidate, TrackPoint, TrackingSecondaryButtonDecision,
+    TrackingWheelDecision, TriggerMode, allows_bare_right_code_fallback, builtin_gesture_shapes,
+    cancels_gesture_tracking, compile_gesture_shape_templates, compile_named_shape_template,
     decide_tracking_secondary_button_down, decide_tracking_wheel_event, directions_to_code,
-    expand_single_diagonal_code, format_full_gesture_code, format_shape_gesture_code,
-    has_moved_beyond_pause_anchor, is_desktop_switch_throttled, is_gesture_trigger_down,
-    is_within_rocker_left_move_limit, keep_live_gesture_match,
-    match_best_compiled_direction_template, match_best_named_shape_template,
+    format_full_gesture_code, format_shape_gesture_code, has_moved_beyond_pause_anchor,
+    is_desktop_switch_throttled, is_gesture_exempt_interactive_class_name, is_gesture_trigger_down,
+    is_within_rocker_left_move_limit, keep_live_gesture_match, resolve_stroke_mapping,
     should_clear_stale_left_hold, should_ignore_tracking_move,
     should_reinject_suppressed_rocker_miss, should_trigger_initial_timeout,
     should_trigger_pause_cancel, should_watchdog_abort_gesture, stroke_suffix_code_for_event,
@@ -42,8 +45,9 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow};
 
 use super::win32_probe::{
-    detect_dpi_scale_at_point, is_window_higher_integrity, probe_window_scope_context,
-    window_from_point_skipping_gesture_overlay,
+    detect_dpi_scale_at_point, is_point_or_foreground_higher_integrity,
+    probe_empty_space_double_click_target, probe_window_scope_context,
+    query_system_double_click_threshold, window_from_point_skipping_gesture_overlay,
 };
 
 /// 后台分发线程解码后的结构化鼠标事件。
@@ -109,6 +113,17 @@ pub(crate) enum EngineEffect {
     TrailCancel {
         epoch: u64,
     },
+    /// 无轨迹手势动作或实时状态独立居中 OSD 卡片（1:1 对齐 `GestureTrailOverlay::showStandaloneToast`）。
+    StandaloneToast {
+        text: String,
+        icon: String,
+        hold_ms: u32,
+        fade_out_ms: u32,
+    },
+    /// 退出全屏手势录制顶部引导横幅并按需展示捕获结果卡片。
+    FinishScreenRecordBanner {
+        captured_label: String,
+    },
     ReinjectClick {
         trigger: MouseEventType,
     },
@@ -136,6 +151,14 @@ pub(crate) enum EngineEffect {
     ScreenRecordCaptured {
         code: String,
         label: String,
+        edge: String,
+        trigger_button: String,
+        modifiers: Vec<String>,
+        is_wheel: bool,
+        is_click: bool,
+        is_rocker: bool,
+        is_suffix: bool,
+        points: Vec<TrackPoint>,
     },
 }
 
@@ -193,6 +216,33 @@ fn suffix_swallow_bit_for_up(ev: MouseEventType) -> u8 {
     }
 }
 
+fn screen_edge_to_record_key(edge: ScreenEdgeZone) -> &'static str {
+    match edge {
+        ScreenEdgeZone::None => "",
+        ScreenEdgeZone::Top => "top",
+        ScreenEdgeZone::Bottom => "bottom",
+        ScreenEdgeZone::Left => "left",
+        ScreenEdgeZone::Right => "right",
+    }
+}
+
+fn modifiers_to_record_list(mods: u8) -> Vec<String> {
+    let mut out = Vec::new();
+    if (mods & MOUSE_MOD_CTRL) != 0 {
+        out.push("Ctrl".to_string());
+    }
+    if (mods & MOUSE_MOD_ALT) != 0 {
+        out.push("Alt".to_string());
+    }
+    if (mods & MOUSE_MOD_SHIFT) != 0 {
+        out.push("Shift".to_string());
+    }
+    if (mods & MOUSE_MOD_WIN) != 0 {
+        out.push("Win".to_string());
+    }
+    out
+}
+
 fn action_hud_label(action: &GestureAction) -> String {
     if !action.name.trim().is_empty() {
         action.name.trim().to_string()
@@ -230,6 +280,8 @@ pub(crate) struct GestureEngineState {
     has_moved_beyond_threshold: bool,
     trail_overlay_activated: bool,
     pending_trail_points: Vec<TrackPoint>,
+    /// 1000Hz 高频采样 8ms 节流攒批缓冲（杜绝节流窗内中间点静默丢弃导致轨迹发棱折线）。
+    pending_shm_points: Vec<TrackPoint>,
     last_trail_send_ms: u64,
     gesture_consumed: bool,
     wheel_executed: bool,
@@ -239,6 +291,11 @@ pub(crate) struct GestureEngineState {
     pause_canceled: bool,
     speechless_shown: bool,
     entered_higher_integrity: bool,
+    /// 全屏手势直绘捕获完成后，若触发键仍在按住状态则吞掉其配对抬起，防止录完立刻弹出系统右键菜单。
+    screen_record_suppress_release: bool,
+    screen_record_started_at: Option<Instant>,
+    /// 桌面/任务栏空白处左键双击 (`LDBL`) 状态机（1:1 复接 `t3k_gesture::EmptySpaceDoubleClickMatcher`）。
+    empty_space_dbl_matcher: EmptySpaceDoubleClickMatcher,
     last_live_code: String,
     last_live_matched_hud: String,
     last_live_matched_code: String,
@@ -258,8 +315,8 @@ pub(crate) struct GestureEngineState {
     right_rocker_swallow_left_up: bool,
     right_rocker_swallow_middle_up: bool,
     suffix_swallow_up_mask: u8,
-    // 预编译形状与方向模板缓存（单笔追踪复用，0 重复编译）
-    compiled_dir_templates: Vec<CompiledDirectionTemplate>,
+    // 预编译多原型方向曲线与 `$1` 自由形状模板缓存（单笔追踪复用，0 重复编译）
+    compiled_shape_templates: Vec<CompiledShapeTemplate>,
     compiled_named_templates: Vec<CompiledNamedShapeTemplate>,
     compiled_prefix: String,
 }
@@ -296,6 +353,7 @@ impl GestureEngineState {
             has_moved_beyond_threshold: false,
             trail_overlay_activated: false,
             pending_trail_points: Vec::with_capacity(64),
+            pending_shm_points: Vec::with_capacity(32),
             last_trail_send_ms: 0,
             gesture_consumed: false,
             wheel_executed: false,
@@ -305,6 +363,9 @@ impl GestureEngineState {
             pause_canceled: false,
             speechless_shown: false,
             entered_higher_integrity: false,
+            screen_record_suppress_release: false,
+            screen_record_started_at: None,
+            empty_space_dbl_matcher: EmptySpaceDoubleClickMatcher::new(),
             last_live_code: String::new(),
             last_live_matched_hud: String::new(),
             last_live_matched_code: String::new(),
@@ -323,7 +384,7 @@ impl GestureEngineState {
             right_rocker_swallow_left_up: false,
             right_rocker_swallow_middle_up: false,
             suffix_swallow_up_mask: 0,
-            compiled_dir_templates: Vec::new(),
+            compiled_shape_templates: Vec::new(),
             compiled_named_templates: Vec::new(),
             compiled_prefix: String::new(),
         }
@@ -333,12 +394,54 @@ impl GestureEngineState {
         self.phase == TrackingPhase::Tracking
     }
 
+    pub(crate) fn is_profile_resolved(&self) -> bool {
+        self.profile_resolved
+    }
+
+    pub(crate) fn current_context_epoch(&self) -> u64 {
+        self.context_epoch
+    }
+
     pub(crate) fn current_trail_epoch(&self) -> u64 {
         self.trail_epoch
     }
 
     pub(crate) fn snapshot_live_trail_points(&self) -> Vec<TrackPoint> {
         self.recognizer.points().to_vec()
+    }
+
+    pub(crate) fn mark_screen_record_started(&mut self) {
+        self.screen_record_started_at = Some(Instant::now());
+        self.screen_record_suppress_release = false;
+    }
+
+    pub(crate) fn clear_screen_record_session(&mut self) {
+        self.screen_record_started_at = None;
+        self.screen_record_suppress_release = false;
+    }
+
+    /// 供看门狗检查全屏直绘录制是否超时（30s）或按下 Esc 取消。
+    pub(crate) fn check_screen_record_watchdog(
+        &mut self,
+        esc_pressed: bool,
+        out: &mut Vec<EngineEffect>,
+    ) -> bool {
+        let Some(started) = self.screen_record_started_at else {
+            return false;
+        };
+        if esc_pressed || started.elapsed() >= Duration::from_secs(30) {
+            self.screen_record_started_at = None;
+            self.screen_record_suppress_release = false;
+            self.shared.set_screen_recording(false);
+            if self.phase == TrackingPhase::Tracking {
+                self.cancel_tracking(out);
+            }
+            out.push(EngineEffect::FinishScreenRecordBanner {
+                captured_label: String::new(),
+            });
+            return true;
+        }
+        false
     }
 
     /// 接收后台 `GestureContextWorker` 异步解析完的窗口与 Profile 上下文。
@@ -374,6 +477,13 @@ impl GestureEngineState {
             self.active_trigger_down,
             "",
         );
+        // 1:1 对齐 v1.7.25：异步 Profile 到达时同步斜向 8 方向感知掩码并无损重放已采集点
+        let hints = self.shared.compute_profile_recognition_hints(
+            self.active_profile_name.as_deref(),
+            &required_prefix,
+            settings.trigger_mode,
+        );
+        self.recognizer.update_profile_hints(hints);
         self.rebuild_shape_cache(&required_prefix, settings.trigger_mode);
         self.last_live_code.clear();
     }
@@ -486,18 +596,37 @@ impl GestureEngineState {
         if !self.active_down_was_suppressed {
             return false;
         }
-        let fg = unsafe { GetForegroundWindow() };
-        let over_uipi = !fg.0.is_null() && is_window_higher_integrity(fg);
+        let over_uipi = is_point_or_foreground_higher_integrity(self.gesture_end_pt);
         if over_uipi {
             self.entered_higher_integrity = true;
         }
-        self.entered_higher_integrity && idle_ms >= 120
+        self.entered_higher_integrity && idle_ms >= 80
     }
 
     /// 消费来自 `GestureDispatchWorker` 的一条鼠标事件，产出全部副作用指令。
     pub(crate) fn on_mouse_event(&mut self, ev: DispatchedMouseEvent, out: &mut Vec<EngineEffect>) {
         let settings = self.shared.settings_snapshot();
         let screen_recording = settings.screen_recording;
+
+        if self.screen_record_suppress_release {
+            if matches!(
+                ev.event_type,
+                MouseEventType::RightUp
+                    | MouseEventType::MiddleUp
+                    | MouseEventType::X1Up
+                    | MouseEventType::X2Up
+                    | MouseEventType::LeftUp
+            ) {
+                self.screen_record_suppress_release = false;
+                self.hook_filter.reset_trigger_state(true, None);
+                self.reset_tracking_fields();
+                return;
+            }
+            if ev.event_type == MouseEventType::Move {
+                return;
+            }
+            self.screen_record_suppress_release = false;
+        }
 
         if !screen_recording && (!settings.enabled || settings.paused || settings.recording_mode) {
             let _ = self.consume_paired_up(ev.event_type);
@@ -554,11 +683,17 @@ impl GestureEngineState {
             {
                 self.left_hold_moved_too_far = true;
             }
+            if self.empty_space_dbl_matcher.has_pending_first_click() {
+                let th = query_system_double_click_threshold();
+                self.empty_space_dbl_matcher.on_pointer_move(ev.position, th);
+            }
             return;
         }
         if ev.event_type == MouseEventType::LeftUp {
             self.left_hold_active = false;
             self.left_hold_moved_too_far = false;
+            let th = query_system_double_click_threshold();
+            self.empty_space_dbl_matcher.on_left_up(ev.position, th);
             return;
         }
 
@@ -572,7 +707,7 @@ impl GestureEngineState {
             self.left_hold_moved_too_far = false;
         }
 
-        // 左键起手双键摇杆 (LButton+RClick / LButton+MClick)
+        // 左键起手双键摇杆 (LButton+RClick / LButton+MClick) — 补齐光标窗口黑名单/全屏/Profile 校验 (P1-8)
         if matches!(
             ev.event_type,
             MouseEventType::RightDown | MouseEventType::MiddleDown
@@ -590,36 +725,78 @@ impl GestureEngineState {
             let mut consumed = false;
             if within {
                 if settings.screen_recording {
-                    out.push(EngineEffect::ScreenRecordCaptured {
-                        code: code.to_string(),
-                        label: code.to_string(),
-                    });
-                    consumed = true;
-                } else if let Some(mapping) = self.resolve_mapping_for_hwnd(
-                    self.left_hold_start_hwnd,
-                    code,
-                    code,
-                    "",
-                    settings.trigger_mode,
-                ) {
                     if is_mid {
                         self.left_rocker_swallow_middle_up = true;
                     } else {
                         self.left_rocker_swallow_right_up = true;
                     }
-                    self.dispatch_matched_mapping(
-                        &mapping,
+                    self.emit_screen_record_captured(
                         code,
-                        self.left_hold_start_hwnd,
-                        ev.foreground_hwnd,
-                        self.left_hold_start_pt,
-                        ev.position,
+                        ScreenEdgeZone::None,
+                        ev.event_type,
+                        ev.modifiers,
                         false,
-                        settings,
-                        None,
+                        false,
+                        true,
+                        false,
+                        Vec::new(),
+                        true,
                         out,
                     );
                     consumed = true;
+                } else {
+                    // 校验光标下真实窗口黑名单/全屏游戏/专属 Profile（杜绝在黑名单/游戏窗上误触左键摇杆）
+                    let target_hwnd = window_from_point_skipping_gesture_overlay(
+                        self.left_hold_start_pt.x,
+                        self.left_hold_start_pt.y,
+                    )
+                    .or_else(|| {
+                        (self.left_hold_start_hwnd != 0)
+                            .then_some(HWND(self.left_hold_start_hwnd as *mut c_void))
+                    });
+                    let (rocker_allowed, resolved_hwnd) = if let Some(h) = target_hwnd {
+                        let (ctx, _, _) = probe_window_scope_context(h);
+                        if is_gesture_exempt_interactive_class_name(&ctx.class_name)
+                            || (settings.auto_bypass_fullscreen && ctx.is_fullscreen_or_game)
+                        {
+                            (false, h.0 as usize)
+                        } else {
+                            (
+                                self.shared.scope_engine().evaluate(&ctx).is_some(),
+                                h.0 as usize,
+                            )
+                        }
+                    } else {
+                        (true, self.left_hold_start_hwnd)
+                    };
+                    if rocker_allowed
+                        && let Some(mapping) = self.resolve_mapping_for_hwnd(
+                            resolved_hwnd,
+                            code,
+                            code,
+                            "",
+                            settings.trigger_mode,
+                        )
+                    {
+                        if is_mid {
+                            self.left_rocker_swallow_middle_up = true;
+                        } else {
+                            self.left_rocker_swallow_right_up = true;
+                        }
+                        self.dispatch_matched_mapping(
+                            &mapping,
+                            code,
+                            resolved_hwnd,
+                            ev.foreground_hwnd,
+                            self.left_hold_start_pt,
+                            ev.position,
+                            false,
+                            settings,
+                            None,
+                            out,
+                        );
+                        consumed = true;
+                    }
                 }
             }
             if should_reinject_suppressed_rocker_miss(ev.down_was_suppressed, consumed) {
@@ -631,7 +808,7 @@ impl GestureEngineState {
             return;
         }
 
-        // 普通左键按下：记录摇杆锚点并 100% 透传
+        // 普通左键按下：记录摇杆锚点并检测 `#499` 桌面/任务栏空白处左键双击 (`LDBL`)（100% 透传）
         let active_mask = self.hook_filter.active_trigger_mask();
         let mode = self.hook_filter.trigger_mode();
         if ev.event_type == MouseEventType::LeftDown
@@ -643,6 +820,43 @@ impl GestureEngineState {
                 self.left_hold_moved_too_far = false;
                 self.left_hold_start_pt = ev.position;
                 self.left_hold_start_hwnd = ev.foreground_hwnd;
+            }
+            if !settings.screen_recording
+                && settings.enabled
+                && !settings.paused
+                && self.shared.has_any_enabled_empty_space_double_click()
+            {
+                let th = query_system_double_click_threshold();
+                if self.empty_space_dbl_matcher.on_left_down(
+                    ev.position,
+                    ev.timestamp_ms as i64,
+                    ev.modifiers,
+                    th,
+                ) {
+                    let hit = probe_empty_space_double_click_target(ev.position.x, ev.position.y);
+                    let prof_opt = match hit {
+                        EmptySpaceHitTarget::Desktop => Some(DESKTOP_SPECIAL_PROFILE_NAME),
+                        EmptySpaceHitTarget::Taskbar => Some(TASKBAR_SPECIAL_PROFILE_NAME),
+                        EmptySpaceHitTarget::None => None,
+                    };
+                    if let Some(prof) = prof_opt
+                        && let Some(mapping) =
+                            self.resolve_exact_mapping(EMPTY_SPACE_DOUBLE_CLICK_CODE, Some(prof))
+                    {
+                        self.dispatch_matched_mapping(
+                            &mapping,
+                            EMPTY_SPACE_DOUBLE_CLICK_CODE,
+                            ev.foreground_hwnd,
+                            ev.foreground_hwnd,
+                            ev.position,
+                            ev.position,
+                            false,
+                            settings,
+                            None,
+                            out,
+                        );
+                    }
+                }
             }
             return;
         }
@@ -699,6 +913,7 @@ impl GestureEngineState {
         self.has_moved_beyond_threshold = false;
         self.trail_overlay_activated = false;
         self.pending_trail_points.clear();
+        self.pending_shm_points.clear();
         self.last_trail_send_ms = ev.timestamp_ms;
         self.gesture_consumed = false;
         self.wheel_executed = false;
@@ -723,20 +938,25 @@ impl GestureEngineState {
             ev.event_type,
             "",
         );
+        let initial_hints = if settings.screen_recording {
+            ProfileRecognitionHints {
+                active_diagonal_mask: ProfileRecognitionHints::BIT_UR
+                    | ProfileRecognitionHints::BIT_UL
+                    | ProfileRecognitionHints::BIT_DL
+                    | ProfileRecognitionHints::BIT_DR,
+            }
+        } else {
+            self.shared.compute_profile_recognition_hints(
+                None,
+                &required_prefix,
+                settings.trigger_mode,
+            )
+        };
         self.recognizer.set_config(RecognizerConfig {
             min_segment_distance: settings.min_segment_distance.max(8),
             enable_scribble_cancel: settings.enable_scribble_cancel,
             dpi_scale: self.tracking_dpi_scale,
-            profile_hints: if settings.screen_recording {
-                ProfileRecognitionHints {
-                    active_diagonal_mask: ProfileRecognitionHints::BIT_UR
-                        | ProfileRecognitionHints::BIT_UL
-                        | ProfileRecognitionHints::BIT_DL
-                        | ProfileRecognitionHints::BIT_DR,
-                }
-            } else {
-                ProfileRecognitionHints::default()
-            },
+            profile_hints: initial_hints,
             ..RecognizerConfig::default()
         });
         self.recognizer.reset();
@@ -768,8 +988,9 @@ impl GestureEngineState {
         out: &mut Vec<EngineEffect>,
     ) {
         let now = Instant::now();
-        if now.duration_since(self.tracking_start_time) > Duration::from_secs(30) {
-            t3k_warn!("手势追踪超过 30 秒未完成，自动重置状态机");
+        // 1:1 对齐 v1.7.25 `GestureEngine.cpp:2624`：移动流超时 > 15s 立即复位
+        if now.duration_since(self.tracking_start_time) > Duration::from_secs(15) {
+            t3k_warn!("手势追踪超过 15 秒未完成，自动重置状态机");
             self.cancel_tracking(out);
             return;
         }
@@ -901,12 +1122,44 @@ impl GestureEngineState {
         });
     }
 
+    /// 判断当前追踪会话是否属于「仅绑定边缘中键单击、未绑定边缘滑动」（防中键拖拽误出轨迹线，1:1 对齐 P2-3）。
+    fn is_edge_middle_click_only_session(&self) -> bool {
+        if self.active_trigger_down != MouseEventType::MiddleDown
+            || self.gesture_edge_zone == ScreenEdgeZone::None
+        {
+            return false;
+        }
+        let mask = self.hook_filter.active_trigger_mask();
+        let (click_bit, slide_bit) = match self.gesture_edge_zone {
+            ScreenEdgeZone::Top => (
+                t3k_gesture::GestureTriggerMask::EDGE_TOP_MIDDLE_CLICK,
+                t3k_gesture::GestureTriggerMask::EDGE_TOP_SLIDE
+                    | t3k_gesture::GestureTriggerMask::EDGE_TOP_MIDDLE,
+            ),
+            ScreenEdgeZone::Bottom => (
+                t3k_gesture::GestureTriggerMask::EDGE_BOTTOM_MIDDLE_CLICK,
+                t3k_gesture::GestureTriggerMask::EDGE_BOTTOM_SLIDE,
+            ),
+            ScreenEdgeZone::Left => (
+                t3k_gesture::GestureTriggerMask::EDGE_LEFT_MIDDLE_CLICK,
+                t3k_gesture::GestureTriggerMask::EDGE_LEFT_SLIDE,
+            ),
+            ScreenEdgeZone::Right => (
+                t3k_gesture::GestureTriggerMask::EDGE_RIGHT_MIDDLE_CLICK,
+                t3k_gesture::GestureTriggerMask::EDGE_RIGHT_SLIDE,
+            ),
+            ScreenEdgeZone::None => return false,
+        };
+        (mask & click_bit) != 0 && (mask & slide_bit) == 0
+    }
+
     fn update_tracking(
         &mut self,
         ev: DispatchedMouseEvent,
         settings: &t3k_gesture::GestureSettingsSnapshot,
         out: &mut Vec<EngineEffect>,
     ) {
+        self.gesture_end_pt = ev.position;
         if should_ignore_tracking_move(
             self.instant_executed,
             self.pause_canceled,
@@ -914,6 +1167,9 @@ impl GestureEngineState {
             self.rocker_executed,
             self.suffix_executed,
         ) {
+            return;
+        }
+        if !settings.screen_recording && self.is_edge_middle_click_only_session() {
             return;
         }
 
@@ -1011,10 +1267,10 @@ impl GestureEngineState {
                 self.last_live_matched_code.clear();
                 self.last_live_matched_at = None;
             } else {
-                let dirs = self.recognizer.current_directions_simplified();
-                let bare = directions_to_code(&dirs);
+                let live_eval = self.recognizer.current_evaluation();
+                let bare = live_eval.code;
                 self.last_live_code = bare.clone();
-                self.last_recognized_dirs = dirs;
+                self.last_recognized_dirs = live_eval.directions;
                 live_code = bare.clone();
                 let mut matched_now = false;
                 if !bare.is_empty() && !settings.screen_recording {
@@ -1025,16 +1281,16 @@ impl GestureEngineState {
                         "",
                     );
                     let full = format!("{prefix}{bare}");
-                    if let Some((mapping, matched_code, is_shape_fallback)) = self
-                        .resolve_stroke_mapping(
-                            &full,
-                            &bare,
-                            &prefix,
-                            settings.shape_match_threshold,
-                            settings.min_segment_distance,
-                            settings.trigger_mode,
-                        )
-                    {
+                    let resolved = self.resolve_stroke_mapping(
+                        &full,
+                        &bare,
+                        &prefix,
+                        Some(&live_eval.simplified_segments),
+                        settings.shape_match_threshold,
+                        settings.min_segment_distance,
+                        settings.trigger_mode,
+                    );
+                    if let Some(mapping) = resolved.mapping {
                         matched_now = true;
                         live_recognized = true;
                         if !mapping.silent_toast && settings.show_action_hint {
@@ -1043,12 +1299,12 @@ impl GestureEngineState {
                         self.last_live_matched_hud = live_hud.clone();
                         self.last_live_matched_code = bare.clone();
                         self.last_live_matched_at = Some(now);
-                        if !is_shape_fallback
+                        if !resolved.is_shape_fallback
                             && mapping.instant_execute
                             && mapping.action.action_type != ActionType::None
                             && !self.instant_executed
                         {
-                            instant_match = Some((mapping, matched_code));
+                            instant_match = Some((mapping, resolved.matched_code));
                         }
                     }
                 }
@@ -1079,18 +1335,30 @@ impl GestureEngineState {
             live_hud = self.last_live_matched_hud.clone();
         }
 
-        if self.trail_overlay_activated
-            && (ev.timestamp_ms.saturating_sub(self.last_trail_send_ms) >= 8 || need_eval)
-        {
-            self.last_trail_send_ms = ev.timestamp_ms;
-            out.push(EngineEffect::TrailPoint {
-                epoch: self.trail_epoch,
-                points: vec![ev.position],
-                code: live_code,
-                hud_label: live_hud,
-                recognized: live_recognized,
-                cancelled: live_cancelled,
-            });
+        // 1000Hz 高频攒批推送：节流窗内每帧先入 pending_shm_points，到期或状态变化时整批一次发出（0 丢点！）
+        if self.trail_overlay_activated {
+            if self.pending_shm_points.last().copied() != Some(ev.position) {
+                if self.pending_shm_points.len() >= 64 {
+                    self.pending_shm_points.remove(0);
+                }
+                self.pending_shm_points.push(ev.position);
+            }
+            if ev.timestamp_ms.saturating_sub(self.last_trail_send_ms) >= 8 || need_eval {
+                self.last_trail_send_ms = ev.timestamp_ms;
+                let batch = if self.pending_shm_points.is_empty() {
+                    vec![ev.position]
+                } else {
+                    std::mem::take(&mut self.pending_shm_points)
+                };
+                out.push(EngineEffect::TrailPoint {
+                    epoch: self.trail_epoch,
+                    points: batch,
+                    code: live_code,
+                    hud_label: live_hud,
+                    recognized: live_recognized,
+                    cancelled: live_cancelled,
+                });
+            }
         }
 
         if let Some((mapping, matched_code)) = instant_match {
@@ -1184,16 +1452,40 @@ impl GestureEngineState {
 
         let required_prefix = format_full_gesture_code(edge, mods, trigger, "");
 
-        // 屏幕直接录制模式
+        // 屏幕直接录制模式（含边缘中键单击与轨迹捕获；捕获完成即自动退出并关横幅）
         if settings.screen_recording {
-            if let Some(res) = finalized {
+            if !exceeded && !scribble && trigger == MouseEventType::MiddleDown {
+                let click_code =
+                    format_full_gesture_code(edge, mods, MouseEventType::MiddleDown, "Click");
+                self.emit_screen_record_captured(
+                    &click_code,
+                    edge,
+                    trigger,
+                    mods,
+                    false,
+                    true,
+                    false,
+                    false,
+                    Vec::new(),
+                    false,
+                    out,
+                );
+            } else if let Some(res) = finalized {
                 let full = format!("{required_prefix}{}", res.code);
-                out.push(EngineEffect::ScreenRecordCaptured {
-                    code: full.clone(),
-                    label: full,
-                });
-            }
-            if overlay_active {
+                self.emit_screen_record_captured(
+                    &full,
+                    edge,
+                    trigger,
+                    mods,
+                    false,
+                    false,
+                    false,
+                    false,
+                    res.raw_points,
+                    false,
+                    out,
+                );
+            } else if overlay_active {
                 out.push(EngineEffect::TrailCancel { epoch });
             }
             self.reset_tracking_fields();
@@ -1258,25 +1550,29 @@ impl GestureEngineState {
                 })
             });
 
-        if let Some((mapping, matched_code, _)) = self.resolve_stroke_mapping(
+        let resolved = self.resolve_stroke_mapping(
             &full_code,
             &bare_code,
             &required_prefix,
+            finalized.as_ref().map(|r| r.simplified_segments.as_slice()),
             settings.shape_match_threshold,
             settings.min_segment_distance,
             settings.trigger_mode,
-        ) {
+        );
+        if let Some(mapping) = resolved.mapping {
             t3k_info!(
-                "手势识别成功: code={}, matched={}, action={}, profile={}, overlayPoints={}",
+                "手势识别成功: code={}, matched={}, trim={}, shape={}, action={}, profile={}, overlayPoints={}",
                 full_code,
-                matched_code,
+                resolved.matched_code,
+                resolved.is_leading_inertia_trim,
+                resolved.is_shape_fallback,
                 mapping.action.name,
                 self.active_profile_name.as_deref().unwrap_or("default"),
                 overlay_pts
             );
             self.dispatch_matched_mapping(
                 &mapping,
-                &matched_code,
+                &resolved.matched_code,
                 start_hwnd,
                 prev_fg,
                 start_pt,
@@ -1328,10 +1624,19 @@ impl GestureEngineState {
             } else {
                 self.right_rocker_swallow_left_up = true;
             }
-            out.push(EngineEffect::ScreenRecordCaptured {
-                code: code.to_string(),
-                label: code.to_string(),
-            });
+            self.emit_screen_record_captured(
+                code,
+                ScreenEdgeZone::None,
+                self.active_trigger_down,
+                self.gesture_modifiers,
+                false,
+                false,
+                true,
+                false,
+                Vec::new(),
+                true,
+                out,
+            );
             return true;
         }
         let Some(mapping) = self.resolve_mapping_for_hwnd(
@@ -1394,10 +1699,19 @@ impl GestureEngineState {
             self.suffix_executed = true;
             self.gesture_consumed = true;
             self.suffix_swallow_up_mask |= suffix_swallow_bit_for_down(ev.event_type);
-            out.push(EngineEffect::ScreenRecordCaptured {
-                code: full.clone(),
-                label: full,
-            });
+            self.emit_screen_record_captured(
+                &full,
+                self.gesture_edge_zone,
+                self.active_trigger_down,
+                self.gesture_modifiers,
+                is_wheel_event(ev.event_type),
+                false,
+                false,
+                true,
+                self.recognizer.points().to_vec(),
+                true,
+                out,
+            );
             return true;
         }
         let Some(mapping) = self.resolve_mapping_for_hwnd(
@@ -1448,6 +1762,29 @@ impl GestureEngineState {
             "",
         );
         let full = format!("{prefix}{bare}");
+        // 全屏直绘录制拦截滚轮 / 边缘滚轮（避免直接触发真实音量/亮度/切页动作！）
+        if settings.screen_recording {
+            let holding_trigger = self.phase == TrackingPhase::Tracking;
+            if holding_trigger {
+                self.wheel_executed = true;
+                self.gesture_consumed = true;
+                self.pending_trail_points.clear();
+            }
+            self.emit_screen_record_captured(
+                &full,
+                self.gesture_edge_zone,
+                self.active_trigger_down,
+                self.gesture_modifiers,
+                true,
+                false,
+                false,
+                false,
+                Vec::new(),
+                holding_trigger,
+                out,
+            );
+            return;
+        }
         let Some(mapping) = self.resolve_mapping_for_hwnd(
             self.gesture_start_hwnd,
             &full,
@@ -1538,20 +1875,58 @@ impl GestureEngineState {
                 });
                 self.trail_overlay_activated = false;
             }
+        } else if is_live_osd_cmd {
+            // 1:1 对齐 v1.7.25 `presentActionFeedbackHudLocked`:
+            // 自带实时独立 OSD（亮度/应用音量/静音/置顶/暂停/免打扰）立即隐退轨迹，把独立渲染位无缝让给 standaloneToast
+            if self.trail_overlay_activated {
+                out.push(EngineEffect::TrailCancel {
+                    epoch: self.trail_epoch,
+                });
+                self.trail_overlay_activated = false;
+            }
+        } else if mapping.silent_toast {
+            if self.trail_overlay_activated {
+                out.push(EngineEffect::TrailEnd {
+                    epoch: self.trail_epoch,
+                    code: matched_code.to_string(),
+                    hud_label: String::new(),
+                    recognized: true,
+                    cancelled: false,
+                    fade_enabled: settings.trail_fade_enabled,
+                });
+                self.trail_overlay_activated = false;
+            }
+        } else if settings.show_action_hint {
+            let hud = action_hud_label(&mapping.action);
+            if self.trail_overlay_activated {
+                out.push(EngineEffect::TrailEnd {
+                    epoch: self.trail_epoch,
+                    code: matched_code.to_string(),
+                    hud_label: hud,
+                    recognized: true,
+                    cancelled: false,
+                    fade_enabled: settings.trail_fade_enabled,
+                });
+                self.trail_overlay_activated = false;
+            } else if !hud.trim().is_empty() {
+                // 非轨迹手势（4 组摇杆 / 按住滚轮 / 边缘滚轮 / 边缘中键点击 / 关轨迹开提示）：即时弹独立大号成功动作卡！
+                out.push(EngineEffect::StandaloneToast {
+                    text: hud,
+                    icon: String::new(),
+                    hold_ms: 480,
+                    fade_out_ms: 160,
+                });
+            }
         } else if self.trail_overlay_activated {
-            let hud = if mapping.silent_toast || is_live_osd_cmd || !settings.show_action_hint {
-                String::new()
-            } else {
-                action_hud_label(&mapping.action)
-            };
             out.push(EngineEffect::TrailEnd {
                 epoch: self.trail_epoch,
                 code: matched_code.to_string(),
-                hud_label: hud,
+                hud_label: String::new(),
                 recognized: true,
                 cancelled: false,
                 fade_enabled: settings.trail_fade_enabled,
             });
+            self.trail_overlay_activated = false;
         }
 
         out.push(EngineEffect::ExecuteAction {
@@ -1607,68 +1982,82 @@ impl GestureEngineState {
         None
     }
 
+    /// 统一全屏直绘手势录制捕获收口：自动退出录制态、按需吞掉按键松手防弹右键菜单、推送 10 字段元数据并收起横幅。
+    #[allow(clippy::too_many_arguments)]
+    fn emit_screen_record_captured(
+        &mut self,
+        code: &str,
+        edge: ScreenEdgeZone,
+        trigger: MouseEventType,
+        mods: u8,
+        is_wheel: bool,
+        is_click: bool,
+        is_rocker: bool,
+        is_suffix: bool,
+        points: Vec<TrackPoint>,
+        suppress_release: bool,
+        out: &mut Vec<EngineEffect>,
+    ) {
+        self.screen_record_started_at = None;
+        self.screen_record_suppress_release = suppress_release;
+        self.shared.set_screen_recording(false);
+        self.hook_filter.set_screen_record_mode(false);
+        out.push(EngineEffect::FinishScreenRecordBanner {
+            captured_label: code.to_string(),
+        });
+        out.push(EngineEffect::ScreenRecordCaptured {
+            code: code.to_string(),
+            label: code.to_string(),
+            edge: screen_edge_to_record_key(edge).to_string(),
+            trigger_button: trigger_key_for_down(trigger).to_string(),
+            modifiers: modifiers_to_record_list(mods),
+            is_wheel,
+            is_click,
+            is_rocker,
+            is_suffix,
+            points,
+        });
+    }
+
+    /// 完整 5 级手势解析管线（100% 复接 `t3k_gesture::resolve_stroke_mapping`，零简配重写）：
+    /// 1. 精确映射 + 应用显式禁用 (`AppDisabled`) 绝对阻断；
+    /// 2. 32 点 `$1` 自由形状模板 (`shape_threshold >= 100` 时自动保持 72 默认阈值)；
+    /// 3. 起笔微惯性回拉裁噪 (`try_trim_leading_inertia`)；
+    /// 4. 带真实 `min_segment_distance` 与 `tracking_dpi_scale` 的多原型方向曲线兜底。
+    #[allow(clippy::too_many_arguments)]
     fn resolve_stroke_mapping(
         &self,
         full_code: &str,
         bare_code: &str,
         prefix: &str,
+        simplified_segments: Option<&[RecognizedSegmentInfo]>,
         shape_threshold: i32,
         min_seg_dist: i32,
         trigger_mode: TriggerMode,
-    ) -> Option<(GestureMapping, String, bool)> {
-        let prof = self.active_profile_name.as_deref();
-        // 1. 精确匹配
-        if !bare_code.is_empty() {
-            if let Some(m) = self.resolve_exact_mapping(full_code, prof) {
-                return Some((m, full_code.to_string(), false));
-            }
-            // 2. 单段对角展开 (DR -> D-R)
-            if let Some(expanded) = expand_single_diagonal_code(bare_code) {
-                let exp_full = format!("{prefix}{expanded}");
-                if let Some(m) = self.resolve_exact_mapping(&exp_full, prof) {
-                    return Some((m, exp_full, false));
-                }
-            }
-            // 3. 单键替代模式回退裸编码
-            let right_enabled = self.shared.is_trigger_allowed_in_profile(prof, "right");
-            if allows_bare_right_code_fallback(prefix, trigger_mode, right_enabled)
-                && let Some(m) = self.resolve_exact_mapping(bare_code, prof)
-            {
-                return Some((m, bare_code.to_string(), false));
-            }
-        }
-
-        // 4. 命名形状模板匹配 (`SHAPE:*`)
+    ) -> t3k_gesture::ResolvedStrokeMapping {
+        let prof_name = self.active_profile_name.as_deref();
+        let app_profile = prof_name.and_then(|n| self.shared.profile_snapshot(n));
+        let default_profile = self.shared.profile_snapshot("default");
+        let custom_shapes = self.shared.custom_shapes_snapshot();
+        let right_enabled = self.shared.is_trigger_allowed_in_profile(prof_name, "right");
         let pts = self.recognizer.points();
-        if !self.compiled_named_templates.is_empty()
-            && pts.len() >= 4
-            && let Some(hit) = match_best_named_shape_template(
-                pts,
-                &self.compiled_named_templates,
-                shape_threshold,
-                min_seg_dist,
-                self.tracking_dpi_scale,
-            )
-            && let Some(m) = self.resolve_exact_mapping(&hit.code, prof)
-        {
-            return Some((m, hit.code, true));
-        }
-
-        // 5. 多段方向曲线相似度兜底
-        if shape_threshold < 100
-            && !self.compiled_dir_templates.is_empty()
-            && pts.len() >= 4
-            && let Some((matched_code, _)) = match_best_compiled_direction_template(
-                pts,
-                &self.compiled_dir_templates,
-                shape_threshold,
-            )
-            && let Some(m) = self.resolve_exact_mapping(&matched_code, prof)
-        {
-            return Some((m, matched_code, true));
-        }
-
-        None
+        resolve_stroke_mapping(
+            app_profile.as_ref(),
+            default_profile.as_ref(),
+            full_code,
+            bare_code,
+            prefix,
+            pts,
+            simplified_segments,
+            shape_threshold,
+            min_seg_dist,
+            self.tracking_dpi_scale,
+            trigger_mode,
+            right_enabled,
+            Some(&self.compiled_shape_templates),
+            Some(&self.compiled_named_templates),
+            &custom_shapes,
+        )
     }
 
     fn rebuild_shape_cache(&mut self, required_prefix: &str, trigger_mode: TriggerMode) {
@@ -1676,14 +2065,14 @@ impl GestureEngineState {
         let prof_name = self.active_profile_name.as_deref();
         let profiles = self.shared.profiles_snapshot();
         let custom_shapes = self.shared.custom_shapes_snapshot();
-        let mut dir_candidates: Vec<(String, String)> = Vec::new();
+        let mut dir_candidates: Vec<ShapeMatchCandidate> = Vec::new();
         let mut named_templates: Vec<CompiledNamedShapeTemplate> = Vec::new();
 
         let right_enabled = self.shared.is_trigger_allowed_in_profile(prof_name, "right");
         let allow_bare = allows_bare_right_code_fallback(required_prefix, trigger_mode, right_enabled);
 
         let collect_from = |prof: &t3k_gesture::GestureProfile,
-                            dirs_out: &mut Vec<(String, String)>,
+                            dirs_out: &mut Vec<ShapeMatchCandidate>,
                             named_out: &mut Vec<CompiledNamedShapeTemplate>| {
             for m in &prof.mappings {
                 if !m.enabled || m.action.action_type == ActionType::None {
@@ -1706,7 +2095,10 @@ impl GestureEngineState {
                         named_out.push(tpl);
                     }
                 } else if bare.contains('-') && !bare.contains('+') {
-                    dirs_out.push((m.gesture_code.clone(), bare.to_string()));
+                    dirs_out.push(ShapeMatchCandidate {
+                        code: m.gesture_code.clone(),
+                        bare_direction: bare.to_string(),
+                    });
                 }
             }
         };
@@ -1739,7 +2131,7 @@ impl GestureEngineState {
             }
         }
 
-        self.compiled_dir_templates = compile_direction_templates(&dir_candidates);
+        self.compiled_shape_templates = compile_gesture_shape_templates(&dir_candidates);
         self.compiled_named_templates = named_templates;
     }
 
@@ -1768,6 +2160,7 @@ impl GestureEngineState {
         self.has_moved_beyond_threshold = false;
         self.trail_overlay_activated = false;
         self.pending_trail_points.clear();
+        self.pending_shm_points.clear();
         self.gesture_consumed = false;
         self.wheel_executed = false;
         self.rocker_executed = false;
@@ -1913,6 +2306,110 @@ mod tests {
             if action.action_type == ActionType::SendKeys
                 && action.key_stroke == t3k_gesture::KeyStroke::parse_str("Alt+Left")
         )));
+        assert!(
+            out.iter().any(|e| matches!(e, EngineEffect::StandaloneToast { text, .. } if !text.is_empty())),
+            "非轨迹摇杆手势执行成功后必须产出独立 OSD 动作提示卡"
+        );
+        assert!(
+            !out.iter().any(|e| matches!(e, EngineEffect::TrailCancel { .. })),
+            "摇杆执行后松开右键严禁发出 TrailCancel 误杀刚弹出的提示卡"
+        );
+        assert!(!out.iter().any(|e| matches!(e, EngineEffect::ReinjectClick { .. })));
+    }
+
+    #[test]
+    fn app_disabled_blocks_fallback_and_1000hz_points_batch_without_loss() {
+        let shared = Arc::new(GestureSharedState::new());
+        // 在自定义 Profile 中显式禁用 D-R（即使 default 启用了关闭标签页，也严禁穿透到全局或相似曲线兜底）
+        shared.load_from_config_json(&serde_json::json!({
+            "enabled": true,
+            "shapeMatchThreshold": 75,
+            "profiles": [
+                {
+                    "name": "blocked_app",
+                    "mappings": [
+                        {
+                            "id": "D-R",
+                            "enabled": false,
+                            "gestureCode": "D-R",
+                            "action": { "type": 0, "keyStroke": "Ctrl+W", "name": "关闭标签页" }
+                        }
+                    ]
+                }
+            ]
+        }));
+        let filter = Arc::new(GestureHookFilter::new());
+        let mut engine = GestureEngineState::new(Arc::clone(&shared), Arc::clone(&filter));
+        let mut out = Vec::new();
+
+        engine.on_mouse_event(mk_ev(MouseEventType::RightDown, 400, 400, 10, true), &mut out);
+        engine.apply_async_context(
+            AsyncContextResult {
+                epoch: engine.current_context_epoch(),
+                disabled: false,
+                target_hwnd: 0,
+                profile_name: Some("blocked_app".to_string()),
+            },
+            &mut out,
+        );
+        // 1000Hz 高频输入（1ms 间隔、每毫秒步进 2px，完整模拟真实 1000Hz 鼠标在 8ms/6px 节流窗内的微距移动）
+        for i in 1..=60 {
+            engine.on_mouse_event(
+                mk_ev(MouseEventType::Move, 400, 400 + i * 2, 10 + i as u64, false),
+                &mut out,
+            );
+        }
+        for i in 1..=60 {
+            engine.on_mouse_event(
+                mk_ev(MouseEventType::Move, 400 + i * 2, 520, 70 + i as u64, false),
+                &mut out,
+            );
+        }
+        // 验证 8ms/6px 节流窗内中间采样点被攒批保留（单批点云 >= 2）而非丢弃
+        let max_batch_len = out
+            .iter()
+            .filter_map(|e| match e {
+                EngineEffect::TrailPoint { points, .. } => Some(points.len()),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_batch_len >= 2,
+            "1000Hz 高频采样必须攒批发送而非丢弃中间点，实际 max_batch_len={max_batch_len}"
+        );
+
+        engine.on_mouse_event(mk_ev(MouseEventType::RightUp, 520, 520, 140, true), &mut out);
+        assert!(
+            !out.iter().any(|e| matches!(e, EngineEffect::ExecuteAction { .. })),
+            "应用级显式禁用 D-R 后绝不可穿透全局或相似轨迹兜底误执行"
+        );
+    }
+
+    #[test]
+    fn screen_record_captures_wheel_with_metadata_and_suppresses_right_release() {
+        let shared = Arc::new(GestureSharedState::new());
+        shared.set_screen_recording(true);
+        let filter = Arc::new(GestureHookFilter::new());
+        let mut engine = GestureEngineState::new(Arc::clone(&shared), Arc::clone(&filter));
+        engine.mark_screen_record_started();
+        let mut out = Vec::new();
+
+        engine.on_mouse_event(mk_ev(MouseEventType::RightDown, 500, 500, 10, true), &mut out);
+        engine.on_mouse_event(mk_ev(MouseEventType::WheelUp, 500, 500, 20, true), &mut out);
+
+        assert!(!shared.settings_snapshot().screen_recording, "捕获后必须自动退出录制态");
+        assert!(out.iter().any(|e| matches!(
+            e,
+            EngineEffect::ScreenRecordCaptured { is_wheel: true, trigger_button, code, .. }
+            if trigger_button == "right" && code.contains("WheelUp")
+        )));
+        assert!(out.iter().any(|e| matches!(e, EngineEffect::FinishScreenRecordBanner { .. })));
+        assert!(!out.iter().any(|e| matches!(e, EngineEffect::ExecuteAction { .. })));
+
+        // 松开右键必须被 suppress_release 吞掉，严禁回放右键菜单
+        out.clear();
+        engine.on_mouse_event(mk_ev(MouseEventType::RightUp, 500, 500, 35, true), &mut out);
         assert!(!out.iter().any(|e| matches!(e, EngineEffect::ReinjectClick { .. })));
     }
 }

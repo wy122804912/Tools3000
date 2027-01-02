@@ -364,11 +364,12 @@ impl InputStreamConsumer {
         let total = input_stream_shm_total_bytes(DEFAULT_INPUT_STREAM_CAPACITY);
         // 消费者更新 read_idx 需要可写映射（与 P1 SPSC 无锁单写者隔离）
         let mut mapping = SharedMemoryMapping::open_named(&name, total, true)?;
+        let mapped_len = mapping.len();
         let ptr = mapping
             .as_mut_ptr()
             .and_then(NonNull::new)
             .ok_or_else(|| "InputStream mapping pointer null".to_string())?;
-        let view = unsafe { InputStreamRingView::attach(ptr)? };
+        let view = unsafe { InputStreamRingView::attach(ptr, mapped_len)? };
         Ok(Self {
             _mapping: mapping,
             view,
@@ -560,6 +561,7 @@ pub struct OverlayIpcClient {
     pipe_session: Mutex<Option<PipeSessionHandle>>,
     coherence: Mutex<Option<CoherenceBlockReader>>,
     input_stream: Mutex<Option<InputStreamConsumer>>,
+    parent_identity: Mutex<(u32, String)>,
     shutdown_requested: Arc<AtomicBool>,
     command_handler: Mutex<Option<OverlayCommandCallback>>,
 }
@@ -571,9 +573,18 @@ impl OverlayIpcClient {
             pipe_session: Mutex::new(None),
             coherence: Mutex::new(None),
             input_stream: Mutex::new(None),
+            parent_identity: Mutex::new((0, "Tools3000".to_string())),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             command_handler: Mutex::new(None),
         })
+    }
+
+    /// 返回当前已记录的 P1 父进程 PID 与隔离命名空间前缀（供手势 SHM 环等直通消费端按需挂载）。
+    pub fn parent_pid_and_namespace(&self) -> (u32, String) {
+        self.parent_identity
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| (0, "Tools3000".to_string()))
     }
 
     pub fn is_shutdown_requested(&self) -> bool {
@@ -602,6 +613,9 @@ impl OverlayIpcClient {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "Tools3000".to_string())
             });
+        if let Ok(mut id) = self.parent_identity.lock() {
+            *id = (args.parent_pid, ns.clone());
+        }
         if args.parent_pid != 0 {
             let coh = CoherenceBlockReader::open_for_parent(&ns, args.parent_pid);
             if coh.is_attached() {
@@ -821,9 +835,11 @@ pub fn handle_inbound_envelope(env: &HostEnvelope) {
             crate::ipc_dispatch::push_ui_command(
                 crate::ipc_dispatch::OverlayUiCommand::HotZoneThemeRefresh,
             );
+            crate::ui_native::refresh_theme_for_open_windows();
         }
         "capabilities:changed" => {
             OverlayThemeHub::global().apply_capabilities_json(&env.payload);
+            crate::ui_native::refresh_theme_for_open_windows();
         }
         "system:resourceProfile" | "system.resourceProfile" => {
             if let Some(snap) = apply_resource_profile_payload(&env.payload) {
@@ -985,9 +1001,11 @@ mod tests {
 
         // 1. 通道 2a：SharedInputCoherenceBlock 1ns 原子读
         let coh_name = format!(r"Local\{ns}_InputCoherence_{pid}");
-        let mut coh_host =
-            SharedMemoryMapping::create_named_rw(&coh_name, size_of::<SharedInputCoherenceBlock>())
-                .unwrap();
+        let mut coh_host = SharedMemoryMapping::create_named_rw_exclusive(
+            &coh_name,
+            size_of::<SharedInputCoherenceBlock>(),
+        )
+        .unwrap();
         unsafe {
             let blk = &mut *(coh_host.as_mut_ptr().unwrap() as *mut SharedInputCoherenceBlock);
             *blk = SharedInputCoherenceBlock::new_initialized();
@@ -1002,7 +1020,8 @@ mod tests {
         // 2. 通道 2b：InputStreamRingView 消费 1000Hz 事件
         let ring_name = input_stream_shm_name(&ns, pid, 1);
         let total = input_stream_shm_total_bytes(DEFAULT_INPUT_STREAM_CAPACITY);
-        let mut ring_host = SharedMemoryMapping::create_named_rw(&ring_name, total).unwrap();
+        let mut ring_host =
+            SharedMemoryMapping::create_named_rw_exclusive(&ring_name, total).unwrap();
         let producer = unsafe {
             InputStreamRingView::init_in_buffer(
                 NonNull::new(ring_host.as_mut_ptr().unwrap()).unwrap(),
@@ -1010,7 +1029,7 @@ mod tests {
             )
             .unwrap()
         };
-        producer.push_overwrite(InputStreamSlot {
+        assert!(producer.try_push(InputStreamSlot {
             seq: 1,
             event_kind: InputStreamEventKind::MouseMove as u32,
             vk_or_button: 0,
@@ -1018,7 +1037,7 @@ mod tests {
             y: 480,
             delta: 0,
             timestamp_ms: 100,
-        });
+        }));
         let consumer = InputStreamConsumer::attach_for_parent(&ns, pid, 1).unwrap();
         let items = consumer.drain_slots(8);
         assert_eq!(items.len(), 1);
@@ -1028,7 +1047,7 @@ mod tests {
         // 3. 通道 3：FILE_MAP_READ 只读映射 BGRA 贴图 SHM（两阶段读头 + 像素）
         let pin_name = pin_shm_name(&ns, pid, 88);
         let bytes = size_of::<FrameShmHeader>() + 4 * 2 * 4;
-        let mut p1_pin = SharedMemoryMapping::create_named_rw(&pin_name, bytes).unwrap();
+        let mut p1_pin = SharedMemoryMapping::create_named_rw_exclusive(&pin_name, bytes).unwrap();
         unsafe {
             let hdr = &mut *(p1_pin.as_mut_ptr().unwrap() as *mut FrameShmHeader);
             hdr.init_bgra(4, 2, 16, 144, 144, 0xCAFE_BABE);

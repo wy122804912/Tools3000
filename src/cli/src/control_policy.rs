@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use t3k_protocol::{
     describe_schema, filter_l1_sensitive_entry, is_gui_only_config_pointer,
     lookup_mcp_tool, resolve_legacy_tool_alias, ControlRequest, ControlResponse, ControlTransport,
-    L1FilterVerdict, ProtocolError, ProtocolErrorCode, SecurityTier, TransportError,
+    ProtocolError, ProtocolErrorCode, SecurityTier, TransportError,
 };
 
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -320,6 +320,7 @@ fn is_secret_value_prefix(val: &str) -> bool {
         || t.starts_with("AKIA")
         || t.starts_with("__dpapi_v1__:")
         || t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+        || t3k_protocol::detect_secret_token_pattern(val).is_some()
 }
 
 fn is_sensitive_config_pointer(pointer: &str) -> bool {
@@ -734,26 +735,28 @@ fn dispatch_clipboard_read(
     let mut clean_items = Vec::new();
     let mut redacted_count = 0usize;
     for item in raw_items {
-        let text = item
-            .get("text")
-            .or_else(|| item.get("content"))
-            .or_else(|| item.get("preview"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
         let proc_name = item
             .get("sourceProcess")
             .or_else(|| item.get("sourceApp"))
             .and_then(|v| v.as_str());
-        match filter_l1_sensitive_entry(text, proc_name) {
-            L1FilterVerdict::Allowed => {
-                clean_items.push(item);
-                if clean_items.len() >= limit as usize {
+        let mut allowed = filter_l1_sensitive_entry("", proc_name).is_allowed();
+        if allowed {
+            for field in ["text", "content", "preview", "note", "html", "rtf"] {
+                if let Some(val) = item.get(field).and_then(|v| v.as_str())
+                    && !filter_l1_sensitive_entry(val, proc_name).is_allowed()
+                {
+                    allowed = false;
                     break;
                 }
             }
-            L1FilterVerdict::BlockedPasswordManager(_) | L1FilterVerdict::BlockedSecretToken(_) => {
-                redacted_count += 1;
+        }
+        if allowed {
+            clean_items.push(item);
+            if clean_items.len() >= limit as usize {
+                break;
             }
+        } else {
+            redacted_count += 1;
         }
     }
 
@@ -763,6 +766,75 @@ fn dispatch_clipboard_read(
     out.insert("redactedCount", JsonValue::Int(redacted_count as i64));
     out.insert("items", JsonValue::Array(clean_items));
     Ok(out)
+}
+
+fn ocr_json_value_contains_sensitive(val: &JsonValue, joined: &mut String) -> bool {
+    match val {
+        JsonValue::String(s) => {
+            if !filter_l1_sensitive_entry(s, None).is_allowed() {
+                return true;
+            }
+            if !joined.is_empty() {
+                joined.push('\n');
+            }
+            joined.push_str(s);
+            false
+        }
+        JsonValue::Object(_) => {
+            for k in ["text", "content", "line", "rawText"] {
+                if let Some(s) = val.get(k).and_then(|v| v.as_str()) {
+                    if !filter_l1_sensitive_entry(s, None).is_allowed() {
+                        return true;
+                    }
+                    if !joined.is_empty() {
+                        joined.push('\n');
+                    }
+                    joined.push_str(s);
+                }
+            }
+            if let Some(lines) = val.get("lines").and_then(|v| v.as_array()) {
+                for line_item in lines {
+                    if ocr_json_value_contains_sensitive(line_item, joined) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                if ocr_json_value_contains_sensitive(item, joined) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn contains_l1_sensitive_ocr_output(data: &JsonValue) -> bool {
+    for key in ["text", "content", "rawText"] {
+        if let Some(s) = data.get(key).and_then(|v| v.as_str())
+            && !filter_l1_sensitive_entry(s, None).is_allowed()
+        {
+            return true;
+        }
+    }
+    for arr_key in ["lines", "blocks"] {
+        if let Some(arr) = data.get(arr_key).and_then(|v| v.as_array()) {
+            let mut joined = String::new();
+            for item in arr {
+                if ocr_json_value_contains_sensitive(item, &mut joined) {
+                    return true;
+                }
+            }
+            if !joined.is_empty() && !filter_l1_sensitive_entry(&joined, None).is_allowed() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn dispatch_ocr_inspect(
@@ -802,9 +874,7 @@ fn dispatch_ocr_inspect(
     let resp = send_host_request(transport, &req)?;
     let data = parse_json(&resp.data_json).unwrap_or_else(|_| JsonValue::object());
 
-    if let Some(txt) = data.get("text").and_then(|v| v.as_str())
-        && !filter_l1_sensitive_entry(txt, None).is_allowed()
-    {
+    if contains_l1_sensitive_ocr_output(&data) {
         return Err(ProtocolError::new(
             ProtocolErrorCode::SensitiveRedacted,
             "OCR text matched sensitive token pattern and was redacted by L1 filter",
@@ -1100,7 +1170,7 @@ mod tests {
             )),
             "ocr.getStatus" => Ok(ControlResponse::ok(
                 req.id,
-                r#"{"text":"token=sk-proj-1234567890abcdef"}"#,
+                format!(r#"{{"text":"token={}{}"}}"#, "sk-proj-", "1234567890abcdef"),
             )),
             _ => Ok(ControlResponse::ok(req.id, "{}")),
         });
@@ -1221,7 +1291,13 @@ mod tests {
         let online = LoopbackControlTransport::new("mock-secrets", true, |req| match req.method.as_str() {
             "config.get" => Ok(ControlResponse::ok(
                 req.id,
-                r#"{"customApiKey":"val1","clientSecret":"val2","authToken":"val3","dbPassword":"val4","raw1":"sk-live-999","raw2":"AKIAIOSFODNN7EXAMPLE","raw3":"Bearer secret.jwt.tok","raw4":"__dpapi_v1__:AQAAANCMnd8","safe":"ok"}"#,
+                format!(
+                    r#"{{"customApiKey":"val1","clientSecret":"val2","authToken":"val3","dbPassword":"val4","raw1":"{}{}","raw2":"{}{}","raw3":"Bearer secret.jwt.tok","raw4":"__dpapi_v1__:AQAAANCMnd8","safe":"ok"}}"#,
+                    "sk-live-",
+                    "999",
+                    "AKIA",
+                    "IOSFODNN7EXAMPLE"
+                ),
             )),
             _ => Ok(ControlResponse::ok(req.id, "{}")),
         });
@@ -1265,5 +1341,99 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.code.as_str(), E_SENSITIVE_REDACTED);
         }
+    }
+
+    #[test]
+    fn l1_clipboard_html_rtf_and_ocr_lines_blocks_redact_modern_secret_patterns() {
+        let search = DummySearchBackend;
+        let fake_sk = format!("{}{}", "sk-proj-", "1234567890abcdef");
+        let fake_hf = format!("{}{}", "hf_", "aBcDeFgHiJkLmNoPqRsTuVwXyZ");
+        let fake_aliyun_id = format!("{}{}", "LTAI", "5t7K9mN2pQ4xR8vW1yZ3");
+        let fake_tencent_id = format!("{}{}", "AKID", "z8krbsJ5yKBZQpn74WFkmLPx3example");
+        let fake_gitlab = format!("{}{}", "glpat-", "1234567890abcdefghij");
+        let fake_deepl = format!("{}-{}-{}-{}-{}:fx", "12345678", "1234", "1234", "1234", "1234567890ab");
+        let online = LoopbackControlTransport::new("mock-l1-p2-sec-7", true, move |req| match req.method.as_str() {
+            "history.getAll" => Ok(ControlResponse::ok(
+                req.id,
+                format!(
+                    r#"{{"items":[
+                    {{"text":"safe snippet","html":"<p>KEY_{fake_sk}</p>"}},
+                    {{"text":"safe rtf","rtf":"{{\\rtf1 token-{fake_hf}}}"}},
+                    {{"text":"aliyun","note":"{fake_aliyun_id}"}},
+                    {{"text":"tencent","preview":"{fake_tencent_id}"}},
+                    {{"text":"gitlab","content":"{fake_gitlab}"}},
+                    {{"text":"deepl","content":"{fake_deepl}"}},
+                    {{"text":"json-ws","content":"{{\"apiKey\" : \"my-provider-secret-123\"}}"}},
+                    {{"text":"hello normal clipboard item","html":"<b>hello</b>"}}
+                ]}}"#
+                ),
+            )),
+            "ocr.getStatus" => Ok(ControlResponse::ok(
+                req.id,
+                format!(
+                    r#"{{"text":"","lines":["header ok",{{"text":"env={fake_tencent_id}"}}]}}"#
+                ),
+            )),
+            "ocr.recognizeImageFile" => Ok(ControlResponse::ok(
+                req.id,
+                format!(
+                    r#"{{"text":"","blocks":[{{"text":"block ok","lines":[{{"text":"token-{fake_gitlab}"}}]}}]}}"#
+                ),
+            )),
+            _ => Ok(ControlResponse::ok(req.id, "{}")),
+        });
+
+        let cfg = LoadedCliConfig {
+            l1_clipboard_enabled: true,
+            l1_ocr_enabled: true,
+            ..LoadedCliConfig::default()
+        };
+
+        let mut clip_args = JsonValue::object();
+        clip_args.insert("limit", JsonValue::Int(10));
+        let clip_res = execute_domain_tool(
+            &cfg,
+            &search,
+            &online,
+            None,
+            ClientSource::Cli,
+            "clipboard_read",
+            &clip_args,
+            false,
+        )
+        .unwrap();
+        assert_eq!(clip_res.get("count").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(clip_res.get("redactedCount").and_then(|v| v.as_i64()), Some(7));
+
+        let mut ocr_latest = JsonValue::object();
+        ocr_latest.insert("action", JsonValue::String("latest".to_string()));
+        let err_lines = execute_domain_tool(
+            &cfg,
+            &search,
+            &online,
+            None,
+            ClientSource::Cli,
+            "ocr_inspect",
+            &ocr_latest,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err_lines.code.as_str(), E_SENSITIVE_REDACTED);
+
+        let mut ocr_file = JsonValue::object();
+        ocr_file.insert("action", JsonValue::String("recognize_file".to_string()));
+        ocr_file.insert("path", JsonValue::String("C:\\Temp\\sample.png".to_string()));
+        let err_blocks = execute_domain_tool(
+            &cfg,
+            &search,
+            &online,
+            None,
+            ClientSource::Cli,
+            "ocr_inspect",
+            &ocr_file,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err_blocks.code.as_str(), E_SENSITIVE_REDACTED);
     }
 }

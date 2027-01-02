@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRoundRectRgn, GetWindowRgnBox, HRGN, RGN_ERROR, SetWindowRgn,
+    CreateRoundRectRgn, DeleteObject, GetWindowRgnBox, HRGN, RGN_ERROR, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Controls::MARGINS;
@@ -215,7 +215,22 @@ fn clear_window_region_if_set(hwnd: HWND, redraw: bool) {
     }
 }
 
-/// 为任意 Win32 原生窗口执行跨 Win10 / Win11 / WinServer 通用圆角策略（返回实际采纳的策略动作）。
+fn set_window_rgn_owned(hwnd: HWND, rgn: HRGN, redraw: bool) -> bool {
+    if rgn.is_invalid() {
+        return false;
+    }
+    // SAFETY: 仅当 SetWindowRgn 返回非 0（成功）时系统接管 HRGN 所有权；失败 (== 0) 必须 DeleteObject 释放防 GDI 泄漏。
+    let applied = unsafe { SetWindowRgn(hwnd, Some(rgn), redraw) };
+    if applied == 0 {
+        unsafe {
+            let _ = DeleteObject(rgn.into());
+        }
+        return false;
+    }
+    true
+}
+
+/// 为任意 Win10 / Win11 / WinServer 通用圆角策略（返回实际采纳的策略动作）。
 pub fn apply_universal_rounded_corners(
     hwnd: HWND,
     width: i32,
@@ -253,21 +268,12 @@ pub fn apply_universal_rounded_corners(
             clear_window_region_if_set(hwnd, false);
         }
         WindowCornerAction::DwmAndPopupRegionFallback => {
-            // SAFETY: SetWindowRgn 成功后系统接管 h_rgn 所有权，严禁再次 DeleteObject。
             let rgn = unsafe { CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2) };
-            if !rgn.is_invalid() {
-                unsafe {
-                    let _ = SetWindowRgn(hwnd, Some(rgn), true);
-                }
-            }
+            let _ = set_window_rgn_owned(hwnd, rgn, true);
         }
         WindowCornerAction::RegionFallbackOnly { redraw } => {
             let rgn = unsafe { CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2) };
-            if !rgn.is_invalid() {
-                unsafe {
-                    let _ = SetWindowRgn(hwnd, Some(rgn), redraw);
-                }
-            }
+            let _ = set_window_rgn_owned(hwnd, rgn, redraw);
         }
     }
 
@@ -685,5 +691,20 @@ mod tests {
             0.0, 0.0, 200.0, 160.0, 22.0, 22.0, 10.0, 42.0, 42.0, 0.0, Some(0), 1.0,
         );
         assert!((dragged - 30.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn failed_set_window_rgn_deletes_hrgn_without_gdi_leak() {
+        use windows::Win32::Graphics::Gdi::GetRegionData;
+
+        let rgn = unsafe { CreateRoundRectRgn(0, 0, 100, 60, 12, 12) };
+        assert!(!rgn.is_invalid());
+        assert!(unsafe { GetRegionData(rgn, 0, None) } > 0);
+
+        let bogus_hwnd = HWND(0xDEADusize as *mut c_void);
+        assert!(!set_window_rgn_owned(bogus_hwnd, rgn, true));
+        // 确认 HRGN 已被 DeleteObject 释放（GDI 句柄表条目已失效，再次查询区域数据返回 0 且 DeleteObject 返回 false）
+        assert_eq!(unsafe { GetRegionData(rgn, 0, None) }, 0);
+        assert!(!unsafe { DeleteObject(rgn.into()) }.as_bool());
     }
 }

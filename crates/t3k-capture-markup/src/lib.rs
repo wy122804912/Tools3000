@@ -35,21 +35,23 @@ pub mod inpaint;
 #[cfg(feature = "windows-pal")]
 pub mod magnifier;
 #[cfg(feature = "windows-pal")]
+pub mod number_badge;
+#[cfg(any(feature = "client", feature = "windows-pal"))]
 pub mod preferences;
 #[cfg(feature = "windows-pal")]
 pub mod preview_bridge;
 #[cfg(feature = "windows-pal")]
 pub mod rasterizer;
-#[cfg(feature = "windows-pal")]
+#[cfg(any(feature = "client", feature = "windows-pal"))]
 pub mod sidecar;
 #[cfg(feature = "windows-pal")]
 pub mod text_raster;
 #[cfg(feature = "windows-pal")]
 pub mod text_replace;
 pub mod toolbar_state;
-#[cfg(feature = "windows-pal")]
+#[cfg(any(feature = "client", feature = "windows-pal"))]
 pub mod tool_profiles;
-#[cfg(feature = "windows-pal")]
+#[cfg(any(feature = "client", feature = "windows-pal"))]
 pub mod types;
 #[cfg(feature = "windows-pal")]
 pub mod watermark;
@@ -139,8 +141,19 @@ pub use inpaint::{
 #[cfg(feature = "windows-pal")]
 pub use magnifier::{render_magnifier_element, sample_and_upscale_lanczos4_replicate};
 #[cfg(feature = "windows-pal")]
-pub use preferences::{MarkupPreferences, ToolFamilyProfile, ToolFillStyleProfile};
-#[cfg(feature = "windows-pal")]
+pub use number_badge::{
+    NUMBER_BADGE_BASE_RADIUS_PX, NUMBER_BADGE_MAX_SCALE, NUMBER_BADGE_MIN_SCALE,
+    NUMBER_BADGE_SIZE_PRESETS, NUMBER_GHOST_CURSOR_OPACITY, NumberBadgeRenderStyle,
+    NumberBadgeVisualSpec, compute_badge_color_luminance, resolve_number_badge_render_style,
+    resolve_number_badge_typography, resolve_number_badge_visual_spec,
+    resolve_number_hollow_stroke_width, resolve_number_size_scale, step_number_size_scale,
+};
+#[cfg(any(feature = "client", feature = "windows-pal"))]
+pub use preferences::{
+    MarkupPreferences, ToolFamilyProfile, ToolFillStyleProfile, is_global_watermark_enabled,
+    set_global_watermark_enabled,
+};
+#[cfg(any(feature = "client", feature = "windows-pal"))]
 pub use tool_profiles::{ToolProfileKey, ToolProfileTable, ToolStyleProfile};
 #[cfg(feature = "windows-pal")]
 pub use preview_bridge::{
@@ -157,7 +170,7 @@ pub use rasterizer::{
     eval_wavy_points, image_buf_to_pixmap, pixmap_to_image_buf, resolve_cubic_ribbon_points,
     resolve_sweep_fade_points, sample_region_luminance,
 };
-#[cfg(feature = "windows-pal")]
+#[cfg(any(feature = "client", feature = "windows-pal"))]
 pub use sidecar::{
     MarkupSidecarStore, ReannotateClipboardPolicy, RestoredSidecarPin, Sha256Hasher,
     SidecarDocument, SidecarSaveResult, SidecarStorageStats, compute_image_pixel_hash_hex,
@@ -174,7 +187,7 @@ pub use text_replace::{
     ExtractedTextStyle, LinearBgPlane, TextReplaceEditOverlayMetrics, TextReplaceEngine,
     TextReplaceRenderSpec,
 };
-#[cfg(feature = "windows-pal")]
+#[cfg(any(feature = "client", feature = "windows-pal"))]
 pub use toolbar_state::CaptureMarkupModule;
 pub use toolbar_state::{
     ActiveCapturePopup, AspectRatioPopupState, CaptureToolbarState, DropdownMenuPopupState,
@@ -182,7 +195,7 @@ pub use toolbar_state::{
     SliderPopupType, StylePopoverPopupState, StylePopoverType, SubmenuKind, SubmenuPopupState,
     ToolbarCustomizerPopupState,
 };
-#[cfg(feature = "windows-pal")]
+#[cfg(any(feature = "client", feature = "windows-pal"))]
 pub use types::{
     ArrowStyle, LineCapStyle, LineStyle, MagnifierCalloutStyle, MarkupColor, MarkupCommand,
     MarkupDocument, MarkupElement, MarkupTool, MarkupToolFamily, NumberBadgeShape, NumberFormat,

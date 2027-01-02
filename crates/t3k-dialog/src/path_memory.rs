@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -260,10 +260,58 @@ fn current_unix_seconds() -> u64 {
         .unwrap_or(0)
 }
 
+/// 对话框路径记忆变更持久化回调签名（持锁外触发，供宿主 `ConfigStore` 双向同步）。
+pub type DialogPersistHookFn = Arc<dyn Fn(&Value) + Send + Sync>;
+type WeakDialogPersistHookFn = Weak<dyn Fn(&Value) + Send + Sync>;
+
+static STORAGE_PATH_HOOKS: OnceLock<Mutex<HashMap<PathBuf, WeakDialogPersistHookFn>>> =
+    OnceLock::new();
+
+fn storage_path_hooks() -> &'static Mutex<HashMap<PathBuf, WeakDialogPersistHookFn>> {
+    STORAGE_PATH_HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn canonicalize_storage_key(p: &Path) -> PathBuf {
+    let parent_canon = p
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
+    match (parent_canon, p.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()),
+    }
+}
+
+thread_local! {
+    static LAST_IN_MEMORY_PERSIST_SLOT: std::cell::RefCell<Option<Weak<Mutex<Option<DialogPersistHookFn>>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 按磁盘持久化路径绑定弱引用同步钩子（宿主退出自动失效无内存泄漏）；
+/// 若当前线程刚初始化无盘 `PathMemoryManager`（如 `probe_mode`），同步挂载到其线程局部槽位。
+pub fn register_persist_hook_for_storage_path(path: &Path, hook: &DialogPersistHookFn) {
+    let key = canonicalize_storage_key(path);
+    let mut map = storage_path_hooks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, v| v.strong_count() > 0);
+    map.insert(key, Arc::downgrade(hook));
+    drop(map);
+
+    LAST_IN_MEMORY_PERSIST_SLOT.with(|cell| {
+        if let Some(weak_slot) = cell.borrow().as_ref()
+            && let Some(slot) = weak_slot.upgrade()
+        {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(hook));
+        }
+    });
+}
+
 /// 线程安全对话框路径记忆、收藏夹与黑名单管理器。
 pub struct PathMemoryManager {
     state: Mutex<PathMemoryState>,
     storage_path: Mutex<Option<PathBuf>>,
+    persist_hook: Arc<Mutex<Option<DialogPersistHookFn>>>,
 }
 
 impl Default for PathMemoryManager {
@@ -277,6 +325,22 @@ impl PathMemoryManager {
         Self {
             state: Mutex::new(PathMemoryState::default()),
             storage_path: Mutex::new(None),
+            persist_hook: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// 将无磁盘路径实例的持久化槽位发布给当前线程同根后续注册器（仅供同线程组合根挂载）。
+    pub fn publish_in_memory_hook_slot_for_current_thread(&self) {
+        if self
+            .storage_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
+            let weak = Arc::downgrade(&self.persist_hook);
+            LAST_IN_MEMORY_PERSIST_SLOT.with(|cell| {
+                *cell.borrow_mut() = Some(weak);
+            });
         }
     }
 
@@ -294,6 +358,45 @@ impl PathMemoryManager {
     pub fn set_storage_path(&self, path: Option<PathBuf>) {
         let mut slot = self.storage_path.lock().unwrap_or_else(|e| e.into_inner());
         *slot = path;
+    }
+
+    pub fn set_persist_hook(&self, hook: Option<DialogPersistHookFn>) {
+        *self
+            .persist_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    fn notify_persist_hook(&self) {
+        let direct = self
+            .persist_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let path_hook = if direct.is_none() {
+            let path_opt = self
+                .storage_path
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            path_opt.and_then(|p| {
+                let key = canonicalize_storage_key(&p);
+                let mut map = storage_path_hooks()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let upgraded = map.get(&key).and_then(Weak::upgrade);
+                if upgraded.is_none() {
+                    map.remove(&key);
+                }
+                upgraded
+            })
+        } else {
+            None
+        };
+        if let Some(cb) = direct.or(path_hook) {
+            let snap = self.export_json();
+            cb(&snap);
+        }
     }
 
     pub fn config_snapshot(&self) -> DialogConfigSnapshot {
@@ -314,6 +417,7 @@ impl PathMemoryManager {
             guard.config.clone()
         };
         let _ = self.save_to_disk();
+        self.notify_persist_hook();
         snapshot
     }
 
@@ -339,6 +443,7 @@ impl PathMemoryManager {
             push_recent_path(&mut guard.recent_paths, norm_folder);
         }
         let _ = self.save_to_disk();
+        self.notify_persist_hook();
     }
 
     pub fn record_app_selection(
@@ -431,6 +536,7 @@ impl PathMemoryManager {
             }
         }
         let _ = self.save_to_disk();
+        self.notify_persist_hook();
     }
 
     pub fn remove_app_memory(&self, process_name: &str) {
@@ -443,6 +549,7 @@ impl PathMemoryManager {
             guard.app_memories.remove(&key);
         }
         let _ = self.save_to_disk();
+        self.notify_persist_hook();
     }
 
     pub fn clear_app_memories(&self) {
@@ -451,6 +558,7 @@ impl PathMemoryManager {
             guard.app_memories.clear();
         }
         let _ = self.save_to_disk();
+        self.notify_persist_hook();
     }
 
     pub fn get_all_app_memories(&self) -> Vec<AppMemoryItem> {
@@ -498,6 +606,7 @@ impl PathMemoryManager {
             guard.recent_paths.clear();
         }
         let _ = self.save_to_disk();
+        self.notify_persist_hook();
     }
 
     pub fn get_favorites(&self) -> Vec<String> {
@@ -511,6 +620,7 @@ impl PathMemoryManager {
             guard.favorites = favorites;
         }
         let _ = self.save_to_disk();
+        self.notify_persist_hook();
     }
 
     pub fn add_favorite(&self, folder_path: &str) {
@@ -529,6 +639,7 @@ impl PathMemoryManager {
             }
         }
         let _ = self.save_to_disk();
+        self.notify_persist_hook();
     }
 
     pub fn remove_favorite(&self, folder_path: &str) {
@@ -539,6 +650,7 @@ impl PathMemoryManager {
                 .retain(|existing| !eq_ignore_case_path(existing, folder_path));
         }
         let _ = self.save_to_disk();
+        self.notify_persist_hook();
     }
 
     pub fn is_process_blacklisted(&self, process_name: &str) -> bool {
@@ -564,6 +676,7 @@ impl PathMemoryManager {
             guard.blacklist = blacklist;
         }
         let _ = self.save_to_disk();
+        self.notify_persist_hook();
     }
 
     /// 导出完整 `/dialog` 持久化 JSON 对象（与原 C++ `PathMemoryManager::saveConfig` 契约对齐）。
@@ -588,6 +701,7 @@ impl PathMemoryManager {
             "quickSwitch": guard.config.quick_switch,
             "autoSwitch": guard.config.auto_switch,
             "ribbonEnabled": guard.config.ribbon_enabled,
+            "inlineSearchEnabled": guard.config.inline_search_enabled,
             "enableInlineSearch": guard.config.inline_search_enabled,
             "directTypeInDialog": guard.config.direct_type_in_dialog,
             "directTypeInExplorer": guard.config.direct_type_in_explorer,

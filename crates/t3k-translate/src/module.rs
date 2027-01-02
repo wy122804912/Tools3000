@@ -10,7 +10,7 @@ use t3k_extension_sdk::{
 };
 use t3k_logging::t3k_info;
 
-use crate::constants::TRANSLATE_MODULE_ID;
+use crate::constants::{MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, TRANSLATE_MODULE_ID};
 use crate::llm_client::{
     LlmCompletionExecutor, OfflineLlmExecutor, parse_structured_regions_response,
     parse_todo_ai_breakdown_response, parse_todo_ai_parse_response, select_best_llm_profile,
@@ -194,6 +194,7 @@ impl TranslateService {
             "activeProfileId": s.active_profile_id,
             "profiles": serialize_profiles_for_ui_json(&s.profiles),
             "timeoutMs": s.timeout_ms,
+            "timeoutSec": (s.timeout_ms / 1000).clamp(1, 120),
             "selectionIconEnabled": s.selection_icon_enabled,
             "selectionIconBlacklist": s.selection_icon_blacklist,
             "tripleSpaceTranslateEnabled": s.triple_space_translate_enabled,
@@ -248,7 +249,9 @@ impl TranslateService {
                 next.profiles = merge_profiles_from_ui_json(profiles_val, &next.profiles)?;
             }
             if let Some(v) = obj.get("timeoutMs").and_then(Value::as_i64) {
-                next.timeout_ms = v as i32;
+                next.timeout_ms = (v as i32).clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
+            } else if let Some(sec) = obj.get("timeoutSec").and_then(Value::as_i64) {
+                next.timeout_ms = ((sec * 1000) as i32).clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
             }
             if let Some(v) = obj.get("selectionIconEnabled").and_then(Value::as_bool) {
                 next.selection_icon_enabled = v;
@@ -383,8 +386,16 @@ impl FeatureModule for TranslateFeatureModule {
 
         let svc = Arc::clone(&self.service);
         router.register_fn(owner, "translate.updateSettings", move |req| {
-            svc.update_settings_from_ui_json(&req.payload)
-                .map_err(|e| RpcError::new("UPDATE_SETTINGS_FAILED", e))
+            let settings = svc
+                .update_settings_from_ui_json(&req.payload)
+                .map_err(|e| RpcError::new("UPDATE_SETTINGS_FAILED", e))?;
+            let mut out = settings.clone();
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("success".to_string(), json!(true));
+                obj.insert("ok".to_string(), json!(true));
+                obj.insert("settings".to_string(), settings);
+            }
+            Ok(out)
         })?;
 
         let svc = Arc::clone(&self.service);
@@ -718,5 +729,41 @@ impl FeatureModule for TranslateFeatureModule {
     fn on_activate(&self) -> Result<(), String> {
         t3k_info!("[INFO] t3k-translate 模块已按需惰性激活");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_settings_preserves_free_auto_converts_timeout_sec_and_wraps_settings() {
+        let store = Arc::new(ConfigStore::new());
+        let svc = Arc::new(TranslateService::new(Arc::clone(&store)));
+        let mut reg = t3k_extension_sdk::ModuleRegistry::new();
+        reg.register(Box::new(TranslateFeatureModule::new(Arc::clone(&svc))))
+            .unwrap();
+
+        let resp = reg.dispatch_rpc(&t3k_extension_sdk::RpcRequest {
+            method: "translate.updateSettings".to_string(),
+            trace_id: "tr-upd-1".to_string(),
+            payload: json!({
+                "activeProfileId": "",
+                "provider": "free_auto",
+                "freePrimary": "google",
+                "timeoutSec": 25,
+                "promptPreset": "academic"
+            }),
+        });
+        assert!(resp.ok);
+        let data = resp.data.unwrap();
+        assert_eq!(data["success"], json!(true));
+        assert_eq!(data["settings"]["provider"], json!("free_auto"));
+        assert_eq!(data["settings"]["freePrimary"], json!("google"));
+        assert_eq!(data["settings"]["timeoutMs"], json!(25_000));
+        assert_eq!(data["settings"]["timeoutSec"], json!(25));
+        assert_eq!(data["settings"]["promptPreset"], json!("academic"));
+        assert_eq!(store.get_value("/translate/provider"), Some(json!("free_auto")));
+        assert_eq!(store.get_value("/translate/timeoutMs"), Some(json!(25_000)));
     }
 }

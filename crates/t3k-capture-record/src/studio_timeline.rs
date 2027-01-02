@@ -522,6 +522,28 @@ impl Default for StudioExportOptions {
     }
 }
 
+/// 雕刻声学山峦波形的自适应包络配置（1:1 承袭 `v1.7.25` 三类信号分布统计分析）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StudioWaveformEnvelopeConfig {
+    pub has_audio: bool,
+    pub noise_floor: f32,
+    pub active_pedestal: f32,
+    pub reference_peak: f32,
+    pub gamma: f32,
+}
+
+impl Default for StudioWaveformEnvelopeConfig {
+    fn default() -> Self {
+        Self {
+            has_audio: false,
+            noise_floor: 0.014,
+            active_pedestal: 0.014,
+            reference_peak: 0.65,
+            gamma: 0.92,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StudioTimelineData {
@@ -685,6 +707,12 @@ pub struct StudioEvaluatedFrame {
     pub cursor_kind: StudioCursorKind,
     pub spotlight_alpha: f32,
     pub active_caption: String,
+    pub click_scale: f32,
+    pub click_tilt_deg: f32,
+    pub spotlight_center_x: f32,
+    pub spotlight_center_y: f32,
+    pub spotlight_half_w: f32,
+    pub spotlight_half_h: f32,
 }
 
 /// 安全的源画面裁剪矩形计算（严守 `#556` 极扁分辨率 `rows < 48` / `w < 64` 绝不发生 `clamp(min > max)`）。
@@ -872,6 +900,55 @@ pub fn resolve_export_dimensions(
     (out_w, out_h)
 }
 
+/// 4 档防顶部裁切视口定位档位（保护打字输入框与顶部标题栏/导航栏不被放大视口切出画外）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AntiTopCropTier {
+    /// 第 1 档 (`y_norm <= 0.12`)：标题栏/标签栏极顶部区域，强制贴顶 (`crop_y = 0`)。
+    TopBarLock,
+    /// 第 2 档 (`0.12 < y_norm <= 0.24`)：地址栏/搜索框上栏区域，施加 `0.10 * view_h` 上方留白偏置。
+    UpperToolbarGuard,
+    /// 第 3 档 (`0.24 < y_norm <= 0.36`)：表单上半屏区域，施加 `0.06 * view_h` 温和上方留白偏置。
+    UpperMidFormGuard,
+    /// 第 4 档 (`y_norm > 0.36`)：正文安全区，保证焦点周围上下至少 `18%` 内边距不被裁切。
+    StandardSafeMargin,
+}
+
+/// 根据焦点垂直归一化位置判定 4 档防顶部裁切等级，并计算修正后的安全垂直中心 `center_y`。
+pub fn resolve_anti_top_crop_center_y(
+    focus_y: f32,
+    src_h: f32,
+    zoom: f32,
+) -> (AntiTopCropTier, f32) {
+    let sh = src_h.max(2.0);
+    let safe_zoom = safe_clamp_f32(zoom, 1.0, 3.0);
+    let view_h = safe_clamp_f32(sh / safe_zoom, 2.0_f32.min(sh), sh);
+    let half_h = view_h * 0.5;
+    let fy = safe_clamp_f32(focus_y, 0.0, sh);
+    let y_norm = fy / sh;
+
+    let (tier, biased_cy) = if y_norm <= 0.12 {
+        (AntiTopCropTier::TopBarLock, half_h)
+    } else if y_norm <= 0.24 {
+        (AntiTopCropTier::UpperToolbarGuard, fy - view_h * 0.10)
+    } else if y_norm <= 0.36 {
+        (AntiTopCropTier::UpperMidFormGuard, fy - view_h * 0.06)
+    } else {
+        (AntiTopCropTier::StandardSafeMargin, fy)
+    };
+
+    let max_cy = (sh - half_h).max(half_h);
+    let mut cy = safe_clamp_f32(biased_cy, half_h, max_cy);
+    // 二次校验：无论在哪一档，必须确保原始焦点 `fy` 落于视口安全内侧 `[crop_y + 0.16*view_h, crop_y + 0.84*view_h]`
+    let margin = view_h * 0.16;
+    let min_cy_for_focus = fy - (half_h - margin);
+    let max_cy_for_focus = fy + (half_h - margin);
+    if min_cy_for_focus <= max_cy_for_focus {
+        cy = safe_clamp_f32(cy, min_cy_for_focus, max_cy_for_focus);
+    }
+    cy = safe_clamp_f32(cy, half_h, max_cy);
+    (tier, cy)
+}
+
 /// 演播室时间轴分析器（多段剪辑变速、自动运镜聚类与逐帧弹簧评估）。
 pub struct StudioTimelineAnalyzer;
 
@@ -1017,54 +1094,439 @@ impl StudioTimelineAnalyzer {
         }
     }
 
-    /// 基于点击事件聚类自动生成平滑缩放关键帧段（支持敏感度控制，保留极扁分辨率边界）。
-    pub fn build_auto_zoom_segments(
-        timeline: &StudioTimelineData,
-        default_zoom: f32,
-        sensitivity: f32,
-    ) -> Vec<StudioZoomSegment> {
-        let clamped_zoom = safe_clamp_f32(default_zoom, 1.0, 2.8);
-        let sens = safe_clamp_f32(sensitivity, 0.0, 1.0);
-        let sw = timeline.source_width.max(2) as f32;
-        let sh = timeline.source_height.max(2) as f32;
-        let dur_ms = timeline.duration_ms.max(1);
-        if timeline.click_events.is_empty() || clamped_zoom <= 1.02 {
-            return Vec::new();
-        }
-
-        let merge_gap_ms = (2200.0 - 900.0 * sens).round() as i64;
-        let hold_ms = (1500.0 + 700.0 * (1.0 - sens)).round() as i64;
-        let mut clicks = timeline.click_events.clone();
-        clicks.sort_by_key(|c| c.pts_ms);
-
-        let mut segments: Vec<StudioZoomSegment> = Vec::new();
-        for clk in clicks {
-            let fx = safe_clamp_f32(clk.x, 0.0, sw);
-            let fy = safe_clamp_f32(clk.y, 0.0, sh);
-            let start = (clk.pts_ms - 220).clamp(0, dur_ms);
-            let end = (clk.pts_ms + hold_ms).clamp(start + 1, dur_ms);
-            if let Some(last) = segments.last_mut()
-                && start <= last.end_ms + merge_gap_ms
-            {
-                last.end_ms = last.end_ms.max(end);
-                last.focus_x = (last.focus_x + fx) * 0.5;
-                last.focus_y = (last.focus_y + fy) * 0.5;
-                continue;
-            }
-            segments.push(StudioZoomSegment {
-                start_ms: start,
-                end_ms: end,
-                focus_x: fx,
-                focus_y: fy,
-                target_zoom: clamped_zoom,
-                enabled: true,
-                manual_inserted: false,
-            });
-        }
-        segments
+    /// 根据焦点垂直归一化位置判定 4 档防顶部裁切等级，并计算修正后的安全垂直中心 `center_y`。
+    pub fn resolve_anti_top_crop_center_y(
+        focus_y: f32,
+        src_h: f32,
+        zoom: f32,
+    ) -> (AntiTopCropTier, f32) {
+        resolve_anti_top_crop_center_y(focus_y, src_h, zoom)
     }
 
-    /// 预计算整条时间轴在目标帧率下的平滑光标与弹簧摄像机轨迹（严格免疫 `#556` 极扁分辨率）。
+/// 基于点击事件与打字焦点聚类自动生成平滑缩放关键帧段（支持 `typing_auto_zoom` + 4 档防顶部裁切）。
+pub fn build_auto_zoom_segments(
+    timeline: &StudioTimelineData,
+    default_zoom: f32,
+    sensitivity: f32,
+) -> Vec<StudioZoomSegment> {
+    Self::build_auto_zoom_segments_with_options(
+        timeline,
+        default_zoom,
+        !timeline.focus_events.is_empty(),
+        sensitivity,
+    )
+}
+
+/// 基于点击事件与可选 `focus_events`（打字自动运镜）聚类生成平滑缩放关键帧段，并施加 4 档防顶部裁切修正。
+pub fn build_auto_zoom_segments_with_options(
+    timeline: &StudioTimelineData,
+    default_zoom: f32,
+    include_typing_focus: bool,
+    sensitivity: f32,
+) -> Vec<StudioZoomSegment> {
+    #[derive(Clone, Copy)]
+    struct RawAnchor {
+        pts_ms: i64,
+        x: f32,
+        y: f32,
+        is_typing: bool,
+    }
+
+    let clamped_zoom = safe_clamp_f32(default_zoom, 1.0, 2.8);
+    let sens = safe_clamp_f32(sensitivity, 0.0, 1.0);
+    let sw = timeline.source_width.max(2) as f32;
+    let sh = timeline.source_height.max(2) as f32;
+    let max_focus_pts = if include_typing_focus {
+        timeline.focus_events.iter().map(|f| f.pts_ms).max().unwrap_or(0)
+    } else {
+        0
+    };
+    let max_click_pts = timeline.click_events.iter().map(|c| c.pts_ms).max().unwrap_or(0);
+    let dur_ms = timeline
+        .duration_ms
+        .max(max_click_pts + 1400)
+        .max(max_focus_pts + 1400)
+        .max(1);
+    if clamped_zoom <= 1.02 {
+        return Vec::new();
+    }
+
+    let mut anchors: Vec<RawAnchor> = Vec::with_capacity(
+        timeline.click_events.len()
+            + if include_typing_focus {
+                timeline.focus_events.len()
+            } else {
+                0
+            },
+    );
+    for clk in &timeline.click_events {
+        anchors.push(RawAnchor {
+            pts_ms: clk.pts_ms,
+            x: safe_clamp_f32(clk.x, 0.0, sw),
+            y: safe_clamp_f32(clk.y, 0.0, sh),
+            is_typing: false,
+        });
+    }
+    if include_typing_focus {
+        for foc in &timeline.focus_events {
+            anchors.push(RawAnchor {
+                pts_ms: foc.pts_ms,
+                x: safe_clamp_f32(foc.x, 0.0, sw),
+                y: safe_clamp_f32(foc.y, 0.0, sh),
+                is_typing: true,
+            });
+        }
+    }
+    if anchors.is_empty() {
+        return Vec::new();
+    }
+    anchors.sort_by_key(|a| a.pts_ms);
+
+    let merge_gap_ms = (2200.0 - 900.0 * sens).round() as i64;
+    let hold_ms = (1500.0 + 700.0 * (1.0 - sens)).round() as i64;
+    let lead_in_ms = (220.0 + 30.0 * (1.0 - sens)).round() as i64;
+
+    let mut segments: Vec<StudioZoomSegment> = Vec::new();
+    for anc in anchors {
+        let start = (anc.pts_ms - lead_in_ms).clamp(0, dur_ms);
+        let end = (anc.pts_ms + hold_ms).clamp(start + 1, dur_ms);
+        if let Some(last) = segments.last_mut() {
+            let dist = (anc.x - last.focus_x).hypot(anc.y - last.focus_y);
+            let same_zone = dist < sw * 0.28 && (anc.y - last.focus_y).abs() < sh * 0.26;
+            if start <= last.end_ms + merge_gap_ms && same_zone {
+                last.end_ms = last.end_ms.max(end);
+                if anc.is_typing {
+                    // 打字焦点高权重吸附，避免旧点击偏置把输入框拖出视口
+                    last.focus_x = last.focus_x * 0.25 + anc.x * 0.75;
+                    last.focus_y = last.focus_y * 0.25 + anc.y * 0.75;
+                } else {
+                    last.focus_x = (last.focus_x + anc.x) * 0.5;
+                    last.focus_y = (last.focus_y + anc.y) * 0.5;
+                }
+                continue;
+            }
+        }
+        segments.push(StudioZoomSegment {
+            start_ms: start,
+            end_ms: end,
+            focus_x: anc.x,
+            focus_y: anc.y,
+            target_zoom: clamped_zoom,
+            enabled: true,
+            manual_inserted: false,
+        });
+    }
+
+    // 应用 4 档防顶部裁切修正（保留原始 x，垂直中心按 4 档防护校正）
+    for seg in &mut segments {
+        let (_, safe_cy) = resolve_anti_top_crop_center_y(seg.focus_y, sh, seg.target_zoom);
+        seg.focus_y = safe_cy;
+    }
+    segments
+}
+
+/// 格式化毫秒为标准 SRT 时间码 (`HH:MM:SS,mmm`)。
+pub fn format_srt_timestamp(ms: i64) -> String {
+    let clamped = ms.max(0);
+    let hours = clamped / 3_600_000;
+    let mins = (clamped % 3_600_000) / 60_000;
+    let secs = (clamped % 60_000) / 1_000;
+    let millis = clamped % 1_000;
+    format!("{hours:02}:{mins:02}:{secs:02},{millis:03}")
+}
+
+/// 将源时间轴字幕按 `cut_segments` 裁剪与变速映射到成片时间轴，并生成标准 `.srt` 文本。
+pub fn format_srt_content(
+    captions: &[StudioCaptionSegment],
+    cuts: &[StudioCutSegment],
+) -> String {
+    let max_cap_end = captions.iter().map(|c| c.end_ms).max().unwrap_or(0);
+    let max_cut_end = cuts.iter().map(|c| c.end_ms + 1000).max().unwrap_or(0);
+    let total_ms = max_cap_end.max(max_cut_end).max(1);
+    let temp_tl = StudioTimelineData {
+        duration_ms: total_ms,
+        cut_segments: cuts.to_vec(),
+        ..Default::default()
+    };
+    let clips = Self::build_effective_video_clips(&temp_tl);
+
+    let mut out = String::new();
+    let mut seq = 1usize;
+    for seg in captions {
+        if seg.text.trim().is_empty() || seg.end_ms <= seg.start_ms {
+            continue;
+        }
+        let mut min_kept: Option<i64> = None;
+        let mut max_kept: Option<i64> = None;
+        for clip in &clips {
+            let ov_s = seg.start_ms.max(clip.src_start_ms);
+            let ov_e = seg.end_ms.min(clip.src_end_ms);
+            if ov_e > ov_s
+                && let (Some(ks), Some(ke)) = (
+                    Self::map_source_to_kept_ms(&clips, ov_s),
+                    Self::map_source_to_kept_ms(&clips, ov_e),
+                )
+            {
+                min_kept = Some(min_kept.map_or(ks, |m| m.min(ks)));
+                max_kept = Some(max_kept.map_or(ke, |m| m.max(ke)));
+            }
+        }
+        let (Some(mapped_start), Some(mapped_end)) = (min_kept, max_kept) else {
+            continue;
+        };
+        // 完全落在被剪除片段内或有效时长不足 80ms 的字幕自动剥离
+        if mapped_end <= mapped_start + 80 {
+            continue;
+        }
+        out.push_str(&format!(
+            "{seq}\r\n{} --> {}\r\n{}\r\n\r\n",
+            Self::format_srt_timestamp(mapped_start),
+            Self::format_srt_timestamp(mapped_end),
+            seg.text.trim()
+        ));
+        seq += 1;
+    }
+    out
+}
+
+/// 写出带 UTF-8 BOM 的时间轴裁剪对齐 `.srt` 侧车文件（原位原子落盘）。
+pub fn export_srt_file(
+    srt_path: &std::path::Path,
+    captions: &[StudioCaptionSegment],
+    cuts: &[StudioCutSegment],
+) -> bool {
+    if srt_path.as_os_str().is_empty() || captions.is_empty() {
+        return false;
+    }
+    let content = Self::format_srt_content(captions, cuts);
+    if content.is_empty() {
+        return false;
+    }
+    if let Some(parent) = srt_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut bytes = Vec::with_capacity(3 + content.len());
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(content.as_bytes());
+    let tmp = srt_path.with_extension("srt.tmp");
+    if std::fs::write(&tmp, &bytes).is_err() {
+        return false;
+    }
+    if std::fs::rename(&tmp, srt_path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return std::fs::write(srt_path, &bytes).is_ok();
+    }
+    true
+}
+
+/// 离线语音活动检测（VAD）：基于音频 PCM RMS 能量包络切分语音活跃时间窗 `(start_ms, end_ms)`。
+/// 仅用于真实 ASR 切段，严禁向时间轴插入 `[Voice #N]` 等假占位字幕文案。
+pub fn detect_voice_activity_windows_from_audio(
+    samples_f32: &[f32],
+    sample_rate: u32,
+    channels: u16,
+    duration_ms: i64,
+) -> Vec<(i64, i64)> {
+    let ch = (channels as usize).max(1);
+    let sr = sample_rate.max(8_000) as usize;
+    let total_frames = samples_f32.len() / ch;
+    if total_frames == 0 || duration_ms <= 0 {
+        return Vec::new();
+    }
+    // 按 50ms 能量窗计算 RMS
+    let win_frames = (sr / 20).max(1);
+    let mut peaks = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < total_frames {
+        let end = (cursor + win_frames).min(total_frames);
+        let mut sum_sq = 0.0f64;
+        let mut count = 0usize;
+        for f in cursor..end {
+            for c in 0..ch {
+                let s = samples_f32[f * ch + c] as f64;
+                if s.is_finite() {
+                    sum_sq += s * s;
+                    count += 1;
+                }
+            }
+        }
+        let rms = if count > 0 {
+            (sum_sq / (count as f64)).sqrt() as f32
+        } else {
+            0.0
+        };
+        peaks.push(rms.clamp(0.0, 1.0));
+        cursor = end;
+    }
+    Self::detect_voice_activity_windows_from_peaks(&peaks, duration_ms)
+}
+
+/// 基于波形能量包络切分离线语音活动时间窗 `(start_ms, end_ms)`（纯静音返回空向量，绝不伪造字幕）。
+pub fn detect_voice_activity_windows_from_peaks(
+    peaks: &[f32],
+    duration_ms: i64,
+) -> Vec<(i64, i64)> {
+    if peaks.is_empty() || duration_ms <= 180 {
+        return Vec::new();
+    }
+    let bucket_ms = (duration_ms as f64) / (peaks.len() as f64);
+    let active_threshold = 0.035f32;
+    let merge_gap_ms = 350i64;
+    let min_seg_ms = 180i64;
+    let max_seg_ms = 4_500i64;
+
+    let mut raw_ranges: Vec<(i64, i64)> = Vec::new();
+    let mut cur_start: Option<i64> = None;
+    for (idx, &p) in peaks.iter().enumerate() {
+        let s_ms = ((idx as f64) * bucket_ms).round() as i64;
+        let e_ms = (((idx + 1) as f64) * bucket_ms).round() as i64;
+        if p.is_finite() && p >= active_threshold {
+            if let Some(last) = raw_ranges.last_mut()
+                && cur_start.is_none()
+                && s_ms - last.1 <= merge_gap_ms
+            {
+                cur_start = Some(last.0);
+                raw_ranges.pop();
+            } else if cur_start.is_none() {
+                cur_start = Some(s_ms);
+            }
+        } else if let Some(st) = cur_start.take() {
+            let prev_end = s_ms.max(st);
+            if prev_end - st >= min_seg_ms {
+                raw_ranges.push((st, prev_end));
+            }
+        }
+        if idx + 1 == peaks.len()
+            && let Some(st) = cur_start.take()
+            && e_ms - st >= min_seg_ms
+        {
+            raw_ranges.push((st, e_ms));
+        }
+    }
+
+    let mut out = Vec::new();
+    for (st, en) in raw_ranges {
+        let mut s = st;
+        while s < en {
+            let seg_end = (s + max_seg_ms).min(en);
+            if seg_end - s >= min_seg_ms {
+                out.push((s, seg_end));
+            }
+            s = seg_end;
+        }
+    }
+    out
+}
+
+    /// 基于全片波形桶分布自动识别三类声学场景（风扇底噪 / 重度压限背景音乐 / 抑扬顿挫人声讲解），
+    /// 生成雕刻山峦波形包络参数（1:1 对齐 `v1.7.25` `StudioTimelineAnalyzer::AnalyzeWaveformProfile`）。
+    pub fn analyze_waveform_profile(peaks: &[f32]) -> StudioWaveformEnvelopeConfig {
+        let mut cfg = StudioWaveformEnvelopeConfig::default();
+        if peaks.is_empty() {
+            return cfg;
+        }
+        let mut active: Vec<f32> = Vec::with_capacity(peaks.len());
+        for &raw in peaks {
+            if raw.is_finite() {
+                let v = raw.clamp(0.0, 1.0);
+                if v >= 0.014 {
+                    active.push(v);
+                }
+            }
+        }
+        if active.is_empty() {
+            return cfg;
+        }
+        active.sort_by(|a, b| a.total_cmp(b));
+        let n = active.len();
+        let idx12 = (((n - 1) as f64) * 0.12).floor() as usize;
+        let idx98 = (((n - 1) as f64) * 0.98).floor() as usize;
+        let act_p12 = active[idx12.min(n - 1)];
+        let act_p98 = active[idx98.min(n - 1)];
+        if act_p98 < 0.014 {
+            return cfg;
+        }
+
+        cfg.has_audio = true;
+        // 情况 1：全程微弱恒定风扇/电流底噪（峰值低且动态极窄）
+        if act_p98 < 0.115 && (act_p98 - act_p12) < 0.022 {
+            cfg.noise_floor = act_p12 * 0.88;
+            cfg.active_pedestal = cfg.noise_floor;
+            cfg.reference_peak = (act_p98 * 5.0).max(0.38);
+            cfg.gamma = 1.15;
+            return cfg;
+        }
+        // 情况 2：重度压限背景音乐（高基底且峰值比紧凑）
+        if act_p12 > 0.13 && act_p12 / act_p98.max(0.05) > 0.40 {
+            cfg.noise_floor = 0.012;
+            cfg.active_pedestal = act_p12 * 0.80;
+            cfg.reference_peak = act_p98.max(cfg.active_pedestal + 0.10);
+            cfg.gamma = 1.35;
+            return cfg;
+        }
+        // 情况 3：抑扬顿挫人声讲解 / 常规混合音轨
+        cfg.noise_floor = safe_clamp_f32(act_p12 * 0.55, 0.008, (act_p98 * 0.24).max(0.008));
+        cfg.active_pedestal = cfg.noise_floor;
+        cfg.reference_peak = act_p98.max(cfg.noise_floor + 0.12);
+        cfg.gamma = 0.92;
+        cfg
+    }
+
+    /// 采样指定源时间区间 `[start_ms, end_ms]` 的雕刻波形单列 `(body_rms, peak_crest)`，范围 `[0.0, 1.0]`。
+    pub fn sample_sculpted_waveform_column(
+        peaks: &[f32],
+        total_duration_ms: i64,
+        start_ms: i64,
+        end_ms: i64,
+        profile: &StudioWaveformEnvelopeConfig,
+    ) -> (f32, f32) {
+        if !profile.has_audio || peaks.is_empty() || total_duration_ms <= 0 {
+            return (0.0, 0.0);
+        }
+        let n = peaks.len();
+        let dur_f = total_duration_ms as f64;
+        let s_ratio = safe_clamp_f64((start_ms as f64) / dur_f, 0.0, 1.0);
+        let e_ratio = safe_clamp_f64((end_ms.max(start_ms) as f64) / dur_f, s_ratio, 1.0);
+        let i0 = ((s_ratio * (n as f64)).floor() as usize).min(n - 1);
+        let end_idx = ((e_ratio * (n as f64)).floor() as usize).clamp(i0, n - 1);
+
+        let mut max_val = 0.0f32;
+        let mut sum_sq = 0.0f64;
+        let mut count = 0usize;
+        for &raw in &peaks[i0..=end_idx] {
+            let v = if raw.is_finite() { raw.clamp(0.0, 1.0) } else { 0.0 };
+            if v > max_val {
+                max_val = v;
+            }
+            sum_sq += (v as f64) * (v as f64);
+            count += 1;
+        }
+        if count == 0 || max_val <= profile.noise_floor + 0.004 {
+            return (0.0, 0.0);
+        }
+
+        let rms_val = (sum_sq / (count as f64)).sqrt() as f32;
+        let compressed_music = profile.active_pedestal > profile.noise_floor + 0.02;
+        let span = (profile.reference_peak - profile.active_pedestal).max(0.10);
+
+        let norm_body = safe_clamp_f32((rms_val - profile.active_pedestal) / span, 0.0, 1.0);
+        let mut body = norm_body.powf(profile.gamma.max(0.3));
+        if compressed_music {
+            body = safe_clamp_f32(0.10 + 0.90 * body, 0.09, 1.0);
+        }
+
+        let norm_peak = safe_clamp_f32((max_val - profile.active_pedestal) / span, 0.0, 1.0);
+        let mut cand_crest = norm_peak.powf((profile.gamma * 0.82).max(0.85));
+        if compressed_music {
+            cand_crest = safe_clamp_f32(0.16 + 0.84 * cand_crest, 0.14, 1.0);
+        }
+        let peak = cand_crest.min(body + 0.26).max(body).clamp(0.0, 1.0);
+        (body.clamp(0.0, 1.0), peak)
+    }
+
+    /// 预计算整条时间轴在目标帧率下的平滑光标与弹簧摄像机轨迹（1:1 对齐 `v1.7.25:StudioTimeline.cpp`，严格免疫 `#556` 极扁分辨率）。
     pub fn bake_evaluated_frames(
         timeline: &StudioTimelineData,
         config: &StudioRenderConfig,
@@ -1075,76 +1537,389 @@ impl StudioTimelineAnalyzer {
         let sh = timeline.source_height.max(2);
         let sw_f = sw as f32;
         let sh_f = sh as f32;
+        let center_default_x = sw_f * 0.5;
+        let center_default_y = sh_f * 0.5;
         let dur_ms = timeline.duration_ms.max(1);
         let frame_step_ms = (1000.0 / (safe_fps as f64)).max(1.0);
         let frame_count = ((dur_ms as f64) / frame_step_ms).ceil().max(1.0) as usize;
         let dt_sec = 1.0 / (safe_fps as f64);
 
+        // 电影级无级节奏映射：出镜比进镜柔缓 22%，让观众眼睛拥有从容回神缓冲
         let pacing = safe_clamp_f32(config.zoom_pacing, 0.0, 1.0) as f64;
-        let omega = 4.5 + 7.0 * pacing;
+        let omega_zoom_in = 2.6 + pacing * 4.8;
+        let omega_zoom_out = omega_zoom_in * 0.78;
+        let omega_pan = 3.0 + pacing * 4.6;
+        let omega_tilt = 2.4 + pacing * 3.6;
 
-        let mut spring_zoom = CriticallyDampedSpring1D::new(omega);
-        let mut spring_cx = CriticallyDampedSpring1D::new(omega);
-        let mut spring_cy = CriticallyDampedSpring1D::new(omega);
+        // 8 路非对称临界阻尼弹簧
+        let mut spring_zoom = CriticallyDampedSpring1D::new(omega_zoom_in);
+        let mut spring_cx = CriticallyDampedSpring1D::new(omega_pan);
+        let mut spring_cy = CriticallyDampedSpring1D::new(omega_pan);
+        let mut spring_yaw = CriticallyDampedSpring1D::new(omega_tilt);
+        let mut spring_pitch = CriticallyDampedSpring1D::new(omega_tilt);
+        let mut spring_spot_alpha = CriticallyDampedSpring1D::new(omega_zoom_in);
+        let mut spring_spot_x = CriticallyDampedSpring1D::new(omega_pan);
+        let mut spring_spot_y = CriticallyDampedSpring1D::new(omega_pan);
         spring_zoom.reset(1.0, 0.0);
-        spring_cx.reset((sw_f * 0.5) as f64, 0.0);
-        spring_cy.reset((sh_f * 0.5) as f64, 0.0);
+        spring_cx.reset(center_default_x as f64, 0.0);
+        spring_cy.reset(center_default_y as f64, 0.0);
+        spring_yaw.reset(0.0, 0.0);
+        spring_pitch.reset(0.0, 0.0);
+        spring_spot_alpha.reset(0.0, 0.0);
+        spring_spot_x.reset(center_default_x as f64, 0.0);
+        spring_spot_y.reset(center_default_y as f64, 0.0);
 
-        let mut filter_x = OneEuroFilter1D::default();
-        let mut filter_y = OneEuroFilter1D::default();
+        // 高响应低相位滞后参数 (minCutoff=3.6Hz, beta=0.140)
+        let mut filter_x = OneEuroFilter1D::new(3.60, 0.140, 1.0);
+        let mut filter_y = OneEuroFilter1D::new(3.60, 0.140, 1.0);
+
+        // 确保点击与打字焦点事件单调有序，支持 O(F + C) 游标推进
+        let clicks_sorted: std::borrow::Cow<'_, [StudioClickEvent]> = if timeline
+            .click_events
+            .windows(2)
+            .all(|w| w[0].pts_ms <= w[1].pts_ms)
+        {
+            std::borrow::Cow::Borrowed(&timeline.click_events)
+        } else {
+            let mut copy = timeline.click_events.clone();
+            copy.sort_by_key(|c| c.pts_ms);
+            std::borrow::Cow::Owned(copy)
+        };
+        let focus_sorted: std::borrow::Cow<'_, [StudioFocusEvent]> = if timeline
+            .focus_events
+            .windows(2)
+            .all(|w| w[0].pts_ms <= w[1].pts_ms)
+        {
+            std::borrow::Cow::Borrowed(&timeline.focus_events)
+        } else {
+            let mut copy = timeline.focus_events.clone();
+            copy.sort_by_key(|f| f.pts_ms);
+            std::borrow::Cow::Owned(copy)
+        };
+
+        let mut click_snap_cursor = 0usize;
+        let mut click_zoom_cursor = 0usize;
+        let mut focus_zoom_cursor = 0usize;
+        let mut click_ripple_cursor = 0usize;
+        let mut caption_cursor = 0usize;
 
         let mut out = Vec::with_capacity(frame_count);
         for idx in 0..frame_count {
-            let pts_ms = ((idx as f64) * frame_step_ms).round() as i64;
-            let ts_sec = (pts_ms as f64) * 0.001;
+            let ts_sec = (idx as f64) * dt_sec;
+            let pts_ms = (ts_sec * 1000.0).round() as i64;
 
-            // 光标采样与 One-Euro 滤波
+            // 1. 光标采样、One-Euro 滤波与 Click-Snap 磁吸收敛
             let (raw_cx, raw_cy, cursor_kind) = sample_cursor_at(timeline, pts_ms, sw_f, sh_f);
             let (smooth_cx, smooth_cy) = if config.smooth_cursor_enabled {
+                let mut sx = filter_x.filter(raw_cx as f64, ts_sec) as f32;
+                let mut sy = filter_y.filter(raw_cy as f64, ts_sec) as f32;
+                while click_snap_cursor < clicks_sorted.len()
+                    && clicks_sorted[click_snap_cursor].pts_ms < pts_ms - 135
+                {
+                    click_snap_cursor += 1;
+                }
+                let mut best_snap_w = 0.0_f32;
+                let mut snap_target_x = sx;
+                let mut snap_target_y = sy;
+                for clk in &clicks_sorted[click_snap_cursor..] {
+                    if clk.pts_ms > pts_ms + 75 {
+                        break;
+                    }
+                    let dt_ms = pts_ms - clk.pts_ms;
+                    if (-75..=135).contains(&dt_ms) {
+                        let w = if (-18..=45).contains(&dt_ms) {
+                            1.0
+                        } else if dt_ms < -18 {
+                            let u = (dt_ms + 75) as f32 / 57.0;
+                            0.5 - 0.5 * (u * std::f32::consts::PI).cos()
+                        } else {
+                            let u = (135 - dt_ms) as f32 / 90.0;
+                            0.5 - 0.5 * (u * std::f32::consts::PI).cos()
+                        };
+                        if w > best_snap_w {
+                            best_snap_w = w;
+                            snap_target_x = safe_clamp_f32(clk.x, 0.0, sw_f);
+                            snap_target_y = safe_clamp_f32(clk.y, 0.0, sh_f);
+                        }
+                    }
+                }
+                if best_snap_w > 0.001 {
+                    sx += (snap_target_x - sx) * best_snap_w;
+                    sy += (snap_target_y - sy) * best_snap_w;
+                    if best_snap_w >= 0.999 {
+                        filter_x.snap_to(snap_target_x as f64, ts_sec);
+                        filter_y.snap_to(snap_target_y as f64, ts_sec);
+                    }
+                }
                 (
-                    safe_clamp_f32(filter_x.filter(raw_cx as f64, ts_sec) as f32, 0.0, sw_f),
-                    safe_clamp_f32(filter_y.filter(raw_cy as f64, ts_sec) as f32, 0.0, sh_f),
+                    safe_clamp_f32(sx, 0.0, sw_f),
+                    safe_clamp_f32(sy, 0.0, sh_f),
                 )
             } else {
                 (raw_cx, raw_cy)
             };
 
-            // 自动缩放目标查询
-            let mut desired_zoom = 1.0_f64;
-            let mut desired_cx = (sw_f * 0.5) as f64;
-            let mut desired_cy = (sh_f * 0.5) as f64;
-            let mut spotlight_alpha = 0.0_f32;
+            // 2. 自动缩放、三脚架锁镜 84%/56% 舒适区与 Motion3D 电影微倾计算
+            let mut desired_zoom = 1.0_f32;
+            let mut desired_cx = center_default_x;
+            let mut desired_cy = center_default_y;
+            let mut desired_yaw_deg = 0.0_f32;
+            let mut desired_pitch_deg = 0.0_f32;
+            let mut desired_spot_alpha = 0.0_f32;
+            let mut desired_spot_x = center_default_x;
+            let mut desired_spot_y = center_default_y;
 
-            if config.auto_zoom_enabled && config.zoom_mode != StudioZoomMode::None {
-                for seg in &timeline.zoom_segments {
-                    if seg.enabled && pts_ms >= seg.start_ms && pts_ms <= seg.end_ms {
-                        desired_zoom = safe_clamp_f32(seg.target_zoom, 1.0, 2.8) as f64;
-                        desired_cx = safe_clamp_f32(seg.focus_x, 0.0, sw_f) as f64;
-                        desired_cy = safe_clamp_f32(seg.focus_y, 0.0, sh_f) as f64;
-                        spotlight_alpha = safe_clamp_f32(config.focus_spotlight_dim, 0.0, 0.65);
-                        break;
+            if config.auto_zoom_enabled && config.zoom_mode != StudioZoomMode::None
+                && let Some(active_seg) = timeline
+                    .zoom_segments
+                    .iter()
+                    .find(|seg| seg.enabled && pts_ms >= seg.start_ms && pts_ms <= seg.end_ms)
+            {
+                let raw_target = if active_seg.manual_inserted {
+                    active_seg.target_zoom
+                } else {
+                    config.default_zoom_factor
+                };
+                desired_zoom = safe_clamp_f32(raw_target, 1.0, 2.8);
+                desired_spot_alpha = safe_clamp_f32(config.focus_spotlight_dim, 0.0, 0.65);
+
+                let mut ref_x = safe_clamp_f32(active_seg.focus_x, 0.0, sw_f);
+                let mut ref_y = safe_clamp_f32(active_seg.focus_y, 0.0, sh_f);
+                let mut has_live_intent = false;
+                let mut live_intent_x = ref_x;
+                let mut live_intent_y = ref_y;
+                let mut live_intent_pts = -1_i64;
+
+                if !active_seg.manual_inserted {
+                    while click_zoom_cursor < clicks_sorted.len()
+                        && clicks_sorted[click_zoom_cursor].pts_ms < active_seg.start_ms
+                    {
+                        click_zoom_cursor += 1;
+                    }
+                    while click_zoom_cursor > 0
+                        && clicks_sorted[click_zoom_cursor - 1].pts_ms >= active_seg.start_ms
+                    {
+                        click_zoom_cursor -= 1;
+                    }
+                    for clk in &clicks_sorted[click_zoom_cursor..] {
+                        if clk.pts_ms > pts_ms + 180 {
+                            break;
+                        }
+                        if clk.pts_ms >= active_seg.start_ms && clk.pts_ms >= live_intent_pts {
+                            live_intent_pts = clk.pts_ms;
+                            live_intent_x = safe_clamp_f32(clk.x, 0.0, sw_f);
+                            live_intent_y = safe_clamp_f32(clk.y, 0.0, sh_f);
+                            has_live_intent = true;
+                        }
+                    }
+
+                    while focus_zoom_cursor < focus_sorted.len()
+                        && focus_sorted[focus_zoom_cursor].pts_ms < active_seg.start_ms
+                    {
+                        focus_zoom_cursor += 1;
+                    }
+                    while focus_zoom_cursor > 0
+                        && focus_sorted[focus_zoom_cursor - 1].pts_ms >= active_seg.start_ms
+                    {
+                        focus_zoom_cursor -= 1;
+                    }
+                    for foc in &focus_sorted[focus_zoom_cursor..] {
+                        if foc.pts_ms > pts_ms + 120 {
+                            break;
+                        }
+                        if foc.pts_ms >= active_seg.start_ms && foc.pts_ms >= live_intent_pts {
+                            live_intent_pts = foc.pts_ms;
+                            live_intent_x = safe_clamp_f32(foc.x, 0.0, sw_f);
+                            live_intent_y = safe_clamp_f32(foc.y, 0.0, sh_f);
+                            has_live_intent = true;
+                        }
+                    }
+                }
+
+                let view_half_w = (sw_f / desired_zoom.max(1.0)) * 0.5;
+                let view_half_h = (sh_f / desired_zoom.max(1.0)) * 0.5;
+
+                if !active_seg.manual_inserted && has_live_intent {
+                    if !config.lock_camera_while_zoomed {
+                        ref_x = live_intent_x;
+                        ref_y = live_intent_y;
+                    } else if (live_intent_x - ref_x).abs() > view_half_w * 0.56
+                        || (live_intent_y - ref_y).abs() > view_half_h * 0.56
+                    {
+                        // 锁镜 56% 舒适区：仅当新点击或打字焦点离开中心 56% 舒适区时平滑迁移机位
+                        ref_x = live_intent_x;
+                        ref_y = live_intent_y;
+                    }
+                }
+
+                let mut anchor_focus_x = ref_x;
+                let mut anchor_focus_y = ref_y;
+                if !active_seg.manual_inserted {
+                    if config.lock_camera_while_zoomed {
+                        // 三脚架锁镜 84% 死区防微晃；大幅甩出视口外时轻柔保底补位 (0.45)
+                        let guard_x = view_half_w * 0.84;
+                        let guard_y = view_half_h * 0.84;
+                        if (smooth_cx - anchor_focus_x).abs() > guard_x {
+                            let sign = if smooth_cx > anchor_focus_x { 1.0 } else { -1.0 };
+                            anchor_focus_x += ((smooth_cx - anchor_focus_x).abs() - guard_x) * 0.45 * sign;
+                        }
+                        if (smooth_cy - anchor_focus_y).abs() > guard_y {
+                            let sign = if smooth_cy > anchor_focus_y { 1.0 } else { -1.0 };
+                            anchor_focus_y += ((smooth_cy - anchor_focus_y).abs() - guard_y) * 0.45 * sign;
+                        }
+                    } else {
+                        // 非锁镜舒适区：视口中心 38% 范围内不牵引镜头，超出时温和牵引
+                        let dead_x = view_half_w * 0.38;
+                        let dead_y = view_half_h * 0.38;
+                        if (smooth_cx - anchor_focus_x).abs() > dead_x {
+                            let sign = if smooth_cx > anchor_focus_x { 1.0 } else { -1.0 };
+                            anchor_focus_x += ((smooth_cx - anchor_focus_x).abs() - dead_x) * sign;
+                        }
+                        if (smooth_cy - anchor_focus_y).abs() > dead_y {
+                            let sign = if smooth_cy > anchor_focus_y { 1.0 } else { -1.0 };
+                            anchor_focus_y += ((smooth_cy - anchor_focus_y).abs() - dead_y) * sign;
+                        }
+                    }
+                    let (_, safe_cy) = Self::resolve_anti_top_crop_center_y(anchor_focus_y, sh_f, desired_zoom);
+                    anchor_focus_y = safe_cy;
+                }
+
+                desired_spot_x = safe_clamp_f32(anchor_focus_x, 0.0, sw_f);
+                desired_spot_y = safe_clamp_f32(anchor_focus_y, 0.0, sh_f);
+
+                desired_cx = safe_clamp_f32(anchor_focus_x, view_half_w, (sw_f - view_half_w).max(view_half_w));
+                desired_cy = safe_clamp_f32(anchor_focus_y, view_half_h, (sh_f - view_half_h).max(view_half_h));
+
+                // 硬性数学防裁切护栏：确保实时打字/点击锚点始终位于视口内侧至少 16% 边距处
+                if !active_seg.manual_inserted && has_live_intent && desired_zoom > 1.02 {
+                    let max_offset_x = view_half_w * 0.68;
+                    let max_offset_y = view_half_h * 0.68;
+                    desired_cx = safe_clamp_f32(desired_cx, live_intent_x - max_offset_x, live_intent_x + max_offset_x);
+                    desired_cy = safe_clamp_f32(desired_cy, live_intent_y - max_offset_y, live_intent_y + max_offset_y);
+                    desired_cx = safe_clamp_f32(desired_cx, view_half_w, (sw_f - view_half_w).max(view_half_w));
+                    desired_cy = safe_clamp_f32(desired_cy, view_half_h, (sh_f - view_half_h).max(view_half_h));
+                }
+
+                if config.zoom_mode == StudioZoomMode::Motion3D && desired_zoom > 1.02 {
+                    let norm_dx = safe_clamp_f32((anchor_focus_x - center_default_x) / (sw_f * 0.45).max(1.0), -1.0, 1.0);
+                    let norm_dy = safe_clamp_f32((anchor_focus_y - center_default_y) / (sh_f * 0.45).max(1.0), -1.0, 1.0);
+                    if norm_dx.abs() < 0.14 && norm_dy.abs() < 0.14 {
+                        desired_yaw_deg = 3.4;
+                        desired_pitch_deg = -1.6;
+                    } else {
+                        desired_yaw_deg = safe_clamp_f32(-norm_dx * 6.0, -8.0, 8.0);
+                        desired_pitch_deg = safe_clamp_f32(norm_dy * 4.0, -6.0, 6.0);
                     }
                 }
             }
 
-            let z = safe_clamp_f32(spring_zoom.step(desired_zoom, dt_sec) as f32, 1.0, 3.0);
-            let cx = spring_cx.step(desired_cx, dt_sec) as f32;
-            let cy = spring_cy.step(desired_cy, dt_sec) as f32;
+            // 3. 8 路非对称临界阻尼弹簧步进
+            spring_zoom.omega = if (desired_zoom as f64) >= spring_zoom.pos {
+                omega_zoom_in
+            } else {
+                omega_zoom_out
+            };
+            spring_spot_alpha.omega = if (desired_spot_alpha as f64) >= spring_spot_alpha.pos {
+                omega_zoom_in
+            } else {
+                omega_zoom_out
+            };
 
-            let mut camera = resolve_safe_studio_crop_rect(sw, sh, cx, cy, z);
-            if config.zoom_mode == StudioZoomMode::Motion3D && z > 1.05 {
-                let norm_dx = safe_clamp_f32((cx - sw_f * 0.5) / (sw_f * 0.45).max(1.0), -1.0, 1.0);
-                let norm_dy = safe_clamp_f32((cy - sh_f * 0.5) / (sh_f * 0.45).max(1.0), -1.0, 1.0);
-                camera.tilt_yaw_deg = norm_dx * 6.0;
-                camera.tilt_pitch_deg = -norm_dy * 4.5;
+            let cur_zoom = if idx == 0 {
+                1.0
+            } else {
+                safe_clamp_f32(spring_zoom.step(desired_zoom as f64, dt_sec) as f32, 1.0, 3.0)
+            };
+            let cur_cx = if idx == 0 {
+                center_default_x
+            } else {
+                spring_cx.step(desired_cx as f64, dt_sec) as f32
+            };
+            let cur_cy = if idx == 0 {
+                center_default_y
+            } else {
+                spring_cy.step(desired_cy as f64, dt_sec) as f32
+            };
+            let cur_yaw = if idx == 0 {
+                0.0
+            } else {
+                safe_clamp_f32(spring_yaw.step(desired_yaw_deg as f64, dt_sec) as f32, -8.0, 8.0)
+            };
+            let cur_pitch = if idx == 0 {
+                0.0
+            } else {
+                safe_clamp_f32(spring_pitch.step(desired_pitch_deg as f64, dt_sec) as f32, -6.0, 6.0)
+            };
+            let cur_spot_alpha = if idx == 0 {
+                0.0
+            } else {
+                safe_clamp_f32(spring_spot_alpha.step(desired_spot_alpha as f64, dt_sec) as f32, 0.0, 0.65)
+            };
+            let cur_spot_x = if idx == 0 {
+                center_default_x
+            } else {
+                safe_clamp_f32(spring_spot_x.step(desired_spot_x as f64, dt_sec) as f32, 0.0, sw_f)
+            };
+            let cur_spot_y = if idx == 0 {
+                center_default_y
+            } else {
+                safe_clamp_f32(spring_spot_y.step(desired_spot_y as f64, dt_sec) as f32, 0.0, sh_f)
+            };
+
+            let mut camera = resolve_safe_studio_crop_rect(sw, sh, cur_cx, cur_cy, cur_zoom);
+            camera.tilt_yaw_deg = if cur_yaw.abs() > 0.03 { cur_yaw } else { 0.0 };
+            camera.tilt_pitch_deg = if cur_pitch.abs() > 0.03 { cur_pitch } else { 0.0 };
+
+            let spot_zoom_blend = safe_clamp_f32((cur_zoom - 1.0) / 0.6, 0.0, 1.0);
+            let spot_half_w = (0.30 * (1.0 - spot_zoom_blend) + 0.42 * spot_zoom_blend) * camera.crop_w;
+            let spot_half_h = (0.32 * (1.0 - spot_zoom_blend) + 0.44 * spot_zoom_blend) * camera.crop_h;
+
+            // 4. 二阶物理触感按压 (Tactile Squish + Micro-Tilt)
+            let mut click_scale = 1.0_f32;
+            let mut click_tilt_deg = 0.0_f32;
+            const TACTILE_DURATION_MS: i64 = 260;
+            while click_ripple_cursor < clicks_sorted.len()
+                && clicks_sorted[click_ripple_cursor].pts_ms < pts_ms - TACTILE_DURATION_MS
+            {
+                click_ripple_cursor += 1;
+            }
+            for clk in &clicks_sorted[click_ripple_cursor..] {
+                if clk.pts_ms > pts_ms {
+                    break;
+                }
+                let elapsed = pts_ms - clk.pts_ms;
+                if (0..=TACTILE_DURATION_MS).contains(&elapsed) {
+                    let u = (elapsed as f32) / (TACTILE_DURATION_MS as f32);
+                    if u <= 0.24 {
+                        let k = u / 0.24;
+                        let inv = 1.0 - k;
+                        let ease_down = 1.0 - inv * inv * inv;
+                        click_scale = 1.0 - 0.21 * ease_down;
+                        click_tilt_deg = -3.4 * ease_down;
+                    } else {
+                        let k = (u - 0.24) / 0.76;
+                        click_scale = 1.0 - 0.21 * (-5.2 * k).exp() * (4.4 * k).cos();
+                        click_tilt_deg = -3.4 * (-6.0 * k).exp() * (3.2 * k).cos();
+                    }
+                }
             }
 
-            let active_caption = timeline
-                .captions
-                .iter()
-                .find(|c| pts_ms >= c.start_ms && pts_ms <= c.end_ms)
-                .map(|c| c.text.clone())
-                .unwrap_or_default();
+            // 5. 字幕匹配
+            let active_caption = if config.auto_captions_enabled && !timeline.captions.is_empty() {
+                while caption_cursor + 1 < timeline.captions.len()
+                    && timeline.captions[caption_cursor].end_ms < pts_ms
+                {
+                    caption_cursor += 1;
+                }
+                timeline.captions[caption_cursor..]
+                    .iter()
+                    .take_while(|c| c.start_ms <= pts_ms)
+                    .find(|c| pts_ms >= c.start_ms && pts_ms <= c.end_ms)
+                    .map(|c| c.text.clone())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
 
             out.push(StudioEvaluatedFrame {
                 pts_ms,
@@ -1154,8 +1929,14 @@ impl StudioTimelineAnalyzer {
                 smooth_cursor_x: smooth_cx,
                 smooth_cursor_y: smooth_cy,
                 cursor_kind,
-                spotlight_alpha,
+                spotlight_alpha: if cur_spot_alpha > 0.003 { cur_spot_alpha } else { 0.0 },
                 active_caption,
+                click_scale,
+                click_tilt_deg,
+                spotlight_center_x: cur_spot_x,
+                spotlight_center_y: cur_spot_y,
+                spotlight_half_w: spot_half_w,
+                spotlight_half_h: spot_half_h,
             });
         }
         out
@@ -1370,45 +2151,5 @@ pub fn estimate_export_size_bytes(
 }
 
 #[cfg(test)]
-mod contract_tests {
-    use super::*;
-
-    #[test]
-    fn kept_time_bidirectional_mapping_and_magnetic_snap_work() {
-        let clips = vec![
-            StudioVideoClip { src_start_ms: 0, src_end_ms: 2000, speed: 1.0 },
-            StudioVideoClip { src_start_ms: 4000, src_end_ms: 8000, speed: 2.0 },
-        ];
-        assert_eq!(StudioTimelineAnalyzer::total_kept_duration_ms(&clips), 4000);
-        assert_eq!(StudioTimelineAnalyzer::map_source_to_kept_ms(&clips, 1000), Some(1000));
-        assert_eq!(StudioTimelineAnalyzer::map_source_to_kept_ms(&clips, 3000), None);
-        assert_eq!(StudioTimelineAnalyzer::map_source_to_kept_ms(&clips, 6000), Some(3000));
-        assert!((StudioTimelineAnalyzer::active_clip_speed_at_kept_ms(&clips, 2500) - 2.0).abs() < 0.01);
-        assert_eq!(StudioTimelineAnalyzer::snap_kept_time_ms(1985, &[0, 2000, 4000], 80), Some(2000));
-        assert_eq!(StudioTimelineAnalyzer::snap_kept_time_ms(1500, &[0, 2000, 4000], 80), None);
-    }
-
-    #[test]
-    fn resequence_step_badges_and_export_size_estimator_react_to_all_params() {
-        let mut anns = vec![
-            StudioAnnotationItem { kind: StudioAnnotationKind::StepBadge, start_ms: 3000, end_ms: 4000, text: "9".into(), ..Default::default() },
-            StudioAnnotationItem { kind: StudioAnnotationKind::StepBadge, start_ms: 1000, end_ms: 2000, text: "7".into(), ..Default::default() },
-            StudioAnnotationItem { kind: StudioAnnotationKind::StepBadge, start_ms: 2000, end_ms: 3000, text: "A".into(), custom_step_text: true, ..Default::default() },
-        ];
-        StudioTimelineAnalyzer::resequence_auto_step_badges(&mut anns);
-        assert_eq!(anns[1].text, "1");
-        assert_eq!(anns[0].text, "2");
-        assert_eq!(anns[2].text, "A");
-
-        let opts_1080 = StudioExportOptions { format: StudioExportFormat::Mp4H264, fps: 30, quality: StudioExportQuality::Recommended, ..Default::default() };
-        let opts_4k_60 = StudioExportOptions { format: StudioExportFormat::Mp4H264, fps: 60, quality: StudioExportQuality::High, ..Default::default() };
-        let opts_wx = StudioExportOptions { format: StudioExportFormat::GifWeChat, fps: 18, quality: StudioExportQuality::High, ..Default::default() };
-        let s1 = estimate_export_size_bytes(1920, 1080, 10.0, &opts_1080);
-        let s2 = estimate_export_size_bytes(3840, 2160, 10.0, &opts_4k_60);
-        let s_short = estimate_export_size_bytes(1920, 1080, 5.0, &opts_1080);
-        let s_wx = estimate_export_size_bytes(800, 600, 60.0, &opts_wx);
-        assert!(s2 > s1);
-        assert!(s1 > s_short);
-        assert!(s_wx <= 4_800_000);
-    }
-}
+#[path = "studio_timeline_tests.rs"]
+mod tests;

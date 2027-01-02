@@ -35,7 +35,7 @@
  use serde_json::{json, Value};
  use tools3000_ipc_client::{call_rpc, call_rpc_fire_and_forget};
 
-#[path = "../search_table.rs"]
+#[path = "../search_table/mod.rs"]
 mod search_table;
 mod recycle;
 mod batch;

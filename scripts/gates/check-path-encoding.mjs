@@ -38,6 +38,11 @@ function main() {
   walk(path.join(REPO_ROOT, 'crates'), rsFiles, legacyFiles);
   walk(path.join(REPO_ROOT, 'src'), rsFiles, legacyFiles);
 
+  if (rsFiles.length === 0) {
+    console.error('[ERROR] [Fail-Closed] 未扫描到任何 .rs 源文件，禁止空扫描放行！');
+    process.exit(1);
+  }
+
   const violations = [];
   for (const lf of legacyFiles) {
     const rel = path.relative(REPO_ROOT, lf).replace(/\\/g, '/');

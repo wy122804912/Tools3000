@@ -1,5 +1,7 @@
 //! Gate 2 永久回归测试：`t3k-capture-markup` 可复现算法与边界缺陷。
 
+#![cfg(feature = "windows-pal")]
+
 use t3k_capture_markup::{
     InPlaceTranslateLayoutConstraints, MarkupColor, MarkupElement, MarkupTool, PointI,
     TextReplaceBgMode, TextReplaceEngine, TextReplaceFontClass, TextReplaceRenderSpec,

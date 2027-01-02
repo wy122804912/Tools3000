@@ -58,7 +58,7 @@ use crate::ui_primitives::{
 /// 元组字段：`(hk_key, feature_key, label_zh, default_combo)`
 const WM_HOTKEY_GRID_SPECS: &[(&str, &str, &str, &str)] = &[
     ("openLayoutEditor", "snapZones", "打开分屏布局编辑器", "Win+Shift+~"),
-    ("openWorkspaceHub", "workspaces", "呼出工作区快捷中枢", "Ctrl+Win+`"),
+    ("openWorkspaceHub", "workspaces", "呼出工作区快捷中枢", "Win+Ctrl+~"),
     ("moveNextZone", "snapZones", "移至下一个分屏分区", "Win+Alt+Right"),
     ("movePrevZone", "snapZones", "移至上一个分屏分区", "Win+Alt+Left"),
     ("restoreFromZone", "snapZones", "脱离分区恢复原尺寸", "Win+Alt+Down"),
@@ -67,7 +67,7 @@ const WM_HOTKEY_GRID_SPECS: &[(&str, &str, &str, &str)] = &[
     ("opacityUp", "opacity", "增加窗口不透明度", "Ctrl+Win+Up"),
     ("opacityDown", "opacity", "降低窗口不透明度", "Ctrl+Win+PageDown"),
     ("opacityReset", "opacity", "重置窗口 100% 不透明", "Ctrl+Win+0"),
-    ("moveNextMonitor", "multiMonitor", "跨屏移至下一显示器", "Ctrl+Win+Right"),
+    ("moveNextMonitor", "multiMonitor", "跨屏移至下一显示器", "Ctrl+Alt+Win+Right"),
     ("rescueOffscreen", "multiMonitor", "救援屏外失踪窗口", "Ctrl+Win+G"),
     ("minimizeToTray", "multiMonitor", "收纳当前窗口到托盘", "Ctrl+Win+Down"),
     ("restoreAllTray", "multiMonitor", "还原全部托盘窗口", "Ctrl+Win+Shift+Down"),
@@ -515,6 +515,7 @@ impl SettingsAppView {
         exe_available: bool,
         pal: GpuiPalette,
         is_narrow: bool,
+        card_container_w: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -539,6 +540,7 @@ impl SettingsAppView {
                 wm_ws_edit_name_inp,
                 pal,
                 is_narrow,
+                card_container_w,
                 window,
                 cx,
             );
@@ -1386,6 +1388,7 @@ impl SettingsAppView {
         wm_ws_edit_name_inp: &Entity<InputState>,
         pal: GpuiPalette,
         is_narrow: bool,
+        card_container_w: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1601,7 +1604,21 @@ impl SettingsAppView {
 
         // 2. 顶部吸顶双层交互式多屏舞台（屏幕真实坐标窗口层 + 底部任务栏最小化图标条 + 实时悬停状态解说条）
         let multi_screen = screen_groups.len() > 1;
-        let max_mon_w = if multi_screen { 236.0 } else { 288.0 };
+        let stage_inner_budget = (card_container_w - 24.0).max(160.0);
+        let max_mon_w = if multi_screen {
+            let cols_per_row = if stage_inner_budget >= 520.0 {
+                screen_groups.len().min(3)
+            } else if stage_inner_budget >= 360.0 {
+                screen_groups.len().min(2)
+            } else {
+                1
+            };
+            let gap_sum = (cols_per_row.saturating_sub(1) as f32) * 14.0;
+            let per_slot_w = (stage_inner_budget - gap_sum) / cols_per_row as f32;
+            (per_slot_w - 10.0).clamp(130.0, 236.0)
+        } else {
+            (stage_inner_budget - 10.0).clamp(150.0, 288.0)
+        };
         let max_mon_h = if multi_screen { 120.0 } else { 132.0 };
         // 微缩屏幕窗口采用 100% 不透明实色底，彻底杜绝云母/亚克力半透明模式下底层叠放窗口文字透穿重影
         let solid_win_bg = if pal.dark {

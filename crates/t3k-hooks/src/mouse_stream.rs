@@ -6,7 +6,9 @@
 //! 3. 活跃订阅者引用计数 (`acquire_subscriber` / `release_subscriber` / `ScopedSubscriber`)，无监听时 `<1ns` 早退。
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+
+use arc_swap::ArcSwapOption;
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -119,7 +121,7 @@ pub struct MouseStreamCore {
     explicit_active: AtomicBool,
     subscriber_count: AtomicU32,
     wake_event: AtomicIsize,
-    wake_callback: Mutex<Option<MouseWakeCallback>>,
+    wake_callback: ArcSwapOption<MouseWakeCallback>,
     has_wake_callback: AtomicBool,
 }
 
@@ -139,7 +141,7 @@ impl MouseStreamCore {
             explicit_active: AtomicBool::new(false),
             subscriber_count: AtomicU32::new(0),
             wake_event: AtomicIsize::new(0),
-            wake_callback: Mutex::new(None),
+            wake_callback: ArcSwapOption::empty(),
             has_wake_callback: AtomicBool::new(false),
         }
     }
@@ -198,14 +200,10 @@ impl MouseStreamCore {
         self.wake_event.store(raw_handle, Ordering::Release);
     }
 
-    /// 设置节流唤醒回调。
+    /// 设置节流唤醒回调（无锁 `ArcSwapOption`，热路径永不阻塞）。
     pub fn set_wake_callback(&self, cb: Option<MouseWakeCallback>) {
         let has = cb.is_some();
-        let mut slot = match self.wake_callback.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        *slot = cb;
+        self.wake_callback.store(cb.map(Arc::new));
         self.has_wake_callback.store(has, Ordering::Release);
     }
 
@@ -262,8 +260,8 @@ impl MouseStreamCore {
                 }
             }
             if self.has_wake_callback.load(Ordering::Acquire) {
-                let cb_opt = self.wake_callback.lock().ok().and_then(|g| g.clone());
-                if let Some(cb) = cb_opt {
+                let cb_guard = self.wake_callback.load();
+                if let Some(cb) = cb_guard.as_deref() {
                     cb();
                 }
             }

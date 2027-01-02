@@ -11,6 +11,7 @@ pub mod crop_and_color;
 pub mod drag_out;
 pub mod edit_and_ocr;
 pub mod ledger_sync;
+pub mod paste_coordinator;
 pub mod pin_text_drag;
 pub mod save_and_sidecar;
 pub mod wheel_zoom;
@@ -40,7 +41,8 @@ use t3k_capture_pin::{
     PinGifDecoder, PinGridItemInput, PinGroupManager, PinLosslessImageSlot, PinManager,
     PinMemoryGovernor, PinMiddleClickAction, PinSpawnCalculator, PinSpawnInput, PinSpawnOrigin,
     PinToolbarTriggerMode, PinWheelAccumulator, PinZoomAnchorSession, apply_image_transforms_bgra,
-    compute_adaptive_pin_grid_tile_layout,
+    compute_adaptive_pin_grid_tile_layout, compute_pin_content_fingerprint,
+    compute_pin_image_fingerprint,
 };
 use t3k_graphics::{ColorF, FloatingOverlayStyle, ImageBuf, RectI};
 use windows::Win32::Foundation::HWND;
@@ -58,10 +60,9 @@ use crate::capture::pin_window_native::wheel_zoom_stage::{
     invalidate_pin_zoom_stage_texture, refresh_pin_zoom_stage_texture_if_active,
 };
 use crate::capture::pin_window_native::{
-    destroy_and_clear_pin_host_windows, read_clipboard_dib_as_image_buf,
-    refresh_global_group_bar_window, sync_pin_border_chrome, sync_pin_floating_bar,
-    sync_pin_group_bar_window, sync_pin_main_window, sync_pin_note_caption_window,
-    sync_pin_translate_bar_window,
+    destroy_and_clear_pin_host_windows, refresh_global_group_bar_window, sync_pin_border_chrome,
+    sync_pin_floating_bar, sync_pin_group_bar_window, sync_pin_main_window,
+    sync_pin_note_caption_window, sync_pin_translate_bar_window,
 };
 use crate::ipc_client::{OverlayIpcClient, read_bgra_frame_from_shm};
 use crate::native_win::{
@@ -283,6 +284,7 @@ pub struct PinHostInstance {
     pub clean_base_image: Option<ImageBuf>,
     pub image_slot: Option<PinLosslessImageSlot>,
     pub transformed_cache: Option<ImageBuf>,
+    pub lod_cache: Option<(u32, u32, ImageBuf)>,
     pub rotation_deg: i32,
     pub flip_h: bool,
     pub flip_v: bool,
@@ -317,6 +319,8 @@ pub struct PinHostInstance {
     pub text_replace_edit_hwnd_raw: usize,
     pub is_text_card: bool,
     pub pinned_source_text: String,
+    pub content_fingerprint: u64,
+    pub card_corner_radius: f32,
     pub live_ocr_auto_triggered: bool,
     pub click_toolbar_pinned: bool,
     pub crop_mode: bool,
@@ -455,11 +459,63 @@ impl PinHostInstance {
         }
     }
 
-    /// 递增贴图显示图像代际号，并失效快路径预乘源图缓存与硬件缩放舞台 GPU 纹理缓存。
+    /// 递增贴图显示图像代际号，并失效快路径预乘源图缓存、LOD 缓存与硬件缩放舞台 GPU 纹理缓存。
     pub fn bump_image_generation(&mut self) {
         self.display_image_generation = self.display_image_generation.wrapping_add(1).max(1);
+        self.lod_cache = None;
         invalidate_pin_fast_zoom_source(self.pin_id);
         invalidate_pin_zoom_stage_texture(self.pin_id);
+    }
+
+    /// 接入 `PinMemoryGovernor::should_downscale_to_lod`：针对 `>= 16MP` 且 `zoom_scale <= 0.45` 的超大巨图，
+    /// 生成并复用与当前窗口尺寸匹配的轻量预乘 LOD 纹理，避免反复向 D2D 上传巨幅位图。
+    pub(crate) fn ensure_lod_image_if_needed(&mut self) {
+        if self.is_animated_gif() || self.collapsed {
+            return;
+        }
+        let bw = self.base_width.max(1) as u32;
+        let bh = self.base_height.max(1) as u32;
+        if !PinMemoryGovernor::should_downscale_to_lod(bw, bh, self.zoom_scale) {
+            self.lod_cache = None;
+            return;
+        }
+        let target_w = self.rect.width().max(1) as u32;
+        let target_h = self.rect.height().max(1) as u32;
+        if let Some((cw, ch, _)) = self.lod_cache
+            && cw == target_w
+            && ch == target_h
+        {
+            return;
+        }
+        let resampled = self.with_active_render_image(|src| {
+            crate::capture::pin_window_native::wheel_zoom_fast::resample_premul_high_quality(
+                src, target_w, target_h,
+            )
+        });
+        if let Some(lod_img) = resampled {
+            self.lod_cache = Some((target_w, target_h, lod_img));
+        }
+    }
+
+    /// 带 LOD 命中的零克隆绘制访问（仅在 `should_downscale_to_lod` 激活且缓存尺寸一致时返回轻量 LOD 纹理）。
+    pub(crate) fn with_active_render_image_lod<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&ImageBuf) -> R,
+    {
+        if !self.is_animated_gif()
+            && !self.collapsed
+            && PinMemoryGovernor::should_downscale_to_lod(
+                self.base_width.max(1) as u32,
+                self.base_height.max(1) as u32,
+                self.zoom_scale,
+            )
+            && let Some((cw, ch, ref lod_img)) = self.lod_cache
+            && cw == self.rect.width().max(1) as u32
+            && ch == self.rect.height().max(1) as u32
+        {
+            return f(lod_img);
+        }
+        self.with_active_render_image(f)
     }
 
     /// 重新计算经过旋转/翻转/灰度/反色后的有效底图并更新 `base_width` / `base_height`。
@@ -729,28 +785,36 @@ pub(crate) struct PinHostDefaults {
     pub middle_click_action: PinMiddleClickAction,
     pub fold_thumb_mode: PinFoldThumbnailMode,
     pub border_style: PinBorderStyle,
+    pub show_border: bool,
+    pub show_shadow: bool,
+    pub border_color_hex: String,
+    pub corner_radius: f32,
+    pub ocr_script_mode: String,
     pub toolbar_trigger_mode: PinToolbarTriggerMode,
     pub group_bar_mode: PinGroupBarDisplayMode,
     pub translate_target_lang: String,
     pub context_menu_items: Vec<String>,
 }
 
+type PinDefaultsCacheKey = (String, u8, Option<std::time::SystemTime>, u64);
+
 impl PinHostDefaults {
     pub fn load_once() -> Self {
-        use std::time::SystemTime;
-        type DefaultsCacheKey = (String, u8, Option<SystemTime>, u64);
-        static CACHE: OnceLock<Mutex<Option<(DefaultsCacheKey, PinHostDefaults)>>> =
+        static CACHE: OnceLock<Mutex<Option<(PinDefaultsCacheKey, PinHostDefaults)>>> =
             OnceLock::new();
-
         let ns = t3k_isolation::RuntimeNamespace::from_env();
         let app_dir = t3k_system::resolve_app_data_directory(&ns).path;
-        let cfg_path = app_dir.join("config.json");
+        let nested_cfg = app_dir.join("config").join("config.json");
+        let cfg_path = if nested_cfg.is_file() || !app_dir.join("config.json").is_file() {
+            nested_cfg
+        } else {
+            app_dir.join("config.json")
+        };
         let meta = std::fs::metadata(&cfg_path).ok();
         let mtime = meta.as_ref().and_then(|m| m.modified().ok());
         let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
         let lang_code = OverlayI18n::global().current_language() as u8;
-        let key: DefaultsCacheKey = (ns.prefix.clone(), lang_code, mtime, len);
-
+        let key: PinDefaultsCacheKey = (ns.prefix.clone(), lang_code, mtime, len);
         let cache = CACHE.get_or_init(|| Mutex::new(None));
         if let Ok(guard) = cache.lock()
             && let Some((cached_key, cached_val)) = guard.as_ref()
@@ -758,40 +822,69 @@ impl PinHostDefaults {
         {
             return cached_val.clone();
         }
-
         let cfg = crate::native_win::load_sandbox_config_from_dir(&app_dir);
-        let dbl_raw = cfg
-            .get("capture")
+        let parsed = Self::from_config_value(&cfg);
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((key, parsed.clone()));
+        }
+        parsed
+    }
+
+    pub(crate) fn from_config_value(cfg: &serde_json::Value) -> Self {
+        let cap = cfg.get("capture");
+        let dbl_raw = cap
             .and_then(|c| c.get("pinDoubleClickAction"))
             .and_then(|v| v.as_str())
             .unwrap_or("edit");
-        let mid_raw = cfg
-            .get("capture")
+        let mid_raw = cap
             .and_then(|c| c.get("pinMiddleClickAction"))
             .and_then(|v| v.as_str())
             .unwrap_or("reset_scale");
-        let fold_raw = cfg
-            .get("capture")
+        let fold_raw = cap
             .and_then(|c| c.get("pinFoldThumbnailMode"))
             .and_then(|v| v.as_str())
             .unwrap_or("smart");
-        let border_raw = cfg
-            .get("capture")
+        let border_raw = cap
             .and_then(|c| c.get("pinBorderStyle"))
             .and_then(|v| v.as_str())
             .unwrap_or("soft_glow");
-        let trigger_raw = cfg
-            .get("capture")
+        let trigger_raw = cap
             .and_then(|c| c.get("pinToolbarTriggerMode"))
             .and_then(|v| v.as_str())
             .unwrap_or("hover");
-        let group_bar_raw = cfg
-            .get("capture")
+        let group_bar_raw = cap
             .and_then(|c| c.get("pinGroupBarMode"))
             .and_then(|v| v.as_str())
             .unwrap_or("off");
-        let tr_raw = cfg
-            .get("capture")
+        let show_border = cap
+            .and_then(|c| c.get("pinShowBorder"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let show_shadow = cap
+            .and_then(|c| c.get("pinShowShadow"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let border_color_hex = cap
+            .and_then(|c| c.get("pinBorderColor"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| s.starts_with('#') && s.len() >= 4)
+            .unwrap_or("#3b82f6")
+            .to_string();
+        let corner_radius = cap
+            .and_then(|c| c.get("pinCornerRadius"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            .clamp(0.0, 48.0) as f32;
+        let ocr_script_mode = cfg
+            .get("ocr")
+            .and_then(|o| o.get("scriptMode"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto")
+            .to_string();
+        let tr_raw = cap
             .and_then(|c| c.get("pinTranslateTargetLang"))
             .or_else(|| cfg.get("translate").and_then(|t| t.get("targetLang")))
             .and_then(|v| v.as_str())
@@ -807,11 +900,16 @@ impl PinHostDefaults {
             tr_raw.to_string()
         };
         let i18n = OverlayI18n::global();
-        let parsed = Self {
+        Self {
             double_click_action: PinDoubleClickAction::parse(dbl_raw),
             middle_click_action: PinMiddleClickAction::parse(mid_raw),
             fold_thumb_mode: PinFoldThumbnailMode::parse(fold_raw),
             border_style: PinBorderStyle::parse(border_raw),
+            show_border,
+            show_shadow,
+            border_color_hex,
+            corner_radius,
+            ocr_script_mode,
             toolbar_trigger_mode: PinToolbarTriggerMode::parse(trigger_raw),
             group_bar_mode: PinGroupBarDisplayMode::parse(group_bar_raw),
             translate_target_lang,
@@ -825,11 +923,7 @@ impl PinHostDefaults {
                 i18n.tr("原位翻译", "Translate"),
                 i18n.tr("关闭贴图 (Esc)", "Close Pin (Esc)"),
             ],
-        };
-        if let Ok(mut guard) = cache.lock() {
-            *guard = Some((key, parsed.clone()));
         }
-        parsed
     }
 }
 
@@ -888,6 +982,7 @@ pub(crate) fn build_pin_host_instance_with_defaults(
     let base_w = image.width().max(1) as i32;
     let base_h = image.height().max(1) as i32;
     let target_lang = defaults.translate_target_lang.clone();
+    let initial_fingerprint = compute_pin_image_fingerprint(&image);
     PinHostInstance {
         pin_id,
         hwnd_raw: 0,
@@ -910,6 +1005,7 @@ pub(crate) fn build_pin_host_instance_with_defaults(
         clean_base_image: None,
         image_slot: None,
         transformed_cache: None,
+        lod_cache: None,
         rotation_deg: 0,
         flip_h: false,
         flip_v: false,
@@ -947,6 +1043,8 @@ pub(crate) fn build_pin_host_instance_with_defaults(
         text_replace_edit_hwnd_raw: 0,
         is_text_card: false,
         pinned_source_text: String::new(),
+        content_fingerprint: initial_fingerprint,
+        card_corner_radius: defaults.corner_radius,
         live_ocr_auto_triggered: false,
         click_toolbar_pinned: false,
         crop_mode: false,
@@ -970,18 +1068,22 @@ pub(crate) fn build_pin_host_instance_with_defaults(
         gif_scheduler: None,
         gif_source_path: None,
         gif_source_bytes: None,
-        border_chrome: PinBorderChromeWindow {
-            hwnd_raw: 0,
-            owner_pin_id: pin_id,
-            visible: defaults.border_style != PinBorderStyle::None,
-            style: defaults.border_style,
-            border_color_hex: "#3b82f6".to_string(),
-            rect,
-            show_border: defaults.border_style != PinBorderStyle::None,
-            show_shadow: true,
-            force_border_override: false,
-            hovered: false,
-            focused: false,
+        border_chrome: {
+            let want_border =
+                defaults.show_border && defaults.border_style != PinBorderStyle::None;
+            PinBorderChromeWindow {
+                hwnd_raw: 0,
+                owner_pin_id: pin_id,
+                visible: want_border || defaults.show_shadow,
+                style: defaults.border_style,
+                border_color_hex: defaults.border_color_hex.clone(),
+                rect,
+                show_border: want_border,
+                show_shadow: defaults.show_shadow,
+                force_border_override: false,
+                hovered: false,
+                focused: false,
+            }
         },
         floating_bar: PinFloatingBarWindow {
             hwnd_raw: 0,
@@ -1040,88 +1142,22 @@ pub(crate) fn build_pin_host_instance_with_defaults(
             showing_translation: false,
             rect,
             hovered_button: None,
-            ocr_script_mode: "auto".to_string(),
+            ocr_script_mode: defaults.ocr_script_mode.clone(),
             hover_outside_since_ms: 0,
         },
     }
 }
 
-/// 将剪贴板文本或色值条目离线渲染为高分 D2D 卡片 `ImageBuf`，供屏幕贴图直接上屏。
+/// 将剪贴板文本或色值条目离线渲染为高分 D2D 微晶字签或专业色卡签 `ImageBuf`，供屏幕贴图直接上屏。
+#[allow(dead_code)]
 pub(crate) fn render_clipboard_text_or_color_pin_card(
     kind: &str,
     text: &str,
     color_hex: Option<&str>,
-    source_app: &str,
+    _source_app: &str,
 ) -> Option<ImageBuf> {
-    use crate::overlays::clipboard_hover_preview::{
-        ClipboardHoverPreviewItem, ClipboardHoverPreviewSceneModel, HoverPreviewKind,
-        render_clipboard_hover_preview_scene_d2d,
-    };
-    use crate::overlays::shared_ui::overlay_theme_parts;
-    use crate::visual_snapshot::render_d2d_offscreen_premul;
-
-    let is_color = kind.eq_ignore_ascii_case("color")
-        || color_hex.is_some_and(|c| !c.trim().is_empty());
-    let (card_w, card_h, item) = if is_color {
-        let hex = color_hex
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| text.trim());
-        (
-            320u32,
-            228u32,
-            ClipboardHoverPreviewItem {
-                kind: HoverPreviewKind::Color,
-                content: text.to_string(),
-                color_hex: hex.to_string(),
-                source_app: source_app.to_string(),
-                ..Default::default()
-            },
-        )
-    } else {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let line_count = trimmed.lines().count().max(1);
-        let wrapped: usize = trimmed
-            .lines()
-            .take(28)
-            .map(|ln| ln.chars().count().max(1).div_ceil(48))
-            .sum();
-        let h = ((108 + wrapped.max(line_count).clamp(2, 22) * 20) as u32).clamp(156, 520);
-        (
-            460u32,
-            h,
-            ClipboardHoverPreviewItem {
-                kind: HoverPreviewKind::Text,
-                content: trimmed.to_string(),
-                source_app: source_app.to_string(),
-                char_count: trimmed.chars().count(),
-                line_count,
-                ..Default::default()
-            },
-        )
-    };
-
-    let (_, palette, style) = overlay_theme_parts();
-    let model = ClipboardHoverPreviewSceneModel { item, scale: 1.0 };
-    crate::native_win::with_overlay_gfx(|gfx| {
-        render_d2d_offscreen_premul(gfx, card_w, card_h, |rt| {
-            render_clipboard_hover_preview_scene_d2d(
-                gfx,
-                rt,
-                card_w as f32,
-                card_h as f32,
-                &model,
-                &palette,
-                style,
-                None,
-            );
-        })
-        .ok()
-    })
-    .flatten()
+    paste_coordinator::render_pin_text_or_color_card_with_blocks(kind, text, color_hex, None)
+        .map(|card| card.image)
 }
 
 /// 从内存图像创建真实 `Tools3000_PinWindow` HWND（支持 85% 自动适配缩放、严格默认未分组与内存治理）。
@@ -1145,6 +1181,32 @@ pub fn create_pin_from_image(
     )
 }
 
+/// 从内存图像创建真实 `Tools3000_PinWindow` 并显式指定生成来源（例如 F1 原位区域截图 `RegionCaptureInPlace`）。
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn create_pin_from_image_with_origin(
+    requested_pin_id: Option<u64>,
+    image: ImageBuf,
+    rect: RectI,
+    note_text: String,
+    sidecar_key: String,
+    origin: PinSpawnOrigin,
+    notify_p1: bool,
+) -> Result<u64, String> {
+    create_pin_internal_with_origin(
+        requested_pin_id,
+        image,
+        None,
+        rect,
+        note_text,
+        sidecar_key,
+        0,
+        String::new(),
+        Some(origin),
+        notify_p1,
+    )
+}
+
 /// 从内存图像创建真实 `Tools3000_PinWindow` 并绑定剪贴板来源元数据（支撑剪贴板 <-> 贴图双向备注同步）。
 #[allow(clippy::too_many_arguments)]
 pub fn create_pin_from_image_with_clipboard_meta(
@@ -1157,7 +1219,7 @@ pub fn create_pin_from_image_with_clipboard_meta(
     content_hash: String,
     notify_p1: bool,
 ) -> Result<u64, String> {
-    create_pin_internal(
+    create_pin_internal_with_origin(
         requested_pin_id,
         image,
         None,
@@ -1166,6 +1228,7 @@ pub fn create_pin_from_image_with_clipboard_meta(
         sidecar_key,
         clipboard_item_id,
         content_hash,
+        None,
         notify_p1,
     )
 }
@@ -1193,7 +1256,7 @@ pub fn create_pin_from_gif_bytes(
             None,
         )
     });
-    let created_id = create_pin_internal(
+    let created_id = create_pin_internal_with_origin(
         None,
         first,
         Some(anim),
@@ -1202,6 +1265,7 @@ pub fn create_pin_from_gif_bytes(
         String::new(),
         0,
         String::new(),
+        Some(PinSpawnOrigin::GifAnimation),
         notify_p1,
     )?;
     if let Ok(mut reg) = pin_registry().lock()
@@ -1213,7 +1277,7 @@ pub fn create_pin_from_gif_bytes(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn create_pin_internal(
+pub(crate) fn create_pin_internal(
     requested_pin_id: Option<u64>,
     image: ImageBuf,
     gif_animation: Option<DecodedGifAnimation>,
@@ -1224,6 +1288,33 @@ fn create_pin_internal(
     content_hash: String,
     notify_p1: bool,
 ) -> Result<u64, String> {
+    create_pin_internal_with_origin(
+        requested_pin_id,
+        image,
+        gif_animation,
+        rect,
+        note_text,
+        sidecar_key,
+        clipboard_item_id,
+        content_hash,
+        None,
+        notify_p1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_pin_internal_with_origin(
+    requested_pin_id: Option<u64>,
+    image: ImageBuf,
+    gif_animation: Option<DecodedGifAnimation>,
+    rect: RectI,
+    note_text: String,
+    sidecar_key: String,
+    clipboard_item_id: u64,
+    content_hash: String,
+    origin_override: Option<PinSpawnOrigin>,
+    notify_p1: bool,
+) -> Result<u64, String> {
     let pin_id = requested_pin_id
         .filter(|&id| id != 0)
         .unwrap_or_else(|| NEXT_PIN_ID.fetch_add(1, Ordering::AcqRel));
@@ -1232,47 +1323,60 @@ fn create_pin_internal(
     let work = query_work_area_for_rect(rect);
     let img_w = image.width().max(1) as i32;
     let img_h = image.height().max(1) as i32;
-    let origin_kind = if gif_animation.is_some() {
-        PinSpawnOrigin::GifAnimation
-    } else if rect.width() == img_w
-        && rect.height() == img_h
-        && (img_w > work.width() || img_h > work.height())
-    {
-        PinSpawnOrigin::ClipboardImage
-    } else {
-        PinSpawnOrigin::ImageFile
-    };
+    let origin_kind = origin_override.unwrap_or_else(|| {
+        if gif_animation.is_some() {
+            PinSpawnOrigin::GifAnimation
+        } else if sidecar_key.starts_with("sc_") {
+            // F1 原地截图贴图链与独立原位编辑贴图严格保持 1:1 像素对齐
+            PinSpawnOrigin::RegionCaptureInPlace
+        } else if sidecar_key.starts_with("scroll_") {
+            PinSpawnOrigin::LongCapture
+        } else if sidecar_key.starts_with("collage_") {
+            PinSpawnOrigin::Collage
+        } else if rect.width() == img_w
+            && rect.height() == img_h
+            && (img_w > work.width() || img_h > work.height())
+        {
+            PinSpawnOrigin::ClipboardImage
+        } else {
+            PinSpawnOrigin::ImageFile
+        }
+    });
+    let auto_fit_enabled = PinRuntimePreferences::load().auto_fit_oversized;
+    let dpi_scale = compute_effective_ui_scale_for_point((
+        rect.left + rect.width() / 2,
+        rect.top + rect.height() / 2,
+    ))
+    .clamp(1.0, 3.5);
     let auto_fit = PinAutoFitPolicy::compute_initial_scale(
         img_w,
         img_h,
         work.width(),
         work.height(),
-        1.0,
+        dpi_scale,
         origin_kind,
-        true,
+        auto_fit_enabled,
     );
-    let fit_scale = if auto_fit.fitted {
-        auto_fit.scale
+    let fit_scale = auto_fit.scale;
+    let fitted_rect = if origin_kind == PinSpawnOrigin::RegionCaptureInPlace && !auto_fit.fitted {
+        rect
     } else {
-        let max_w = ((work.width() as f32) * 0.85).max(160.0);
-        let max_h = ((work.height() as f32) * 0.85).max(120.0);
-        (max_w / img_w as f32).min(max_h / img_h as f32).min(1.0)
+        let target_w = ((rect.width().max(1) as f32) * fit_scale).round().max(48.0) as i32;
+        let target_h = ((rect.height().max(1) as f32) * fit_scale).round().max(48.0) as i32;
+        let cx = rect.left + (rect.width() - target_w) / 2;
+        let cy = rect.top + (rect.height() - target_h) / 2;
+        let clamped_x = if work.width() >= target_w {
+            cx.clamp(work.left, work.right - target_w)
+        } else {
+            work.left
+        };
+        let clamped_y = if work.height() >= target_h {
+            cy.clamp(work.top, work.bottom - target_h)
+        } else {
+            work.top
+        };
+        RectI::from_xywh(clamped_x, clamped_y, target_w, target_h)
     };
-    let target_w = ((rect.width().max(1) as f32) * fit_scale).round().max(48.0) as i32;
-    let target_h = ((rect.height().max(1) as f32) * fit_scale).round().max(48.0) as i32;
-    let cx = rect.left + (rect.width() - target_w) / 2;
-    let cy = rect.top + (rect.height() - target_h) / 2;
-    let clamped_x = if work.width() >= target_w {
-        cx.clamp(work.left, work.right - target_w)
-    } else {
-        work.left
-    };
-    let clamped_y = if work.height() >= target_h {
-        cy.clamp(work.top, work.bottom - target_h)
-    } else {
-        work.top
-    };
-    let fitted_rect = RectI::from_xywh(clamped_x, clamped_y, target_w, target_h);
 
     // 新建贴图严格默认未分组 (`""`)，不自动强行塞进任何分组
     let mut inst = build_pin_host_instance(
@@ -1325,6 +1429,18 @@ pub(crate) fn compute_smart_spawn_rect(
     avoid_rect: Option<RectI>,
     work_override: Option<RectI>,
 ) -> RectI {
+    compute_smart_spawn_rect_with_stack(w, h, cursor_override, avoid_rect, work_override, false)
+}
+
+/// 接入 `PinSpawnCalculator` + `PinCascadeTracker` 求解智能避让落点（文本/色卡支持垂直便签栈无遮挡堆叠）。
+pub(crate) fn compute_smart_spawn_rect_with_stack(
+    w: i32,
+    h: i32,
+    cursor_override: Option<(i32, i32)>,
+    avoid_rect: Option<RectI>,
+    work_override: Option<RectI>,
+    stack_vertically_on_intersect: bool,
+) -> RectI {
     let cursor_pt = cursor_override.unwrap_or_else(|| {
         let mut pt = windows::Win32::Foundation::POINT::default();
         if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_ok() {
@@ -1369,13 +1485,15 @@ pub(crate) fn compute_smart_spawn_rect(
             virtual_screen: work,
             existing_pins,
             cascade_offset: (28.0 * ui_scale).round() as i32,
+            stack_vertically_on_intersect,
+            stack_gap: (8.0 * ui_scale).round().max(4.0) as i32,
             ..Default::default()
         })
     };
     RectI::from_xywh(origin.x, origin.y, w.max(32), h.max(32))
 }
 
-/// 从 P1 SHM 映射、磁盘图片/GIF 路径、剪贴板文本/色卡或系统剪贴板 DIB 创建真实 `Tools3000_PinWindow`。
+/// 从 P1 SHM 映射、磁盘图片/GIF 路径、剪贴板文本/色卡或系统剪贴板多格式与历史队列创建真实 `Tools3000_PinWindow`。
 pub fn create_pin_from_shm_or_clipboard(payload: &serde_json::Value) -> Result<u64, String> {
     let pin_id = payload.get("pinId").and_then(|v| v.as_u64());
     let shm_name = payload
@@ -1385,6 +1503,7 @@ pub fn create_pin_from_shm_or_clipboard(payload: &serde_json::Value) -> Result<u
     let image_path = payload
         .get("imagePath")
         .or_else(|| payload.get("path"))
+        .or_else(|| payload.get("filePath"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .unwrap_or("");
@@ -1401,10 +1520,10 @@ pub fn create_pin_from_shm_or_clipboard(payload: &serde_json::Value) -> Result<u
         .get("colorHex")
         .or_else(|| payload.get("color"))
         .and_then(|v| v.as_str());
-    let source_app = payload
-        .get("sourceApp")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let hotkey_uses_shift = payload
+        .get("hotkeyUsesShift")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let note = payload
         .get("noteText")
         .or_else(|| payload.get("note"))
@@ -1434,10 +1553,30 @@ pub fn create_pin_from_shm_or_clipboard(payload: &serde_json::Value) -> Result<u
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    let has_explicit_source = !shm_name.is_empty()
+        || !image_path.is_empty()
+        || color_hex.is_some_and(|c| !c.trim().is_empty())
+        || kind.eq_ignore_ascii_case("color")
+        || !text.trim().is_empty();
+
+    // 全局 F3 / 托盘贴图 / 触发角贴图（无显式载荷）：统一走世界级多格式剪贴板 + 连续历史回溯协调器
+    if !has_explicit_source {
+        let created_id =
+            paste_coordinator::paste_next_history_or_clipboard_live(hotkey_uses_shift, None)?;
+        if auto_ocr {
+            edit_and_ocr::toggle_pin_ocr_mode(created_id);
+        } else if auto_translate {
+            edit_and_ocr::start_pin_inplace_translate(created_id, None);
+        }
+        return Ok(created_id);
+    }
+
     let mut decoded_gif: Option<DecodedGifAnimation> = None;
     let mut gif_source_path: Option<PathBuf> = None;
     let mut is_text_card = false;
     let mut pinned_source_text = String::new();
+    let mut card_corner_radius = 0.0f32;
+    let mut precomputed_ocr_lines: Vec<OcrLineBox> = Vec::new();
     let (img, already_in_shm) = if !shm_name.is_empty() {
         let mapped = read_bgra_frame_from_shm(shm_name)?;
         (mapped.image, true)
@@ -1458,23 +1597,16 @@ pub fn create_pin_from_shm_or_clipboard(payload: &serde_json::Value) -> Result<u
                 .ok_or_else(|| format!("decode_image_file_wic failed for {image_path}"))?;
             (decoded, false)
         }
-    } else if color_hex.is_some_and(|c| !c.trim().is_empty())
-        || kind.eq_ignore_ascii_case("color")
-        || !text.trim().is_empty()
-    {
-        is_text_card = true;
-        pinned_source_text = if !text.trim().is_empty() {
-            text.to_string()
-        } else {
-            color_hex.unwrap_or("").trim().to_string()
-        };
-        let card = render_clipboard_text_or_color_pin_card(kind, text, color_hex, source_app)
-            .ok_or_else(|| "render clipboard text/color pin card failed".to_string())?;
-        (card, false)
-    } else if let Some(clip) = read_clipboard_dib_as_image_buf() {
-        (clip, false)
     } else {
-        return Err("no SHM mapping, imagePath, text/color or CF_DIB bitmap available".to_string());
+        is_text_card = true;
+        let rendered = paste_coordinator::render_pin_text_or_color_card_with_blocks(
+            kind, text, color_hex, None,
+        )
+        .ok_or_else(|| "render clipboard text/color pin card failed".to_string())?;
+        pinned_source_text = rendered.source_text;
+        card_corner_radius = rendered.corner_radius_px;
+        precomputed_ocr_lines = rendered.precomputed_ocr_lines;
+        (rendered.image, false)
     };
 
     let drop_x = payload.get("dropX").and_then(|v| v.as_i64()).map(|v| v as i32);
@@ -1495,8 +1627,8 @@ pub fn create_pin_from_shm_or_clipboard(payload: &serde_json::Value) -> Result<u
         (aw > 0 && ah > 0).then_some(RectI::from_xywh(ax, ay, aw, ah))
     });
 
-    let w = img.width().max(64) as i32;
-    let h = img.height().max(64) as i32;
+    let w = img.width().max(32) as i32;
+    let h = img.height().max(32) as i32;
     let rect = if let Some(r) = payload.get("rect") {
         let work = query_work_area_for_rect(RectI::from_xywh(
             r.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
@@ -1516,10 +1648,24 @@ pub fn create_pin_from_shm_or_clipboard(payload: &serde_json::Value) -> Result<u
         let y = dy - h / 2;
         RectI::new(x, y, x + w, y + h)
     } else {
-        compute_smart_spawn_rect(w, h, None, avoid_rect, None)
+        compute_smart_spawn_rect_with_stack(w, h, None, avoid_rect, None, is_text_card)
     };
 
-    let created_id = create_pin_internal(
+    let content_fp = compute_pin_content_fingerprint(
+        &img,
+        &pinned_source_text,
+        gif_source_path.as_deref().and_then(|p| p.to_str()),
+    );
+    let spawn_origin = if decoded_gif.is_some() {
+        Some(PinSpawnOrigin::GifAnimation)
+    } else if is_text_card {
+        Some(PinSpawnOrigin::TextCard)
+    } else if !image_path.is_empty() {
+        Some(PinSpawnOrigin::ImageFile)
+    } else {
+        None
+    };
+    let created_id = create_pin_internal_with_origin(
         pin_id,
         img,
         decoded_gif,
@@ -1528,16 +1674,22 @@ pub fn create_pin_from_shm_or_clipboard(payload: &serde_json::Value) -> Result<u
         sidecar_key,
         clipboard_item_id,
         content_hash,
+        spawn_origin,
         !already_in_shm,
     )?;
 
-    if (is_text_card || gif_source_path.is_some())
-        && let Ok(mut reg) = pin_registry().lock()
+    if let Ok(mut reg) = pin_registry().lock()
         && let Some(inst) = reg.instances.get_mut(&created_id)
     {
+        inst.content_fingerprint = content_fp;
+        inst.card_corner_radius = card_corner_radius;
         if is_text_card {
             inst.is_text_card = true;
             inst.pinned_source_text = pinned_source_text;
+            if !precomputed_ocr_lines.is_empty() {
+                inst.ocr_lines = precomputed_ocr_lines;
+            }
+            inst.live_ocr_auto_triggered = true;
         }
         if gif_source_path.is_some() {
             inst.gif_source_path = gif_source_path;
@@ -1613,6 +1765,21 @@ pub fn hide_all_pins() {
     }
     hide_batch.execute_unlocked();
     refresh_global_group_bar_window();
+}
+
+/// 显式设置全部贴图隐藏状态（幂等：`hide == false` 时仅在当前全隐藏态恢复显示）。
+pub fn set_all_pins_hidden(hide: bool) {
+    let currently_hidden = pin_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .all_hidden_flag;
+    if hide {
+        if !currently_hidden {
+            hide_all_pins();
+        }
+    } else if currently_hidden {
+        toggle_all_pins_visibility();
+    }
 }
 
 /// 锁内采集待隐藏的贴图 HWND 批次，严格在 `drop(reg)` 释放 `pin_registry()` 后统一调用 Win32 `ShowWindow(SW_HIDE)`，

@@ -20,8 +20,8 @@ use t3k_config::ConfigStore;
 use crate::constants::{
     CFG_WORKFLOWS_ITEMS, CFG_WORKFLOWS_PRESET_OVERRIDES, MAX_PIPELINE_STEPS,
     MAX_REGEX_PATTERN_BYTES, TRANSLATE_IN_PLACE_DEFAULT_HOTKEY, TRANSLATE_IN_PLACE_HOTKEY_PATH,
-    TRANSLATE_IN_PLACE_PRESET_ALIAS, TRANSLATE_IN_PLACE_PRESET_ID, ZH_CONVERT_HOTKEY_PATH,
-    ZH_CONVERT_PRESET_ID,
+    TRANSLATE_IN_PLACE_PRESET_ALIAS, TRANSLATE_IN_PLACE_PRESET_ID, ZH_CONVERT_HOTKEY_ALIAS_PATH,
+    ZH_CONVERT_HOTKEY_PATH, ZH_CONVERT_PRESET_ID,
 };
 use crate::script_runner::{
     ExternalScriptSpec, clamp_external_script_timeout_ms, effective_external_interpreter_path,
@@ -244,7 +244,18 @@ pub fn normalize_category(raw: &str) -> String {
     trimmed[..cut].to_string()
 }
 
-/// 将任意工作流 JSON（兼容 `input`/`inputSource`、`output`/`outputAction` 及扁平外部脚本草稿字段）解析为 `WorkflowDefinition`。
+fn normalize_trigger_as_input_source(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "clipboard" => Some("clipboard"),
+        "selected_text" => Some("selected_text"),
+        "smart_auto" => Some("smart_auto"),
+        "selected_files" => Some("selected_files"),
+        "region_capture" => Some("region_capture"),
+        _ => None,
+    }
+}
+
+/// 将任意工作流 JSON（兼容 `input`/`inputSource`/`trigger`、`output`/`outputAction` 及扁平外部脚本草稿字段）解析为 `WorkflowDefinition`。
 pub fn workflow_from_json(val: &Value) -> WorkflowDefinition {
     let Some(obj) = val.as_object() else {
         return WorkflowDefinition::default();
@@ -281,7 +292,13 @@ pub fn workflow_from_json(val: &Value) -> WorkflowDefinition {
             .get("input")
             .or_else(|| obj.get("inputSource"))
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                obj.get("trigger")
+                    .and_then(Value::as_str)
+                    .and_then(normalize_trigger_as_input_source)
+            })
             .unwrap_or("selected_text")
             .to_string(),
         condition: obj
@@ -444,10 +461,14 @@ pub struct StepExecutionTrace {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PipelineExecutionResult {
+    #[serde(default)]
+    pub id: String,
     pub success: bool,
     pub stage_reached: Option<PipelineStage>,
     pub output: String,
     pub output_action: String,
+    #[serde(default)]
+    pub provider_used: String,
     pub error: String,
     pub failed_step: String,
     pub aborted_on_error: bool,
@@ -750,6 +771,44 @@ pub(crate) fn truncate_preview_utf8(s: &str, max_bytes: usize) -> String {
     format!("{}...", &s[..cut])
 }
 
+/// 判断动作步骤在 `dry_run` 模式下是否属于会触发子进程、脚本、磁盘/剪贴板/网络/图像桥接的副作用步骤。
+fn is_dry_run_side_effect_step(step_name: &str) -> bool {
+    let trimmed = step_name.trim();
+    trimmed.starts_with("lua:")
+        || matches!(
+            trimmed,
+            "external_script"
+                | "lua_inline"
+                | "image_copy"
+                | "image_save"
+                | "image_translate"
+                | "ocr"
+                | "ocr_extract"
+                | "ocr_vlm"
+                | "qr_decode"
+        )
+}
+
+/// 生成 `dry_run` 拦截副作用步骤后的纯静态执行计划摘要（零子进程/磁盘/剪贴板/网络副作用）。
+fn format_dry_run_step_plan(step_name: &str, wf: &WorkflowDefinition, current_input: &str) -> String {
+    let trimmed = step_name.trim();
+    let input_chars = current_input.chars().count();
+    if trimmed == "external_script" {
+        let interp = normalize_external_interpreter(&wf.external_script.interpreter);
+        format!(
+            "[DRY-RUN PLAN] step=external_script interpreter={interp} (subprocess skipped; input_chars={input_chars})"
+        )
+    } else if trimmed == "lua_inline" || trimmed.starts_with("lua:") {
+        format!(
+            "[DRY-RUN PLAN] step={trimmed} (script skipped; input_chars={input_chars})"
+        )
+    } else {
+        format!(
+            "[DRY-RUN PLAN] step={trimmed} (side-effect skipped; input_chars={input_chars})"
+        )
+    }
+}
+
 /// 4 段式动作流与超级面板上下文推荐核心引擎。
 pub struct ActionPipelineEngine {
     pub(crate) config: Arc<ConfigStore>,
@@ -1019,6 +1078,21 @@ impl ActionPipelineEngine {
         }
     }
 
+    fn resolve_zh_convert_hotkey(&self) -> String {
+        let primary = self
+            .config
+            .get_value(ZH_CONVERT_HOTKEY_PATH)
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty());
+        if let Some(hk) = primary {
+            return hk;
+        }
+        self.config
+            .get_value(ZH_CONVERT_HOTKEY_ALIAS_PATH)
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .unwrap_or_default()
+    }
+
     /// 返回内置 6 项世界级预设动作流。
     pub fn get_builtin_presets(&self) -> Vec<WorkflowDefinition> {
         let translate_hk = self
@@ -1026,11 +1100,7 @@ impl ActionPipelineEngine {
             .get_value(TRANSLATE_IN_PLACE_HOTKEY_PATH)
             .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
             .unwrap_or_else(|| TRANSLATE_IN_PLACE_DEFAULT_HOTKEY.to_string());
-        let zh_hk = self
-            .config
-            .get_or(ZH_CONVERT_HOTKEY_PATH, String::new())
-            .trim()
-            .to_string();
+        let zh_hk = self.resolve_zh_convert_hotkey();
         vec![
             WorkflowDefinition {
                 id: TRANSLATE_IN_PLACE_PRESET_ID.to_string(),
@@ -1189,11 +1259,7 @@ impl ActionPipelineEngine {
                     .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
                     .unwrap_or_else(|| TRANSLATE_IN_PLACE_DEFAULT_HOTKEY.to_string());
             } else if wf.builtin_preset && wf.id == ZH_CONVERT_PRESET_ID {
-                wf.hotkey = self
-                    .config
-                    .get_or(ZH_CONVERT_HOTKEY_PATH, String::new())
-                    .trim()
-                    .to_string();
+                wf.hotkey = self.resolve_zh_convert_hotkey();
             }
         }
         list
@@ -1315,6 +1381,9 @@ impl ActionPipelineEngine {
                 let _ = self
                     .config
                     .set_value(ZH_CONVERT_HOTKEY_PATH, json!(wf.hotkey));
+                let _ = self
+                    .config
+                    .set_value(ZH_CONVERT_HOTKEY_ALIAS_PATH, json!(wf.hotkey));
             }
             // 清理遗留写入 `/workflows/items` 中的同 ID 预设条目
             if let Some(items) = self
@@ -1415,6 +1484,7 @@ impl ActionPipelineEngine {
     ) -> PipelineExecutionResult {
         let started = Instant::now();
         let mut res = PipelineExecutionResult {
+            id: wf.id.clone(),
             output_action: wf.output_action.clone(),
             ..Default::default()
         };
@@ -1535,6 +1605,18 @@ impl ActionPipelineEngine {
             vars.insert("text".to_string(), current.clone());
             let step_started = Instant::now();
 
+            // dry_run 安全拦截：在查找 self.steps 与派发 lua:<name> 前阻断外部进程、脚本及图像/OCR 副作用步骤
+            if dry_run && is_dry_run_side_effect_step(step_name) {
+                res.step_traces.push(StepExecutionTrace {
+                    step_name: step_name.clone(),
+                    success: true,
+                    error: String::new(),
+                    elapsed_ms: 0,
+                });
+                current = format_dry_run_step_plan(step_name, wf, &current);
+                continue;
+            }
+
             // 支持 `lua:<name>` 命名脚本前缀步骤
             if let Some(script_fn_name) = step_name.strip_prefix("lua:") {
                 let named_opt = self
@@ -1645,5 +1727,73 @@ impl ActionPipelineEngine {
         res.stage_reached = Some(PipelineStage::Completed);
         res.elapsed_ms = started.elapsed().as_millis() as u64;
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workflow_from_json_maps_recognized_trigger_to_input_source_without_overriding_explicit_input() {
+        let wf_trig_clip = workflow_from_json(&json!({
+            "id": "wf_v1714_dedupe_sort",
+            "name": "Dedupe Sort",
+            "trigger": "clipboard",
+            "steps": ["dedupe_lines", "sort_lines"],
+            "output": "copy_clipboard",
+        }));
+        assert_eq!(wf_trig_clip.input_source, "clipboard");
+
+        let wf_input_wins = workflow_from_json(&json!({
+            "id": "wf_input_wins",
+            "name": "Input Wins",
+            "input": "selected_files",
+            "trigger": "clipboard",
+        }));
+        assert_eq!(wf_input_wins.input_source, "selected_files");
+
+        let wf_input_source_wins = workflow_from_json(&json!({
+            "id": "wf_input_source_wins",
+            "name": "InputSource Wins",
+            "inputSource": "smart_auto",
+            "trigger": "clipboard",
+        }));
+        assert_eq!(wf_input_source_wins.input_source, "smart_auto");
+
+        let wf_trig_hotkey = workflow_from_json(&json!({
+            "id": "wf_hotkey",
+            "name": "Hotkey Trigger",
+            "trigger": "hotkey",
+        }));
+        assert_eq!(wf_trig_hotkey.input_source, "selected_text");
+
+        let wf_trig_manual = workflow_from_json(&json!({
+            "id": "wf_manual",
+            "name": "Manual Trigger",
+            "trigger": "manual",
+        }));
+        assert_eq!(wf_trig_manual.input_source, "selected_text");
+    }
+
+    #[test]
+    fn trigger_clipboard_workflow_chains_dedupe_lines_and_sort_lines_on_clipboard_context() {
+        let cfg = Arc::new(ConfigStore::from_value(json!({})));
+        let engine = ActionPipelineEngine::new(cfg);
+        let wf = workflow_from_json(&json!({
+            "id": "wf_v1714_dedupe_sort",
+            "name": "Dedupe Sort",
+            "trigger": "clipboard",
+            "steps": ["dedupe_lines", "sort_lines"],
+            "output": "copy_clipboard",
+        }));
+        let ctx = DetectedContextSnapshot {
+            clipboard_text: "zeta\nalpha\nzeta\nbeta".to_string(),
+            selected_text: "wrong_foreground_selection".to_string(),
+            ..Default::default()
+        };
+        let res = engine.execute_four_stage_pipeline(&wf, &ctx, None);
+        assert!(res.success, "pipeline should succeed: {:?}", res);
+        assert_eq!(res.output, "alpha\nbeta\nzeta");
     }
 }

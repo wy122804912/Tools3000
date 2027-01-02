@@ -364,7 +364,6 @@ mod win_impl {
     };
     use windows::Win32::System::LibraryLoader::{
         GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-        LoadLibraryW,
     };
     use windows::Win32::System::Threading::{
         CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
@@ -393,7 +392,6 @@ mod win_impl {
                 .or_else(|_| unsafe {
                     LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
                 })
-                .or_else(|_| unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) })
                 .ok()?;
             let proc_addr = unsafe {
                 GetProcAddress(hmod, PCSTR(c"ActivateAudioInterfaceAsync".as_ptr().cast()))

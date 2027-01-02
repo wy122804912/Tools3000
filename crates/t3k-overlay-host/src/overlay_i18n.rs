@@ -11,90 +11,32 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use t3k_i18n::{I18nCatalogManager, UiLanguage};
-use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
-/// 按 Windows `LANGID` 将系统默认界面语言映射为 16 官方语种（未知语言安全回退 `EnUS`）。
+/// 按 Windows `LANGID` 将系统默认界面语言映射为 16 官方语种（统一委托 `t3k_i18n`）。
+#[allow(dead_code)]
+#[inline]
 pub const fn ui_language_from_windows_langid(lang_id: u16) -> UiLanguage {
-    let primary = lang_id & 0x03FF;
-    let sub = (lang_id >> 10) & 0x003F;
-    match primary {
-        0x04 => match sub {
-            0x01 | 0x03 | 0x05 => UiLanguage::ZhTW,
-            _ => UiLanguage::ZhCN,
-        },
-        0x09 => UiLanguage::EnUS,
-        0x11 => UiLanguage::JaJP,
-        0x12 => UiLanguage::KoKR,
-        0x19 => UiLanguage::RuRU,
-        0x16 => UiLanguage::PtBR,
-        0x0A => UiLanguage::EsES,
-        0x07 => UiLanguage::DeDE,
-        0x0C => UiLanguage::FrFR,
-        0x15 => UiLanguage::PlPL,
-        0x1F => UiLanguage::TrTR,
-        0x2A => UiLanguage::ViVN,
-        0x10 => UiLanguage::ItIT,
-        0x21 => UiLanguage::IdID,
-        0x01 => UiLanguage::ArSA,
-        _ => UiLanguage::EnUS,
-    }
+    UiLanguage::from_windows_langid(lang_id)
 }
 
-/// 探测宿主当前 OS 默认界面语言。
+/// 探测宿主当前 OS 默认界面语言（统一委托 `t3k_i18n`）。
+#[inline]
 pub fn detect_system_ui_language() -> UiLanguage {
-    let lang_id = unsafe { GetUserDefaultUILanguage() };
-    ui_language_from_windows_langid(lang_id)
+    t3k_i18n::detect_system_ui_language()
 }
 
-fn is_valid_native_locales_dir(dir: &Path) -> bool {
-    dir.is_dir() && dir.join("zh-CN.json").is_file()
-}
-
-/// 4 级原生词典目录探测：
-/// 1) `exe_dir/resources/locales/native`
-/// 2) `exe_dir/../resources/locales/native`
-/// 3) `app_data_dir/resources/locales/native`
-/// 4) 开发态 workspace 祖先目录 (`exe_dir` / `cwd` / `CARGO_MANIFEST_DIR`) `resources/locales/native`
+/// 4 级原生词典目录探测（统一委托 `t3k_i18n::resolve_native_locales_dir`）。
 pub fn resolve_native_locales_dir(
     exe_dir: Option<&Path>,
     app_data_dir: &Path,
     cwd: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(ed) = exe_dir {
-        let p1 = ed.join("resources").join("locales").join("native");
-        if is_valid_native_locales_dir(&p1) {
-            return Some(p1);
-        }
-        if let Some(parent) = ed.parent() {
-            let p2 = parent.join("resources").join("locales").join("native");
-            if is_valid_native_locales_dir(&p2) {
-                return Some(p2);
-            }
-        }
+    let mut seeds: Vec<&Path> = Vec::with_capacity(2);
+    if let Some(c) = cwd {
+        seeds.push(c);
     }
-
-    let p3 = app_data_dir.join("resources").join("locales").join("native");
-    if is_valid_native_locales_dir(&p3) {
-        return Some(p3);
-    }
-
-    for seed in [
-        exe_dir,
-        cwd,
-        Some(Path::new(env!("CARGO_MANIFEST_DIR"))),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for ancestor in seed.ancestors() {
-            let candidate = ancestor.join("resources").join("locales").join("native");
-            if is_valid_native_locales_dir(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-
-    None
+    seeds.push(Path::new(env!("CARGO_MANIFEST_DIR")));
+    t3k_i18n::resolve_native_locales_dir(exe_dir, app_data_dir, &seeds)
 }
 
 /// P3 进程级 16 语种国际化门面单例。
@@ -180,27 +122,10 @@ impl OverlayI18n {
         self.current_language().canonical_tag()
     }
 
-    /// 返回匹配当前语种书写系统的最佳 Windows 系统无衬线字体族。
+    /// 返回匹配当前语种书写系统的最佳 Windows 系统无衬线字体族（统一委托 `t3k_i18n`）。
     #[inline]
     pub fn preferred_font_family(&self) -> &'static str {
-        match self.current_language() {
-            UiLanguage::ZhCN => "Microsoft YaHei UI",
-            UiLanguage::ZhTW => "Microsoft JhengHei UI",
-            UiLanguage::JaJP => "Yu Gothic UI",
-            UiLanguage::KoKR => "Malgun Gothic",
-            UiLanguage::EnUS
-            | UiLanguage::RuRU
-            | UiLanguage::PtBR
-            | UiLanguage::EsES
-            | UiLanguage::DeDE
-            | UiLanguage::FrFR
-            | UiLanguage::PlPL
-            | UiLanguage::TrTR
-            | UiLanguage::ViVN
-            | UiLanguage::ItIT
-            | UiLanguage::IdID
-            | UiLanguage::ArSA => "Segoe UI",
-        }
+        self.current_language().preferred_ui_font_family()
     }
 }
 
@@ -292,6 +217,11 @@ mod tests {
         assert!(!i18n.is_rtl());
         assert_eq!(i18n.preferred_font_family(), "Yu Gothic UI");
         assert_eq!(i18n.tr("保存", "Save"), "保存する");
+
+        assert_eq!(ui_language_from_windows_langid(0x0804), UiLanguage::ZhCN);
+        assert_eq!(ui_language_from_windows_langid(0x0404), UiLanguage::ZhTW);
+        assert_eq!(ui_language_from_windows_langid(0x0401), UiLanguage::ArSA);
+        assert_eq!(ui_language_from_windows_langid(0x0409), UiLanguage::EnUS);
 
         let _ = std::fs::remove_dir_all(&root);
     }

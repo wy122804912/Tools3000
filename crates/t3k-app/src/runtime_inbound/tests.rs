@@ -844,3 +844,301 @@
             "全部 25 帧必须经单线程工作队列串行处理完毕: before={before_frames}, after={after_frames}"
         );
     }
+
+    #[test]
+    fn w4d_2d_inbound_contracts_ocr_capture_recording_workflows_lua_remapper_dialog_and_search() {
+        use crate::runtime_inbound::{
+            capture_sync::{build_capture_toolbar_config_payload, is_capture_toolbar_sync_config_key},
+            ocr_bridge::resolve_ocr_dispatch_options,
+        };
+        use crate::settings_compat_rpc::tests::make_test_root;
+        use t3k_hooks::constants::{
+            HOTKEY_CONVERT_CHINESE_SCRIPT, HOTKEY_QUICK_TRANSLATE_ZH_CONVERT,
+            named_hotkey_zh_convert_peer,
+        };
+
+        let root = make_test_root("W4D2DContracts");
+        let coord = root.coordinator();
+        let cfg = root.config();
+
+        // 1. P0-A3: /spotlight/shakeThreshold & /spotlight/shakeMinDistance
+        let _ = cfg.set_value("/spotlight/triggerShakeMouse", json!(true));
+        let _ = cfg.set_value("/spotlight/shakeThreshold", json!(7));
+        let _ = cfg.set_value("/spotlight/shakeMinDistance", json!(260));
+        let aux = crate::runtime_inbound::input_bridges::aux_runtime();
+        aux.sync_spotlight_mouse_flags(&cfg);
+        let (rev, dist) = {
+            let sc = aux.spotlight_shake_cfg.lock().unwrap();
+            (sc.reversal_threshold, sc.min_distance_dip)
+        };
+        assert_eq!((rev, dist), (7, 260));
+
+        // 2. P0-03 & P0-04: /workflows/items 注销禁用/删除工作流 + Convert Chinese Script 互认
+        assert_eq!(
+            named_hotkey_zh_convert_peer(HOTKEY_CONVERT_CHINESE_SCRIPT),
+            Some(HOTKEY_QUICK_TRANSLATE_ZH_CONVERT)
+        );
+        let _ = cfg.set_value(
+            "/workflows/items",
+            json!([
+                { "id": "wf_keep", "enabled": true, "hotkey": "Ctrl+Alt+Shift+J" },
+                { "id": "wf_temp", "enabled": true, "hotkey": "Ctrl+Alt+Shift+K" }
+            ]),
+        );
+        sync_workflow_hotkeys_from_config(&coord);
+        assert!(coord.hotkeys().snapshot_entry("Workflow: wf_temp").is_some());
+
+        let _ = cfg.set_value(
+            "/workflows/items",
+            json!([
+                { "id": "wf_keep", "enabled": true, "hotkey": "Ctrl+Alt+Shift+J" },
+                { "id": "wf_temp", "enabled": false, "hotkey": "Ctrl+Alt+Shift+K" }
+            ]),
+        );
+        sync_workflow_hotkeys_from_config(&coord);
+        assert!(coord.hotkeys().snapshot_entry("Workflow: wf_keep").is_some());
+        assert!(coord.hotkeys().snapshot_entry("Workflow: wf_temp").is_none());
+
+        // 3. P0-16: /capture/shortcut* + detectGranularity + cornerRadius
+        assert!(is_capture_toolbar_sync_config_key("/capture/shortcutPin"));
+        assert!(is_capture_toolbar_sync_config_key("/capture/detectGranularity"));
+        assert!(is_capture_toolbar_sync_config_key("/capture/cornerRadius"));
+        assert!(is_capture_toolbar_sync_config_key("/screenshot/cornerRadius"));
+        let _ = cfg.set_value("/capture/shortcutPin", json!("MouseMiddle"));
+        let _ = cfg.set_value("/capture/detectGranularity", json!("window"));
+        let _ = cfg.set_value("/capture/cornerRadius", json!(12));
+        let cap_payload = build_capture_toolbar_config_payload(&cfg, Some("/capture/shortcutPin"));
+        assert_eq!(cap_payload["actionShortcuts"]["pin"], json!("MouseMiddle"));
+        assert_eq!(cap_payload["detectGranularity"], json!("window"));
+        assert_eq!(cap_payload["cornerRadius"], json!(12));
+
+        // 4. P0-21: OCR VLM & WinRT windows 参数归一化（未配置 /ocr/engine 默认对齐 SSOT "auto"）
+        let opts_default = resolve_ocr_dispatch_options(&cfg, coord.data_dir(), &json!({}));
+        assert_eq!(opts_default.engine, "auto");
+        let _ = cfg.set_value("/ocr/engine", json!("windows"));
+        let _ = cfg.set_value("/ocr/modelTier", json!("server"));
+        let _ = cfg.set_value("/ocr/scriptMode", json!("latin"));
+        let _ = cfg.set_value("/ocr/computeBackend", json!("cpu"));
+        let _ = cfg.set_value("/ocr/safeCpuMode", json!(true));
+        let opts_win = resolve_ocr_dispatch_options(&cfg, coord.data_dir(), &json!({}));
+        assert_eq!(opts_win.engine, "windows");
+        assert_eq!(opts_win.model_dir, "__winrt_only__");
+        assert_eq!(opts_win.model_tier, "server");
+        assert_eq!(opts_win.script_mode, "latin");
+        assert!(opts_win.safe_cpu_mode);
+
+        // 5. P1 recording.configPatch 回写 ConfigStore
+        handle_resident_inbound(
+            &coord,
+            ResidentRole::OverlayHost,
+            &HostEnvelope {
+                kind: "rpc".to_string(),
+                id: 0,
+                target: "recording".to_string(),
+                method: "configPatch".to_string(),
+                payload: json!({ "patch": { "fps": 60, "format": "mp4_h265" } }),
+                trace_id: None,
+            },
+        );
+        assert_eq!(cfg.get_value("/recording/fps"), Some(json!(60)));
+        assert_eq!(cfg.get_value("/recording/format"), Some(json!("mp4_h265")));
+
+        // 6. P0-29: lua.execute 运行时挂载
+        wire_hot_corner_interceptor(&coord);
+        let lua_resp = root.dispatch_rpc(RpcRequest {
+            method: "lua.execute".to_string(),
+            trace_id: "lua-exec-1".to_string(),
+            payload: json!({ "script": "t3k.log.info('ok')" }),
+        });
+        if cfg!(feature = "lua-runtime") {
+            assert!(lua_resp.ok && lua_resp.data.unwrap()["success"] == json!(true));
+        } else {
+            assert!(!lua_resp.ok);
+        }
+
+        // 7. P0-30: input_exec 内置命令解析与日期时间占位符展开
+        assert_eq!(
+            crate::input_exec::resolve_builtin_command_from_input("OpenSuperPanel"),
+            Some(t3k_actions::BuiltinCommand::OpenSuperPanel)
+        );
+        assert_eq!(
+            crate::input_exec::resolve_builtin_command_from_input("52"),
+            Some(t3k_actions::BuiltinCommand::OpenSuperPanel)
+        );
+        let expanded =
+            crate::input_exec::expand_remapper_text_placeholders("D={{date}} T={{time}} DT={{datetime}}");
+        assert!(!expanded.contains("{{date}}") && !expanded.contains("{{time}}") && !expanded.contains("{{datetime}}"));
+
+        // 8. P0-31 dialog 双向联动 + P2 search plugins.setEnabled 0 唤醒同步
+        let _ = root.dispatch_rpc(RpcRequest {
+            method: "dialog.addFavorite".to_string(),
+            trace_id: "dlg-fav-1".to_string(),
+            payload: json!({ "path": r"C:\Windows" }),
+        });
+        assert!(
+            cfg.get_value("/dialog/favorites")
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default()
+                .iter()
+                .any(|x| x == &json!(r"C:\Windows"))
+        );
+        let _ = cfg.set_value("/plugins/dialog_enhancer/enabled", json!(false));
+        let dlg_cfg = root
+            .dispatch_rpc(RpcRequest {
+                method: "dialog.getConfig".to_string(),
+                trace_id: "dlg-cfg-1".to_string(),
+                payload: json!({}),
+            })
+            .data
+            .unwrap();
+        assert_eq!(dlg_cfg["enabled"], json!(false));
+
+        let _ = cfg.set_value("/plugins/search/enabled", json!(false));
+        let srch_cfg = root
+            .dispatch_rpc(RpcRequest {
+                method: "search.getSettings".to_string(),
+                trace_id: "srch-plug-1".to_string(),
+                payload: json!({}),
+            })
+            .data
+            .unwrap();
+        assert_eq!(srch_cfg["enabled"], json!(false));
+        assert!(root.registry().resident_pid(ResidentRole::SearchService).is_none());
+    }
+
+    #[test]
+    fn switchable_os_hotkey_backend_forwards_last_os_error() {
+        struct ErrorBackend(u32);
+        impl t3k_hooks::OsHotkeyBackend for ErrorBackend {
+            fn register_os_hotkey(&self, _id: i32, _def: &t3k_hooks::HotkeyDef) -> bool {
+                false
+            }
+            fn unregister_os_hotkey(&self, _id: i32) {}
+            fn last_os_error(&self) -> u32 {
+                self.0
+            }
+            fn probe_external_occupied(&self, _def: &t3k_hooks::HotkeyDef) -> bool {
+                false
+            }
+            fn register_hook_hotkey(
+                &self,
+                _id: i32,
+                _def: t3k_hooks::HotkeyDef,
+                _name: &str,
+                _callback: t3k_hooks::HookHotkeyCallback,
+                _high_priority: bool,
+                _allow_during_fullscreen: bool,
+            ) {
+            }
+            fn set_hook_allow_during_fullscreen(&self, _id: i32, _allow: bool) {}
+            fn unregister_hook_hotkey(&self, _id: i32) {}
+            fn set_hook_paused(&self, _paused: bool) {}
+            fn set_hook_fullscreen_suspended(&self, _suspended: bool) {}
+            fn set_hook_remote_suspended(&self, _suspended: bool) {}
+        }
+
+        let sw = SwitchableOsHotkeyBackend::with_deferred();
+        sw.swap_backend(Arc::new(ErrorBackend(1408)));
+        assert_eq!(sw.last_os_error(), 1408);
+        sw.swap_backend(Arc::new(ErrorBackend(5)));
+        assert_eq!(sw.last_os_error(), 5);
+    }
+
+    #[test]
+    fn capture_toggle_watermark_clears_legacy_watermark_enabled() {
+        let root = crate::settings_compat_rpc::tests::make_test_root("ToggleWmClean");
+        let coord = root.coordinator();
+        let cfg = root.config();
+
+        let _ = cfg.set_value("/capture/watermark", json!({ "text": "Tools3000" }));
+        let _ = cfg.set_value("/capture/watermark/enabled", json!(true));
+
+        handle_resident_inbound(
+            &coord,
+            ResidentRole::OverlayHost,
+            &HostEnvelope::event("capture", "toggleWatermark", json!({ "enabled": true })),
+        );
+        assert_eq!(cfg.get_value("/capture/watermarkEnabled"), Some(json!(true)));
+        assert_eq!(cfg.get_value("/capture/watermark/enabled"), None);
+
+        let _ = cfg.set_value("/capture/watermark/enabled", json!(true));
+        handle_resident_inbound(
+            &coord,
+            ResidentRole::OverlayHost,
+            &HostEnvelope::event("capture", "toggleWatermark", json!({})),
+        );
+        assert_eq!(cfg.get_value("/capture/watermarkEnabled"), Some(json!(false)));
+        assert_eq!(cfg.get_value("/capture/watermark/enabled"), None);
+    }
+
+    #[test]
+    fn dialog_bidirectional_sync_is_isolated_across_concurrent_threads() {
+        use std::sync::Barrier;
+
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+
+        let h1 = std::thread::spawn(move || {
+            let root = crate::settings_compat_rpc::tests::make_test_root("DialogConcA");
+            let cfg = root.config();
+            b1.wait();
+            for round in 0..20 {
+                let _ = cfg.set_value("/plugins/dialogenhancer/enabled", json!(round % 2 == 0));
+                let target = if round % 2 == 0 {
+                    r"C:\Windows"
+                } else {
+                    r"C:\Users"
+                };
+                let resp = root.dispatch_rpc(RpcRequest {
+                    method: "dialog.addFavorite".to_string(),
+                    trace_id: format!("conc-a-{round}"),
+                    payload: json!({ "path": target }),
+                });
+                assert!(resp.ok, "thread A addFavorite failed: {:?}", resp.error);
+            }
+            let favs = cfg
+                .get_value("/dialog/favorites")
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            assert!(
+                favs.iter().any(|x| x == &json!(r"C:\Windows"))
+                    && favs.iter().any(|x| x == &json!(r"C:\Users")),
+                "thread A /dialog/favorites lost entries: {favs:?}"
+            );
+            let _ = std::fs::remove_dir_all(root.supervisor().data_dir());
+        });
+
+        let h2 = std::thread::spawn(move || {
+            let root = crate::settings_compat_rpc::tests::make_test_root("DialogConcB");
+            let cfg = root.config();
+            b2.wait();
+            for round in 0..20 {
+                let _ = cfg.set_value("/plugins/dialogenhancer/enabled", json!(round % 2 != 0));
+                let target = if round % 2 == 0 {
+                    r"C:\Program Files"
+                } else {
+                    r"C:\Windows"
+                };
+                let resp = root.dispatch_rpc(RpcRequest {
+                    method: "dialog.addFavorite".to_string(),
+                    trace_id: format!("conc-b-{round}"),
+                    payload: json!({ "path": target }),
+                });
+                assert!(resp.ok, "thread B addFavorite failed: {:?}", resp.error);
+            }
+            let favs = cfg
+                .get_value("/dialog/favorites")
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            assert!(
+                favs.iter().any(|x| x == &json!(r"C:\Windows"))
+                    && favs.iter().any(|x| x == &json!(r"C:\Program Files")),
+                "thread B /dialog/favorites lost entries: {favs:?}"
+            );
+            let _ = std::fs::remove_dir_all(root.supervisor().data_dir());
+        });
+
+        h1.join().expect("thread A panicked");
+        h2.join().expect("thread B panicked");
+    }

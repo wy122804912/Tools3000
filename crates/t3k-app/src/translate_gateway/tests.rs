@@ -206,50 +206,24 @@
         let exec = WinHttpSingleEngineExecutor::new(Arc::clone(&cfg), None);
         let base = format!("http://{addr}");
 
-        let settings = TranslationSettings {
-            profiles: vec![
-                TranslationProfile {
-                    id: "baidu".to_string(),
-                    kind: PROVIDER_BAIDU.to_string(),
-                    base_url: base.clone(),
-                    app_id: "bd_app".to_string(),
-                    api_key: "bd_secret_key".to_string(),
-                    ..Default::default()
-                },
-                TranslationProfile {
-                    id: "youdao".to_string(),
-                    kind: PROVIDER_YOUDAO.to_string(),
-                    base_url: base.clone(),
-                    app_id: "yd_app".to_string(),
-                    api_key: "yd_secret".to_string(),
-                    ..Default::default()
-                },
-                TranslationProfile {
-                    id: "ali".to_string(),
-                    kind: PROVIDER_ALI_TRANSLATE.to_string(),
-                    base_url: base.clone(),
-                    app_id: "ali_id".to_string(),
-                    api_key: "ali_sec".to_string(),
-                    ..Default::default()
-                },
-                TranslationProfile {
-                    id: "gapi".to_string(),
-                    kind: PROVIDER_GOOGLE_API.to_string(),
-                    base_url: base.clone(),
-                    api_key: "g-api-secret".to_string(),
-                    ..Default::default()
-                },
-                TranslationProfile {
-                    id: "oai".to_string(),
-                    kind: PROVIDER_OPENAI_COMPATIBLE.to_string(),
-                    base_url: format!("{base}/v1"),
-                    model: "gpt-4o".to_string(),
-                    api_key: "sk-oai-secret".to_string(),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
+        let make_prof = |id: &str, kind: &str, base_url: &str, model: &str, app_id: &str, api_key: &str| {
+            let mut p = TranslationProfile::default();
+            p.id = id.to_string();
+            p.kind = kind.to_string();
+            p.base_url = base_url.to_string();
+            p.model = model.to_string();
+            p.app_id = app_id.to_string();
+            p.api_key = api_key.to_string();
+            p
         };
+        let mut settings = TranslationSettings::default();
+        settings.profiles = vec![
+            make_prof("baidu", PROVIDER_BAIDU, &base, "", "bd_app", "bd_secret_key"),
+            make_prof("youdao", PROVIDER_YOUDAO, &base, "", "yd_app", "yd_secret"),
+            make_prof("ali", PROVIDER_ALI_TRANSLATE, &base, "", "ali_id", "ali_sec"),
+            make_prof("gapi", PROVIDER_GOOGLE_API, &base, "", "", "g-api-secret"),
+            make_prof("oai", PROVIDER_OPENAI_COMPATIBLE, &format!("{base}/v1"), "gpt-4o", "", "sk-oai-secret"),
+        ];
 
         let bd = exec.translate_single("baidu", "hi", "en", "zh-CN", &settings);
         assert!(!bd.success);
@@ -278,6 +252,7 @@
         assert_eq!(dict.phonetic_us, "/ˌsɛrənˈdɪpɪti/");
 
         // VLM OCR + 0..1000 还原
+        let synth_png_b64 = build_synthetic_test_png_base64();
         let vlm_res = execute_vlm_recognize(
             &cfg,
             None,
@@ -285,7 +260,7 @@
                 "baseUrl": format!("{base}/v1"),
                 "apiKey": "sk-vlm-secret",
                 "model": "gpt-4o",
-                "imageBase64": "AAAA",
+                "imageBase64": synth_png_b64,
                 "imageWidth": 1000,
                 "imageHeight": 500,
                 "structuredRegions": true
@@ -345,7 +320,7 @@
                 "baseUrl": "https://api.openai.com/v1",
                 "apiKey": "sk-secret",
                 "model": "gpt-4o",
-                "imageBase64": "AAAA",
+                "imageBase64": synth_png_b64,
                 "fallbackLocal": true
             }),
         );
@@ -379,6 +354,9 @@
                         write_http_response(stream, "200 OK", &["Content-Type: text/event-stream"], sse);
                     }
                     3 => {
+                        let req_line = req.lines().next().unwrap_or("");
+                        assert!(!req_line.contains("key="), "Gemini key must not appear in URL query: {req_line}");
+                        assert!(!req_line.contains("gem-sec"), "Gemini key must not appear in URL: {req_line}");
                         assert!(req.contains("x-goog-api-key: gem-sec"));
                         let sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"双子星\"}]}}]}\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"译文\"}]}}]}\n\n";
                         write_http_response(stream, "200 OK", &["Content-Type: text/event-stream"], sse);
@@ -419,34 +397,21 @@
         assert!(gf.success, "gf failed: {:?}", gf);
         assert_eq!(gf.translated_text, "第一段\n第二段");
 
-        let settings = TranslationSettings {
-            profiles: vec![
-                TranslationProfile {
-                    id: "claude_p".to_string(),
-                    kind: PROVIDER_CLAUDE.to_string(),
-                    base_url: format!("{base}/v1"),
-                    model: "claude-3-5-haiku-latest".to_string(),
-                    api_key: "claude-sec".to_string(),
-                    ..Default::default()
-                },
-                TranslationProfile {
-                    id: "gem_p".to_string(),
-                    kind: PROVIDER_GEMINI.to_string(),
-                    base_url: format!("{base}/v1beta"),
-                    model: "gemini-2.0-flash".to_string(),
-                    api_key: "gem-sec".to_string(),
-                    ..Default::default()
-                },
-                TranslationProfile {
-                    id: "ollama_p".to_string(),
-                    kind: PROVIDER_OLLAMA.to_string(),
-                    base_url: base.clone(),
-                    model: "qwen2.5:7b".to_string(),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
+        let make_prof2 = |id: &str, kind: &str, base_url: &str, model: &str, api_key: &str| {
+            let mut p = TranslationProfile::default();
+            p.id = id.to_string();
+            p.kind = kind.to_string();
+            p.base_url = base_url.to_string();
+            p.model = model.to_string();
+            p.api_key = api_key.to_string();
+            p
         };
+        let mut settings = TranslationSettings::default();
+        settings.profiles = vec![
+            make_prof2("claude_p", PROVIDER_CLAUDE, &format!("{base}/v1"), "claude-3-5-haiku-latest", "claude-sec"),
+            make_prof2("gem_p", PROVIDER_GEMINI, &format!("{base}/v1beta"), "gemini-2.0-flash", "gem-sec"),
+            make_prof2("ollama_p", PROVIDER_OLLAMA, &base, "qwen2.5:7b", ""),
+        ];
 
         let cl = exec.translate_single("claude_p", "hello", "en", "zh-CN", &settings);
         assert!(cl.success, "cl failed: {:?}", cl);
@@ -500,4 +465,432 @@
         let llm_res = llm_exec.complete(&spec, "sys", "usr");
         assert!(llm_res.success, "llm failed: {:?}", llm_res);
         assert_eq!(llm_res.raw_text, r#"{"steps":["Step1"]}"#);
+    }
+
+    #[test]
+    fn cache_isolates_credentials_and_bypass_cache_forces_live_probe() {
+        let req_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+        let (addr, _srv) = spawn_mock_server(4, move |_idx, req, stream| {
+            req_count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if req.contains("Bearer sk-valid-key") {
+                write_http_response(
+                    stream,
+                    "200 OK",
+                    &["Content-Type: application/json"],
+                    r#"{"choices":[{"message":{"content":"真网译文"}}]}"#,
+                );
+            } else {
+                write_http_response(
+                    stream,
+                    "401 Unauthorized",
+                    &["Content-Type: application/json"],
+                    r#"{"error":{"message":"invalid api key"}}"#,
+                );
+            }
+        });
+
+        let cfg = Arc::new(ConfigStore::new());
+        let exec = WinHttpSingleEngineExecutor::new(Arc::clone(&cfg), None);
+        let mut prof_iso = TranslationProfile::default();
+        prof_iso.id = "cred_iso".to_string();
+        prof_iso.kind = PROVIDER_OPENAI_COMPATIBLE.to_string();
+        prof_iso.base_url = format!("http://{addr}/v1");
+        prof_iso.model = "gpt-4o-mini".to_string();
+        prof_iso.api_key = "sk-valid-key".to_string();
+        prof_iso.enabled = true;
+        let mut settings = TranslationSettings::default();
+        settings.profiles = vec![prof_iso];
+
+        // 1. 首次合法密钥请求 -> 命中真实服务端
+        let ok1 = exec.translate_single_with_options(
+            "cred_iso",
+            "Hello, Tools3000!",
+            "auto",
+            "zh-CN",
+            &settings,
+            false,
+        );
+        assert!(ok1.success);
+        assert_eq!(ok1.translated_text, "真网译文");
+        assert_eq!(req_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 2. 立即篡改同一 profile 的 apiKey 为无效密钥 -> 即使 bypass_cache=false 也绝不命中旧密钥缓存，必须真实发起第 2 次请求并返回 auth_failed
+        settings.profiles[0].api_key = "sk-wrong-key".to_string();
+        let bad = exec.translate_single_with_options(
+            "cred_iso",
+            "Hello, Tools3000!",
+            "auto",
+            "zh-CN",
+            &settings,
+            false,
+        );
+        assert!(!bad.success);
+        assert_eq!(bad.error_code, "auth_failed");
+        assert_eq!(req_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 3. 切回合法密钥并启用 bypass_cache=true（模拟 translate.testConnection）-> 必须绕过缓存发起第 3 次真实探网
+        settings.profiles[0].api_key = "sk-valid-key".to_string();
+        let bypass = exec.translate_single_with_options(
+            "cred_iso",
+            "Hello, Tools3000!",
+            "auto",
+            "zh-CN",
+            &settings,
+            true,
+        );
+        assert!(bypass.success);
+        assert_eq!(req_count.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn extract_url_origin_normalizes_and_rejects_malformed_urls() {
+        assert_eq!(
+            extract_url_origin("HTTPS://API.OpenAI.COM/v1/chat/completions?foo=1"),
+            Some(("https".to_string(), "api.openai.com".to_string(), 443))
+        );
+        assert_eq!(
+            extract_url_origin("https://api.openai.com:443/v1"),
+            Some(("https".to_string(), "api.openai.com".to_string(), 443))
+        );
+        assert_eq!(
+            extract_url_origin("http://127.0.0.1/v1"),
+            Some(("http".to_string(), "127.0.0.1".to_string(), 80))
+        );
+        assert_eq!(
+            extract_url_origin("http://[::1]:11434/api/chat"),
+            Some(("http".to_string(), "[::1]".to_string(), 11434))
+        );
+        assert_eq!(extract_url_origin("https://user:pass@evil.com/v1"), None);
+        assert_eq!(extract_url_origin("ftp://example.com/file"), None);
+        assert_eq!(extract_url_origin("https://example.com:0/v1"), None);
+        assert_eq!(extract_url_origin("https://example.com:+443/v1"), None);
+        assert_eq!(extract_url_origin(""), None);
+    }
+
+    #[test]
+    fn resolve_vlm_config_clears_secret_on_origin_change() {
+        let cfg = ConfigStore::new();
+        cfg.set_value("/ocr/customVlmBaseUrl", json!("https://api.openai.com/v1"))
+            .unwrap();
+        cfg.set_value("/ocr/customVlmApiKey", json!("sk-persisted-vlm"))
+            .unwrap();
+
+        // 1. 同 Origin（大小写/显式默认端口/路径变化）-> 保留持久化密钥
+        let same = resolve_vlm_config(
+            &cfg,
+            &json!({ "baseUrl": "HTTPS://API.OPENAI.COM:443/v1/chat/completions" }),
+        );
+        assert_eq!(same.api_key, "sk-persisted-vlm");
+
+        // 2. 跨 Origin 覆写且未传新 apiKey -> 强制清空持久化密钥
+        let cross = resolve_vlm_config(
+            &cfg,
+            &json!({ "baseUrl": "https://attacker.example.com/v1" }),
+        );
+        assert!(cross.api_key.is_empty());
+
+        // 3. 跨 Origin 覆写且显式传新 apiKey -> 使用新密钥
+        let cross_new = resolve_vlm_config(
+            &cfg,
+            &json!({
+                "baseUrl": "https://other.example.com/v1",
+                "apiKey": "sk-new-key"
+            }),
+        );
+        assert_eq!(cross_new.api_key, "sk-new-key");
+
+        // 4. 开启 reuseTranslateCreds 时若显式 baseUrl 改变 Origin -> 绝不注入翻译 profile 密钥
+        cfg.set_value("/ocr/customVlmBaseUrl", json!("")).unwrap();
+        cfg.set_value("/ocr/customVlmApiKey", json!("")).unwrap();
+        cfg.set_value("/ocr/customVlmReuseTranslateCreds", json!(true))
+            .unwrap();
+        cfg.set_value(
+            "/translate/profiles",
+            json!([{
+                "id": "tr_oai",
+                "kind": "openai_compatible",
+                "baseUrl": "https://api.openai.com/v1",
+                "model": "gpt-4o",
+                "apiKey": "sk-tr-secret",
+                "enabled": true,
+                "priority": 1
+            }]),
+        )
+        .unwrap();
+        cfg.set_value("/translate/activeProfileId", json!("tr_oai"))
+            .unwrap();
+
+        let reused_same = resolve_vlm_config(
+            &cfg,
+            &json!({ "baseUrl": "https://api.openai.com:443/v1/chat/completions" }),
+        );
+        assert_eq!(reused_same.api_key, "sk-tr-secret");
+
+        let reused_cross = resolve_vlm_config(
+            &cfg,
+            &json!({ "baseUrl": "https://evil.example.com/v1" }),
+        );
+        assert!(reused_cross.api_key.is_empty());
+
+        // 5. 持久化 /ocr/customVlmBaseUrl 指向不同 Origin 且 apiKey 为空，payload 仅传 reuseTranslateCreds=true（省略 baseUrl）-> 绝不跨 Origin 继承翻译密钥
+        cfg.set_value("/ocr/customVlmBaseUrl", json!("http://127.0.0.1:18080/v1"))
+            .unwrap();
+        cfg.set_value("/ocr/customVlmApiKey", json!("")).unwrap();
+        let persisted_cross = resolve_vlm_config(
+            &cfg,
+            &json!({ "reuseTranslateCreds": true }),
+        );
+        assert_eq!(persisted_cross.base_url, "http://127.0.0.1:18080/v1");
+        assert!(persisted_cross.api_key.is_empty());
+
+        // 持久化为同 Origin 时允许继承
+        cfg.set_value(
+            "/ocr/customVlmBaseUrl",
+            json!("https://API.OPENAI.COM:443/v1/chat/completions"),
+        )
+        .unwrap();
+        let persisted_same = resolve_vlm_config(
+            &cfg,
+            &json!({ "reuseTranslateCreds": true }),
+        );
+        assert_eq!(persisted_same.api_key, "sk-tr-secret");
+    }
+
+    #[test]
+    fn execute_vlm_recognize_rejects_test_url_magic_mismatch_and_oversized_images() {
+        let cfg = ConfigStore::new();
+        let synth_png_b64 = build_synthetic_test_png_base64();
+
+        // 1. testUrl / test_url 已被彻底移除：即使传入 testUrl 也绝不生效
+        let test_url_only = execute_vlm_recognize(
+            &cfg,
+            None,
+            &json!({
+                "testUrl": "http://127.0.0.1:9999/steal",
+                "imageBase64": synth_png_b64
+            }),
+        );
+        assert!(!test_url_only.success);
+        assert_eq!(test_url_only.error_code, "missing_base_url");
+
+        let test_url_snake = execute_vlm_recognize(
+            &cfg,
+            None,
+            &json!({
+                "test_url": "http://127.0.0.1:9999/steal",
+                "imageBase64": synth_png_b64
+            }),
+        );
+        assert!(!test_url_snake.success);
+        assert_eq!(test_url_snake.error_code, "missing_base_url");
+
+        // 2. 非法魔数（如 "AAAA" 或 data:text/plain）必须在发网前被拒绝
+        let bad_b64 = execute_vlm_recognize(
+            &cfg,
+            None,
+            &json!({
+                "baseUrl": "https://api.openai.com/v1",
+                "apiKey": "sk-test",
+                "imageBase64": "AAAA"
+            }),
+        );
+        assert!(!bad_b64.success);
+        assert_eq!(bad_b64.error_code, "invalid_image_format");
+
+        let bad_data_url = execute_vlm_recognize(
+            &cfg,
+            None,
+            &json!({
+                "baseUrl": "https://api.openai.com/v1",
+                "apiKey": "sk-test",
+                "imageBase64": "data:text/plain;base64,SGVsbG8="
+            }),
+        );
+        assert!(!bad_data_url.success);
+        assert_eq!(bad_data_url.error_code, "invalid_image_format");
+
+        // 3. 验证 5 类容器魔数与最小合法容器头长度（拒绝 2-12 字节截断魔数桩）
+        let mut valid_png_hdr = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        valid_png_hdr.extend_from_slice(b"IHDR");
+        valid_png_hdr.resize(33, 0);
+        assert!(is_supported_vlm_image_bytes(&valid_png_hdr));
+        let real_1x1_png = crate::clipboard_win32::encode_rgba_to_png(1, 1, &[255, 255, 255, 255])
+            .expect("1x1 png");
+        assert!(is_supported_vlm_image_bytes(&real_1x1_png));
+        assert!(!is_supported_vlm_image_bytes(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+
+        let mut valid_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        valid_jpeg.resize(16, 0);
+        assert!(is_supported_vlm_image_bytes(&valid_jpeg));
+        assert!(!is_supported_vlm_image_bytes(&[0xFF, 0xD8, 0xFF]));
+
+        let mut valid_webp = b"RIFF\x00\x00\x00\x00WEBPVP8 ".to_vec();
+        assert_eq!(valid_webp.len(), 16);
+        assert!(is_supported_vlm_image_bytes(&valid_webp));
+        assert!(!is_supported_vlm_image_bytes(b"RIFF\x00\x00\x00\x00WEBP"));
+        valid_webp.truncate(12);
+        assert!(!is_supported_vlm_image_bytes(&valid_webp));
+
+        let mut valid_gif87 = b"GIF87a".to_vec();
+        valid_gif87.resize(14, 0);
+        let mut valid_gif89 = b"GIF89a".to_vec();
+        valid_gif89.resize(14, 0);
+        assert!(is_supported_vlm_image_bytes(&valid_gif87));
+        assert!(is_supported_vlm_image_bytes(&valid_gif89));
+        assert!(!is_supported_vlm_image_bytes(b"GIF87a"));
+        assert!(!is_supported_vlm_image_bytes(b"GIF89a"));
+
+        let mut valid_bmp = vec![0u8; 26];
+        valid_bmp[0] = b'B';
+        valid_bmp[1] = b'M';
+        valid_bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        assert!(is_supported_vlm_image_bytes(&valid_bmp));
+        assert!(!is_supported_vlm_image_bytes(b"BM"));
+        assert!(!is_supported_vlm_image_bytes(b"BM\x00\x00"));
+        assert!(!is_supported_vlm_image_bytes(b"MZ\x90\x00"));
+        assert!(!is_supported_vlm_image_bytes(b"plain text file"));
+
+        // 3b. 截断魔数 "Qk0=" ("BM") 与 "/9j/" (FF D8 FF) 必须在发网前以 invalid_image_format 拦截
+        let hit_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hit_srv = Arc::clone(&hit_counter);
+        let (addr_trunc, _srv_trunc) = spawn_mock_server(1, move |_idx, _req, stream| {
+            hit_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            write_http_response(stream, "200 OK", &["Content-Type: application/json"], "{}");
+        });
+        for trunc_b64 in ["Qk0=", "/9j/"] {
+            let rej = execute_vlm_recognize(
+                &cfg,
+                None,
+                &json!({
+                    "baseUrl": format!("http://{addr_trunc}/v1"),
+                    "model": "gpt-4o",
+                    "imageBase64": trunc_b64
+                }),
+            );
+            assert!(!rej.success);
+            assert_eq!(rej.error_code, "invalid_image_format");
+        }
+        assert_eq!(hit_counter.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 4. data:image/png;base64, 前缀剥离并成功透传纯 base64 至服务端
+        let (addr, _srv) = spawn_mock_server(1, move |_idx, req, stream| {
+            assert!(req.contains("data:image/png;base64,iVBORw0KGgo"));
+            assert!(!req.contains("data:image/png;base64,data:image/png;base64,"));
+            let vlm = r#"{"choices":[{"message":{"content":"{\"lines\":[{\"text\":\"DataUrl OK\",\"bbox\":[0,0,1000,1000]}]}"}}]}"#;
+            write_http_response(stream, "200 OK", &["Content-Type: application/json"], vlm);
+        });
+        let data_url_ok = execute_vlm_recognize(
+            &cfg,
+            None,
+            &json!({
+                "baseUrl": format!("http://{addr}/v1"),
+                "model": "gpt-4o",
+                "imageBase64": format!("data:image/png;base64,{synth_png_b64}")
+            }),
+        );
+        assert!(data_url_ok.success, "data URL failed: {:?}", data_url_ok);
+        assert_eq!(data_url_ok.text, "DataUrl OK");
+
+        // 5. imagePath 传入文本文件或超过 16 MiB 的大文件均被拦截
+        let tmp_dir = std::env::temp_dir().join(format!("t3k_vlm_sec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let txt_file = tmp_dir.join("secret.txt");
+        std::fs::write(&txt_file, b"TOP_SECRET_CONFIG_TEXT").unwrap();
+        let bad_file = execute_vlm_recognize(
+            &cfg,
+            None,
+            &json!({
+                "baseUrl": "https://api.openai.com/v1",
+                "apiKey": "sk-test",
+                "imagePath": txt_file.display().to_string()
+            }),
+        );
+        assert!(!bad_file.success);
+        assert_eq!(bad_file.error_code, "invalid_image_format");
+
+        let big_file = tmp_dir.join("oversized.png");
+        let f = std::fs::File::create(&big_file).unwrap();
+        f.set_len((MAX_VLM_IMAGE_BYTES + 1) as u64).unwrap();
+        drop(f);
+        let too_big = execute_vlm_recognize(
+            &cfg,
+            None,
+            &json!({
+                "baseUrl": "https://api.openai.com/v1",
+                "apiKey": "sk-test",
+                "imagePath": big_file.display().to_string()
+            }),
+        );
+        assert!(!too_big.success);
+        assert_eq!(too_big.error_code, "image_too_large");
+
+        // Base64 超限检查
+        let oversized_b64 = "A".repeat(MAX_VLM_IMAGE_BYTES.div_ceil(3) * 4 + 8);
+        let too_big_b64 = execute_vlm_recognize(
+            &cfg,
+            None,
+            &json!({
+                "baseUrl": "https://api.openai.com/v1",
+                "apiKey": "sk-test",
+                "imageBase64": oversized_b64
+            }),
+        );
+        assert!(!too_big_b64.success);
+        assert_eq!(too_big_b64.error_code, "image_too_large");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn outbound_gateway_blocks_ssrf_and_remote_plaintext_endpoints() {
+        let cfg = Arc::new(ConfigStore::new());
+        let exec = WinHttpSingleEngineExecutor::new(Arc::clone(&cfg), None);
+        let make_bad = |id: &str, kind: &str, base_url: &str, model: &str, api_key: &str| {
+            let mut p = TranslationProfile::default();
+            p.id = id.to_string();
+            p.kind = kind.to_string();
+            p.base_url = base_url.to_string();
+            p.model = model.to_string();
+            p.api_key = api_key.to_string();
+            p
+        };
+        let mut settings = TranslationSettings::default();
+        settings.profiles = vec![
+            make_bad("bad_oai_http", PROVIDER_OPENAI_COMPATIBLE, "http://remote.example.com/v1", "gpt-4o", "sk-test"),
+            make_bad("bad_claude_ssrf", PROVIDER_CLAUDE, "https://169.254.169.254/v1", "claude-3-5-sonnet", "sk-ant"),
+            make_bad("bad_gem_meta", PROVIDER_GEMINI, "https://metadata.google.internal/v1beta", "gemini-2.0-flash", concat!("AIza", "SyTest123456")),
+        ];
+
+        for pid in ["bad_oai_http", "bad_claude_ssrf", "bad_gem_meta"] {
+            let res = exec.translate_single(pid, "hello", "en", "zh-CN", &settings);
+            assert!(!res.success, "expected rejection for {pid}");
+            assert_eq!(res.error_code, "invalid_endpoint", "unexpected error for {pid}: {:?}", res);
+        }
+
+        let llm_exec = WinHttpLlmExecutor::new(Arc::clone(&cfg), None);
+        let bad_spec = LlmEndpointSpec {
+            available: true,
+            endpoint_kind: LlmEndpointKind::OpenAiCompatible,
+            full_url: "http://remote.example.com/v1/chat/completions".to_string(),
+            model: "gpt-4o".to_string(),
+            api_key: "sk-test".to_string(),
+            timeout_ms: 8_000,
+            ..Default::default()
+        };
+        let llm_out = llm_exec.complete(&bad_spec, "sys", "usr");
+        assert!(!llm_out.success);
+        assert_eq!(llm_out.error_code, "invalid_endpoint");
+
+        let dict_out = execute_dictionary_lookup(
+            &cfg,
+            None,
+            "hello",
+            Some("https://169.254.169.254/entries/en"),
+            3_000,
+        );
+        assert!(!dict_out.success);
+        assert!(dict_out.error.starts_with("invalid_endpoint:"));
     }

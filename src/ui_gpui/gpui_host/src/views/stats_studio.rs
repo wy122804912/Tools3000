@@ -728,7 +728,9 @@ impl SettingsAppView {
         &mut self,
         pal: GpuiPalette,
         is_narrow: bool,
-        window: &mut Window,
+        card_container_w: f32,
+        card_metrics: crate::responsive_primitives::ContainerMetrics,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let agg = self.aggregate_stats_view();
@@ -779,13 +781,9 @@ impl SettingsAppView {
             _ => i18n::t_or("", "近 7 个自然日敲击趋势", "7-Day Keystroke Trend"),
         };
 
-        // 实时推算卡片内容区可用宽度（严格匹配 settings_view 侧栏 + max_w(1160) + 内边距，零溢出且满宽舒展）
-        let vp_w: f32 = window.viewport_size().width.into();
-        let sidebar_collapsed = self.sidebar_user_collapsed.unwrap_or(vp_w < 900.0);
-        let sidebar_w = if sidebar_collapsed { 56.0 } else { 224.0 };
-        let paper_w = (vp_w - sidebar_w - 4.0).max(560.0);
-        let inner_pad = if is_narrow { 40.0 } else { 56.0 };
-        let content_stage_w = (paper_w.min(1160.0) - inner_pad - 34.0).clamp(520.0, 1060.0);
+        // 直接消费 settings_view 传入的真实卡片净宽与 ContainerMetrics，取消内部侧栏硬编码扣减与 520px 危险下限
+        let content_stage_w = card_container_w.clamp(200.0, 1060.0);
+        let stack_two_cols = is_narrow || card_metrics.is_compact_or_narrower() || content_stage_w < 680.0;
 
         let left_ratio = if total_clicks > 0 {
             (agg.left_clicks as f32 / total_clicks as f32).clamp(0.05, 0.95)
@@ -966,8 +964,8 @@ impl SettingsAppView {
             .child(
                 div()
                     .flex()
-                    .when(is_narrow, |d| d.flex_col())
-                    .when(!is_narrow, |d| d.flex_row_dir())
+                    .when(stack_two_cols, |d| d.flex_col())
+                    .when(!stack_two_cols, |d| d.flex_row_dir())
                     .gap(px(12.0))
                     // 左栏：平滑面积趋势图
                     .child(

@@ -10,7 +10,7 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use t3k_graphics::RectI;
+use t3k_graphics::{RectI, rect_from_win32};
 use t3k_overlays::screen_annotator::{MAX_TEXT_CHARS, normalize_pen_pressure_raw};
 use t3k_overlays::{
     ANNOTATOR_COLOR_PALETTE, AnnotatorMode, AnnotatorPoint, AnnotatorStroke, AnnotatorTextEditor,
@@ -740,7 +740,7 @@ pub unsafe extern "system" fn annotator_canvas_wnd_proc(
                             let (sx, sy) = lparam_xy(lparam);
                             if should_treat_canvas_point_as_toolbar_hole(
                                 true,
-                                RectI::from(trc),
+                                rect_from_win32(trc),
                                 sx as i32,
                                 sy as i32,
                             ) {

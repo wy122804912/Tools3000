@@ -651,28 +651,72 @@ pub struct DualTrackStringPool {
 }
 
 impl DualTrackStringPool {
-    pub fn intern(&mut self, name: &str) -> (u32, u16, bool) {
+    pub fn try_intern(&mut self, name: &str) -> Option<(u32, u16, bool)> {
+        self.try_intern_with_limit(name, u32::MAX as usize)
+    }
+
+    fn try_intern_with_limit(
+        &mut self,
+        name: &str,
+        max_pool_units: usize,
+    ) -> Option<(u32, u16, bool)> {
+        let max_units = max_pool_units.min(u32::MAX as usize);
         if name.is_ascii() {
             let bytes = name.as_bytes();
             let clamped = bytes.len().min(StoredFileRecord::NAME_LEN_MASK as usize);
-            let offset = self.ascii_pool.len() as u32;
+            let cur_len = self.ascii_pool.len();
+            let end = cur_len.checked_add(clamped)?;
+            if end > max_units {
+                return None;
+            }
+            let offset = u32::try_from(cur_len).ok()?;
             self.ascii_pool.extend_from_slice(&bytes[..clamped]);
-            (offset, clamped as u16, true)
+            Some((offset, clamped as u16, true))
         } else {
-            let units: Vec<u16> = name.encode_utf16().collect();
-            let clamped = units.len().min(StoredFileRecord::NAME_LEN_MASK as usize);
-            let offset = self.wide_pool.len() as u32;
-            self.wide_pool.extend_from_slice(&units[..clamped]);
-            (offset, clamped as u16, false)
+            let units: Vec<u16> = name
+                .encode_utf16()
+                .take(StoredFileRecord::NAME_LEN_MASK as usize)
+                .collect();
+            let clamped = units.len();
+            let cur_len = self.wide_pool.len();
+            let end = cur_len.checked_add(clamped)?;
+            if end > max_units {
+                return None;
+            }
+            let offset = u32::try_from(cur_len).ok()?;
+            self.wide_pool.extend_from_slice(&units);
+            Some((offset, clamped as u16, false))
         }
     }
 
-    pub fn intern_ascii_bytes(&mut self, ascii: &str) -> (u32, u16) {
+    pub fn intern(&mut self, name: &str) -> (u32, u16, bool) {
+        self.try_intern(name).unwrap_or((0, 0, name.is_ascii()))
+    }
+
+    pub fn try_intern_ascii_bytes(&mut self, ascii: &str) -> Option<(u32, u16)> {
+        self.try_intern_ascii_bytes_with_limit(ascii, u32::MAX as usize)
+    }
+
+    fn try_intern_ascii_bytes_with_limit(
+        &mut self,
+        ascii: &str,
+        max_pool_units: usize,
+    ) -> Option<(u32, u16)> {
+        let max_units = max_pool_units.min(u32::MAX as usize);
         let bytes = ascii.as_bytes();
         let clamped = bytes.len().min(u16::MAX as usize);
-        let offset = self.ascii_pool.len() as u32;
+        let cur_len = self.ascii_pool.len();
+        let end = cur_len.checked_add(clamped)?;
+        if end > max_units {
+            return None;
+        }
+        let offset = u32::try_from(cur_len).ok()?;
         self.ascii_pool.extend_from_slice(&bytes[..clamped]);
-        (offset, clamped as u16)
+        Some((offset, clamped as u16))
+    }
+
+    pub fn intern_ascii_bytes(&mut self, ascii: &str) -> (u32, u16) {
+        self.try_intern_ascii_bytes(ascii).unwrap_or((0, 0))
     }
 
     pub fn raw_ascii_slice(&self, offset: u32, len: u16) -> Option<&str> {
@@ -1303,8 +1347,17 @@ impl FileIndexStore {
         self.baseline.as_ref().map_or(0, |b| b.pinyin_count())
     }
 
+    /// Delta 层总分配槽位数（包含已删除死槽，确保高频增删后按真实膨胀量触发紧凑回收）。
     pub fn delta_record_count(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn delta_live_count(&self) -> usize {
         self.live_count
+    }
+
+    pub fn delta_dead_slot_count(&self) -> usize {
+        self.records.len().saturating_sub(self.live_count)
     }
 
     pub fn live_count(&self) -> usize {
@@ -1599,11 +1652,45 @@ impl FileIndexStore {
         }
     }
 
-    /// 插入或更新记录（支持 CoW 自动掩蔽旧基线记录）。
+    /// 插入或更新记录（支持 CoW 自动掩蔽旧基线记录；USN 零元数据增量事件严禁覆写清零已有大小与时间戳）。
     pub fn upsert(&mut self, init: &FileRecordInit, metadata_hydrated: bool, bulk_import: bool) {
         if init.frn == 0 || init.file_name.is_empty() {
             return;
         }
+        // 在掩蔽基线/覆写 Delta 前捕获旧记录的非零大小、修改时间、创建时间与已水合标志
+        let existing_delta = self.find_delta_slot(init.frn);
+        let prev_meta = if let Some(delta_idx) = existing_delta {
+            let old = &self.records[delta_idx];
+            if !old.is_deleted() {
+                let sz = if old.is_directory() {
+                    0
+                } else {
+                    self.file_size_of(old, false)
+                };
+                let mt = old.last_write_sec;
+                let ct = self.creation_times.get(&init.frn).copied().unwrap_or(0);
+                Some((sz, mt, ct, old.is_metadata_hydrated()))
+            } else {
+                None
+            }
+        } else if let Some(ref base) = self.baseline
+            && let Some(base_idx) = base.find_base_index(init.frn)
+            && !self.is_base_masked(base_idx as usize)
+            && let Some(b_rec) = base.records().get(base_idx as usize)
+            && !b_rec.is_deleted()
+        {
+            let sz = if b_rec.is_directory() {
+                0
+            } else {
+                self.file_size_of(b_rec, true)
+            };
+            let mt = b_rec.last_write_sec;
+            let ct = self.creation_times.get(&init.frn).copied().unwrap_or(0);
+            Some((sz, mt, ct, b_rec.is_metadata_hydrated()))
+        } else {
+            None
+        };
+
         // 若存在于基线层，先打掩蔽位
         if let Some(ref base) = self.baseline
             && let Some(base_idx) = base.find_base_index(init.frn)
@@ -1612,35 +1699,94 @@ impl FileIndexStore {
             self.mask_base_index(base_idx as usize);
         }
 
-        let (name_offset, name_len, is_ascii) = self.pool.intern(&init.file_name);
-        let pinyin_slot = if !is_ascii {
-            let py_initials = compute_pinyin_initials_ascii(&init.file_name);
-            if !py_initials.is_empty() {
-                if self.pinyin.is_empty() {
-                    self.pinyin.push(MappedPinyinEntry::default());
-                }
-                let (py_off, py_len) = self.pool.intern_ascii_bytes(&py_initials);
-                let slot = self.pinyin.len() as u32;
-                self.pinyin.push(MappedPinyinEntry {
-                    initials_offset: py_off,
-                    initials_length: py_len,
-                    is_ascii: 1,
-                    reserved: 0,
-                });
-                slot
+        let preserve_prev = !metadata_hydrated
+            && init.file_size == 0
+            && init.creation_time == 0
+            && init.last_write_time == 0;
+        let (eff_size, eff_last_write_sec, eff_c_sec, eff_hydrated) =
+            if preserve_prev && let Some((old_sz, old_mt, old_ct, old_hyd)) = prev_meta {
+                (old_sz, old_mt, old_ct, old_hyd)
             } else {
-                0
+                (
+                    init.file_size,
+                    filetime_to_unix_sec(init.last_write_time),
+                    filetime_to_unix_sec(init.creation_time),
+                    metadata_hydrated,
+                )
+            };
+
+        let reused_slice = existing_delta.and_then(|delta_idx| {
+            let old = &self.records[delta_idx];
+            if old.is_deleted() {
+                return None;
             }
-        } else {
-            0
-        };
+            let max_len = StoredFileRecord::NAME_LEN_MASK as usize;
+            let same_name = if init.file_name.is_ascii() && old.is_ascii_name() {
+                let bytes = init.file_name.as_bytes();
+                let clamped = bytes.len().min(max_len);
+                matches!(
+                    self.pool.get_raw_name(old.name_offset, old.name_length(), true),
+                    RawNameRef::Ascii(existing) if existing == &bytes[..clamped]
+                )
+            } else if !init.file_name.is_ascii() && !old.is_ascii_name() {
+                matches!(
+                    self.pool.get_raw_name(old.name_offset, old.name_length(), false),
+                    RawNameRef::Wide(existing)
+                        if existing.iter().copied().eq(init.file_name.encode_utf16().take(max_len))
+                )
+            } else {
+                false
+            };
+            if same_name {
+                Some((
+                    old.name_offset,
+                    old.name_length(),
+                    old.is_ascii_name(),
+                    old.pinyin_slot,
+                ))
+            } else {
+                None
+            }
+        });
+
+        let (name_offset, name_len, is_ascii, pinyin_slot) =
+            if let Some((off, len, ascii, py_slot)) = reused_slice {
+                (off, len, ascii, py_slot)
+            } else if let Some((off, len, ascii)) = self.pool.try_intern(&init.file_name) {
+                let py_slot = if !ascii {
+                    let py_initials = compute_pinyin_initials_ascii(&init.file_name);
+                    if !py_initials.is_empty()
+                        && let Some((py_off, py_len)) =
+                            self.pool.try_intern_ascii_bytes(&py_initials)
+                    {
+                        if self.pinyin.is_empty() {
+                            self.pinyin.push(MappedPinyinEntry::default());
+                        }
+                        let slot = self.pinyin.len() as u32;
+                        self.pinyin.push(MappedPinyinEntry {
+                            initials_offset: py_off,
+                            initials_length: py_len,
+                            is_ascii: 1,
+                            reserved: 0,
+                        });
+                        slot
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                (off, len, ascii, py_slot)
+            } else {
+                (0, 0, init.file_name.is_ascii(), 0)
+            };
         let mut rec = StoredFileRecord {
             frn: init.frn,
             parent_frn: init.parent_frn,
             name_offset,
             pinyin_slot,
             file_size32: 0,
-            last_write_sec: filetime_to_unix_sec(init.last_write_time),
+            last_write_sec: eff_last_write_sec,
             attributes16: StoredFileRecord::pack_attributes16(init.file_attributes),
             name_len_and_flags: 0,
             prio_and_tier: ((PATH_TIER_PRIMARY_USER as u16) << StoredFileRecord::TIER_SHIFT) | 200u16,
@@ -1652,7 +1798,7 @@ impl FileIndexStore {
         if init.is_directory {
             flags |= StoredFileRecord::FLAG_DIRECTORY;
         }
-        if metadata_hydrated {
+        if eff_hydrated {
             flags |= StoredFileRecord::FLAG_METADATA_HYDRATED;
         }
         if is_ascii {
@@ -1660,21 +1806,20 @@ impl FileIndexStore {
         }
         rec.set_flags(flags);
 
-        if init.file_size >= StoredFileRecord::LARGE_SIZE_SENTINEL as u64 {
+        if eff_size >= StoredFileRecord::LARGE_SIZE_SENTINEL as u64 {
             rec.file_size32 = StoredFileRecord::LARGE_SIZE_SENTINEL;
-            self.large_sizes.insert(init.frn, init.file_size);
+            self.large_sizes.insert(init.frn, eff_size);
         } else {
-            rec.file_size32 = init.file_size as u32;
+            rec.file_size32 = eff_size as u32;
             self.large_sizes.remove(&init.frn);
         }
 
-        let c_sec = filetime_to_unix_sec(init.creation_time);
-        if c_sec > 0 && self.creation_times.len() < MAX_CREATION_TIME_CACHE_ENTRIES {
-            self.creation_times.insert(init.frn, c_sec);
+        if eff_c_sec > 0 && self.creation_times.len() < MAX_CREATION_TIME_CACHE_ENTRIES {
+            self.creation_times.insert(init.frn, eff_c_sec);
             rec.add_flags(StoredFileRecord::FLAG_HAS_CREATION_TIME);
         }
 
-        if let Some(existing_delta) = self.find_delta_slot(init.frn) {
+        if let Some(existing_delta) = existing_delta {
             self.records[existing_delta] = rec;
         } else {
             let slot_idx = self.records.len() as u32;
@@ -2006,6 +2151,7 @@ pub fn classify_path_tier_and_priority(lower_leaf: &str, lower_full_path: &str) 
         || lower_full_path.contains(r"\.git\")
         || lower_full_path.contains(r"\temp\")
         || lower_full_path.contains(r"\cache\")
+        || lower_full_path.contains(r"\recent\")
         || lower_leaf.starts_with("~$")
         || lower_leaf.ends_with(".tmp")
     {
@@ -2051,4 +2197,216 @@ pub fn classify_path_tier_and_priority(lower_leaf: &str, lower_full_path: &str) 
     }
 
     (PATH_TIER_PRIMARY_USER, 250)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win_utils::unix_sec_to_filetime;
+
+    #[test]
+    fn usn_zero_metadata_upsert_preserves_existing_size_and_timestamps() {
+        let mut store = FileIndexStore::new(Some('C'), r"C:\".to_string());
+        let orig_ctime = unix_sec_to_filetime(1_700_000_000);
+        let orig_mtime = unix_sec_to_filetime(1_710_000_000);
+        store.upsert(
+            &FileRecordInit {
+                frn: 200,
+                parent_frn: 5,
+                file_name: "report.pdf".to_string(),
+                is_directory: false,
+                file_attributes: 0x20,
+                file_size: 5 * 1024 * 1024 * 1024 + 123, // >4GiB 测试 large_sizes 保留
+                creation_time: orig_ctime,
+                last_write_time: orig_mtime,
+            },
+            true,
+            false,
+        );
+
+        // 模拟 USN 重命名/属性变更事件（size=0, ctime=0, mtime=0, metadata_hydrated=false）
+        store.upsert(
+            &FileRecordInit {
+                frn: 200,
+                parent_frn: 5,
+                file_name: "report_renamed.pdf".to_string(),
+                is_directory: false,
+                file_attributes: 0x20,
+                file_size: 0,
+                creation_time: 0,
+                last_write_time: 0,
+            },
+            false,
+            true,
+        );
+
+        let slot = store.find_delta_slot(200).unwrap();
+        let rec = &store.records[slot];
+        assert!(rec.is_metadata_hydrated());
+        assert_eq!(store.file_size_of(rec, false), 5 * 1024 * 1024 * 1024 + 123);
+        assert_eq!(store.last_write_time_of(rec), orig_mtime);
+        assert_eq!(store.creation_time_of(rec), orig_ctime);
+    }
+
+    #[test]
+    fn recent_shortcuts_are_demoted_to_temp_noise_tier() {
+        let (tier, prio) = classify_path_tier_and_priority(
+            "chrome.exe.lnk",
+            r"c:\users\alice\appdata\roaming\microsoft\windows\recent\chrome.exe.lnk",
+        );
+        assert_eq!(tier, PATH_TIER_TEMP_NOISE);
+        assert_eq!(prio, 10);
+
+        let (start_tier, start_prio) = classify_path_tier_and_priority(
+            "google chrome.lnk",
+            r"c:\programdata\microsoft\windows\start menu\programs\google chrome.lnk",
+        );
+        assert_eq!(start_tier, PATH_TIER_APP_LAUNCHER);
+        assert!(start_prio > prio);
+    }
+
+    #[test]
+    fn delta_upsert_reuses_string_pool_slice_when_filename_unchanged() {
+        let mut store = FileIndexStore::new(Some('C'), r"C:\".to_string());
+        store.upsert(
+            &FileRecordInit {
+                frn: 300,
+                parent_frn: 5,
+                file_name: "project_notes.txt".to_string(),
+                is_directory: false,
+                file_attributes: 0x20,
+                file_size: 100,
+                creation_time: 0,
+                last_write_time: 0,
+            },
+            true,
+            false,
+        );
+        store.upsert(
+            &FileRecordInit {
+                frn: 301,
+                parent_frn: 5,
+                file_name: "会议纪要.docx".to_string(),
+                is_directory: false,
+                file_attributes: 0x20,
+                file_size: 200,
+                creation_time: 0,
+                last_write_time: 0,
+            },
+            true,
+            false,
+        );
+
+        let ascii_len_before = store.pool.ascii_pool.len();
+        let wide_len_before = store.pool.wide_pool.len();
+        let pinyin_len_before = store.pinyin.len();
+
+        // 同一 FRN 文件名未变化但元数据/属性变更，必须零重复 intern
+        store.upsert(
+            &FileRecordInit {
+                frn: 300,
+                parent_frn: 5,
+                file_name: "project_notes.txt".to_string(),
+                is_directory: false,
+                file_attributes: 0x20,
+                file_size: 4096,
+                creation_time: 0,
+                last_write_time: 0,
+            },
+            true,
+            false,
+        );
+        store.upsert(
+            &FileRecordInit {
+                frn: 301,
+                parent_frn: 5,
+                file_name: "会议纪要.docx".to_string(),
+                is_directory: false,
+                file_attributes: 0x20,
+                file_size: 8192,
+                creation_time: 0,
+                last_write_time: 0,
+            },
+            true,
+            false,
+        );
+
+        assert_eq!(store.pool.ascii_pool.len(), ascii_len_before);
+        assert_eq!(store.pool.wide_pool.len(), wide_len_before);
+        assert_eq!(store.pinyin.len(), pinyin_len_before);
+        let (rec_ascii, _) = store.find(300).unwrap();
+        assert_eq!(store.file_size_of(rec_ascii, false), 4096);
+        assert_eq!(store.record_name(rec_ascii, false), "project_notes.txt");
+        let (rec_wide, _) = store.find(301).unwrap();
+        assert_eq!(store.file_size_of(rec_wide, false), 8192);
+        assert_eq!(store.record_name(rec_wide, false), "会议纪要.docx");
+
+        // 文件名真正变化时才新分配字符串池切片
+        store.upsert(
+            &FileRecordInit {
+                frn: 300,
+                parent_frn: 5,
+                file_name: "project_notes_v2.txt".to_string(),
+                is_directory: false,
+                file_attributes: 0x20,
+                file_size: 4096,
+                creation_time: 0,
+                last_write_time: 0,
+            },
+            true,
+            false,
+        );
+        assert!(store.pool.ascii_pool.len() > ascii_len_before);
+        assert_eq!(store.record_name(store.find(300).unwrap().0, false), "project_notes_v2.txt");
+    }
+
+    #[test]
+    fn dead_delta_slots_count_toward_compaction_threshold() {
+        let mut store = FileIndexStore::new(Some('D'), r"D:\".to_string());
+        for frn in 10..15u64 {
+            store.upsert(
+                &FileRecordInit {
+                    frn,
+                    parent_frn: 5,
+                    file_name: format!("temp_{frn}.log"),
+                    is_directory: false,
+                    file_attributes: 0x20,
+                    file_size: 128,
+                    creation_time: 0,
+                    last_write_time: 0,
+                },
+                true,
+                true,
+            );
+        }
+        assert_eq!(store.delta_live_count(), 5);
+        assert_eq!(store.delta_dead_slot_count(), 0);
+        assert_eq!(store.delta_record_count(), 5);
+
+        for frn in 10..14u64 {
+            assert!(store.erase(frn));
+        }
+        assert_eq!(store.delta_live_count(), 1);
+        assert_eq!(store.delta_dead_slot_count(), 4);
+        assert_eq!(store.delta_record_count(), 5);
+    }
+
+    #[test]
+    fn string_pool_intern_guards_against_u32_overflow() {
+        let mut pool = DualTrackStringPool::default();
+        assert_eq!(pool.try_intern_with_limit("abcde", 8), Some((0, 5, true)));
+        // 超出上限时拒绝追加与回绕
+        assert_eq!(pool.try_intern_with_limit("1234", 8), None);
+        assert_eq!(pool.ascii_pool.len(), 5);
+        // 刚好贴边仍允许
+        assert_eq!(pool.try_intern_with_limit("123", 8), Some((5, 3, true)));
+        assert_eq!(pool.ascii_pool.len(), 8);
+
+        assert_eq!(pool.try_intern_with_limit("中文测试", 5), Some((0, 4, false)));
+        assert_eq!(pool.try_intern_with_limit("溢出", 5), None);
+        assert_eq!(pool.wide_pool.len(), 4);
+
+        assert_eq!(pool.try_intern_ascii_bytes_with_limit("py", 9), None);
+        assert_eq!(pool.try_intern_ascii_bytes_with_limit("p", 9), Some((8, 1)));
+    }
 }

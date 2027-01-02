@@ -25,8 +25,9 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
+    PIPE_ACCESS_OUTBOUND,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
@@ -202,12 +203,12 @@ impl DuplexPipeServer {
         let c2h = create_secure_unidirectional_pipe(
             &names.c2h_pipe,
             &names.sddl,
-            PIPE_ACCESS_OUTBOUND,
+            PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
         )?;
         let h2c = create_secure_unidirectional_pipe(
             &names.h2c_pipe,
             &names.sddl,
-            PIPE_ACCESS_INBOUND,
+            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
         )?;
 
         let running = Arc::new(AtomicBool::new(true));
@@ -482,5 +483,31 @@ mod tests {
             .unwrap();
         server.stop();
         assert!(!server.is_running());
+    }
+
+    #[test]
+    fn duplex_pipe_server_first_instance_rejects_duplicate_squatter() {
+        let ns = RuntimeNamespace::from_lookup(|_| None);
+        let seq = PIPE_TEST_SEQ.fetch_add(1, Ordering::AcqRel);
+        let pid = std::process::id();
+        let channel = format!("ut_duplex_first_inst_{pid}_{seq}");
+        let names = DuplexPipeNames::for_current_session(&ns, &channel, true)
+            .expect("must derive scoped pipe names");
+
+        let bridge = Arc::new(MessageBridge::new());
+        let first = DuplexPipeServer::start(names.clone(), Arc::clone(&bridge), FrameLimit::Ui32MiB)
+            .expect("first server instance must start");
+
+        // 同名管道二次创建必须因 FILE_FLAG_FIRST_PIPE_INSTANCE 失败关闭
+        let dup = DuplexPipeServer::start(names.clone(), Arc::clone(&bridge), FrameLimit::Ui32MiB);
+        assert!(dup.is_err(), "duplicate DuplexPipeServer must fail closed");
+
+        // 连接首个实例并优雅停机（DuplexPipeServer 为同步阻塞 ConnectNamedPipe）
+        let client = DuplexPipeClient::connect(&names, Duration::from_secs(3))
+            .expect("client must connect to first server");
+        client
+            .send(&HostEnvelope::shutdown(), FrameLimit::Ui32MiB)
+            .unwrap();
+        first.stop();
     }
 }

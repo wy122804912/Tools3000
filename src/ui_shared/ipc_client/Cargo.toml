@@ -1,8 +1,8 @@
 [package]
 name = "tools3000_ipc_client"
 version.workspace = true
-edition = "2024"
-rust-version = "1.95"
+edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 
@@ -11,9 +11,10 @@ name = "tools3000_ipc_client"
 crate-type = ["rlib"]
 
 [dependencies]
+t3k-protocol = { path = "../../../crates/t3k-protocol", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
-windows = { package = "windows", version = "0.101.0", features = [
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",

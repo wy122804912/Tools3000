@@ -85,13 +85,13 @@ pub fn build_pipe_name_for_sid(user_sid: &str) -> Option<String> {
     Some(format!(r"\\.\pipe\QuickLook.App.Pipe.{sid}"))
 }
 
-/// 构造 Medium-IL 兼容 SDDL，确保提权态 Tools3000 可无障碍接收非提权 Explorer / 酷呆桌面 / RustyFiles 推送。
+/// 构造 Medium-IL 兼容 SDDL（保护性 DACL `D:P`，阻断继承弱化，并校验 SID 字符安全）。
 pub fn build_pipe_sddl_for_sid(user_sid: &str) -> Option<String> {
     let sid = user_sid.trim();
-    if sid.is_empty() {
+    if sid.is_empty() || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return None;
     }
-    Some(format!("D:(A;;GRGW;;;{sid})S:(ML;;NW;;;ME)"))
+    Some(format!("D:P(A;;GRGW;;;{sid})S:(ML;;NW;;;ME)"))
 }
 
 fn classify_command_token(token_raw: &str) -> QuickLookPipeCommand {
@@ -185,6 +185,7 @@ mod win32_pipe_ffi {
     pub const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
     pub const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
     pub const PIPE_WAIT: u32 = 0x0000_0000;
+    pub const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
     pub const ERROR_ACCESS_DENIED_CODE: u32 = 5;
     pub const ERROR_PIPE_BUSY_CODE: u32 = 231;
     pub const ERROR_PIPE_CONNECTED_CODE: u32 = 535;
@@ -484,7 +485,8 @@ impl QuickLookCompatPipeServer {
             };
             let open_mode =
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE;
-            let pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT;
+            let pipe_mode =
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
             let h_pipe = unsafe {
                 CreateNamedPipeW(
                     wide_name.as_ptr(),
@@ -815,7 +817,10 @@ impl QuickLookRuntimeBridge {
                 || key == WILDCARD_NOTIFICATION_KEY
                 || key == "/quicklook"
                 || key.starts_with("/quicklook/")
+                || key == "/quickLook"
+                || key.starts_with("/quickLook/")
                 || key == "/plugins/quicklook/enabled"
+                || key == "/plugins/quick_look/enabled"
             {
                 cfg_watch.sync_from_config();
             }
@@ -845,20 +850,31 @@ impl QuickLookRuntimeBridge {
     pub fn sync_from_config(&self) {
         let ql_enabled = self
             .config
-            .get_value("/plugins/quicklook/enabled")
+            .get_value("/plugins/quick_look/enabled")
             .and_then(|v| v.as_bool())
+            .or_else(|| {
+                self.config
+                    .get_value("/plugins/quicklook/enabled")
+                    .and_then(|v| v.as_bool())
+            })
             .or_else(|| {
                 self.config
                     .get_value("/quicklook/enabled")
                     .and_then(|v| v.as_bool())
             })
-            .unwrap_or(false);
+            .or_else(|| {
+                self.config
+                    .get_value("/quickLook/enabled")
+                    .and_then(|v| v.as_bool())
+            })
+            .unwrap_or(true);
         let prev = self.enabled.swap(ql_enabled, Ordering::AcqRel);
 
         let mut adapters = QuickLookAdapterSettings::default();
         if let Some(obj) = self
             .config
             .get_value("/quicklook/adapters")
+            .or_else(|| self.config.get_value("/quickLook/adapters"))
             .and_then(|v| v.as_object().cloned())
         {
             if let Some(v) = obj.get("totalCommander").and_then(|v| v.as_bool()) {
@@ -1213,8 +1229,9 @@ mod tests {
         );
         assert_eq!(
             build_pipe_sddl_for_sid("S-1-5-21-1001").as_deref(),
-            Some("D:(A;;GRGW;;;S-1-5-21-1001)S:(ML;;NW;;;ME)")
+            Some("D:P(A;;GRGW;;;S-1-5-21-1001)S:(ML;;NW;;;ME)")
         );
+        assert!(build_pipe_sddl_for_sid("S-1-5-21)(A;;GA;;;WD").is_none());
         assert!(build_pipe_name_for_sid("").is_none());
     }
 
@@ -1257,5 +1274,37 @@ mod tests {
         // 相对路径必须被规范化器安全拒绝为空串
         let rel = parse_message_utf8("Toggle|relative\\foo.txt").unwrap();
         assert!(rel.path.is_empty());
+    }
+
+    #[test]
+    fn quicklook_sync_defaults_true_and_reacts_to_quick_look_and_legacy_keys() {
+        let mut ns = t3k_isolation::RuntimeNamespace::from_lookup(|_| None);
+        ns.prefix = format!("T3kQlPipeTest_{}", std::process::id());
+        ns.allow_scm_service = false;
+        let data_dir = std::env::temp_dir().join(&ns.prefix);
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let root = t3k_app::HostCompositionRoot::bootstrap(t3k_app::HostBootConfig::for_probe(
+            ns,
+            data_dir.clone(),
+        ))
+        .expect("bootstrap probe root");
+        let cfg = root.config();
+        let ql = QuickLookRuntimeBridge::install(
+            root.coordinator(),
+            Arc::clone(&cfg),
+            Arc::new(MessageBridge::new()),
+        );
+        assert!(ql.enabled.load(Ordering::Acquire));
+
+        let _ = cfg.set_value("/plugins/quick_look/enabled", json!(false));
+        assert!(!ql.enabled.load(Ordering::Acquire));
+
+        let _ = cfg.set_value("/plugins/quick_look/enabled", json!(true));
+        assert!(ql.enabled.load(Ordering::Acquire));
+
+        let _ = cfg.set_value("/quickLook/adapters/totalCommander", json!(false));
+        assert!(!ql.selection_provider.settings().total_commander);
+        ql.shutdown();
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

@@ -4,7 +4,7 @@
 //! - 彻底消除主线程 6000ms 同步 `sleep` 与 1548B 假 MP4 生成器；
 //! - 停录通过异步 `finalize` 回调 + `PostMessageW(WM_RECORDING_FINALIZE_DONE)` 回主 UI 线程分流；
 //! - 无论停录还是取消，必向 P1 发送 `recording.stopped` (`{ "sessionId", "canceled" }`) 复位仲裁与热键；
-//! - 严格按真实格式校验落盘产物（MP4 ftyp+moov/mdat > 2KB、GIF `GIF8`、WebM EBML）；失败弹明确错误 Toast 绝不伪造文件；
+//! - 严格按真实格式校验落盘产物（MP4 ftyp+moov/mdat >= 1024B、GIF `GIF8`、WebM EBML）；失败弹明确错误 Toast 绝不伪造文件；
 //! - 按本次会话 `session_studio_mode && !is_gif` 进演播室（完全清理浮条并移出互斥锁外打开激活）；
 //! - 直出完成按 `#565` `session_copy_to_clipboard` 写入标准 UTF-16 `CF_HDROP` 并弹反馈 Toast。
 
@@ -40,8 +40,8 @@ use super::{
 
 pub(crate) const WM_RECORDING_FINALIZE_DONE: u32 = WM_APP + 0x420;
 
-/// MP4 最小合法有效字节门槛（严格 > 2KB，杜绝空壳假 MP4）。
-pub const MIN_VALID_REAL_MP4_BYTES: u64 = 2048;
+/// MP4 最小合法有效字节门槛（与 `studio_preview` 全链路 `>= 1024B` 契约统一，杜绝空壳假 MP4）。
+pub const MIN_VALID_REAL_MP4_BYTES: u64 = 1024;
 
 /// 单次录屏会话不可变快照（由准备栏 / 快速全屏启动时一次写入，倒计时胶囊与停录终态 100% 同源消费）。
 #[derive(Debug, Clone)]
@@ -50,6 +50,7 @@ pub struct RecordingSessionOptions {
     pub format: String,
     pub output_path: String,
     pub zoom_mode: i32,
+    pub typing_auto_zoom: bool,
     pub show_click_effects: bool,
     pub copy_to_clipboard: bool,
     pub fps: u32,
@@ -69,6 +70,7 @@ impl Default for RecordingSessionOptions {
             format: "mp4".to_string(),
             output_path: String::new(),
             zoom_mode: 1,
+            typing_auto_zoom: false,
             show_click_effects: false,
             copy_to_clipboard: true,
             fps: 30,
@@ -92,6 +94,9 @@ pub struct RecordingFinalizeOutcome {
     pub format: String,
     pub studio_mode: bool,
     pub copy_to_clipboard: bool,
+    pub zoom_mode: i32,
+    pub typing_auto_zoom: bool,
+    pub show_click_effects: bool,
     pub elapsed_ms: u64,
     pub width: u32,
     pub height: u32,
@@ -143,40 +148,102 @@ pub fn validate_recording_output_file(path: &Path, format: &str) -> Result<u64, 
             Ok(len)
         }
         _ => {
-            if len <= MIN_VALID_REAL_MP4_BYTES {
+            if len < MIN_VALID_REAL_MP4_BYTES {
                 return Err(format!(
-                    "MP4 output too small ({len}B <= {MIN_VALID_REAL_MP4_BYTES}B)"
+                    "MP4 output too small ({len}B < {MIN_VALID_REAL_MP4_BYTES}B)"
                 ));
             }
             if n < 8 || &head[4..8] != b"ftyp" {
                 return Err("invalid MP4 ftyp header".to_string());
             }
-            // 读取前 64KB + 尾 64KB 校验至少存在 moov 或 mdat atom
-            let mut probe = Vec::new();
-            let mut first_buf = vec![0u8; (len.min(65536)) as usize];
+
             use std::io::{Seek, SeekFrom};
-            let _ = f.seek(SeekFrom::Start(0));
-            if let Ok(r) = f.read(&mut first_buf) {
-                probe.extend_from_slice(&first_buf[..r]);
-            }
-            let has_box_head =
-                probe.windows(4).any(|w| w == b"moov" || w == b"mdat");
-            if has_box_head {
-                return Ok(len);
-            }
-            if len > 65536 {
-                let tail_off = len.saturating_sub(65536);
-                let mut tail_buf = vec![0u8; 65536];
-                if f.seek(SeekFrom::Start(tail_off)).is_ok()
-                    && let Ok(r) = f.read(&mut tail_buf)
-                    && tail_buf[..r]
-                        .windows(4)
-                        .any(|w| w == b"moov" || w == b"mdat")
-                {
-                    return Ok(len);
+            const MAX_TOP_LEVEL_BOXES: usize = 4096;
+
+            let mut pos: u64 = 0;
+            let mut box_idx: usize = 0;
+            let mut has_moov = false;
+            let mut has_nonempty_mdat = false;
+
+            while pos < len {
+                if box_idx >= MAX_TOP_LEVEL_BOXES {
+                    return Err("MP4 exceeded max top-level box count".to_string());
                 }
+                let Some(hdr_end) = pos.checked_add(8) else {
+                    return Err("MP4 box header offset overflow".to_string());
+                };
+                if hdr_end > len {
+                    return Err(format!(
+                        "MP4 truncated box header at offset {pos} (len={len})"
+                    ));
+                }
+
+                f.seek(SeekFrom::Start(pos))
+                    .map_err(|e| format!("MP4 seek failed at {pos}: {e}"))?;
+                let mut hdr = [0u8; 8];
+                f.read_exact(&mut hdr)
+                    .map_err(|e| format!("MP4 read box header failed at {pos}: {e}"))?;
+
+                let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+                let fourcc = [hdr[4], hdr[5], hdr[6], hdr[7]];
+                if box_idx == 0 && fourcc != *b"ftyp" {
+                    return Err("first MP4 top-level box must be ftyp".to_string());
+                }
+
+                let (header_len, box_size) = if size32 == 0 {
+                    (8u64, len.saturating_sub(pos))
+                } else if size32 == 1 {
+                    let Some(ext_end) = pos.checked_add(16) else {
+                        return Err("MP4 extended box header overflow".to_string());
+                    };
+                    if ext_end > len {
+                        return Err(format!(
+                            "MP4 truncated 64-bit box header at offset {pos} (len={len})"
+                        ));
+                    }
+                    let mut ext = [0u8; 8];
+                    f.read_exact(&mut ext)
+                        .map_err(|e| format!("MP4 read 64-bit box size failed at {pos}: {e}"))?;
+                    (16u64, u64::from_be_bytes(ext))
+                } else {
+                    (8u64, size32)
+                };
+
+                if box_size < header_len {
+                    return Err(format!(
+                        "invalid MP4 box size {box_size} < {header_len} at offset {pos}"
+                    ));
+                }
+                let Some(box_end) = pos.checked_add(box_size) else {
+                    return Err("MP4 box end offset overflow".to_string());
+                };
+                if box_end > len {
+                    return Err(format!(
+                        "MP4 truncated box '{}{}{}{}' (end={box_end} > len={len})",
+                        fourcc[0] as char,
+                        fourcc[1] as char,
+                        fourcc[2] as char,
+                        fourcc[3] as char
+                    ));
+                }
+
+                if fourcc == *b"moov" {
+                    has_moov = true;
+                } else if fourcc == *b"mdat" && box_size > header_len {
+                    has_nonempty_mdat = true;
+                }
+
+                pos = box_end;
+                box_idx += 1;
             }
-            Err("MP4 missing moov/mdat box".to_string())
+
+            if !has_moov {
+                return Err("MP4 missing moov box".to_string());
+            }
+            if !has_nonempty_mdat {
+                return Err("MP4 missing non-empty mdat box".to_string());
+            }
+            Ok(len)
         }
     }
 }
@@ -349,6 +416,9 @@ pub fn stop_recording_and_hide() -> bool {
             format: fmt_str,
             studio_mode: snap.session_studio_mode,
             copy_to_clipboard: snap.session_copy_to_clipboard,
+            zoom_mode: snap.session_zoom_mode,
+            typing_auto_zoom: snap.session_typing_auto_zoom,
+            show_click_effects: snap.session_show_click_effects,
             elapsed_ms: snap.floating_bar.elapsed_ms,
             width: snap.border.target_rect.width().max(320) as u32,
             height: snap.border.target_rect.height().max(240) as u32,
@@ -368,6 +438,9 @@ pub fn stop_recording_and_hide() -> bool {
     let fmt_cb = fmt_str.clone();
     let studio_cb = snap.session_studio_mode;
     let copy_cb = snap.session_copy_to_clipboard;
+    let zoom_mode_cb = snap.session_zoom_mode;
+    let typing_auto_zoom_cb = snap.session_typing_auto_zoom;
+    let show_click_effects_cb = snap.session_show_click_effects;
     let elapsed_cb = snap.floating_bar.elapsed_ms;
     let w_cb = snap.border.target_rect.width().max(320) as u32;
     let h_cb = snap.border.target_rect.height().max(240) as u32;
@@ -407,6 +480,9 @@ pub fn stop_recording_and_hide() -> bool {
                 format: fmt_cb,
                 studio_mode: studio_cb,
                 copy_to_clipboard: copy_cb,
+                zoom_mode: zoom_mode_cb,
+                typing_auto_zoom: typing_auto_zoom_cb,
+                show_click_effects: show_click_effects_cb,
                 elapsed_ms: elapsed_cb,
                 width: w_cb,
                 height: h_cb,
@@ -425,6 +501,9 @@ pub fn stop_recording_and_hide() -> bool {
             format: fmt_str,
             studio_mode: snap.session_studio_mode,
             copy_to_clipboard: snap.session_copy_to_clipboard,
+            zoom_mode: snap.session_zoom_mode,
+            typing_auto_zoom: snap.session_typing_auto_zoom,
+            show_click_effects: snap.session_show_click_effects,
             elapsed_ms: snap.floating_bar.elapsed_ms,
             width: snap.border.target_rect.width().max(320) as u32,
             height: snap.border.target_rect.height().max(240) as u32,
@@ -523,13 +602,18 @@ pub fn apply_recording_finalize_outcome(
             if outcome.studio_mode && !is_gif {
                 // 彻底清理 visible=false, saving=false, KillTimer(RENDER_TIMER_ID) 与全部指示窗
                 hide_all_indicator_windows_and_clear_state();
-                // 严禁持锁打开/激活演播室窗口（由 open_studio_session_unlocked 在锁外 ShowWindow + SetForegroundWindow）
-                crate::studio_ocr::studio_preview::open_studio_session_unlocked(
+                // 严禁持锁打开/激活演播室窗口（由 open_studio_session_with_options_unlocked 在锁外 ShowWindow + SetForegroundWindow）
+                crate::studio_ocr::studio_preview::open_studio_session_with_options_unlocked(
                     outcome.output_path.clone(),
                     outcome.width,
                     outcome.height,
                     true,
                     Some(outcome.timeline),
+                    Some(crate::studio_ocr::studio_preview::StudioSessionLaunchOverrides {
+                        zoom_mode: outcome.zoom_mode,
+                        typing_auto_zoom: outcome.typing_auto_zoom,
+                        show_click_effects: outcome.show_click_effects,
+                    }),
                 );
                 return RecordingStopResolution::OpenedStudio {
                     path: outcome.output_path,
@@ -578,11 +662,13 @@ pub(super) fn apply_session_options_to_indicator(
     guard.session_format = opts.format.clone();
     guard.session_output_path = opts.output_path.clone();
     guard.session_zoom_mode = opts.zoom_mode;
+    guard.session_typing_auto_zoom = opts.typing_auto_zoom;
     guard.session_show_click_effects = opts.show_click_effects;
     guard.session_copy_to_clipboard = opts.copy_to_clipboard;
     guard.session_fps = opts.fps.clamp(15, 120);
     guard.session_bitrate_mbps = opts.bitrate_mbps.clamp(2, 60);
     guard.session_include_keycast = opts.include_keycast;
+    guard.session_target_window_hwnd = opts.target_window_hwnd;
     guard.system_audio_active = opts.capture_sys;
     guard.microphone_active = opts.capture_mic;
     guard.floating_bar.keycast_enabled = opts.include_keycast;

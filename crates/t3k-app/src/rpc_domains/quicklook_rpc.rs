@@ -17,12 +17,16 @@ use super::{
 };
 
 fn build_quicklook_adapter_settings(cfg: &t3k_config::ConfigStore) -> t3k_dialog::QuickLookAdapterSettings {
-    let ql = cfg.get_value("/quickLook").unwrap_or_else(|| json!({}));
-    let adapters = ql.get("adapters").unwrap_or(&ql);
+    let ql_canon = cfg.get_value("/quicklook").unwrap_or_else(|| json!({}));
+    let ql_legacy = cfg.get_value("/quickLook").unwrap_or_else(|| json!({}));
+    let ad_canon = ql_canon.get("adapters").unwrap_or(&ql_canon);
+    let ad_legacy = ql_legacy.get("adapters").unwrap_or(&ql_legacy);
     let read_flag = |k: &str| -> bool {
-        adapters
+        ad_canon
             .get(k)
-            .or_else(|| ql.get(k))
+            .or_else(|| ql_canon.get(k))
+            .or_else(|| ad_legacy.get(k))
+            .or_else(|| ql_legacy.get(k))
             .and_then(Value::as_bool)
             .unwrap_or(true)
     };
@@ -36,6 +40,85 @@ fn build_quicklook_adapter_settings(cfg: &t3k_config::ConfigStore) -> t3k_dialog
         file_dialog: read_flag("fileDialog"),
         xyplorer: read_flag("xyplorer"),
     }
+}
+
+fn collect_ordered_sibling_files(current_path: &Path) -> Vec<String> {
+    let Some(parent) = current_path.parent() else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(String, String)> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        items.push((name, p.display().to_string()));
+        if items.len() >= 2048 {
+            break;
+        }
+    }
+    items.sort_by(|a, b| {
+        t3k_overlays::QuickLookNavigation::compare_natural_ci(&a.0, &b.0)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    items.into_iter().map(|(_, full)| full).collect()
+}
+
+fn build_quicklook_ocr_job_payload(
+    cfg: &t3k_config::ConfigStore,
+    data_dir: &Path,
+    image_path: &Path,
+    req_payload: &Value,
+) -> Value {
+    let model_dir = data_dir.join("models").join("ocr").display().to_string();
+    let engine = req_payload
+        .get("engine")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| cfg.get_or("/ocr/engine", "auto".to_string()));
+    let language = req_payload
+        .get("language")
+        .cloned()
+        .unwrap_or_else(|| json!(cfg.get_or("/ocr/language", "auto".to_string())));
+    let model_tier = req_payload
+        .get("modelTier")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| cfg.get_or("/ocr/modelTier", "mobile".to_string()));
+    let compute_backend = req_payload
+        .get("computeBackend")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| cfg.get_or("/ocr/computeBackend", "auto".to_string()));
+    let safe_cpu_mode = req_payload
+        .get("safeCpuMode")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| cfg.get_or("/ocr/safeCpuMode", false));
+    let script_mode = req_payload
+        .get("scriptMode")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| cfg.get_or("/ocr/scriptMode", "auto".to_string()));
+    json!({
+        "imagePath": image_path.display().to_string(),
+        "modelDir": model_dir,
+        "engine": engine,
+        "language": language,
+        "modelTier": model_tier,
+        "computeBackend": compute_backend,
+        "safeCpuMode": safe_cpu_mode,
+        "scriptMode": script_mode,
+    })
 }
 
 fn is_rich_preview_extension(ext: &str) -> bool {
@@ -302,21 +385,24 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         Ok(Value::Object(flat_obj))
     })?;
 
-    // 4. quicklook.ocrImage -> P4 WorkerMode::Ocr
+    // 4. quicklook.ocrImage -> P4 WorkerMode::Ocr（完整透传 engine/language/modelTier/computeBackend/safeCpuMode/scriptMode）
     let reg_ocr = root.registry();
     let dir_ocr = data_dir.clone();
+    let cfg_ocr = root.config();
     root.register_host_fn("quicklook.ocrImage", move |req| {
         let raw = req
             .payload
             .get("path")
+            .or_else(|| req.payload.get("imagePath"))
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::new("INVALID_PARAMS", "missing 'path'"))?;
         let p = probe_local_path_nonblocking(raw)?;
+        let job = build_quicklook_ocr_job_payload(&cfg_ocr, &dir_ocr, &p, &req.payload);
         Ok(dispatch_p4_worker_job(
             &reg_ocr,
             &dir_ocr,
             WorkerMode::Ocr,
-            json!({ "imagePath": p.display().to_string() }),
+            job,
         ))
     })?;
 
@@ -495,21 +581,58 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     let cfg_ss = root.config();
     root.register_host_fn("quicklook.stateSync", move |req| {
         let visible = req.payload.get("visible").and_then(Value::as_bool).unwrap_or(false);
+        let _ = cfg_ss.set_value("/quicklook/runtimeVisible", json!(visible));
         let _ = cfg_ss.set_value("/quickLook/runtimeVisible", json!(visible));
         Ok(json!({ "success": true, "visible": visible }))
     })?;
 
     let br_step = root.bridge();
     root.register_host_fn("quicklook.stepSibling", move |req| {
+        let delta = req.payload.get("delta").and_then(Value::as_i64).unwrap_or(1) as i32;
+        let current_raw = req
+            .payload
+            .get("currentPath")
+            .or_else(|| req.payload.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let mut forward = if req.payload.is_object() {
+            req.payload.clone()
+        } else {
+            json!({})
+        };
+        let has_ordered = forward
+            .get("orderedPaths")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        if !has_ordered && !current_raw.is_empty() {
+            let p = Path::new(&current_raw);
+            let ordered = collect_ordered_sibling_files(p);
+            if let Some(obj) = forward.as_object_mut() {
+                obj.insert("orderedPaths".to_string(), json!(ordered));
+                obj.insert("currentPath".to_string(), json!(current_raw));
+                obj.insert("delta".to_string(), json!(delta));
+            }
+        }
         let resp = br_step.dispatch_sync(RpcRequest {
             method: "quicklook.stepOrderedSibling".to_string(),
             trace_id: req.trace_id.clone(),
-            payload: req.payload.clone(),
+            payload: forward,
         });
         if resp.ok {
-            Ok(resp.data.unwrap_or_else(|| json!({ "success": true })))
+            let mut out = resp.data.unwrap_or_else(|| json!({}));
+            if let Some(obj) = out.as_object_mut() {
+                obj.entry("success".to_string()).or_insert_with(|| json!(true));
+                if !current_raw.is_empty() {
+                    obj.entry("currentPath".to_string())
+                        .or_insert_with(|| json!(current_raw));
+                }
+                obj.entry("delta".to_string()).or_insert_with(|| json!(delta));
+            }
+            Ok(out)
         } else {
-            Ok(json!({ "success": false, "error": resp.error.map(|e| e.message) }))
+            Ok(json!({ "success": false, "nextPath": Value::Null, "error": resp.error.map(|e| e.message) }))
         }
     })?;
 
@@ -548,7 +671,11 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     let comp_upd = root.compliance();
     let ns_upd = root.namespace().clone();
     root.register_host_fn("quicklook.updateSettings", move |req| {
-        let mut resp = patch_domain_object(&comp_upd, &cfg_upd, &sync_upd, "/quickLook", &req.payload)?;
+        let mut resp = patch_domain_object(&comp_upd, &cfg_upd, &sync_upd, "/quicklook", &req.payload)?;
+        // 兼容同步旧 `/quickLook` 节点，确保新旧路径读端一致
+        if let Some(canon_val) = cfg_upd.get_value("/quicklook") {
+            let _ = cfg_upd.set_value("/quickLook", canon_val);
+        }
         // 同时兼容顶层 `contextMenuPreview` 与嵌套 `/adapters/contextMenuPreview`
         let ctx_preview_req = req
             .payload
@@ -560,10 +687,12 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
                     .and_then(Value::as_bool)
             });
         if let Some(enabled) = ctx_preview_req {
+            let _ = cfg_upd.set_value("/quicklook/contextMenuPreview", json!(enabled));
+            let _ = cfg_upd.set_value("/quicklook/adapters/contextMenuPreview", json!(enabled));
             let _ = cfg_upd.set_value("/quickLook/contextMenuPreview", json!(enabled));
             let _ = cfg_upd.set_value("/quickLook/adapters/contextMenuPreview", json!(enabled));
             let _ = cfg_upd.set_value("/general/shellMenu/quickLookPreview", json!(enabled));
-            sync_upd.on_config_key_changed("/quickLook/contextMenuPreview");
+            sync_upd.on_config_key_changed("/quicklook/contextMenuPreview");
             let dry_run = req
                 .payload
                 .get("dryRunForTest")
@@ -734,5 +863,58 @@ mod tests {
             get_res.data.unwrap().pointer("/adapters/contextMenuPreview"),
             Some(&json!(true))
         );
+    }
+
+    #[test]
+    fn quicklook_step_sibling_auto_scans_directory_and_ocr_image_forwards_full_config() {
+        let root = crate::settings_compat_rpc::tests::make_test_root("QlStepSiblingOcr");
+        let dir = std::env::temp_dir().join(format!("t3k_ql_sib_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("img2.png");
+        let f2 = dir.join("img10.png");
+        let f3 = dir.join("img20.png");
+        std::fs::write(&f1, b"a").unwrap();
+        std::fs::write(&f2, b"b").unwrap();
+        std::fs::write(&f3, b"c").unwrap();
+
+        let next_resp = root.dispatch_rpc(RpcRequest {
+            method: "quicklook.stepSibling".to_string(),
+            trace_id: "ql-step-1".to_string(),
+            payload: json!({ "path": f1.display().to_string(), "delta": 1 }),
+        });
+        assert!(next_resp.ok);
+        let nd = next_resp.data.unwrap();
+        assert_eq!(nd["nextPath"], json!(f2.display().to_string()));
+
+        let prev_resp = root.dispatch_rpc(RpcRequest {
+            method: "quicklook.stepSibling".to_string(),
+            trace_id: "ql-step-2".to_string(),
+            payload: json!({ "path": f1.display().to_string(), "delta": -1 }),
+        });
+        assert!(prev_resp.ok);
+        assert_eq!(prev_resp.data.unwrap()["nextPath"], json!(f3.display().to_string()));
+
+        let cfg = root.config();
+        let _ = cfg.set_value(
+            "/ocr",
+            json!({
+                "engine": "windows",
+                "language": "ja",
+                "modelTier": "server",
+                "computeBackend": "cpu",
+                "safeCpuMode": true,
+                "scriptMode": "japanese"
+            }),
+        );
+        let job = build_quicklook_ocr_job_payload(&cfg, &dir, &f1, &json!({}));
+        assert_eq!(job["engine"], json!("windows"));
+        assert_eq!(job["language"], json!("ja"));
+        assert_eq!(job["modelTier"], json!("server"));
+        assert_eq!(job["computeBackend"], json!("cpu"));
+        assert_eq!(job["safeCpuMode"], json!(true));
+        assert_eq!(job["scriptMode"], json!("japanese"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

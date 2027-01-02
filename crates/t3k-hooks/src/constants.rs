@@ -138,10 +138,14 @@ pub const PHYSICAL_MOD_STALE_HEAL_MS: u64 = 150;
 pub const STALE_INJECTED_HOOK_VK_HEAL_MS: u64 = 1500;
 pub const CONSUMED_CONTEXT_VK_TTL_MS: u64 = 1500;
 pub const CONSUMED_TEXT_EXPANDER_VK_TTL_MS: u64 = 1500;
+pub const NATIVE_CAPTURE_CONSUMED_KEYUP_TTL_MS: u64 = 2000;
 pub const DEFAULT_EXTERNAL_STALE_THRESHOLD_MS: u64 = 3000;
 pub const AUTO_REINSTALL_COOLDOWN_MS: u64 = 5000;
+pub const FOCUS_RESTORE_HEALTH_PROBE_TIMEOUT_MS: u32 = 80;
+pub const WM_KEYBOARD_HOOK_HEALTH_PROBE: u32 = 0x8000 + 0x37;
 pub const HOOK_SLOW_CALLBACK_WARN_MS: u64 = 50;
 pub const HOOK_DOWNSTREAM_SLOW_DEBUG_MS: u64 = 200;
+pub const TAG_TEST_SYNTHETIC_CAPTURE: usize = 0x5433_5443; // "T3TC"
 
 /// 双进程 64 字节无锁共享输入协调区二进制协议常量（与 `Tools3000_WindowKit.exe` 100% 对齐）。
 pub const COHERENCE_MAGIC: u32 = 0x5433_4943; // "T3IC"
@@ -394,6 +398,7 @@ pub const NAMED_GLOBAL_HOTKEY_CATALOG: [NamedHotkeySpec; 33] = [
 /// 扩展常量热键名与动态热键前缀目录。
 pub const HOTKEY_SCREEN_ANNOTATOR: &str = "Screen Annotator";
 pub const HOTKEY_QUICK_TRANSLATE_ZH_CONVERT: &str = "QuickTranslateZhConvert";
+pub const HOTKEY_CONVERT_CHINESE_SCRIPT: &str = "Convert Chinese Script";
 pub const HOTKEY_DIALOG_QUICK_JUMP: &str = "Dialog Quick Jump";
 pub const HOTKEY_DIALOG_INLINE_SEARCH: &str = "Dialog Inline Search";
 pub const HOTKEY_PREFIX_QUICK_REGION: &str = "Quick Region Capture ";
@@ -402,6 +407,20 @@ pub const HOTKEY_PREFIX_WINDOWKIT: &str = "WindowKit: ";
 pub const EXTENDED_NAMED_HOTKEY_NAMES: &[&str] = &[
     HOTKEY_SCREEN_ANNOTATOR,
     HOTKEY_QUICK_TRANSLATE_ZH_CONVERT,
+    HOTKEY_CONVERT_CHINESE_SCRIPT,
     HOTKEY_DIALOG_QUICK_JUMP,
     HOTKEY_DIALOG_INLINE_SEARCH,
 ];
+
+/// 返回简繁转换热键名称的双向别名（`"Convert Chinese Script"` <-> `"QuickTranslateZhConvert"`）。
+#[inline]
+pub fn named_hotkey_zh_convert_peer(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    if trimmed == HOTKEY_QUICK_TRANSLATE_ZH_CONVERT {
+        Some(HOTKEY_CONVERT_CHINESE_SCRIPT)
+    } else if trimmed == HOTKEY_CONVERT_CHINESE_SCRIPT {
+        Some(HOTKEY_QUICK_TRANSLATE_ZH_CONVERT)
+    } else {
+        None
+    }
+}

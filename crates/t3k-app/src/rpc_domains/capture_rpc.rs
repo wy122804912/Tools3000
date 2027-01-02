@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Value, json};
-use t3k_extension_sdk::{RpcError, RpcRequest};
+use t3k_capture_grab::history::REGION_HISTORY_ITEMS_CONFIG_KEY;
+use t3k_extension_sdk::{RpcError, RpcRequest, RpcResponse};
 use t3k_logging::{t3k_info, t3k_warn};
 use t3k_ocr::{OcrImage, OcrPixelFormat, detect_barcodes};
 use t3k_system::fs_atomic::atomic_write_bytes;
@@ -444,6 +445,172 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         root.coordinator(),
     );
 
+    // 挂载 /capture/* 契约归一化与资源管理器右键菜单实时同步监听（P0-15/P0-16/P1）
+    attach_capture_contract_normalizer_watcher(&root.config());
+
+    // 挂载 `recording.updateSettings` GPO 锁校验与 domain_sync 钩子（P1）
+    {
+        let cfg_rec_upd = root.config();
+        let comp_rec_upd = root.compliance();
+        let sync_rec_upd = root.domain_sync();
+        t3k_capture_record::register_recording_update_hooks_for_config(
+            &cfg_rec_upd,
+            t3k_capture_record::RecordingUpdateHooks {
+                before_patch: Arc::new(move |patch| {
+                    let wrapped = json!({ "recording": patch });
+                    comp_rec_upd
+                        .check_merge_patch(&wrapped)
+                        .map_err(|e| ("POLICY_LOCKED".to_string(), format!("POLICY_LOCKED: {e}")))
+                }),
+                after_patch: Arc::new(move |_patch| {
+                    sync_rec_upd.on_config_key_changed("/recording");
+                }),
+            },
+        );
+    }
+
+    // 0. 截图历史独立持久化 RPC（P0-12：与剪贴板彻底解耦，读写 capture_memory_history.json）
+    let dir_hga = data_dir.clone();
+    root.register_host_fn("history.getAll", move |req| {
+        let include_thumbs = req
+            .payload
+            .get("includeThumbnails")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let path = dir_hga.join("capture_memory_history.json");
+        let _guard = CAPTURE_MEMORY_HISTORY_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut items = read_capture_memory_history_items(&path);
+        if !include_thumbs {
+            for item in &mut items {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("base64".to_string(), json!(""));
+                }
+            }
+        }
+        let total = items.len();
+        Ok(json!({
+            "success": true,
+            "ok": true,
+            "items": items,
+            "total": total,
+        }))
+    })?;
+
+    let dir_hrm = data_dir.clone();
+    root.register_host_fn("history.remove", move |req| {
+        let req_id_u64 = req.payload.get("id").and_then(parse_capture_history_id);
+        let req_id_str = req
+            .payload
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let req_index = req.payload.get("index").and_then(Value::as_u64).map(|i| i as usize);
+        if req_id_u64.is_none() && req_id_str.is_none() && req_index.is_none() {
+            return Err(RpcError::new("INVALID_PARAMS", "missing 'id' or 'index'"));
+        }
+        let path = dir_hrm.join("capture_memory_history.json");
+        let _guard = CAPTURE_MEMORY_HISTORY_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut items = read_capture_memory_history_items(&path);
+        let before = items.len();
+        if let Some(idx) = items
+            .iter()
+            .position(|it| capture_history_entry_matches(it, req_id_u64, req_id_str.as_deref()))
+            .or_else(|| req_index.filter(|&i| i < before))
+        {
+            items.remove(idx);
+            write_capture_memory_history_items(&path, &items)?;
+        }
+        let removed = items.len() != before;
+        Ok(json!({
+            "success": true,
+            "ok": true,
+            "removed": removed,
+            "total": items.len(),
+        }))
+    })?;
+
+    let dir_hclr = data_dir.clone();
+    root.register_host_fn("history.clear", move |req| {
+        let keep_starred = req
+            .payload
+            .get("keepStarred")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let path = dir_hclr.join("capture_memory_history.json");
+        let _guard = CAPTURE_MEMORY_HISTORY_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut items = read_capture_memory_history_items(&path);
+        let before = items.len();
+        if keep_starred {
+            items.retain(|it| it.get("starred").and_then(Value::as_bool) == Some(true));
+        } else {
+            items.clear();
+        }
+        let cleared = before.saturating_sub(items.len());
+        write_capture_memory_history_items(&path, &items)?;
+        Ok(json!({
+            "success": true,
+            "ok": true,
+            "cleared": cleared,
+            "total": items.len(),
+        }))
+    })?;
+
+    let dir_hstar = data_dir.clone();
+    root.register_host_fn("history.setStarred", move |req| {
+        let req_id_u64 = req.payload.get("id").and_then(parse_capture_history_id);
+        let req_id_str = req
+            .payload
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let starred = req
+            .payload
+            .get("starred")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if req_id_u64.is_none() && req_id_str.is_none() {
+            return Err(RpcError::new("INVALID_PARAMS", "missing 'id'"));
+        }
+        let path = dir_hstar.join("capture_memory_history.json");
+        let _guard = CAPTURE_MEMORY_HISTORY_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut items = read_capture_memory_history_items(&path);
+        let mut found = false;
+        for it in &mut items {
+            if capture_history_entry_matches(it, req_id_u64, req_id_str.as_deref()) {
+                if let Some(obj) = it.as_object_mut() {
+                    obj.insert("starred".to_string(), json!(starred));
+                    found = true;
+                }
+                break;
+            }
+        }
+        if !found {
+            return Err(RpcError::new(
+                "HISTORY_ENTRY_NOT_FOUND",
+                "history entry not found in capture_memory_history.json",
+            ));
+        }
+        write_capture_memory_history_items(&path, &items)?;
+        Ok(json!({
+            "success": true,
+            "ok": true,
+            "id": req.payload.get("id").cloned().unwrap_or(Value::Null),
+            "starred": starred,
+        }))
+    })?;
+
     // 挂载 `recording.startOverlay` DIP 转发钩子：
     // GPUI 3 模式硬件快录卡调用 `recording.startOverlay` 时，在更新 `CaptureRecordFeatureModule` 状态后
     // 真实向 P3 `ResidentRole::OverlayHost` 发送 `recording.startOverlay` 信封并透传 `scope` / `mode`。
@@ -511,12 +678,65 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         Ok(st)
     })?;
 
-    // 3. capture.clearRegionHistory
+    // 3. capture.getRegionHistory（SSOT 读取 + 自动归一化并迁移 legacy /capture/regionHistory）
+    let cfg_grh = root.config();
+    let sync_grh = root.domain_sync();
+    root.register_host_fn("capture.getRegionHistory", move |_req| {
+        let had_legacy = cfg_grh.get_value(REGION_HISTORY_ITEMS_CONFIG_KEY).is_none()
+            && cfg_grh
+                .get_value(LEGACY_REGION_HISTORY_KEY)
+                .and_then(|v| v.as_array().cloned())
+                .is_some();
+        let mut items: Vec<Value> = read_region_history_items_with_legacy(&cfg_grh)
+            .into_iter()
+            .filter_map(|v| normalize_region_history_item(&v))
+            .collect();
+        items.sort_by(|a, b| {
+            let pa = a.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+            let pb = b.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+            pb.cmp(&pa)
+        });
+        if had_legacy {
+            let _ = cfg_grh.set_value(REGION_HISTORY_ITEMS_CONFIG_KEY, Value::Array(items.clone()));
+            let _ = cfg_grh.remove(LEGACY_REGION_HISTORY_KEY);
+            sync_grh.on_config_key_changed(REGION_HISTORY_ITEMS_CONFIG_KEY);
+        }
+        let total = items.len();
+        Ok(json!({
+            "success": true,
+            "regions": items,
+            "items": items,
+            "total": total,
+        }))
+    })?;
+
+    // 4. capture.clearRegionHistory
     let cfg_crh = root.config();
     let sync_crh = root.domain_sync();
     let comp_crh = root.compliance();
-    root.register_host_fn("capture.clearRegionHistory", move |_req| {
-        check_and_set_pointer(&comp_crh, &cfg_crh, &sync_crh, "capture.clearRegionHistory", "/capture/regionHistory", json!([]))?;
+    root.register_host_fn("capture.clearRegionHistory", move |req| {
+        let include_pinned = req
+            .payload
+            .get("includePinned")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let kept: Vec<Value> = if include_pinned {
+            Vec::new()
+        } else {
+            read_region_history_items_with_legacy(&cfg_crh)
+                .into_iter()
+                .filter(|item| item.get("pinned").and_then(Value::as_bool).unwrap_or(false))
+                .collect()
+        };
+        check_and_set_pointer(
+            &comp_crh,
+            &cfg_crh,
+            &sync_crh,
+            "capture.clearRegionHistory",
+            REGION_HISTORY_ITEMS_CONFIG_KEY,
+            Value::Array(kept),
+        )?;
+        let _ = cfg_crh.remove(LEGACY_REGION_HISTORY_KEY);
         Ok(json!({ "success": true }))
     })?;
 
@@ -609,17 +829,24 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     // 7. capture.deleteRegion
     let cfg_dr = root.config();
     let sync_dr = root.domain_sync();
+    let comp_dr = root.compliance();
     root.register_host_fn("capture.deleteRegion", move |req| {
         let id = req.payload.get("id").and_then(Value::as_str).unwrap_or("");
-        let mut arr = cfg_dr
-            .get_value("/capture/regionHistory")
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
+        let id_u64 = req.payload.get("id").and_then(parse_capture_history_id);
+        let mut arr = read_region_history_items_with_legacy(&cfg_dr);
         let before = arr.len();
-        arr.retain(|item| item.get("id").and_then(Value::as_str) != Some(id));
-        let _ = cfg_dr.set_value("/capture/regionHistory", Value::Array(arr));
-        sync_dr.on_config_key_changed("/capture/regionHistory");
-        Ok(json!({ "success": true, "removed": before != cfg_dr.get_value("/capture/regionHistory").and_then(|v| v.as_array().map(Vec::len)).unwrap_or(before) }))
+        arr.retain(|item| !region_item_matches_id(item, id, id_u64));
+        let removed = before != arr.len();
+        check_and_set_pointer(
+            &comp_dr,
+            &cfg_dr,
+            &sync_dr,
+            "capture.deleteRegion",
+            REGION_HISTORY_ITEMS_CONFIG_KEY,
+            Value::Array(arr),
+        )?;
+        let _ = cfg_dr.remove(LEGACY_REGION_HISTORY_KEY);
+        Ok(json!({ "success": true, "removed": removed }))
     })?;
 
     // 8. capture.downloadInpaintModel（受 airgap 拦截，内置 China hf-mirror + Global huggingface 双镜像异步韧性下载 + ONNX 完整性校验）
@@ -956,22 +1183,28 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
 
     let cfg_srp = root.config();
     let sync_srp = root.domain_sync();
+    let comp_srp = root.compliance();
     root.register_host_fn("capture.setRegionPinned", move |req| {
         let id = req.payload.get("id").and_then(Value::as_str).unwrap_or("");
+        let id_u64 = req.payload.get("id").and_then(parse_capture_history_id);
         let pinned = req.payload.get("pinned").and_then(Value::as_bool).unwrap_or(true);
-        let mut arr = cfg_srp
-            .get_value("/capture/regionHistory")
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
+        let mut arr = read_region_history_items_with_legacy(&cfg_srp);
         for item in &mut arr {
-            if item.get("id").and_then(Value::as_str) == Some(id)
+            if region_item_matches_id(item, id, id_u64)
                 && let Some(obj) = item.as_object_mut()
             {
                 obj.insert("pinned".to_string(), json!(pinned));
             }
         }
-        let _ = cfg_srp.set_value("/capture/regionHistory", Value::Array(arr));
-        sync_srp.on_config_key_changed("/capture/regionHistory");
+        check_and_set_pointer(
+            &comp_srp,
+            &cfg_srp,
+            &sync_srp,
+            "capture.setRegionPinned",
+            REGION_HISTORY_ITEMS_CONFIG_KEY,
+            Value::Array(arr),
+        )?;
+        let _ = cfg_srp.remove(LEGACY_REGION_HISTORY_KEY);
         Ok(json!({ "success": true, "id": id, "pinned": pinned }))
     })?;
 
@@ -1027,17 +1260,132 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     })?;
 
     let br_urh = root.bridge();
+    let cfg_urh = root.config();
+    let sync_urh = root.domain_sync();
+    let comp_urh = root.compliance();
     root.register_host_fn("capture.upsertRegionHistory", move |req| {
-        let resp = br_urh.dispatch_sync(RpcRequest {
+        let Some((l, t, r, b)) = extract_region_bounds(&req.payload) else {
+            return Ok(json!({ "success": false, "recorded": false }));
+        };
+        let mut arr: Vec<Value> = read_region_history_items_with_legacy(&cfg_urh)
+            .into_iter()
+            .filter_map(|v| normalize_region_history_item(&v))
+            .collect();
+
+        let req_id_str = req
+            .payload
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let req_id_u64 = req.payload.get("id").and_then(parse_capture_history_id);
+
+        let mut pinned = req.payload.get("pinned").and_then(Value::as_bool);
+        let mut existing_id: Option<String> = None;
+        arr.retain(|item| {
+            let same_id = if req_id_str.is_some() || req_id_u64.is_some() {
+                region_item_matches_id(item, req_id_str.as_deref().unwrap_or(""), req_id_u64)
+            } else {
+                false
+            };
+            let same_rect = extract_region_bounds(item) == Some((l, t, r, b));
+            if same_id || same_rect {
+                if pinned.is_none() {
+                    pinned = item.get("pinned").and_then(Value::as_bool);
+                }
+                if existing_id.is_none() {
+                    existing_id = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
+                false
+            } else {
+                true
+            }
+        });
+
+        let id = req_id_str
+            .or_else(|| req_id_u64.map(|v| v.to_string()))
+            .or(existing_id)
+            .unwrap_or_else(|| format!("region_{}", next_capture_region_id()));
+        let now_ms = req
+            .payload
+            .get("nowMs")
+            .or_else(|| req.payload.get("lastUsedAt"))
+            .and_then(Value::as_u64)
+            .unwrap_or_else(current_unix_ms);
+
+        let mut entry = req.payload.as_object().cloned().unwrap_or_default();
+        entry.insert("id".to_string(), json!(&id));
+        entry.insert("l".to_string(), json!(l));
+        entry.insert("t".to_string(), json!(t));
+        entry.insert("r".to_string(), json!(r));
+        entry.insert("b".to_string(), json!(b));
+        entry.insert("left".to_string(), json!(l));
+        entry.insert("top".to_string(), json!(t));
+        entry.insert("right".to_string(), json!(r));
+        entry.insert("bottom".to_string(), json!(b));
+        entry.insert("width".to_string(), json!((r - l).max(0)));
+        entry.insert("height".to_string(), json!((b - t).max(0)));
+        entry.insert("pinned".to_string(), json!(pinned.unwrap_or(false)));
+        entry.insert("lastUsedAt".to_string(), json!(now_ms));
+
+        let entry_val = Value::Object(entry);
+        arr.insert(0, entry_val.clone());
+        // 上限 30 条，优先保留置顶项
+        if arr.len() > 30 {
+            let mut kept_pinned: Vec<Value> = Vec::new();
+            let mut kept_unpinned: Vec<Value> = Vec::new();
+            for item in arr {
+                if item.get("pinned").and_then(Value::as_bool) == Some(true) {
+                    kept_pinned.push(item);
+                } else {
+                    kept_unpinned.push(item);
+                }
+            }
+            let room = 30usize.saturating_sub(kept_pinned.len());
+            kept_unpinned.truncate(room);
+            kept_pinned.extend(kept_unpinned);
+            arr = kept_pinned;
+        }
+
+        check_and_set_pointer(
+            &comp_urh,
+            &cfg_urh,
+            &sync_urh,
+            "capture.upsertRegionHistory",
+            REGION_HISTORY_ITEMS_CONFIG_KEY,
+            Value::Array(arr.clone()),
+        )?;
+        let _ = cfg_urh.remove(LEGACY_REGION_HISTORY_KEY);
+
+        // 同步镜像至 captureGrab 内存历史（存在时）
+        let _ = br_urh.dispatch_sync(RpcRequest {
             method: "captureGrab.recordRegion".to_string(),
             trace_id: req.trace_id.clone(),
-            payload: req.payload.clone(),
+            payload: json!({
+                "left": l,
+                "top": t,
+                "right": r,
+                "bottom": b,
+                "nowMs": now_ms,
+            }),
         });
-        if resp.ok {
-            Ok(resp.data.unwrap_or_else(|| json!({ "success": true })))
-        } else {
-            Ok(json!({ "success": true, "recorded": false }))
-        }
+
+        let resp_ok = format_upsert_region_history_response(t3k_extension_sdk::RpcResponse::ok(
+            req.trace_id.clone(),
+            json!({
+                "success": true,
+                "recorded": true,
+                "id": id,
+                "entry": entry_val,
+                "regions": arr,
+                "items": arr,
+            }),
+        ));
+        Ok(resp_ok)
     })?;
 
     Ok(())
@@ -1117,4 +1465,586 @@ pub(crate) fn normalize_edit_image_with_sidecar_payload(
     }
 
     out
+}
+
+const LEGACY_REGION_HISTORY_KEY: &str = "/capture/regionHistory";
+
+static CAPTURE_MEMORY_HISTORY_LOCK: Mutex<()> = Mutex::new(());
+static CAPTURE_REGION_ID_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn next_capture_region_id() -> u64 {
+    let seq = CAPTURE_REGION_ID_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    current_unix_ms().saturating_mul(1000).saturating_add(seq % 1000)
+}
+
+fn parse_capture_history_id(val: &Value) -> Option<u64> {
+    val.as_u64()
+        .or_else(|| val.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn capture_history_entry_matches(item: &Value, id_u64: Option<u64>, id_str: Option<&str>) -> bool {
+    if let Some(target_u64) = id_u64
+        && item.get("id").and_then(parse_capture_history_id) == Some(target_u64)
+    {
+        return true;
+    }
+    if let Some(target_str) = id_str
+        && item.get("id").and_then(Value::as_str).map(str::trim) == Some(target_str)
+    {
+        return true;
+    }
+    false
+}
+
+fn read_capture_memory_history_items(path: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+}
+
+fn write_capture_memory_history_items(path: &std::path::Path, items: &[Value]) -> Result<(), RpcError> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = serde_json::to_string_pretty(items)
+        .map_err(|e| RpcError::new("HISTORY_SERIALIZE_FAILED", e.to_string()))?;
+    t3k_system::fs_atomic::atomic_write_str(path, &body)
+        .map_err(|e| RpcError::new("HISTORY_WRITE_FAILED", e.to_string()))
+}
+
+fn extract_region_bounds(val: &Value) -> Option<(i64, i64, i64, i64)> {
+    let obj = val.as_object()?;
+    if let (Some(l), Some(t), Some(r), Some(b)) = (
+        obj.get("l").or_else(|| obj.get("left")).and_then(Value::as_i64),
+        obj.get("t").or_else(|| obj.get("top")).and_then(Value::as_i64),
+        obj.get("r").or_else(|| obj.get("right")).and_then(Value::as_i64),
+        obj.get("b").or_else(|| obj.get("bottom")).and_then(Value::as_i64),
+    ) {
+        let (nl, nr) = if l <= r { (l, r) } else { (r, l) };
+        let (nt, nb) = if t <= b { (t, b) } else { (b, t) };
+        return (nr > nl && nb > nt).then_some((nl, nt, nr, nb));
+    }
+    if let (Some(x), Some(y), Some(w), Some(h)) = (
+        obj.get("x").or_else(|| obj.get("left")).or_else(|| obj.get("l")).and_then(Value::as_i64),
+        obj.get("y").or_else(|| obj.get("top")).or_else(|| obj.get("t")).and_then(Value::as_i64),
+        obj.get("width").or_else(|| obj.get("w")).and_then(Value::as_i64),
+        obj.get("height").or_else(|| obj.get("h")).and_then(Value::as_i64),
+    ) {
+        return (w > 0 && h > 0).then_some((x, y, x.saturating_add(w), y.saturating_add(h)));
+    }
+    None
+}
+
+fn normalize_region_history_item(val: &Value) -> Option<Value> {
+    let mut obj = val.as_object()?.clone();
+    let (l, t, r, b) = extract_region_bounds(val)?;
+    obj.insert("l".to_string(), json!(l));
+    obj.insert("t".to_string(), json!(t));
+    obj.insert("r".to_string(), json!(r));
+    obj.insert("b".to_string(), json!(b));
+    obj.insert("left".to_string(), json!(l));
+    obj.insert("top".to_string(), json!(t));
+    obj.insert("right".to_string(), json!(r));
+    obj.insert("bottom".to_string(), json!(b));
+    obj.insert("width".to_string(), json!((r - l).max(0)));
+    obj.insert("height".to_string(), json!((b - t).max(0)));
+    if !obj.contains_key("pinned") {
+        obj.insert("pinned".to_string(), json!(false));
+    }
+    Some(Value::Object(obj))
+}
+
+fn region_item_matches_id(item: &Value, id_str: &str, id_u64: Option<u64>) -> bool {
+    if !id_str.is_empty() && item.get("id").and_then(Value::as_str) == Some(id_str) {
+        return true;
+    }
+    if let Some(n) = id_u64
+        && item.get("id").and_then(parse_capture_history_id) == Some(n)
+    {
+        return true;
+    }
+    false
+}
+
+fn attach_capture_contract_normalizer_watcher(cfg: &Arc<t3k_config::ConfigStore>) {
+    static NORMALIZER_SUPPRESS: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    let cfg_w = Arc::clone(cfg);
+    let _ = cfg.on_change(move |key| {
+        if NORMALIZER_SUPPRESS.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if key == "/capture" || key == "/capture/contextMenuPinImage" {
+            let _ = super::shell_menu_ops::sync_shell_integration_from_config(&cfg_w, key, true);
+        }
+        if key != "/capture" && !key.starts_with("/capture/") {
+            return;
+        }
+        let Some(mut cap_obj) = cfg_w.get_value("/capture").and_then(|v| v.as_object().cloned())
+        else {
+            return;
+        };
+
+        let mut dirty_capture = false;
+        let mut screenshot_cr_sync: Option<i64> = None;
+
+        // 1. Beauty Shell 扁平与嵌套双向镜像（严禁夹死 padding == -1 自适应标志）
+        let beauty_pairs = [
+            ("beautyShellEnabled", "enabled"),
+            ("beautyShellFrameStyle", "frameStyle"),
+            ("beautyShellPadding", "padding"),
+            ("beautyShellCornerRadius", "cornerRadius"),
+            ("beautyShellRadius", "cornerRadius"),
+            ("beautyShellShadowRadius", "shadowRadius"),
+            ("beautyShellShadowOpacity", "shadowOpacity"),
+            ("beautyShellBackgroundPreset", "backgroundPreset"),
+            ("beautyShellBackgroundType", "backgroundType"),
+            ("beautyShellTornEdges", "tornEdges"),
+        ];
+        let mut bs_obj = cap_obj
+            .get("beautyShell")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let nested_bs_changed = key.starts_with("/capture/beautyShell/");
+        let mut bs_dirty = false;
+        for (flat_k, nested_k) in beauty_pairs {
+            if nested_bs_changed {
+                if let Some(nv) = bs_obj.get(nested_k).cloned()
+                    && cap_obj.contains_key(flat_k)
+                    && cap_obj.get(flat_k) != Some(&nv)
+                {
+                    cap_obj.insert(flat_k.to_string(), nv);
+                    dirty_capture = true;
+                }
+            } else if let Some(fv) = cap_obj.get(flat_k).cloned()
+                && bs_obj.get(nested_k) != Some(&fv)
+            {
+                bs_obj.insert(nested_k.to_string(), fv);
+                bs_dirty = true;
+            }
+        }
+        if bs_dirty {
+            cap_obj.insert("beautyShell".to_string(), Value::Object(bs_obj));
+            dirty_capture = true;
+        }
+
+        // 2. 5 项截图动作快捷键双向镜像（支持 MouseMiddle / MouseX1 / MouseX2）
+        let shortcut_pairs = [
+            ("shortcutPin", "pin"),
+            ("shortcutOcr", "ocr"),
+            ("shortcutTranslate", "translate"),
+            ("shortcutQrCode", "qrCode"),
+            ("shortcutScrollCapture", "scrollCapture"),
+        ];
+        let mut action_sc = cap_obj
+            .get("actionShortcuts")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut keys_sc = cap_obj
+            .get("keys")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let from_nested_sc =
+            key.starts_with("/capture/actionShortcuts/") || key.starts_with("/capture/keys/");
+        let mut sc_dirty = false;
+        for (flat_k, nested_k) in shortcut_pairs {
+            if from_nested_sc {
+                let nested_val = action_sc
+                    .get(nested_k)
+                    .or_else(|| keys_sc.get(nested_k))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if let Some(nv) = nested_val {
+                    let nv_json = json!(nv);
+                    if cap_obj.get(flat_k) != Some(&nv_json) {
+                        cap_obj.insert(flat_k.to_string(), nv_json.clone());
+                        dirty_capture = true;
+                    }
+                    if action_sc.get(nested_k) != Some(&nv_json) {
+                        action_sc.insert(nested_k.to_string(), nv_json.clone());
+                        sc_dirty = true;
+                    }
+                    if keys_sc.get(nested_k) != Some(&nv_json) {
+                        keys_sc.insert(nested_k.to_string(), nv_json);
+                        sc_dirty = true;
+                    }
+                }
+            } else if let Some(fv) = cap_obj
+                .get(flat_k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            {
+                let fv_json = json!(fv);
+                if action_sc.get(nested_k) != Some(&fv_json) {
+                    action_sc.insert(nested_k.to_string(), fv_json.clone());
+                    sc_dirty = true;
+                }
+                if keys_sc.get(nested_k) != Some(&fv_json) {
+                    keys_sc.insert(nested_k.to_string(), fv_json);
+                    sc_dirty = true;
+                }
+            }
+        }
+        if sc_dirty {
+            cap_obj.insert("actionShortcuts".to_string(), Value::Object(action_sc));
+            cap_obj.insert("keys".to_string(), Value::Object(keys_sc));
+            dirty_capture = true;
+        }
+
+        // 3. 智能元素探测粒度双向对齐 (`elementDetectGranularity` <-> `detectGranularity`)
+        let gran = if key == "/capture/detectGranularity" {
+            cap_obj.get("detectGranularity").or_else(|| cap_obj.get("elementDetectGranularity"))
+        } else {
+            cap_obj.get("elementDetectGranularity").or_else(|| cap_obj.get("detectGranularity"))
+        }
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+        if let Some(g) = gran {
+            let gj = json!(g);
+            if cap_obj.get("detectGranularity") != Some(&gj) {
+                cap_obj.insert("detectGranularity".to_string(), gj.clone());
+                dirty_capture = true;
+            }
+            if cap_obj.get("elementDetectGranularity") != Some(&gj) {
+                cap_obj.insert("elementDetectGranularity".to_string(), gj);
+                dirty_capture = true;
+            }
+        }
+
+        // 4. 截图圆角同步 `/screenshot/cornerRadius`
+        if let Some(cr) = cap_obj.get("cornerRadius").and_then(Value::as_i64) {
+            let clamped = cr.clamp(0, 64);
+            if clamped != cr {
+                cap_obj.insert("cornerRadius".to_string(), json!(clamped));
+                dirty_capture = true;
+            }
+            if cfg_w.get_value("/screenshot/cornerRadius").and_then(|v| v.as_i64()) != Some(clamped) {
+                screenshot_cr_sync = Some(clamped);
+            }
+        }
+
+        if dirty_capture || screenshot_cr_sync.is_some() {
+            NORMALIZER_SUPPRESS.store(true, std::sync::atomic::Ordering::Release);
+            if dirty_capture {
+                let _ = cfg_w.set_value("/capture", Value::Object(cap_obj));
+            }
+            if let Some(cr) = screenshot_cr_sync {
+                let _ = cfg_w.set_value("/screenshot/cornerRadius", json!(cr));
+            }
+            NORMALIZER_SUPPRESS.store(false, std::sync::atomic::Ordering::Release);
+        }
+    });
+}
+
+fn read_region_history_items_with_legacy(cfg: &t3k_config::ConfigStore) -> Vec<Value> {
+    if let Some(arr) = cfg
+        .get_value(REGION_HISTORY_ITEMS_CONFIG_KEY)
+        .and_then(|v| v.as_array().cloned())
+    {
+        return arr;
+    }
+    cfg.get_value(LEGACY_REGION_HISTORY_KEY)
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+}
+
+fn format_upsert_region_history_response(resp: RpcResponse) -> Value {
+    if !resp.ok {
+        return json!({ "success": false, "recorded": false });
+    }
+    let mut data = resp.data.unwrap_or_else(|| json!({ "success": true }));
+    if let Some(obj) = data.as_object_mut() {
+        let recorded = obj.get("recorded").and_then(Value::as_bool);
+        if !obj.contains_key("success") {
+            obj.insert("success".to_string(), json!(recorded != Some(false)));
+        }
+    }
+    data
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use t3k_capture_grab::history::REGION_HISTORY_ITEMS_CONFIG_KEY;
+    use t3k_extension_sdk::RpcRequest;
+
+    use crate::settings_compat_rpc::tests::make_test_root;
+
+    #[test]
+    fn hist_063_region_history_rpcs_use_ssot_items_key_and_migrate_legacy() {
+        let root = make_test_root("RegionHistorySsot");
+        let cfg = root.config();
+
+        // 预置旧键 `/capture/regionHistory` 数据，验证读取回退 + 迁回 SSOT `/capture/regionHistoryItems`
+        let _ = cfg.set_value(
+            "/capture/regionHistory",
+            json!([
+                { "id": "reg-1", "l": 10, "t": 20, "r": 210, "b": 120, "name": "A", "pinned": false },
+                { "id": "reg-2", "l": 30, "t": 40, "r": 330, "b": 240, "name": "B", "pinned": false }
+            ]),
+        );
+
+        let r_pin = root.dispatch_rpc(RpcRequest {
+            method: "capture.setRegionPinned".to_string(),
+            trace_id: "rh-1".to_string(),
+            payload: json!({ "id": "reg-1", "pinned": true }),
+        });
+        assert!(r_pin.ok);
+        assert!(cfg.get_value("/capture/regionHistory").is_none());
+        let items = cfg
+            .get_value(REGION_HISTORY_ITEMS_CONFIG_KEY)
+            .and_then(|v| v.as_array().cloned())
+            .expect("migrated to /capture/regionHistoryItems");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["pinned"], json!(true));
+
+        // clearRegionHistory(includePinned: false) 仅清除未置顶项，保留已置顶项
+        let r_clear_unpinned = root.dispatch_rpc(RpcRequest {
+            method: "capture.clearRegionHistory".to_string(),
+            trace_id: "rh-2".to_string(),
+            payload: json!({ "includePinned": false }),
+        });
+        assert!(r_clear_unpinned.ok);
+        let after_clear = cfg
+            .get_value(REGION_HISTORY_ITEMS_CONFIG_KEY)
+            .and_then(|v| v.as_array().cloned())
+            .unwrap();
+        assert_eq!(after_clear.len(), 1);
+        assert_eq!(after_clear[0]["id"], json!("reg-1"));
+
+        // deleteRegion 删除剩余项
+        let r_del = root.dispatch_rpc(RpcRequest {
+            method: "capture.deleteRegion".to_string(),
+            trace_id: "rh-3".to_string(),
+            payload: json!({ "id": "reg-1" }),
+        });
+        assert!(r_del.ok);
+        assert_eq!(r_del.data.unwrap()["removed"], json!(true));
+        let empty = cfg
+            .get_value(REGION_HISTORY_ITEMS_CONFIG_KEY)
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_else(|| vec![Value::Null]);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn upsert_region_history_reports_success_false_when_backend_fails_or_unrecorded() {
+        let root = make_test_root("RegionHistoryFail");
+        // 1. 无效矩形 (0,0,0,0) -> recorded: false, 绝不伪报 success: true
+        let empty_rect_resp = root.dispatch_rpc(RpcRequest {
+            method: "capture.upsertRegionHistory".to_string(),
+            trace_id: "urh-empty".to_string(),
+            payload: json!({ "left": 0, "top": 0, "right": 0, "bottom": 0 }),
+        });
+        assert!(empty_rect_resp.ok);
+        let d = empty_rect_resp.data.unwrap();
+        assert_eq!(d["recorded"], json!(false));
+        assert_eq!(d["success"], json!(false));
+
+        // 2. 底层 !resp.ok 时严格返回 success: false
+        let err_val = super::format_upsert_region_history_response(
+            t3k_extension_sdk::RpcResponse::err(
+                "urh-err",
+                t3k_extension_sdk::RpcError::new("UNAVAILABLE", "module down"),
+            ),
+        );
+        assert_eq!(err_val["success"], json!(false));
+        assert_eq!(err_val["recorded"], json!(false));
+    }
+
+    #[test]
+    fn history_rpcs_are_decoupled_from_clipboard_and_use_capture_memory_history() {
+        let root = make_test_root("HistoryDecoupled");
+        let cfg = root.config();
+        let _ = cfg.set_value("/clipboard/retentionDays", json!(30));
+
+        let mem_path = root.supervisor().data_dir().join("capture_memory_history.json");
+        std::fs::create_dir_all(mem_path.parent().unwrap()).unwrap();
+        let seed = json!([
+            { "id": 101, "filePath": "C:\\temp\\shot1.png", "starred": false, "base64": "AAA" },
+            { "id": 102, "filePath": "C:\\temp\\shot2.png", "starred": true, "base64": "BBB" }
+        ]);
+        std::fs::write(&mem_path, serde_json::to_string(&seed).unwrap()).unwrap();
+
+        let all = root.dispatch_rpc(RpcRequest {
+            method: "history.getAll".to_string(),
+            trace_id: "h-all".to_string(),
+            payload: json!({}),
+        });
+        assert!(all.ok, "{:?}", all.error);
+        assert_eq!(all.data.as_ref().unwrap()["total"], json!(2));
+
+        let star = root.dispatch_rpc(RpcRequest {
+            method: "history.setStarred".to_string(),
+            trace_id: "h-star".to_string(),
+            payload: json!({ "id": 101, "starred": true }),
+        });
+        assert!(star.ok, "{:?}", star.error);
+
+        let rm = root.dispatch_rpc(RpcRequest {
+            method: "history.remove".to_string(),
+            trace_id: "h-rm".to_string(),
+            payload: json!({ "id": 102 }),
+        });
+        assert!(rm.ok);
+        assert_eq!(rm.data.as_ref().unwrap()["removed"], json!(true));
+        assert_eq!(rm.data.as_ref().unwrap()["total"], json!(1));
+
+        let clr = root.dispatch_rpc(RpcRequest {
+            method: "history.clear".to_string(),
+            trace_id: "h-clr".to_string(),
+            payload: json!({}),
+        });
+        assert!(clr.ok);
+        assert_eq!(clr.data.as_ref().unwrap()["cleared"], json!(1));
+        assert_eq!(clr.data.as_ref().unwrap()["total"], json!(0));
+        // 剪贴板配置未受 history.clear 任何影响
+        assert_eq!(cfg.get_value("/clipboard/retentionDays"), Some(json!(30)));
+    }
+
+    #[test]
+    fn region_history_supports_ltrb_and_get_region_history_ssot() {
+        let root = make_test_root("RegionHistoryLtrb");
+        let upsert = root.dispatch_rpc(RpcRequest {
+            method: "capture.upsertRegionHistory".to_string(),
+            trace_id: "rh-u1".to_string(),
+            payload: json!({ "l": 10, "t": 20, "r": 210, "b": 140, "pinned": true }),
+        });
+        assert!(upsert.ok, "{:?}", upsert.error);
+        let d = upsert.data.unwrap();
+        assert_eq!(d["recorded"], json!(true));
+        assert_eq!(d["entry"]["left"], json!(10));
+        assert_eq!(d["entry"]["width"], json!(200));
+
+        let get_res = root.dispatch_rpc(RpcRequest {
+            method: "capture.getRegionHistory".to_string(),
+            trace_id: "rh-g1".to_string(),
+            payload: json!({}),
+        });
+        assert!(get_res.ok, "{:?}", get_res.error);
+        let regions = get_res.data.unwrap()["regions"].as_array().cloned().unwrap();
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0]["l"], json!(10));
+        assert_eq!(regions[0]["right"], json!(210));
+        assert_eq!(regions[0]["pinned"], json!(true));
+    }
+
+    #[test]
+    fn capture_normalizer_preserves_beauty_padding_minus_one_and_mirrors_shortcuts() {
+        let root = make_test_root("CaptureNormalizer");
+        let cfg = root.config();
+        let _ = cfg.set_value("/capture/beautyShellPadding", json!(-1));
+        let _ = cfg.set_value("/capture/shortcutPin", json!("MouseMiddle"));
+        let _ = cfg.set_value("/capture/elementDetectGranularity", json!("control"));
+        let _ = cfg.set_value("/capture/cornerRadius", json!(12));
+
+        let cap = cfg.get_value("/capture").unwrap();
+        assert_eq!(cap["beautyShell"]["padding"], json!(-1));
+        assert_eq!(cap["actionShortcuts"]["pin"], json!("MouseMiddle"));
+        assert_eq!(cap["keys"]["pin"], json!("MouseMiddle"));
+        assert_eq!(cap["detectGranularity"], json!("control"));
+        assert_eq!(cfg.get_value("/screenshot/cornerRadius"), Some(json!(12)));
+    }
+
+    #[test]
+    fn recording_update_settings_honors_hooks_and_persists_watermark_h265_gif_loop() {
+        let dir = std::env::temp_dir().join(format!("t3k_rec_upd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ns = t3k_isolation::RuntimeNamespace::from_lookup(|_| None);
+        ns.prefix = format!("T3kRecUpd_{}", std::process::id());
+        ns.allow_scm_service = false;
+        let root = crate::composition::HostCompositionRoot::bootstrap(
+            crate::composition::HostBootConfig::for_probe(ns, dir.clone()),
+        )
+        .expect("bootstrap");
+        let cfg = root.config();
+
+        // 1. 写入全量 7 个 studioWatermark* 字段 + mp4_h265 + gifLoopCount = -1 + copyToClipboard 默认 false
+        let upd = root.dispatch_rpc(RpcRequest {
+            method: "recording.updateSettings".to_string(),
+            trace_id: "rec-upd-1".to_string(),
+            payload: json!({
+                "format": "mp4_h265",
+                "gifLoopCount": -1,
+                "studioWatermarkEnabled": true,
+                "studioWatermarkMode": 2,
+                "studioWatermarkAnchor": 3,
+                "studioWatermarkText": "Tools3000",
+                "studioWatermarkImagePath": "C:\\temp\\wm.png",
+                "studioWatermarkScale": 1.35,
+                "studioWatermarkOpacity": 0.65,
+            }),
+        });
+        assert!(upd.ok, "{:?}", upd.error);
+        assert_eq!(upd.data.as_ref().unwrap()["success"], json!(true));
+
+        let got = root.dispatch_rpc(RpcRequest {
+            method: "recording.getSettings".to_string(),
+            trace_id: "rec-get-1".to_string(),
+            payload: json!({}),
+        });
+        assert!(got.ok, "{:?}", got.error);
+        let d = got.data.unwrap();
+        assert_eq!(d["format"], json!("mp4_h265"));
+        assert_eq!(d["gifLoopCount"], json!(-1));
+        assert_eq!(d["copyToClipboard"], json!(false));
+        assert_eq!(d["studioWatermarkEnabled"], json!(true));
+        assert_eq!(d["studioWatermarkMode"], json!(2));
+        assert_eq!(d["studioWatermarkAnchor"], json!(3));
+        assert_eq!(d["studioWatermarkText"], json!("Tools3000"));
+        assert_eq!(d["studioWatermarkImagePath"], json!("C:\\temp\\wm.png"));
+        assert_eq!(cfg.get_value("/recording/studioWatermarkText"), Some(json!("Tools3000")));
+        assert_eq!(cfg.get_value("/recording/gifLoopCount"), Some(json!(-1)));
+
+        // 2. 验证 WebM VP9 支持与 hook before_patch GPO 拦截
+        let upd_vp9 = root.dispatch_rpc(RpcRequest {
+            method: "recording.updateSettings".to_string(),
+            trace_id: "rec-upd-vp9".to_string(),
+            payload: json!({ "format": "webm_vp9" }),
+        });
+        assert!(upd_vp9.ok, "{:?}", upd_vp9.error);
+        assert_eq!(cfg.get_value("/recording/format"), Some(json!("webm_vp9")));
+        t3k_capture_record::register_recording_update_hooks_for_config(
+            &cfg,
+            t3k_capture_record::RecordingUpdateHooks {
+                before_patch: std::sync::Arc::new(|_| {
+                    Err((
+                        "POLICY_LOCKED".to_string(),
+                        "locked by test gpo".to_string(),
+                    ))
+                }),
+                after_patch: std::sync::Arc::new(|_| {}),
+            },
+        );
+        let blocked = root.dispatch_rpc(RpcRequest {
+            method: "recording.updateSettings".to_string(),
+            trace_id: "rec-upd-2".to_string(),
+            payload: json!({ "exportFormat": "webm_vp9" }),
+        });
+        assert!(!blocked.ok);
+        assert_eq!(blocked.error.unwrap().code, "POLICY_LOCKED");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

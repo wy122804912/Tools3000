@@ -9,7 +9,7 @@ use t3k_extension_sdk::{
     ActivationPolicy, CompatDimension, ConfigSectionSpec, FaultDomain, FeatureModule, HotkeySpec,
     ModuleDescriptor, RpcError, RpcRegistrationError, RpcRouter,
 };
-use t3k_graphics::{ImageBuf, PixelFormat};
+use t3k_system::{ImageBuf, PixelFormat};
 
 use crate::collage::{CollageLayoutEngine, CollageStyleOptions, CollageTileItem};
 use crate::scroll_1d::ManualResyncPolicy;

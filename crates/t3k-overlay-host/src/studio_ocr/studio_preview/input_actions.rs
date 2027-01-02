@@ -34,6 +34,7 @@ impl StudioPreviewWindow {
             self.playing,
             cur_ms,
             self.selected_zoom_idx,
+            self.sample_baked_frame_at_ms(cur_ms).as_ref(),
         );
         let sw = self.source_width.max(16) as f32;
         let sh = self.source_height.max(16) as f32;
@@ -66,6 +67,7 @@ impl StudioPreviewWindow {
             self.playing,
             cur_ms,
             self.selected_zoom_idx,
+            self.sample_baked_frame_at_ms(cur_ms).as_ref(),
         );
         let sw = self.source_width.max(16) as f32;
         let sh = self.source_height.max(16) as f32;
@@ -194,6 +196,33 @@ impl StudioPreviewWindow {
         self.mark_dirty_for_autosave();
     }
 
+    /// 切换背景 4×7 画廊分页页码（自动边界夹紧）。
+    pub(crate) fn step_backdrop_page(&mut self, delta: isize) {
+        let (_, cur, total) = super::drawers::collect_backdrop_page_items(
+            self.backdrop_category,
+            self.backdrop_page,
+        );
+        let next = (cur as isize + delta).clamp(0, (total.saturating_sub(1)) as isize) as usize;
+        self.backdrop_page = next;
+    }
+
+    /// 判断当前是否处于 7 幕 60FPS 动态微缩教学引导卡活跃驱动期。
+    pub(crate) fn is_coach_card_animating(&self, now_ms_val: u64) -> bool {
+        if self.export_modal_open || self.close_confirm_open || self.drag_state != DragState::None {
+            return false;
+        }
+        matches!(
+            self.hovered_part,
+            super::HoverPart::TimelineSplit
+                | super::HoverPart::TimelineDelete
+                | super::HoverPart::TimelineClipSpeed
+                | super::HoverPart::TimelineUndo
+                | super::HoverPart::TimelineRedo
+                | super::HoverPart::TimelineAddMark
+                | super::HoverPart::TimelineAddZoom
+        ) && now_ms_val.saturating_sub(self.hover_changed_ms) >= 140
+    }
+
     pub(crate) fn toggle_maximize_restore(&mut self, hwnd: HWND) {
         if hwnd.is_invalid() {
             return;
@@ -226,6 +255,7 @@ impl StudioPreviewWindow {
 
         if self.inline_edit.target != InlineEditTarget::None {
             let ctrl = is_ctrl_down();
+            let shift = is_shift_down();
             match vk {
                 VK_BACK => {
                     self.inline_edit.backspace();
@@ -236,25 +266,48 @@ impl StudioPreviewWindow {
                     self.commit_inline_buffer(false);
                 }
                 VK_LEFT => {
-                    self.inline_edit.cursor_chars = self.inline_edit.cursor_chars.saturating_sub(1);
+                    let next = self.inline_edit.cursor_chars.saturating_sub(1);
+                    self.inline_edit.move_cursor(next, shift);
                 }
                 VK_RIGHT => {
-                    let max_c = self.inline_edit.buffer.chars().count();
-                    self.inline_edit.cursor_chars = (self.inline_edit.cursor_chars + 1).min(max_c);
+                    let max_c = self.inline_edit.char_len();
+                    let next = (self.inline_edit.cursor_chars + 1).min(max_c);
+                    self.inline_edit.move_cursor(next, shift);
                 }
-                VK_HOME => self.inline_edit.cursor_chars = 0,
-                VK_END => self.inline_edit.cursor_chars = self.inline_edit.buffer.chars().count(),
+                VK_HOME => self.inline_edit.move_cursor(0, shift),
+                VK_END => {
+                    let end_c = self.inline_edit.char_len();
+                    self.inline_edit.move_cursor(end_c, shift);
+                }
+                0x41 if ctrl => {
+                    self.inline_edit.select_all();
+                }
                 0x43 if ctrl => {
+                    let sel = self.inline_edit.selected_text();
+                    let text_to_copy = if sel.is_empty() {
+                        &self.inline_edit.buffer
+                    } else {
+                        sel
+                    };
                     let _ = crate::capture::pin_window_native::write_unicode_text_to_clipboard(
-                        &self.inline_edit.buffer,
+                        text_to_copy,
                     );
                 }
                 0x58 if ctrl => {
-                    let _ = crate::capture::pin_window_native::write_unicode_text_to_clipboard(
-                        &self.inline_edit.buffer,
-                    );
-                    self.inline_edit.buffer.clear();
-                    self.inline_edit.cursor_chars = 0;
+                    let sel = self.inline_edit.selected_text().to_string();
+                    if sel.is_empty() {
+                        let _ = crate::capture::pin_window_native::write_unicode_text_to_clipboard(
+                            &self.inline_edit.buffer,
+                        );
+                        self.inline_edit.buffer.clear();
+                        self.inline_edit.cursor_chars = 0;
+                        self.inline_edit.sel_anchor = 0;
+                    } else {
+                        let _ = crate::capture::pin_window_native::write_unicode_text_to_clipboard(
+                            &sel,
+                        );
+                        let _ = self.inline_edit.delete_selection();
+                    }
                     self.commit_inline_buffer(false);
                 }
                 0x56 if ctrl => {

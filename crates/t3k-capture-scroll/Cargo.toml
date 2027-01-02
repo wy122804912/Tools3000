@@ -11,14 +11,18 @@ description = "Tools3000 纯 Rust 2024 零 OpenCV 1D 长截图拼接、2D 全向
 name = "t3k_capture_scroll"
 crate-type = ["rlib"]
 
+[features]
+default = ["full"]
+client = []
+full = ["dep:t3k-graphics", "dep:rustfft", "dep:tiny-skia", "dep:png"]
+
 [dependencies]
-t3k-graphics = { path = "../t3k-graphics" }
+t3k-graphics = { path = "../t3k-graphics", optional = true }
 t3k-system = { path = "../t3k-system" }
 t3k-logging = { path = "../t3k-logging" }
 t3k-extension-sdk = { path = "../t3k-extension-sdk" }
-rustfft = "6"
-fast_image_resize = "6"
-tiny-skia = "0.12"
-png = "0.18"
+rustfft = { version = "6", optional = true }
+tiny-skia = { version = "0.12", optional = true }
+png = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

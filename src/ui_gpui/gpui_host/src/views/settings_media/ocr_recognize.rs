@@ -161,9 +161,9 @@ impl SettingsAppView {
             .map(str::trim)
             .unwrap_or("")
             .to_string();
-        let effective_engine = self
-            .ocr_status
-            .get("effectiveEngine")
+        let effective_engine = ocr_dom
+            .and_then(|v| v.get("effectiveEngine"))
+            .or_else(|| self.ocr_status.get("effectiveEngine"))
             .and_then(Value::as_str)
             .unwrap_or(if custom_vlm_enabled && custom_vlm_configured {
                 "custom_vlm"

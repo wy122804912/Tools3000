@@ -10,10 +10,13 @@ use windows::Media::Ocr::OcrEngine as WinRtOcrEngine;
 use windows::Storage::Streams::DataWriter;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
+use crate::engines::preprocess::preprocess_image_for_ocr;
 use crate::policy::dedup::deduplicate_cross_block_overlaps;
 use crate::policy::homoglyph::pad_image_for_windows_ocr;
 use crate::policy::layout_xycut::assemble_lines_with_xycut;
 use crate::types::{OcrError, OcrImage, OcrPixelFormat, OcrResult, OcrWordToken, PixelRect};
+
+const WINRT_UPSCALE_HARD_CAP_PX: u32 = 3960;
 
 /// Windows OCR 预处理缩放规划。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,12 +43,19 @@ pub fn plan_windows_ocr_scaling(
     let padded_h = h + border_pad * 2;
     let max_padded = padded_w.max(padded_h);
 
+    let effective_upscale_cap = max_dim.min(WINRT_UPSCALE_HARD_CAP_PX);
     let mut scale = 1.0f32;
     let mut unsharp = false;
     if max_padded > max_dim {
         scale = (max_dim as f32) / (max_padded as f32);
     } else if h < 48 || w < 120 {
-        let up = (2.0f32).min((max_dim as f32) / (max_padded as f32));
+        let up = (2.0f32).min((effective_upscale_cap as f32) / (max_padded as f32));
+        if up > 1.05 {
+            scale = up;
+            unsharp = true;
+        }
+    } else if (1280..=2800).contains(&w) || (1280..=2800).contains(&h) {
+        let up = (1.5f32).min((effective_upscale_cap as f32) / (max_padded as f32));
         if up > 1.05 {
             scale = up;
             unsharp = true;
@@ -442,19 +452,69 @@ fn recognize_tile_with_clahe_fallback(
     max_dim: u32,
 ) -> Result<Vec<OcrResult>, OcrError> {
     let dark = is_dark_background_image(tile);
-    let primary = recognize_single_bitmap_winrt(engine, tile, max_dim)?;
-    let primary_chars: usize = primary.iter().map(|r| r.text.chars().count()).sum();
-    if !dark && primary_chars > 0 {
-        return Ok(primary);
+    let (preprocessed, prep_report) = preprocess_image_for_ocr(tile);
+    let mut best = recognize_single_bitmap_winrt(engine, tile, max_dim)?;
+    let mut best_chars: usize = best.iter().map(|r| r.text.chars().count()).sum();
+
+    if prep_report.any_applied() {
+        let prep_res = recognize_single_bitmap_winrt(engine, &preprocessed, max_dim).unwrap_or_default();
+        let prep_chars: usize = prep_res.iter().map(|r| r.text.chars().count()).sum();
+        if prep_chars > best_chars
+            || (prep_report.red_stamp_suppressed && prep_chars >= best_chars && prep_chars > 0)
+            || (prep_report.code_gutter_x.is_some() && prep_chars >= best_chars && prep_chars > 0)
+        {
+            best = prep_res;
+            best_chars = prep_chars;
+        }
+    }
+
+    if !dark && best_chars > 0 {
+        return Ok(best);
     }
     let (enhanced, _) = enhance_image_for_recognition(tile);
     let alt = recognize_single_bitmap_winrt(engine, &enhanced, max_dim).unwrap_or_default();
     let alt_chars: usize = alt.iter().map(|r| r.text.chars().count()).sum();
-    if alt_chars > primary_chars {
+    if alt_chars > best_chars {
         Ok(alt)
     } else {
-        Ok(primary)
+        Ok(best)
     }
+}
+
+/// 将用户配置语言/脚本提示规范化为本机已安装的 `Windows.Media.Ocr` 语言标签（`None` 表示走用户配置文件语言）。
+pub fn resolve_winrt_language_tag(
+    preferred_language_tag: Option<&str>,
+    installed_tags: &[String],
+) -> Option<String> {
+    let raw = preferred_language_tag.map(str::trim).unwrap_or("");
+    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let mapped = match raw.to_ascii_lowercase().as_str() {
+        "korean" | "ko" => "ko",
+        "cyrillic" | "ru" => "ru",
+        "arabic" | "ar" => "ar",
+        "thai" | "th" => "th",
+        "zh" | "zh-cn" | "zh-hans" => "zh-Hans",
+        "zh-tw" | "zh-hk" | "zh-hant" => "zh-Hant",
+        "ja" | "jp" | "japanese" => "ja",
+        _ => raw,
+    };
+    if let Some(exact) = installed_tags
+        .iter()
+        .find(|t| t.eq_ignore_ascii_case(mapped))
+    {
+        return Some(exact.clone());
+    }
+    let mapped_low = mapped.to_ascii_lowercase();
+    let prefix = mapped_low.split('-').next().unwrap_or(&mapped_low);
+    if let Some(matched) = installed_tags.iter().find(|t| {
+        let tl = t.to_ascii_lowercase();
+        tl == mapped_low || tl.starts_with(&format!("{mapped_low}-")) || tl.starts_with(&format!("{prefix}-"))
+    }) {
+        return Some(matched.clone());
+    }
+    Some(mapped.to_string())
 }
 
 /// 基于 `windows 0.101.0` `Windows::Media::Ocr::OcrEngine` 执行本地离线文字识别（含暗底反相/CLAHE 增强与超限长图纵向重叠分片去重）。
@@ -473,7 +533,8 @@ pub fn recognize_with_windows_ocr(
     }
 
     ensure_com_mta_on_thread();
-    let engine = if let Some(tag) = preferred_language_tag.filter(|s| !s.trim().is_empty()) {
+    let resolved_tag = resolve_winrt_language_tag(preferred_language_tag, &caps.language_tags);
+    let engine = if let Some(tag) = resolved_tag.as_deref() {
         let lang = Language::CreateLanguage(&windows::core::HSTRING::from(tag))
             .map_err(|e| OcrError::EngineUnavailable(format!("invalid language tag {tag}: {e}")))?;
         WinRtOcrEngine::TryCreateFromLanguage(&lang)
@@ -562,6 +623,16 @@ mod tests {
         assert!(small.scale_factor > 1.5);
         assert!(small.apply_unsharp_mask);
 
+        let mid = plan_windows_ocr_scaling(1600, 900, 2600);
+        assert!((mid.scale_factor - 1.5).abs() < 1e-4);
+        assert!(mid.apply_unsharp_mask);
+        assert!(mid.target_width <= 2600);
+
+        let capped_high_res = plan_windows_ocr_scaling(2800, 1800, 4096);
+        assert!(capped_high_res.scale_factor > 1.05);
+        assert!(capped_high_res.target_width <= 3960);
+        assert!(capped_high_res.target_height <= 3960);
+
         let huge = plan_windows_ocr_scaling(4000, 3000, 2600);
         assert!(huge.target_width <= 2600);
         assert!(huge.target_height <= 2600);
@@ -578,5 +649,28 @@ mod tests {
         for w in tiles.windows(2) {
             assert!(w[0].0 + w[0].1 > w[1].0, "adjacent tiles must overlap");
         }
+    }
+
+    #[test]
+    fn winrt_language_tag_resolution_handles_auto_script_aliases_and_prefixes() {
+        let installed = vec![
+            "zh-Hans-CN".to_string(),
+            "en-US".to_string(),
+            "ko-KR".to_string(),
+        ];
+        assert_eq!(resolve_winrt_language_tag(None, &installed), None);
+        assert_eq!(resolve_winrt_language_tag(Some("auto"), &installed), None);
+        assert_eq!(
+            resolve_winrt_language_tag(Some("korean"), &installed),
+            Some("ko-KR".to_string())
+        );
+        assert_eq!(
+            resolve_winrt_language_tag(Some("zh-CN"), &installed),
+            Some("zh-Hans-CN".to_string())
+        );
+        assert_eq!(
+            resolve_winrt_language_tag(Some("en"), &installed),
+            Some("en-US".to_string())
+        );
     }
 }

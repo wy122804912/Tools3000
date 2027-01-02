@@ -1709,7 +1709,11 @@ impl SettingsAppView {
                                                                 let run_mode = normalize_prog_run_mode(
                                                                     this.ui_strings.get("rm_new_prog_run_mode").map(String::as_str),
                                                                 );
-                                                                this.invoke_host_action(
+                                                                let toast_ok = i18n::tr_zh_str("测试启动程序成功");
+                                                                let q = this.pending_action_results.clone();
+                                                                let dirty = this.async_dirty.clone();
+                                                                call_rpc(
+                                                                    "settings",
                                                                     "keyboardRemapper.testLaunchProgram",
                                                                     json!({
                                                                         "program": {
@@ -1721,8 +1725,13 @@ impl SettingsAppView {
                                                                             "runMode": run_mode,
                                                                         }
                                                                     }),
-                                                                    i18n::tr_zh_str("测试启动程序成功"),
-                                                                    cx,
+                                                                    move |resp| {
+                                                                        let payload = build_remapper_launch_toast_payload(&resp, &toast_ok);
+                                                                        if let Ok(mut g) = q.lock() {
+                                                                            g.push(("_action_toast".into(), payload));
+                                                                        }
+                                                                        dirty.store(true, Ordering::Release);
+                                                                    },
                                                                 );
                                                             })),
                                                     ),
@@ -2526,5 +2535,40 @@ impl SettingsAppView {
                     }),
             )
             .into_any_element()
+    }
+}
+
+fn join_code_msg(code: Option<&str>, msg: Option<&str>) -> Option<String> {
+    let c = code.map(str::trim).filter(|s| !s.is_empty());
+    let m = msg.map(str::trim).filter(|s| !s.is_empty());
+    match (c, m) {
+        (Some(c), Some(m)) if !m.contains(c) => Some(format!("{c}: {m}")),
+        (_, Some(m)) => Some(m.to_string()),
+        (Some(c), None) => Some(c.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn build_remapper_launch_toast_payload(resp: &Value, ok_toast: &str) -> Value {
+    let err_raw = resp.get("error").and_then(|err| {
+        err.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or_else(|| {
+            join_code_msg(err.get("code").and_then(Value::as_str), err.get("message").or_else(|| err.get("errorMessage")).and_then(Value::as_str))
+        })
+    }).or_else(|| join_code_msg(resp.get("errorCode").and_then(Value::as_str), resp.get("errorMessage").and_then(Value::as_str)));
+    let ok = resp.get("success").and_then(Value::as_bool).unwrap_or(true) && err_raw.is_none() && resp.get("error").is_none();
+    if ok { json!({ "toast": ok_toast, "isError": false }) } else {
+        let raw = err_raw.unwrap_or_else(|| "testLaunchProgram failed".to_string());
+        json!({ "toast": friendly_backend_error(&raw), "isError": true, "rawError": raw })
+    }
+}
+
+#[cfg(test)]
+mod remapper_action_toast_tests {
+    use super::*;
+    #[test]
+    fn launch_toast_parses_structured_and_flat_errors() {
+        assert_eq!(build_remapper_launch_toast_payload(&json!({ "success": true }), "OK")["isError"], json!(false));
+        assert_eq!(build_remapper_launch_toast_payload(&json!({ "error": { "code": "E_PATH_ACCESS_DENIED", "message": "denied" } }), "OK")["rawError"], json!("E_PATH_ACCESS_DENIED: denied"));
+        assert_eq!(build_remapper_launch_toast_payload(&json!({ "errorMessage": "missing exe", "errorCode": "E_INVALID_URL" }), "OK")["rawError"], json!("E_INVALID_URL: missing exe"));
     }
 }

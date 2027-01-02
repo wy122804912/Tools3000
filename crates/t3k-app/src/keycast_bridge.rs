@@ -10,9 +10,9 @@
 //! 5. 纯鼠标回显模式无锁原子 CAS 后台冷唤醒 P3（零阻塞 `WH_MOUSE_LL` 1000Hz 热路径）。
 
 use std::ffi::c_void;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::thread;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 
 use serde_json::{Value, json};
 use t3k_config::ConfigStore;
@@ -27,14 +27,15 @@ use t3k_hooks::constants::{
     VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
     VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
-use t3k_hooks::input_context_bits;
-use t3k_ipc::{HostEnvelope, OutboundPriority};
+use t3k_hooks::{KeyboardHookEvent, SpscRingBuffer, input_context_bits};
+use t3k_ipc::{HostEnvelope, MessageBridge, OutboundPriority};
 use t3k_keycast::{
-    KeycastKeyEvent, KeycastModule, KeycastRect, KeycastSettings, is_allowed_overlay_window_class,
-    normalize_position, sanitize_settings,
+    KeycastForegroundContext, KeycastKeyEvent, KeycastModule, KeycastRect, KeycastSettings,
+    KeycastStateMachine, PushKeyOutcome, is_allowed_overlay_window_class, normalize_position,
+    sanitize_settings,
 };
 
-use crate::managed_registry::ResidentRole;
+use crate::managed_registry::{ManagedChildRegistry, ResidentRole};
 use crate::runtime_wiring::{P1RuntimeCoordinator, monotonic_ms};
 
 const VK_SLEEP: u32 = 0x5F;
@@ -176,6 +177,34 @@ pub fn persist_and_broadcast_keycast_settings(
     }
 }
 
+/// 处理 P3 上行 `keycast.stateChanged`：原子更新内存开关并统一写盘及广播 `keycast:configChanged`。
+pub fn handle_keycast_state_changed_from_overlay(
+    coord: &P1RuntimeCoordinator,
+    enabled: bool,
+) {
+    let mut next = if let Ok(guard) = coord.keycast_state().lock() {
+        guard.settings().clone()
+    } else {
+        KeycastSettings::default()
+    };
+    if next.enabled == enabled {
+        // 确保 ConfigStore 与 GpuiHost 一致且不重复落盘
+        if coord
+            .config_store()
+            .get_value("/keycast/enabled")
+            .and_then(|v| v.as_bool())
+            == Some(enabled)
+        {
+            return;
+        }
+    }
+    next.enabled = enabled;
+    if let Ok(mut guard) = coord.keycast_state().lock() {
+        guard.update_settings(next.clone());
+    }
+    persist_and_broadcast_keycast_settings(coord, &next, false, None, None);
+}
+
 /// 当 `config_store` 变更 `/keycast*` 或 `/plugins/keycast/enabled` 时同步 P1 状态机与活跃 P3。
 pub fn sync_keycast_settings_from_config(coord: &P1RuntimeCoordinator, changed_key: &str) {
     let cfg = coord.config_store();
@@ -246,7 +275,9 @@ pub fn sync_keycast_settings_from_config(coord: &P1RuntimeCoordinator, changed_k
         );
     }
 
-    if changed && changed_key == "/plugins/keycast/enabled" {
+    if changed
+        && (changed_key == "/plugins/keycast/enabled" || changed_key.starts_with("/keycast"))
+    {
         let _ = coord.registry().send_resident_envelope(
             ResidentRole::GpuiHost,
             &HostEnvelope::event("settings", "keycast:configChanged", rpc_json),
@@ -321,11 +352,12 @@ pub fn broadcast_keycast_trigger_demo(
     );
 }
 
-/// 广播 `keycast.setDockingRegion` 至 P3。
+/// 广播 `keycast.setDockingRegion` 至 P3，并同步键盘槽原子门控中的 docked 标记。
 pub fn broadcast_keycast_docking_region(
     coord: &P1RuntimeCoordinator,
     region: Option<KeycastRect>,
 ) {
+    coord.set_keycast_docked(region.is_some());
     let payload = match region {
         Some(r) => json!({
             "active": true,
@@ -537,9 +569,13 @@ pub fn is_keycast_fullscreen_exclusive(hwnd_raw: usize, window_class: &str, exe_
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::HWND;
+        let h = HWND(hwnd_raw as *mut c_void);
+        let full = crate::gesture_runtime::win32_probe::get_process_full_path_from_window(h);
+        let path_or_exe = if full.is_empty() { exe_name } else { full.as_str() };
         crate::gesture_runtime::win32_probe::is_window_fullscreen_game_or_exclusive(
-            HWND(hwnd_raw as *mut c_void),
+            h,
             window_class,
+            path_or_exe,
         )
     }
     #[cfg(not(windows))]
@@ -922,6 +958,296 @@ fn format_modifier_chord_mask(mask: u8) -> String {
         parts.push("Shift");
     }
     parts.join(" + ")
+}
+
+/// 键盘槽 9 零堆分配定长原始采样包（由 `WH_KEYBOARD_LL` 无锁写入 `SpscRingBuffer`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RawKeycastSample {
+    pub vk_code: u32,
+    pub scan_code: u32,
+    pub is_key_up: bool,
+    pub is_injected: bool,
+    pub live_logical_mod_mask: u8,
+    pub now_tick_ms: u64,
+    pub context_bits: u64,
+}
+
+const KEYCAST_SPSC_RING_CAPACITY: usize = 256;
+const KEYCAST_KEYBOARD_COLD_WAKE_COOLDOWN_MS: u64 = MOUSE_COLD_WAKE_COOLDOWN_MS;
+
+/// 键盘槽 9 异步 Keycast 消费管线：
+/// - `WH_KEYBOARD_LL` 热路径仅读原子开关、构造定长 `RawKeycastSample` 推入 Wait-Free `SpscRingBuffer`
+///   并调用无锁 `thread::unpark()` 唤醒单后台线程 `t3k-kc-worker`（0 `Mutex::lock`、0 `json!`、0 `thread::spawn`）；
+/// - 后台 `t3k-kc-worker` 独享 `KeycastKeyboardTracker`，负责按键解析、前景上下文读取、状态机判定、
+///   IPC 发送及带 CAS 冷却节流的冷唤醒；
+/// - `stop(is_os_shutdown)` 与 `Drop` 负责安全置停止位、唤醒并 `join()` 回收线程句柄。
+pub struct KeycastKeyboardWorker {
+    enabled: Arc<AtomicBool>,
+    ring: Arc<SpscRingBuffer<RawKeycastSample, KEYCAST_SPSC_RING_CAPACITY>>,
+    stop_flag: Arc<AtomicBool>,
+    worker_thread: OnceLock<thread::Thread>,
+    join_handle: Mutex<Option<JoinHandle<()>>>,
+    wake_inflight: Arc<AtomicBool>,
+    wake_last_ms: Arc<AtomicU64>,
+}
+
+impl KeycastKeyboardWorker {
+    pub fn new(initial_enabled: bool) -> Arc<Self> {
+        Arc::new(Self {
+            enabled: Arc::new(AtomicBool::new(initial_enabled)),
+            ring: Arc::from(SpscRingBuffer::<RawKeycastSample, KEYCAST_SPSC_RING_CAPACITY>::new_boxed()),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            worker_thread: OnceLock::new(),
+            join_handle: Mutex::new(None),
+            wake_inflight: Arc::new(AtomicBool::new(false)),
+            wake_last_ms: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    #[inline]
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// `WH_KEYBOARD_LL` 槽 9 纳秒级无锁入口：0 锁、0 堆分配、0 派生线程。
+    #[inline]
+    pub fn push_hook_sample(&self, ev: &KeyboardHookEvent, context_bits: u64) {
+        if !self.enabled.load(Ordering::Relaxed)
+            || self.stop_flag.load(Ordering::Relaxed)
+            || (context_bits & input_context_bits::SENSITIVE_PASSWORD_FIELD) != 0
+        {
+            return;
+        }
+        let sample = RawKeycastSample {
+            vk_code: ev.vk_code,
+            scan_code: ev.scan_code,
+            is_key_up: ev.is_key_up,
+            is_injected: ev.is_injected,
+            live_logical_mod_mask: ev.live_logical_mod_mask,
+            now_tick_ms: ev.now_tick_ms,
+            context_bits,
+        };
+        if self.ring.try_push(sample)
+            && let Some(t) = self.worker_thread.get()
+        {
+            t.unpark();
+        }
+    }
+
+    /// 启动单一后台工作线程 `t3k-kc-worker`（幂等）。
+    pub fn start(
+        &self,
+        kc_state: Arc<Mutex<KeycastStateMachine>>,
+        fg_ctx: Arc<Mutex<(usize, String, String)>>,
+        fg_fs: Arc<AtomicBool>,
+        registry: Arc<ManagedChildRegistry>,
+        bridge: Arc<MessageBridge>,
+    ) {
+        if self.stop_flag.load(Ordering::Acquire) || self.worker_thread.get().is_some() {
+            return;
+        }
+        let mut handle_guard = self.join_handle.lock().unwrap_or_else(|p| p.into_inner());
+        if handle_guard.is_some() || self.stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let ring = Arc::clone(&self.ring);
+        let stop_flag = Arc::clone(&self.stop_flag);
+        let wake_inflight = Arc::clone(&self.wake_inflight);
+        let wake_last_ms = Arc::clone(&self.wake_last_ms);
+        if let Ok(handle) = thread::Builder::new()
+            .name("t3k-kc-worker".to_string())
+            .spawn(move || {
+                let mut tracker = KeycastKeyboardTracker::new();
+                while !stop_flag.load(Ordering::Acquire) {
+                    let mut drained = false;
+                    while let Some(sample) = ring.pop() {
+                        drained = true;
+                        process_raw_keycast_sample(
+                            &sample,
+                            &mut tracker,
+                            &kc_state,
+                            &fg_ctx,
+                            &fg_fs,
+                            &registry,
+                            &bridge,
+                            &wake_inflight,
+                            &wake_last_ms,
+                            &stop_flag,
+                        );
+                        if stop_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !drained || ring.is_empty() {
+                        thread::park();
+                    }
+                }
+            })
+        {
+            let _ = self.worker_thread.set(handle.thread().clone());
+            *handle_guard = Some(handle);
+        }
+    }
+
+    /// 停止并回收后台 `t3k-kc-worker` 线程（OS 关机快车道可跳过阻塞 `join`）。
+    pub fn stop(&self, is_os_shutdown: bool) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(t) = self.worker_thread.get() {
+            t.unpark();
+        }
+        if !is_os_shutdown
+            && let Ok(mut guard) = self.join_handle.lock()
+            && let Some(h) = guard.take()
+        {
+            drop(guard);
+            h.thread().unpark();
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for KeycastKeyboardWorker {
+    fn drop(&mut self) {
+        self.stop(false);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_raw_keycast_sample(
+    sample: &RawKeycastSample,
+    tracker: &mut KeycastKeyboardTracker,
+    kc_state: &Arc<Mutex<KeycastStateMachine>>,
+    fg_ctx: &Arc<Mutex<(usize, String, String)>>,
+    fg_fs: &Arc<AtomicBool>,
+    registry: &Arc<ManagedChildRegistry>,
+    bridge: &Arc<MessageBridge>,
+    wake_inflight: &Arc<AtomicBool>,
+    wake_last_ms: &Arc<AtomicU64>,
+    stop_flag: &Arc<AtomicBool>,
+) {
+    let is_sensitive = (sample.context_bits & input_context_bits::SENSITIVE_PASSWORD_FIELD) != 0;
+    let (kc_enabled, kc_show_kb, kc_filter, kc_inc_fn) = kc_state
+        .lock()
+        .map(|g| {
+            let s = g.settings();
+            (
+                s.enabled || g.is_docked(),
+                s.show_keyboard,
+                s.filter_mode.clone(),
+                s.include_function_keys,
+            )
+        })
+        .unwrap_or((false, true, "smart_shortcuts".to_string(), false));
+
+    let resolved_kc_ev = tracker.process_key(
+        sample.vk_code,
+        sample.scan_code,
+        sample.is_key_up,
+        sample.is_injected,
+        sample.live_logical_mod_mask,
+        sample.now_tick_ms,
+        &kc_filter,
+        kc_inc_fn,
+    );
+
+    if is_sensitive || !kc_enabled || !kc_show_kb {
+        return;
+    }
+    let Some(kc_ev) = resolved_kc_ev else {
+        return;
+    };
+
+    let (fg_exe, fg_cls) = fg_ctx
+        .lock()
+        .map(|g| (g.1.clone(), g.2.clone()))
+        .unwrap_or_default();
+    let fg_is_fs = fg_fs.load(Ordering::Relaxed);
+    let kc_fg = KeycastForegroundContext {
+        process_name: fg_exe.clone(),
+        window_class: fg_cls.clone(),
+        is_fullscreen_exclusive: fg_is_fs,
+        capture_overlay_visible: (sample.context_bits & input_context_bits::CAPTURE_OVERLAY) != 0,
+        ..Default::default()
+    };
+    let kc_dispatch = if let Ok(mut kc) = kc_state.lock() {
+        let out = kc.push_key(&kc_ev, sample.now_tick_ms, &kc_fg);
+        match out {
+            PushKeyOutcome::Repeated { .. }
+            | PushKeyOutcome::AppendedToRow { .. }
+            | PushKeyOutcome::StartedNewRow { .. } => {
+                Some(matches!(out, PushKeyOutcome::Repeated { .. }))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let Some(is_repeat) = kc_dispatch else {
+        return;
+    };
+    let payload = json!({
+        "combo": kc_ev.raw_key,
+        "tokens": kc_ev.tokens,
+        "vk": sample.vk_code,
+        "isRepeat": is_repeat,
+        "preFiltered": true,
+        "timestampMs": sample.now_tick_ms,
+        "processName": fg_exe,
+        "windowClass": fg_cls,
+        "isFullscreenExclusive": fg_is_fs,
+    });
+    let env = HostEnvelope::cmd("keycast", "pushKey", payload);
+    if registry.send_resident_envelope(ResidentRole::OverlayHost, &env, OutboundPriority::Normal) {
+        return;
+    }
+
+    if stop_flag.load(Ordering::Acquire) || registry.is_shutting_down() {
+        return;
+    }
+    let last = wake_last_ms.load(Ordering::Relaxed);
+    if last != 0 && sample.now_tick_ms.saturating_sub(last) < KEYCAST_KEYBOARD_COLD_WAKE_COOLDOWN_MS
+    {
+        return;
+    }
+    if wake_inflight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    wake_last_ms.store(sample.now_tick_ms, Ordering::Relaxed);
+
+    let reg_bg = Arc::clone(registry);
+    let br_bg = Arc::clone(bridge);
+    let inflight_bg = Arc::clone(wake_inflight);
+    let ts = sample.now_tick_ms;
+    let spawned = thread::Builder::new()
+        .name("t3k-kc-wake".to_string())
+        .spawn(move || {
+            if reg_bg
+                .ensure_resident(ResidentRole::OverlayHost, Some(br_bg), None, true, ts)
+                .is_ok()
+            {
+                let _ = reg_bg.send_resident_envelope(
+                    ResidentRole::OverlayHost,
+                    &env,
+                    OutboundPriority::Normal,
+                );
+            }
+            inflight_bg.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        wake_inflight.store(false, Ordering::Release);
+    }
 }
 
 /// 键盘槽 9 按键追踪器：处理长按修饰键 OS 连发去重、多修饰键前缀保留（延迟至松手裁决杜绝污染 `Ctrl+Shift+K`）、
@@ -1733,5 +2059,95 @@ mod tests {
         assert!(!is_presentation_slideshow_window("UnrealWindow", "Game.exe"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keycast_keyboard_worker_uses_wait_free_spsc_unpark_and_joins_cleanly() {
+        use t3k_isolation::RuntimeNamespace;
+
+        let worker = KeycastKeyboardWorker::new(false);
+        // 1. 禁用态与敏感密码位必须 0 锁直接跳过入队
+        worker.push_hook_sample(
+            &KeyboardHookEvent {
+                vk_code: b'A' as u32,
+                now_tick_ms: 100,
+                ..Default::default()
+            },
+            0,
+        );
+        assert!(worker.ring.is_empty());
+
+        worker.set_enabled(true);
+        worker.push_hook_sample(
+            &KeyboardHookEvent {
+                vk_code: b'A' as u32,
+                now_tick_ms: 110,
+                ..Default::default()
+            },
+            input_context_bits::SENSITIVE_PASSWORD_FIELD,
+        );
+        assert!(worker.ring.is_empty());
+
+        // 2. 启动后台 t3k-kc-worker，推入 Ctrl+K 后经无锁 unpark() 唤醒并更新 KeycastStateMachine
+        let settings = KeycastSettings {
+            enabled: true,
+            show_keyboard: true,
+            ..Default::default()
+        };
+        let kc_state = Arc::new(Mutex::new(KeycastStateMachine::new(settings)));
+        let fg_ctx = Arc::new(Mutex::new((0, "notepad.exe".to_string(), "Notepad".to_string())));
+        let fg_fs = Arc::new(AtomicBool::new(false));
+        let mut ns = RuntimeNamespace::from_lookup(|_| None);
+        ns.prefix = format!("T3kKcWorker_{}", std::process::id());
+        let reg = Arc::new(ManagedChildRegistry::new(
+            ns,
+            std::path::PathBuf::from("."),
+            std::env::temp_dir(),
+        ));
+        reg.shutdown_all();
+        let bridge = Arc::new(MessageBridge::new());
+        worker.start(
+            Arc::clone(&kc_state),
+            fg_ctx,
+            fg_fs,
+            reg,
+            bridge,
+        );
+
+        worker.push_hook_sample(
+            &KeyboardHookEvent {
+                vk_code: VK_LCONTROL,
+                scan_code: 0x1D,
+                is_key_up: false,
+                live_logical_mod_mask: APP_MOD_MASK_CTRL,
+                now_tick_ms: 1000,
+                ..Default::default()
+            },
+            0,
+        );
+        worker.push_hook_sample(
+            &KeyboardHookEvent {
+                vk_code: b'K' as u32,
+                scan_code: 0x25,
+                is_key_up: false,
+                live_logical_mod_mask: APP_MOD_MASK_CTRL,
+                now_tick_ms: 1020,
+                ..Default::default()
+            },
+            0,
+        );
+
+        let mut observed = false;
+        for _ in 0..40 {
+            if !kc_state.lock().unwrap().rows().is_empty() {
+                observed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(observed, "t3k-kc-worker 应消费 SPSC 采样并推送至 KeycastStateMachine");
+
+        worker.stop(false);
+        assert!(worker.join_handle.lock().unwrap().is_none());
     }
 }

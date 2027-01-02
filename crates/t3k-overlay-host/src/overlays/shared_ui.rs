@@ -13,9 +13,10 @@
 use std::mem::size_of;
 
 use t3k_graphics::{
-    ColorF, FloatingOverlayStyle, GlassBackdropContext, PointF, RectF, RectI, SizeF,
-    SurfaceMaterial, ThemePalette, VectorIconId, compute_backdrop_brush_transform,
-    ensure_accessible_accent_text, should_use_frosted_backdrop, wcag_contrast_ratio,
+    ColorF, D2dTypeExt, FloatingOverlayStyle, GlassBackdropContext, PointF, RectF, RectI, SizeF,
+    SurfaceMaterial, ThemePalette, Vector2Ext, VectorIconId, Win32RectExt,
+    compute_backdrop_brush_transform, ensure_accessible_accent_text, rect_from_win32,
+    should_use_frosted_backdrop, size_from_d2d, wcag_contrast_ratio,
 };
 use t3k_system::VisualThemeSnapshot;
 use windows::Win32::Foundation::{HWND, POINT};
@@ -147,7 +148,7 @@ fn query_work_area_from_hmonitor(mon: windows::Win32::Graphics::Gdi::HMONITOR) -
             && info.rcWork.right > info.rcWork.left
             && info.rcWork.bottom > info.rcWork.top
         {
-            return RectI::from(info.rcWork);
+            return rect_from_win32(info.rcWork);
         }
     }
     query_primary_work_area()
@@ -900,7 +901,7 @@ pub fn draw_glass_surface_d2d(
         && ctx.canvas_size.height > 1.0
     {
         unsafe {
-            let bmp_size: SizeF = ctx.blurred_bitmap.GetSize().into();
+            let bmp_size: SizeF = size_from_d2d(ctx.blurred_bitmap.GetSize());
             if bmp_size.width > 1.0 && bmp_size.height > 1.0 {
                 let xf = compute_backdrop_brush_transform(
                     ctx.canvas_origin,

@@ -1,5 +1,6 @@
 //! `UpdateService` 门面与 `t3k-extension-sdk::FeatureModule` 接入实现（注册 `app.*` RPC）。
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,6 +30,7 @@ use crate::star_prompt::{
 use crate::telemetry::{
     EnvInsightSnapshot, ModInsightSnapshot, PrivacyPingPreviewContext, build_privacy_ping_preview,
 };
+use crate::compute_file_sha256_hex;
 
 /// 更新状态快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,7 +42,13 @@ pub struct UpdateStateSnapshot {
     pub ready_to_install: bool,
     pub is_portable: bool,
     pub current_version: String,
+    #[serde(default)]
+    pub current_is_pre_release: bool,
     pub latest_version: String,
+    #[serde(default)]
+    pub stable_latest_version: String,
+    #[serde(default)]
+    pub stable_release_url: String,
     pub release_url: String,
     pub release_notes: String,
     pub asset_name: String,
@@ -48,6 +56,14 @@ pub struct UpdateStateSnapshot {
     pub progress: u8,
     pub error: String,
     pub verification_detail: String,
+    #[serde(default)]
+    pub manual_upgrade_recommended: bool,
+    #[serde(default)]
+    pub dismissed: bool,
+    #[serde(default)]
+    pub dismissed_version: String,
+    #[serde(default)]
+    pub staged_installer_path: String,
     pub rollout_active: bool,
     pub rollout_percent: i32,
     pub rollout_halted: bool,
@@ -57,7 +73,15 @@ impl UpdateStateSnapshot {
     /// 归一化更新完成状态：统一映射旧 `"downloaded"` 到 `"readyToInstall"` 并同步 `ready_to_install` 布尔标志，
     /// 1:1 满足 GPUI `about.rs` / `tray_view.rs` 安装就绪契约。
     pub fn normalize_status(&mut self) {
-        if self.status.eq_ignore_ascii_case("downloaded")
+        self.current_is_pre_release = is_strict_prerelease_semver(&self.current_version);
+        if self.error.eq_ignore_ascii_case("signatureInvalid") {
+            self.manual_upgrade_recommended = true;
+        }
+        if self.status.eq_ignore_ascii_case("dismissed") {
+            self.dismissed = true;
+            self.has_update = false;
+            self.ready_to_install = false;
+        } else if self.status.eq_ignore_ascii_case("downloaded")
             || self.status.eq_ignore_ascii_case("readyToInstall")
             || self.ready_to_install
         {
@@ -80,7 +104,10 @@ impl Default for UpdateStateSnapshot {
             ready_to_install: false,
             is_portable: true,
             current_version: CURRENT_APP_VERSION.to_string(),
+            current_is_pre_release: is_strict_prerelease_semver(CURRENT_APP_VERSION),
             latest_version: String::new(),
+            stable_latest_version: String::new(),
+            stable_release_url: String::new(),
             release_url: String::new(),
             release_notes: String::new(),
             asset_name: String::new(),
@@ -88,6 +115,10 @@ impl Default for UpdateStateSnapshot {
             progress: 0,
             error: String::new(),
             verification_detail: String::new(),
+            manual_upgrade_recommended: false,
+            dismissed: false,
+            dismissed_version: String::new(),
+            staged_installer_path: String::new(),
             rollout_active: false,
             rollout_percent: 0,
             rollout_halted: false,
@@ -107,6 +138,55 @@ pub struct PrivacyPingRuntimeSnapshot {
 /// 隐私观测预览快照提供器回调（DIP）。
 pub type PrivacyPingSnapshotProvider =
     Arc<dyn Fn(&ConfigStore) -> PrivacyPingRuntimeSnapshot + Send + Sync>;
+
+/// 更新状态变更通知回调（DIP，用于同步托盘徽标与 GPUI `update:stateChanged` 事件）。
+pub type UpdateStateChangeHandler = Arc<dyn Fn(&UpdateStateSnapshot) + Send + Sync>;
+
+pub fn detect_is_portable(config: &ConfigStore) -> bool {
+    if let Some(flag) = config.get_value("/general/isPortable").and_then(|v| v.as_bool()) {
+        return flag;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| {
+            p.parent()
+                .map(|d| d.join("portable.flag").is_file() || d.join(".portable").is_file())
+        })
+        .unwrap_or(false)
+}
+
+pub fn sync_update_channel_from_config(config: &ConfigStore) -> bool {
+    let receive_beta = config.get_or(CFG_RECEIVE_BETA_UPDATES, false);
+    let desired = if receive_beta { "beta" } else { "stable" };
+    if config
+        .get_value("/update/channel")
+        .and_then(|v| v.as_str().map(|s| s != desired))
+        .unwrap_or(true)
+    {
+        let _ = config.set_value("/update/channel", Value::String(desired.to_string()));
+    }
+    receive_beta
+}
+
+pub fn resolve_build_date() -> String {
+    if let Some(explicit) = option_env!("TOOLS3000_BUILD_DATE")
+        && !explicit.trim().is_empty()
+    {
+        return explicit.trim().to_string();
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Ok(meta) = std::fs::metadata(exe)
+        && let Ok(modified) = meta.modified()
+        && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
+    {
+        let secs = dur.as_secs() as i64;
+        let buckets = crate::compute_utc_calendar_buckets(secs);
+        if !buckets.day.is_empty() {
+            return buckets.day;
+        }
+    }
+    "2026".to_string()
+}
 
 /// 更新检查执行器注入抽象（DIP，支持真实 WinHTTP 与离线测试桩）。
 pub trait UpdateCheckProvider: Send + Sync {
@@ -167,16 +247,93 @@ pub struct UpdateService {
     state: Mutex<UpdateStateSnapshot>,
     checker: Mutex<Arc<dyn UpdateCheckProvider>>,
     snapshot_provider: Mutex<Option<PrivacyPingSnapshotProvider>>,
+    state_change_handler: Mutex<Option<UpdateStateChangeHandler>>,
 }
 
 impl UpdateService {
     pub fn new(config: Arc<ConfigStore>) -> Self {
-        Self {
+        let svc = Self {
             config,
             state: Mutex::new(UpdateStateSnapshot::default()),
             checker: Mutex::new(Arc::new(NoopUpdateCheckProvider)),
             snapshot_provider: Mutex::new(None),
+            state_change_handler: Mutex::new(None),
+        };
+        svc.restore_staged_state_from_config();
+        svc
+    }
+
+    pub fn set_state_change_handler(&self, handler: UpdateStateChangeHandler) {
+        let mut guard = match self.state_change_handler.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *guard = Some(handler);
+    }
+
+    fn emit_state_changed(&self, snap: &UpdateStateSnapshot) {
+        let cb = match self.state_change_handler.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        };
+        if let Some(handler) = cb {
+            handler(snap);
         }
+    }
+
+    /// 启动重启后从 `/update/stagedInstallerPath` 校验并恢复 `readyToInstall` 就绪态。
+    pub fn restore_staged_state_from_config(&self) {
+        let _ = sync_update_channel_from_config(&self.config);
+        let is_portable = detect_is_portable(&self.config);
+        let staged = self.config.get_or("/update/stagedInstallerPath", String::new());
+        let expected_sha = self.config.get_or("/update/stagedInstallerSha256", String::new());
+        let trust_mode = self.config.get_or("/update/stagedInstallerTrustMode", String::new());
+        let latest_ver = self.config.get_or("/update/latestVersion", String::new());
+        let release_url = self.config.get_or("/update/releaseUrl", String::new());
+        let asset_name_cfg = self.config.get_or("/update/assetName", String::new());
+
+        let mut next = UpdateStateSnapshot {
+            is_portable,
+            ..Default::default()
+        };
+
+        let trimmed = staged.trim();
+        if !trimmed.is_empty() {
+            let p = Path::new(trimmed);
+            let sha_ok = p.is_file()
+                && (expected_sha.trim().is_empty()
+                    || compute_file_sha256_hex(p)
+                        .is_ok_and(|actual| actual.eq_ignore_ascii_case(expected_sha.trim())));
+            if sha_ok {
+                let derived_name = if asset_name_cfg.trim().is_empty() {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string()
+                } else {
+                    asset_name_cfg
+                };
+                next.status = "readyToInstall".to_string();
+                next.has_update = true;
+                next.ready_to_install = true;
+                next.progress = 100;
+                next.staged_installer_path = trimmed.to_string();
+                next.verification_detail = trust_mode;
+                next.latest_version = latest_ver;
+                next.release_url = release_url;
+                next.asset_name = derived_name;
+            } else {
+                let _ = self.config.set_value("/update/stagedInstallerPath", json!(""));
+                let _ = self.config.set_value("/update/stagedInstallerSha256", json!(""));
+                let _ = self.config.set_value("/update/stagedInstallerTrustMode", json!(""));
+            }
+        }
+        next.normalize_status();
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *guard = next;
     }
 
     pub fn set_check_provider(&self, provider: Arc<dyn UpdateCheckProvider>) {
@@ -207,14 +364,18 @@ impl UpdateService {
 
     pub fn set_state(&self, mut next: UpdateStateSnapshot) {
         next.normalize_status();
-        let mut guard = match self.state.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        *guard = next;
+        {
+            let mut guard = match self.state.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *guard = next.clone();
+        }
+        self.emit_state_changed(&next);
     }
 
     pub fn check_for_updates(&self, force: bool) -> UpdateStateSnapshot {
+        let _ = sync_update_channel_from_config(&self.config);
         let current = self.state_snapshot();
         let provider = match self.checker.lock() {
             Ok(g) => Arc::clone(&g),
@@ -227,14 +388,27 @@ impl UpdateService {
     }
 
     pub fn dismiss_current_update(&self) -> Result<bool, String> {
-        let latest = self.state_snapshot().latest_version;
-        if latest.is_empty() {
+        let current = self.state_snapshot();
+        let latest = if !current.latest_version.trim().is_empty() {
+            current.latest_version.clone()
+        } else {
+            self.config.get_or("/update/latestVersion", String::new())
+        };
+        if latest.trim().is_empty() {
             return Ok(false);
         }
         let norm = normalize_strict_release_tag(&latest);
         let to_store = if norm.is_empty() { latest } else { norm };
         self.config
-            .set_value(CFG_DISMISSED_VERSION, Value::String(to_store))
+            .set_value(CFG_DISMISSED_VERSION, Value::String(to_store.clone()))?;
+        let mut next = current;
+        next.status = "dismissed".to_string();
+        next.has_update = false;
+        next.ready_to_install = false;
+        next.dismissed = true;
+        next.dismissed_version = to_store;
+        self.set_state(next);
+        Ok(true)
     }
 
     pub fn evaluate_star_prompt(&self, now_unix: i64) -> StarPromptDecision {
@@ -585,29 +759,46 @@ impl FeatureModule for UpdateFeatureModule {
 
         let svc = Arc::clone(&self.service);
         router.register_fn(owner, "app.getVersion", move |_req| {
-            let state = svc.state_snapshot();
+            let receive_beta = sync_update_channel_from_config(&svc.config);
+            let is_portable = detect_is_portable(&svc.config);
             Ok(json!({
                 "version": CURRENT_APP_VERSION,
                 "isPreRelease": is_strict_prerelease_semver(CURRENT_APP_VERSION),
-                "isPortable": state.is_portable,
+                "isPortable": is_portable,
                 "arch": if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" },
-                "channel": if svc.config.get_or(CFG_RECEIVE_BETA_UPDATES, false) { "beta" } else { "stable" },
+                "channel": if receive_beta { "beta" } else { "stable" },
+                "receiveBetaUpdates": receive_beta,
             }))
         })?;
 
         let svc = Arc::clone(&self.service);
         router.register_fn(owner, "app.getUpdateState", move |_req| {
-            let snap = svc.state_snapshot();
+            let _ = sync_update_channel_from_config(&svc.config);
+            let mut snap = svc.state_snapshot();
+            snap.is_portable = detect_is_portable(&svc.config);
             serde_json::to_value(snap).map_err(|e| RpcError::new("SERIALIZE_ERROR", e.to_string()))
         })?;
 
         let svc = Arc::clone(&self.service);
         router.register_fn(owner, "app.checkForUpdates", move |req| {
-            let force = req
+            let resume = req
                 .payload
-                .get("force")
+                .get("resume")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let automatic = req
+                .payload
+                .get("automatic")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let force = if resume {
+                true
+            } else {
+                req.payload
+                    .get("force")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!automatic)
+            };
             let snap = svc.check_for_updates(force);
             serde_json::to_value(snap).map_err(|e| RpcError::new("SERIALIZE_ERROR", e.to_string()))
         })?;
@@ -617,7 +808,13 @@ impl FeatureModule for UpdateFeatureModule {
             let changed = svc
                 .dismiss_current_update()
                 .map_err(|e| RpcError::new("CONFIG_ERROR", e))?;
-            Ok(json!({ "success": true, "dismissed": changed }))
+            let snap = svc.state_snapshot();
+            Ok(json!({
+                "success": true,
+                "dismissed": changed,
+                "dismissedVersion": snap.dismissed_version,
+                "state": snap,
+            }))
         })?;
 
         let svc = Arc::clone(&self.service);
@@ -676,9 +873,16 @@ impl FeatureModule for UpdateFeatureModule {
 
         let svc = Arc::clone(&self.service);
         router.register_fn(owner, "app.getSystemInfo", move |_req| {
+            let receive_beta = sync_update_channel_from_config(&svc.config);
+            let is_portable = detect_is_portable(&svc.config);
             Ok(json!({
                 "appVersion": CURRENT_APP_VERSION,
                 "arch": if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" },
+                "isPortable": is_portable,
+                "isPortableMode": is_portable,
+                "buildDate": resolve_build_date(),
+                "channel": if receive_beta { "beta" } else { "stable" },
+                "receiveBetaUpdates": receive_beta,
                 "checkUpdates": svc.config.get_or(CFG_CHECK_UPDATES, true),
                 "anonymousUpdatePing": svc.config.get_or(CFG_ANONYMOUS_UPDATE_PING, true),
             }))
@@ -690,5 +894,99 @@ impl FeatureModule for UpdateFeatureModule {
     fn on_activate(&self) -> Result<(), String> {
         t3k_info!("[INFO] t3k-update 模块已按需惰性激活");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_state_snapshot_serializes_beta_downgrade_fields_and_syncs_prerelease() {
+        let mut snap = UpdateStateSnapshot {
+            current_version: "1.8.0-beta.2".to_string(),
+            stable_latest_version: "v1.7.26".to_string(),
+            stable_release_url:
+                "https://github.com/yuan278501381/Tools3000/releases/tag/v1.7.26".to_string(),
+            status: "upToDate".to_string(),
+            ..Default::default()
+        };
+        snap.normalize_status();
+        assert!(snap.current_is_pre_release);
+
+        let json_val = serde_json::to_value(&snap).expect("serialize UpdateStateSnapshot");
+        assert_eq!(json_val["currentIsPreRelease"], json!(true));
+        assert_eq!(json_val["stableLatestVersion"], json!("v1.7.26"));
+        assert_eq!(
+            json_val["stableReleaseUrl"],
+            json!("https://github.com/yuan278501381/Tools3000/releases/tag/v1.7.26")
+        );
+
+        let mut stable_snap = UpdateStateSnapshot {
+            current_version: "1.7.26".to_string(),
+            ..Default::default()
+        };
+        stable_snap.normalize_status();
+        assert!(!stable_snap.current_is_pre_release);
+    }
+
+    #[test]
+    fn restores_ready_to_install_on_restart_and_dismisses_in_memory_and_syncs_beta_and_sysinfo() {
+        let tmp = std::env::temp_dir().join(format!(
+            "t3k_update_mod_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let pkg = tmp.join("Tools3000-Setup-1.8.0.exe");
+        let payload = b"MZ_STAGED_UPDATE_TEST";
+        std::fs::write(&pkg, payload).unwrap();
+        let sha = compute_file_sha256_hex(&pkg).unwrap();
+
+        let cfg = Arc::new(ConfigStore::new());
+        cfg.set_value("/update/stagedInstallerPath", json!(pkg.display().to_string())).unwrap();
+        cfg.set_value("/update/stagedInstallerSha256", json!(sha)).unwrap();
+        cfg.set_value("/update/stagedInstallerTrustMode", json!("ed25519_verified")).unwrap();
+        cfg.set_value("/update/latestVersion", json!("v1.8.0")).unwrap();
+        cfg.set_value("/general/receiveBetaUpdates", json!(true)).unwrap();
+        cfg.set_value("/general/isPortable", json!(true)).unwrap();
+
+        let svc = Arc::new(UpdateService::new(Arc::clone(&cfg)));
+        let snap = svc.state_snapshot();
+        assert_eq!(snap.status, "readyToInstall");
+        assert!(snap.ready_to_install);
+        assert!(snap.has_update);
+        assert_eq!(snap.latest_version, "v1.8.0");
+        assert_eq!(cfg.get_or("/update/channel", String::new()), "beta");
+
+        let mod_upd = UpdateFeatureModule::new(Arc::clone(&svc));
+        let mut router = RpcRouter::new();
+        mod_upd.register_rpc(&mut router).unwrap();
+
+        let sys_resp = router.dispatch(&t3k_extension_sdk::RpcRequest {
+            method: "app.getSystemInfo".to_string(),
+            trace_id: "u-sys-1".to_string(),
+            payload: json!({}),
+        });
+        assert!(sys_resp.ok);
+        let sys_data = sys_resp.data.unwrap();
+        assert_eq!(sys_data["isPortable"], json!(true));
+        assert!(!sys_data["buildDate"].as_str().unwrap_or("").is_empty());
+
+        let dis_resp = router.dispatch(&t3k_extension_sdk::RpcRequest {
+            method: "app.dismissUpdate".to_string(),
+            trace_id: "u-dis-1".to_string(),
+            payload: json!({}),
+        });
+        assert!(dis_resp.ok);
+        let dis_data = dis_resp.data.unwrap();
+        assert_eq!(dis_data["dismissed"], json!(true));
+        let after = svc.state_snapshot();
+        assert_eq!(after.status, "dismissed");
+        assert!(after.dismissed);
+        assert!(!after.has_update);
+        assert!(!after.ready_to_install);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

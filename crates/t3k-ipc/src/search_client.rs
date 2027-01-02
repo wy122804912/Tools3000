@@ -512,22 +512,32 @@ fn is_reconnectable_win32_err(code: u32) -> bool {
 }
 
 fn resolve_read_timeout_ms_for_request(request_json: &[u8]) -> u32 {
-    let head_len = request_json.len().min(384);
-    let head = String::from_utf8_lossy(&request_json[..head_len]);
-    if head.contains("\"action\":\"cancel\"")
-        || head.contains("\"action\": \"cancel\"")
-        || head.contains("\"action\":\"closeViewport\"")
-        || head.contains("\"action\":\"getIndexGeneration\"")
-        || head.contains("\"action\":\"getDbStats\"")
+    // 扫描完整请求帧（封顶 64KiB）：禁止仅截断前 384 字节，防止长 excludes / contentDisabledExts
+    // 数组把排在字母序后面的 `"searchMode":"content"` 挤出扫描窗而错用短超时。
+    let scan_len = request_json.len().min(64 * 1024);
+    let body = String::from_utf8_lossy(&request_json[..scan_len]);
+    if body.contains("\"action\":\"cancel\"")
+        || body.contains("\"action\": \"cancel\"")
+        || body.contains("\"action\":\"closeViewport\"")
+        || body.contains("\"action\": \"closeViewport\"")
+        || body.contains("\"action\":\"getIndexGeneration\"")
+        || body.contains("\"action\": \"getIndexGeneration\"")
+        || body.contains("\"action\":\"getDbStats\"")
+        || body.contains("\"action\": \"getDbStats\"")
     {
         return PIPE_CONTROL_READ_TIMEOUT_MS;
     }
-    if head.contains("\"searchMode\":\"content\"")
-        || head.contains("\"searchMode\":\"both\"")
-        || head.contains("content:")
-        || head.contains("\"action\":\"rebuild\"")
-        || head.contains("\"action\":\"sync\"")
-        || head.contains("\"action\":\"saveSnapshot\"")
+    if body.contains("\"searchMode\":\"content\"")
+        || body.contains("\"searchMode\": \"content\"")
+        || body.contains("\"searchMode\":\"both\"")
+        || body.contains("\"searchMode\": \"both\"")
+        || body.contains("content:")
+        || body.contains("\"action\":\"rebuild\"")
+        || body.contains("\"action\": \"rebuild\"")
+        || body.contains("\"action\":\"sync\"")
+        || body.contains("\"action\": \"sync\"")
+        || body.contains("\"action\":\"saveSnapshot\"")
+        || body.contains("\"action\": \"saveSnapshot\"")
     {
         return PIPE_LONG_READ_TIMEOUT_MS;
     }
@@ -1503,5 +1513,37 @@ mod tests {
 
         clear_pooled_pipes_for(&pipe_name);
         let _ = srv_handle.join();
+    }
+
+    #[test]
+    fn content_search_timeout_handles_long_excludes_payload_beyond_384_bytes() {
+        let long_excludes = (0..40)
+            .map(|i| format!(r#""C:\\Users\\demo\\Workspace\\VeryLongExcludeDirectory_{i:02}\\node_modules""#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let payload = format!(
+            r#"{{"action":"search","excludes":[{long_excludes}],"query":"update owor","searchMode":"content"}}"#
+        );
+        assert!(payload.len() > 2048);
+        assert_eq!(
+            resolve_read_timeout_ms_for_request(payload.as_bytes()),
+            PIPE_LONG_READ_TIMEOUT_MS
+        );
+
+        let spaced_payload = format!(
+            r#"{{"action": "search", "excludes": [{long_excludes}], "searchMode": "content"}}"#
+        );
+        assert_eq!(
+            resolve_read_timeout_ms_for_request(spaced_payload.as_bytes()),
+            PIPE_LONG_READ_TIMEOUT_MS
+        );
+
+        let name_payload = format!(
+            r#"{{"action":"search","excludes":[{long_excludes}],"query":"update","searchMode":"name"}}"#
+        );
+        assert_eq!(
+            resolve_read_timeout_ms_for_request(name_payload.as_bytes()),
+            PIPE_DEFAULT_READ_TIMEOUT_MS
+        );
     }
 }

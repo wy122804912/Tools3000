@@ -392,18 +392,68 @@ pub(crate) fn destroy_window_handle_safely(handle: AnyWindowHandle, cx: &mut App
     });
 }
 
-/// 通用 L1 显式清理助手：若窗口处于隐藏态则取出句柄供释放并清零计时器
+/// 判断指定窗口在 L1/L3 治理期间是否应保活（支持外部租约或息屏前原本可见被暂停合成的保护）
+#[inline]
+pub(crate) fn should_keep_window_alive_on_trim(title: &str, extra_keep_alive: bool) -> bool {
+    extra_keep_alive || power_monitor::is_title_suspended_for_display_off(title)
+}
+
+/// 纯泛型 L1 显式清理核心逻辑：若槽位存在、未受保活且当前不可见，则取出句柄并清零隐藏计时器
+pub(crate) fn take_slot_if_hidden<T>(
+    slot: &mut Option<T>,
+    hidden_since: &mut Option<Instant>,
+    keep_alive: bool,
+    is_visible: bool,
+) -> Option<T> {
+    if slot.is_some() {
+        if keep_alive || is_visible {
+            *hidden_since = None;
+        } else if let Some(h) = slot.take() {
+            *hidden_since = None;
+            return Some(h);
+        }
+    }
+    None
+}
+
+/// 纯泛型 L1 闲置回收核心逻辑：可见或受保活时清零计时，隐藏达到阈值后取出销毁
+pub(crate) fn reap_slot_if_idle_hidden<T>(
+    slot: &mut Option<T>,
+    hidden_since: &mut Option<Instant>,
+    keep_alive: bool,
+    is_visible: bool,
+    now: Instant,
+    delay: Duration,
+) -> Option<T> {
+    if slot.is_some() {
+        if keep_alive || is_visible {
+            *hidden_since = None;
+        } else {
+            let since = *hidden_since.get_or_insert(now);
+            if now.duration_since(since) >= delay
+                && let Some(h) = slot.take()
+            {
+                *hidden_since = None;
+                return Some(h);
+            }
+        }
+    }
+    None
+}
+
+/// 通用 L1 显式清理助手：若窗口处于隐藏态且未受保活则取出句柄供释放并清零计时器
 pub(crate) fn take_if_hidden<V>(
     slot: &mut Option<(AnyWindowHandle, Entity<V>)>,
     hidden_since: &mut Option<Instant>,
     title: &str,
+    keep_alive: bool,
     out: &mut Vec<AnyWindowHandle>,
 ) {
-    if slot.is_some() && !is_own_window_visible(title)
-        && let Some((h, _)) = slot.take() {
-            *hidden_since = None;
-            out.push(h);
-        }
+    if let Some((h, _)) =
+        take_slot_if_hidden(slot, hidden_since, keep_alive, is_own_window_visible(title))
+    {
+        out.push(h);
+    }
 }
 
 /// 通用 L1 闲置回收助手：窗口可见或受保护时清零计时，隐藏达到阈值后取出销毁
@@ -416,21 +466,19 @@ pub(crate) fn reap_if_idle_hidden<V>(
     delay: Duration,
     out: &mut Vec<AnyWindowHandle>,
 ) {
-    if slot.is_some() {
-        if keep_alive || is_own_window_visible(title) {
-            *hidden_since = None;
-        } else {
-            let since = *hidden_since.get_or_insert(now);
-            if now.duration_since(since) >= delay
-                && let Some((h, _)) = slot.take() {
-                    *hidden_since = None;
-                    out.push(h);
-                }
-        }
+    if let Some((h, _)) = reap_slot_if_idle_hidden(
+        slot,
+        hidden_since,
+        keep_alive,
+        is_own_window_visible(title),
+        now,
+        delay,
+    ) {
+        out.push(h);
     }
 }
 
-/// 执行显式 L3 立即修剪：释放全部重视图缓存、销毁允许回收的隐藏窗口（严格尊重搜索常驻开关与 HDD 防抖），并收缩物理工作集
+/// 执行显式 L3 立即修剪：释放全部重视图缓存、销毁允许回收的隐藏窗口（严格尊重搜索常驻开关、息屏暂挂保护与 HDD 防抖），并收缩物理工作集
 pub(crate) fn run_explicit_memory_trim(wins: &Rc<RefCell<OpenWindows>>, cfg: GpuiMemoryConfig, cx: &mut App) {
     let cfg = crate::memory_governor::effective_gpui_memory_config(cfg);
     let (settings_slot, search_slot, quicklook_slot, translator_slot) = {
@@ -460,30 +508,76 @@ pub(crate) fn run_explicit_memory_trim(wins: &Rc<RefCell<OpenWindows>>, cfg: Gpu
     {
         let mut g_ref = wins.borrow_mut();
         let g = &mut *g_ref;
-        if !settings_has_lease {
-            take_if_hidden(&mut g.settings, &mut g.settings_hidden_since, TITLE_SETTINGS, &mut handles_to_destroy);
+        let keep_settings = should_keep_window_alive_on_trim(TITLE_SETTINGS, settings_has_lease);
+        take_if_hidden(&mut g.settings, &mut g.settings_hidden_since, TITLE_SETTINGS, keep_settings, &mut handles_to_destroy);
+        take_if_hidden(
+            &mut g.tray,
+            &mut g.tray_hidden_since,
+            TRAY_WINDOW_TITLE,
+            should_keep_window_alive_on_trim(TRAY_WINDOW_TITLE, false),
+            &mut handles_to_destroy,
+        );
+        take_if_hidden(
+            &mut g.superpanel,
+            &mut g.superpanel_hidden_since,
+            SUPERPANEL_WINDOW_TITLE,
+            should_keep_window_alive_on_trim(SUPERPANEL_WINDOW_TITLE, false),
+            &mut handles_to_destroy,
+        );
+        take_if_hidden(
+            &mut g.reminder,
+            &mut g.reminder_hidden_since,
+            REMINDER_WINDOW_TITLE,
+            should_keep_window_alive_on_trim(REMINDER_WINDOW_TITLE, false),
+            &mut handles_to_destroy,
+        );
+        take_if_hidden(
+            &mut g.todo_quick_add,
+            &mut g.todo_quick_add_hidden_since,
+            QUICK_ADD_WINDOW_TITLE,
+            should_keep_window_alive_on_trim(QUICK_ADD_WINDOW_TITLE, false),
+            &mut handles_to_destroy,
+        );
+        let keep_search = should_keep_window_alive_on_trim(TITLE_SEARCH, cfg.keep_search_resident);
+        if let Some((h, _)) = take_slot_if_hidden(
+            &mut g.search,
+            &mut g.search_hidden_since,
+            keep_search,
+            is_own_window_visible(TITLE_SEARCH),
+        ) {
+            let _ = g.mark_search_hidden();
+            handles_to_destroy.push(h);
         }
-        take_if_hidden(&mut g.tray, &mut g.tray_hidden_since, TRAY_WINDOW_TITLE, &mut handles_to_destroy);
-        take_if_hidden(&mut g.superpanel, &mut g.superpanel_hidden_since, SUPERPANEL_WINDOW_TITLE, &mut handles_to_destroy);
-        take_if_hidden(&mut g.reminder, &mut g.reminder_hidden_since, REMINDER_WINDOW_TITLE, &mut handles_to_destroy);
-        take_if_hidden(&mut g.todo_quick_add, &mut g.todo_quick_add_hidden_since, QUICK_ADD_WINDOW_TITLE, &mut handles_to_destroy);
-        if !cfg.keep_search_resident && g.search.is_some() && !is_own_window_visible(TITLE_SEARCH)
-            && let Some((h, _)) = g.search.take() {
-                g.search_hidden_since = None;
-                let _ = g.mark_search_hidden();
-                handles_to_destroy.push(h);
-            }
-        take_if_hidden(&mut g.quicklook, &mut g.quicklook_hidden_since, QUICKLOOK_WINDOW_TITLE, &mut handles_to_destroy);
-        take_if_hidden(&mut g.translator, &mut g.translator_hidden_since, TRANSLATOR_WINDOW_TITLE, &mut handles_to_destroy);
+        take_if_hidden(
+            &mut g.quicklook,
+            &mut g.quicklook_hidden_since,
+            QUICKLOOK_WINDOW_TITLE,
+            should_keep_window_alive_on_trim(QUICKLOOK_WINDOW_TITLE, false),
+            &mut handles_to_destroy,
+        );
+        take_if_hidden(
+            &mut g.translator,
+            &mut g.translator_hidden_since,
+            TRANSLATOR_WINDOW_TITLE,
+            should_keep_window_alive_on_trim(TRANSLATOR_WINDOW_TITLE, false),
+            &mut handles_to_destroy,
+        );
         {
             let mut cst = g.clipboard_state.borrow_mut();
-            if cst.window.is_some() && !is_own_window_visible(views::clipboard::role_host::CLIPBOARD_WINDOW_TITLE)
-                && let Some((h, _)) = cst.window.take() {
-                    g.clipboard_hidden_since = None;
-                    views::clipboard::win32_bridge::set_active_hwnd(0);
-                    views::clipboard::win32_bridge::cleanup_thread_local_sinks();
-                    handles_to_destroy.push(h);
-                }
+            let keep_clipboard = should_keep_window_alive_on_trim(
+                views::clipboard::role_host::CLIPBOARD_WINDOW_TITLE,
+                false,
+            );
+            if let Some((h, _)) = take_slot_if_hidden(
+                &mut cst.window,
+                &mut g.clipboard_hidden_since,
+                keep_clipboard,
+                is_own_window_visible(views::clipboard::role_host::CLIPBOARD_WINDOW_TITLE),
+            ) {
+                views::clipboard::win32_bridge::set_active_hwnd(0);
+                views::clipboard::win32_bridge::cleanup_thread_local_sinks();
+                handles_to_destroy.push(h);
+            }
         }
     }
     for h in handles_to_destroy {
@@ -538,40 +632,110 @@ pub(crate) fn run_memory_governance_tick(
         let mut g_ref = wins.borrow_mut();
         let g = &mut *g_ref;
 
-        // 1~3.7 统一按闲置延迟回收已隐藏的浮窗与次级主窗（释放 D3D11 SwapChain）
-        reap_if_idle_hidden(&mut g.tray, &mut g.tray_hidden_since, TRAY_WINDOW_TITLE, false, now, popup_delay, &mut handles_to_destroy);
-        reap_if_idle_hidden(&mut g.superpanel, &mut g.superpanel_hidden_since, SUPERPANEL_WINDOW_TITLE, false, now, popup_delay, &mut handles_to_destroy);
-        reap_if_idle_hidden(&mut g.reminder, &mut g.reminder_hidden_since, REMINDER_WINDOW_TITLE, false, now, reminder_delay, &mut handles_to_destroy);
-        reap_if_idle_hidden(&mut g.todo_quick_add, &mut g.todo_quick_add_hidden_since, QUICK_ADD_WINDOW_TITLE, false, now, popup_delay, &mut handles_to_destroy);
-        reap_if_idle_hidden(&mut g.quicklook, &mut g.quicklook_hidden_since, QUICKLOOK_WINDOW_TITLE, false, now, quicklook_delay, &mut handles_to_destroy);
-        reap_if_idle_hidden(&mut g.translator, &mut g.translator_hidden_since, TRANSLATOR_WINDOW_TITLE, false, now, quicklook_delay, &mut handles_to_destroy);
-        reap_if_idle_hidden(&mut g.settings, &mut g.settings_hidden_since, TITLE_SETTINGS, settings_has_lease, now, quicklook_delay, &mut handles_to_destroy);
+        // 1~3.7 统一按闲置延迟回收已隐藏的浮窗与次级主窗（释放 D3D11 SwapChain）；
+        // 若窗口因息屏前原本可见而被暂停合成（is_title_suspended_for_display_off），则 keep_alive=true 保留草稿与状态，
+        // 其余息屏前原本已隐藏的窗口继续维持 0ms 立即销毁，守住 #367 零 DWM 满载目标。
+        reap_if_idle_hidden(
+            &mut g.tray,
+            &mut g.tray_hidden_since,
+            TRAY_WINDOW_TITLE,
+            should_keep_window_alive_on_trim(TRAY_WINDOW_TITLE, false),
+            now,
+            popup_delay,
+            &mut handles_to_destroy,
+        );
+        reap_if_idle_hidden(
+            &mut g.superpanel,
+            &mut g.superpanel_hidden_since,
+            SUPERPANEL_WINDOW_TITLE,
+            should_keep_window_alive_on_trim(SUPERPANEL_WINDOW_TITLE, false),
+            now,
+            popup_delay,
+            &mut handles_to_destroy,
+        );
+        reap_if_idle_hidden(
+            &mut g.reminder,
+            &mut g.reminder_hidden_since,
+            REMINDER_WINDOW_TITLE,
+            should_keep_window_alive_on_trim(REMINDER_WINDOW_TITLE, false),
+            now,
+            reminder_delay,
+            &mut handles_to_destroy,
+        );
+        reap_if_idle_hidden(
+            &mut g.todo_quick_add,
+            &mut g.todo_quick_add_hidden_since,
+            QUICK_ADD_WINDOW_TITLE,
+            should_keep_window_alive_on_trim(QUICK_ADD_WINDOW_TITLE, false),
+            now,
+            popup_delay,
+            &mut handles_to_destroy,
+        );
+        reap_if_idle_hidden(
+            &mut g.quicklook,
+            &mut g.quicklook_hidden_since,
+            QUICKLOOK_WINDOW_TITLE,
+            should_keep_window_alive_on_trim(QUICKLOOK_WINDOW_TITLE, false),
+            now,
+            quicklook_delay,
+            &mut handles_to_destroy,
+        );
+        reap_if_idle_hidden(
+            &mut g.translator,
+            &mut g.translator_hidden_since,
+            TRANSLATOR_WINDOW_TITLE,
+            should_keep_window_alive_on_trim(TRANSLATOR_WINDOW_TITLE, false),
+            now,
+            quicklook_delay,
+            &mut handles_to_destroy,
+        );
+        reap_if_idle_hidden(
+            &mut g.settings,
+            &mut g.settings_hidden_since,
+            TITLE_SETTINGS,
+            should_keep_window_alive_on_trim(TITLE_SETTINGS, settings_has_lease),
+            now,
+            quicklook_delay,
+            &mut handles_to_destroy,
+        );
         {
             let mut cst = g.clipboard_state.borrow_mut();
+            let had_clipboard_window = cst.window.is_some();
             reap_if_idle_hidden(
                 &mut cst.window,
                 &mut g.clipboard_hidden_since,
                 views::clipboard::role_host::CLIPBOARD_WINDOW_TITLE,
-                false,
+                should_keep_window_alive_on_trim(
+                    views::clipboard::role_host::CLIPBOARD_WINDOW_TITLE,
+                    false,
+                ),
                 now,
                 quicklook_delay,
                 &mut handles_to_destroy,
             );
+            if had_clipboard_window && cst.window.is_none() {
+                views::clipboard::win32_bridge::set_active_hwnd(0);
+                views::clipboard::win32_bridge::cleanup_thread_local_sinks();
+            }
         }
 
-        // 4. 检测并回收已隐藏的全局秒搜窗口（严格遵守 /search/keepWindowResident 开关）
+        // 4. 检测并回收已隐藏的全局秒搜窗口（严格遵守 /search/keepWindowResident 开关与息屏可见暂挂保护）
         if g.search.is_some() {
-            if is_own_window_visible(TITLE_SEARCH) {
+            let keep_search = should_keep_window_alive_on_trim(TITLE_SEARCH, false);
+            if let Some(delay) = search_delay {
+                if let Some((h, _)) = reap_slot_if_idle_hidden(
+                    &mut g.search,
+                    &mut g.search_hidden_since,
+                    keep_search,
+                    is_own_window_visible(TITLE_SEARCH),
+                    now,
+                    delay,
+                ) {
+                    let _ = g.mark_search_hidden();
+                    handles_to_destroy.push(h);
+                }
+            } else if keep_search || is_own_window_visible(TITLE_SEARCH) {
                 g.search_hidden_since = None;
-            } else {
-                let since = *g.search_hidden_since.get_or_insert(now);
-                if let Some(delay) = search_delay
-                    && now.duration_since(since) >= delay
-                        && let Some((h, _)) = g.search.take() {
-                            g.search_hidden_since = None;
-                            let _ = g.mark_search_hidden();
-                            handles_to_destroy.push(h);
-                        }
             }
         }
 
@@ -740,5 +904,166 @@ mod tests {
         let fg_pair =
             coalesce_search_toggle_batch(vec![bare_toggle_cmd(), bare_toggle_cmd()], true);
         assert_eq!(fg_pair.len(), 2);
+    }
+
+    #[test]
+    fn display_off_keeps_previously_visible_windows_alive_and_destroys_already_hidden_immediately() {
+        let _guard = power_monitor::test_power_state_guard();
+        power_monitor::reset_power_state_for_tests();
+
+        let clipboard_title = views::clipboard::role_host::CLIPBOARD_WINDOW_TITLE;
+        // 模拟息屏前：QuickLook / Settings / Search 处于可见态，Translator / Clipboard 已处于隐藏态
+        power_monitor::apply_display_power_state_with(
+            true,
+            managed_suspendable_titles(),
+            |title| {
+                matches!(
+                    title,
+                    QUICKLOOK_WINDOW_TITLE | TITLE_SETTINGS | TITLE_SEARCH
+                )
+            },
+            |_| true,
+            || {},
+        );
+        assert!(power_monitor::is_display_power_off());
+
+        let now = Instant::now();
+        let mut quicklook_slot = Some("ql_handle");
+        let mut quicklook_hidden_since = Some(now - Duration::from_secs(60));
+        let mut translator_slot = Some("tr_handle");
+        let mut translator_hidden_since = Some(now);
+        let mut settings_slot = Some("settings_handle");
+        let mut settings_hidden_since = Some(now - Duration::from_secs(60));
+        let mut clipboard_slot = Some("clip_handle");
+        let mut clipboard_hidden_since = Some(now);
+        let mut search_slot = Some("search_handle");
+        let mut search_hidden_since = Some(now - Duration::from_secs(60));
+
+        // 1. L1 周期治理（息屏期间 delay = Duration::ZERO）：
+        //    息屏前原本可见的 QuickLook / Settings / Search 均因 keep_alive=true 保活（仅暂停合成，不销毁草稿），
+        //    而息屏前本就已隐藏的 Translator / Clipboard 仍保持 0ms 立即销毁。
+        assert_eq!(
+            reap_slot_if_idle_hidden(
+                &mut quicklook_slot,
+                &mut quicklook_hidden_since,
+                should_keep_window_alive_on_trim(QUICKLOOK_WINDOW_TITLE, false),
+                false,
+                now,
+                Duration::ZERO,
+            ),
+            None
+        );
+        assert_eq!(quicklook_slot, Some("ql_handle"));
+        assert_eq!(quicklook_hidden_since, None);
+
+        assert_eq!(
+            reap_slot_if_idle_hidden(
+                &mut settings_slot,
+                &mut settings_hidden_since,
+                should_keep_window_alive_on_trim(TITLE_SETTINGS, false),
+                false,
+                now,
+                Duration::ZERO,
+            ),
+            None
+        );
+        assert_eq!(settings_slot, Some("settings_handle"));
+        assert_eq!(settings_hidden_since, None);
+
+        assert_eq!(
+            reap_slot_if_idle_hidden(
+                &mut search_slot,
+                &mut search_hidden_since,
+                should_keep_window_alive_on_trim(TITLE_SEARCH, false),
+                false,
+                now,
+                Duration::ZERO,
+            ),
+            None
+        );
+        assert_eq!(search_slot, Some("search_handle"));
+        assert_eq!(search_hidden_since, None);
+
+        assert_eq!(
+            reap_slot_if_idle_hidden(
+                &mut translator_slot,
+                &mut translator_hidden_since,
+                should_keep_window_alive_on_trim(TRANSLATOR_WINDOW_TITLE, false),
+                false,
+                now,
+                Duration::ZERO,
+            ),
+            Some("tr_handle")
+        );
+        assert_eq!(translator_slot, None);
+
+        assert_eq!(
+            reap_slot_if_idle_hidden(
+                &mut clipboard_slot,
+                &mut clipboard_hidden_since,
+                should_keep_window_alive_on_trim(clipboard_title, false),
+                false,
+                now,
+                Duration::ZERO,
+            ),
+            Some("clip_handle")
+        );
+        assert_eq!(clipboard_slot, None);
+
+        // 2. L3 显式修剪（take_slot_if_hidden）：同样保护息屏前原本可见的窗口不被误杀
+        assert_eq!(
+            take_slot_if_hidden(
+                &mut quicklook_slot,
+                &mut quicklook_hidden_since,
+                should_keep_window_alive_on_trim(QUICKLOOK_WINDOW_TITLE, false),
+                false,
+            ),
+            None
+        );
+        assert_eq!(quicklook_slot, Some("ql_handle"));
+
+        assert_eq!(
+            take_slot_if_hidden(
+                &mut search_slot,
+                &mut search_hidden_since,
+                should_keep_window_alive_on_trim(TITLE_SEARCH, false),
+                false,
+            ),
+            None
+        );
+        assert_eq!(search_slot, Some("search_handle"));
+
+        // 3. 验证 settings_has_lease 额外保活与未暂挂窗口 0ms 销毁
+        let mut hidden_settings_with_lease = Some("settings_lease");
+        let mut hidden_settings_since = Some(now);
+        assert_eq!(
+            take_slot_if_hidden(
+                &mut hidden_settings_with_lease,
+                &mut hidden_settings_since,
+                should_keep_window_alive_on_trim(TITLE_SETTINGS, true),
+                false,
+            ),
+            None
+        );
+        assert_eq!(hidden_settings_with_lease, Some("settings_lease"));
+
+        // 4. 亮屏恢复后清除暂挂标题表，不再保留息屏保活标记
+        power_monitor::apply_display_power_state_with(
+            false,
+            managed_suspendable_titles(),
+            |_| false,
+            |_| false,
+            power_monitor::restore_suspended_visible_windows,
+        );
+        assert!(!power_monitor::is_display_power_off());
+        assert!(!power_monitor::is_title_suspended_for_display_off(
+            QUICKLOOK_WINDOW_TITLE
+        ));
+        assert!(!power_monitor::is_title_suspended_for_display_off(
+            TITLE_SETTINGS
+        ));
+        assert!(!power_monitor::is_title_suspended_for_display_off(
+            TITLE_SEARCH
+        ));
     }
 }

@@ -1,8 +1,8 @@
 [package]
 name = "tools3000_picasa_viewer"
 version.workspace = true
-edition = "2024"
-rust-version = "1.95"
+edition.workspace = true
+rust-version.workspace = true
 description = "Modern Picasa-inspired ultra-fast native Windows image viewer (tribute to Google Picasa Photo Viewer) with animated GIF/WebP/SVG/WIC support"
 license.workspace = true
 
@@ -12,16 +12,17 @@ path = "src/main.rs"
 
 [dependencies]
 t3k-system = { path = "../../crates/t3k-system" }
+t3k-i18n = { path = "../../crates/t3k-i18n" }
 # 纯 Rust 内存安全动图与现代格式解码器（零 C 运行时依赖）
 flate2 = "1"
 gif = "0.13"
 image-webp = "0.2"
-png = "0.17"
+png = { workspace = true }
 resvg = { version = "0.49.0", default-features = false }
 
 # 微软官方零成本 Win32 / Direct2D / DirectComposition / DirectWrite / WIC 绑定
 [dependencies.windows]
-version = "0.101.0"
+workspace = true
 features = [
     "Foundation_Numerics",
     "Win32_Foundation",

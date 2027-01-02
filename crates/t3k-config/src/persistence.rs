@@ -171,11 +171,13 @@ impl PersistenceInner {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         atomic_write_str(&self.config_path, &payload)?;
+        let bak = config_backup_path(&self.config_path);
         if let Value::Object(map) = snapshot
             && !map.is_empty()
         {
-            let bak = config_backup_path(&self.config_path);
             let _ = atomic_write_str(&bak, &payload);
+        } else {
+            let _ = fs::remove_file(&bak);
         }
         self.disk_write_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -499,6 +501,15 @@ impl PersistedConfigManager {
     /// 删除配置项并进入脏合并刷盘窗口。
     pub fn remove(&self, pointer: &str) -> Result<bool, String> {
         let changed = self.inner.store.remove(pointer)?;
+        if changed {
+            self.inner.mark_dirty_and_schedule();
+        }
+        Ok(changed)
+    }
+
+    /// 完整替换内存配置根节点并推进 `dirty_seq` 标脏（供通配同步及整树替换后 `flush()` 必落盘）。
+    pub fn replace_root(&self, next_root: Value, notify_key: &str) -> Result<bool, String> {
+        let changed = self.inner.store.replace_root(next_root, notify_key)?;
         if changed {
             self.inner.mark_dirty_and_schedule();
         }
@@ -1004,6 +1015,71 @@ mod tests {
         );
 
         mgr.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_root_and_remove_persist_across_flush_and_reopen() {
+        let dir = unique_dir("replace_root_remove");
+        {
+            let (mgr, _) = PersistedConfigManager::open(&dir).unwrap();
+            mgr.set_value("/general/theme", json!("dark")).unwrap();
+            mgr.set_value("/general/language", json!("en")).unwrap();
+            mgr.set_value("/search/pipeToken", json!("tok-persist-1")).unwrap();
+            mgr.flush().unwrap();
+
+            // 1. remove() 必须推进 dirty_seq，并在 config.json 已存在时由 flush() 真正落盘
+            assert!(mgr.remove("/general/language").unwrap());
+            mgr.flush().unwrap();
+
+            // 2. replace_root() 必须标脏并落盘，同时 ConfigStore::reset() 保留 /search/pipeToken
+            let temp_store = ConfigStore::from_value(json!({
+                "general": { "theme": "light" },
+                "search": { "pipeToken": "tok-persist-1" },
+                "todo": { "showCompleted": true }
+            }));
+            assert!(mgr.replace_root(temp_store.snapshot(), WILDCARD_NOTIFICATION_KEY).unwrap());
+            mgr.flush().unwrap();
+            mgr.shutdown();
+        }
+
+        // 重载 open() 验证 remove 与 replace_root 均已真实持久化到磁盘
+        {
+            let (mgr, outcome) = PersistedConfigManager::open(&dir).unwrap();
+            assert_eq!(outcome, LoadOutcome::LoadedPrimary);
+            assert!(!mgr.store().has("/general/language"));
+            assert_eq!(mgr.store().get_or("/general/theme", String::new()), "light");
+            assert!(mgr.store().get_or("/todo/showCompleted", false));
+            assert_eq!(
+                mgr.store().get_or("/search/pipeToken", String::new()),
+                "tok-persist-1"
+            );
+
+            // 3. 模拟外部 ConfigStore::reset() 后经 mgr.replace_root + flush() 持久化
+            let ext_store = ConfigStore::from_value(mgr.store().snapshot());
+            let next_after_reset = ext_store.reset();
+            assert_eq!(
+                next_after_reset.pointer("/search/pipeToken").and_then(Value::as_str),
+                Some("tok-persist-1")
+            );
+            assert!(
+                mgr.replace_root(next_after_reset, WILDCARD_NOTIFICATION_KEY)
+                    .unwrap()
+            );
+            mgr.flush().unwrap();
+            mgr.shutdown();
+        }
+
+        {
+            let (mgr, _) = PersistedConfigManager::open(&dir).unwrap();
+            assert!(!mgr.store().has("/todo/showCompleted"));
+            assert_eq!(
+                mgr.store().get_or("/search/pipeToken", String::new()),
+                "tok-persist-1"
+            );
+            mgr.shutdown();
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

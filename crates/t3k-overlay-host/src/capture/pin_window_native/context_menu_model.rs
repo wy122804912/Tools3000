@@ -44,6 +44,7 @@ pub(crate) enum MenuActionKind {
     OpenOcrScriptPicker,
     OpenTranslateTargetPicker,
     OpenTranslateSettings,
+    OpenPinSettings,
     SetOcrScript(usize),
     SetTranslateTarget(usize),
     // 局部裁剪、取色、旋转翻转与滤镜
@@ -204,8 +205,12 @@ pub(crate) fn build_root_rows_with_meta(inst: &PinHostInstance, meta: &MenuPoolM
     let i18n = OverlayI18n::global();
     let mut rows = Vec::with_capacity(20);
 
-    // 1. 局部 OCR 选字动态置顶
-    if !inst.ocr_selected_text.is_empty() {
+    // 1. 局部 OCR 选字动态置顶（批注预览态或存在矢量批注时按 Ctrl+C 复制带标注图，不置顶纯文字复制）
+    if !inst.ocr_selected_text.is_empty()
+        && inst.markup_elements.is_empty()
+        && !inst.text_replace_mode
+        && !inst.crop_mode
+    {
         rows.push(MenuRow {
             action: MenuActionKind::CopySelectedText,
             icon: Some(VectorIconId::ActionCopy),
@@ -1037,6 +1042,17 @@ pub(crate) fn build_submenu_rows_with_meta(
                 has_submenu: false,
             },
             sep_row(),
+            MenuRow {
+                action: MenuActionKind::OpenPinSettings,
+                icon: Some(VectorIconId::ActionPin),
+                dot_color: None,
+                label: i18n.tr("打开贴图设置...", "Pin Settings..."),
+                shortcut: String::new(),
+                checked: false,
+                disabled: false,
+                danger: false,
+                has_submenu: false,
+            },
             MenuRow {
                 action: MenuActionKind::CloseOthers,
                 icon: Some(VectorIconId::ActionClose),

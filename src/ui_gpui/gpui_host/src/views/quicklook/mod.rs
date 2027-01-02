@@ -481,13 +481,17 @@ impl QuickLookAppView {
                 "quicklook.stepSibling",
                 json!({ "path": base, "delta": delta }),
                 move |val| {
-                    if let Some(p) = val.get("path").and_then(Value::as_str)
-                        && !p.is_empty() {
-                            let _ = tx.send(AsyncQlMsg::SiblingResolved {
-                                seq,
-                                path: p.to_string(),
-                            });
-                        }
+                    if let Some(p) = val
+                        .get("nextPath")
+                        .or_else(|| val.get("path"))
+                        .and_then(Value::as_str)
+                        && !p.is_empty()
+                    {
+                        let _ = tx.send(AsyncQlMsg::SiblingResolved {
+                            seq,
+                            path: p.to_string(),
+                        });
+                    }
                 },
             );
         } else if let Some(next) = resolve_local_sibling(&self.current_path, delta) {

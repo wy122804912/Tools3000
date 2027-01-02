@@ -12,6 +12,8 @@
 //! 9. 48kHz DSP 限幅、双轨混音独立静音、CursorOverlay 补丁恢复与 GIF89a 256 色量化/编码；
 //! 10. `CaptureRecordFeatureModule` `FaultDomain::OnDemandMediaWorker` 约束与 6 条 `recording.*` RPC 路由。
 
+#![cfg(feature = "full")]
+
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};

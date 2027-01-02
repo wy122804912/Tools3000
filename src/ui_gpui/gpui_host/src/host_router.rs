@@ -161,6 +161,19 @@ fn handle_envelope(env: HostEnvelope) {
                 .map(|s| s.to_string());
             push_host_command(HostUiCommand::ShowSettings { page, sub_tab });
         }
+        ("settings", "setHiddenForCapture") => {
+            let hidden = env
+                .payload
+                .get("hidden")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !hidden {
+                push_host_command(HostUiCommand::ShowSettings {
+                    page: None,
+                    sub_tab: None,
+                });
+            }
+        }
         ("search", "show") | ("search", "toggle") => {
             let q = env
                 .payload
@@ -476,8 +489,18 @@ fn handle_envelope(env: HostEnvelope) {
             });
         }
         (_, ev_name) if env.kind == "event" => {
+            let event = if !ev_name.contains(':')
+                && !ev_name.contains('.')
+                && !env.target.is_empty()
+                && env.target != "*"
+                && env.target != "broadcast"
+            {
+                format!("{}:{ev_name}", env.target)
+            } else {
+                ev_name.to_string()
+            };
             push_host_command(HostUiCommand::HostEvent {
-                event: ev_name.to_string(),
+                event,
                 payload: env.payload,
             });
         }
@@ -592,10 +615,23 @@ pub fn try_connect_parent_pipe_detailed(diag: &GpuiHostDiagnostics) -> PipeConne
         "superpanel",
         "quicklook",
         "translator",
+        "translate",
         "clipboard",
         "workflow",
         "system",
         "perf",
+        "window",
+        "gesture",
+        "hotcorner",
+        "capture",
+        "pin",
+        "recording",
+        "remote",
+        "plugins",
+        "textExpander",
+        "picasa_viewer",
+        "ui",
+        "overlay",
         "*",
     ] {
         register_target_handler(target, Arc::clone(&handler));
@@ -1044,5 +1080,36 @@ mod tests {
             rx.try_recv().expect("TrimMemory"),
             HostUiCommand::TrimMemory
         ));
+    }
+
+    #[test]
+    fn event_routing_preserves_target_prefix_when_method_lacks_colon_and_dot() {
+        let _guard = TEST_CHAN_LOCK.lock().unwrap();
+        let rx = init_command_channel();
+        while rx.try_recv().is_ok() {}
+
+        for (target, method, expected) in [
+            ("gesture", "screenRecordCaptured", "gesture:screenRecordCaptured"),
+            ("window", "screenPicked", "window:screenPicked"),
+            ("window", "screenPickCancelled", "window:screenPickCancelled"),
+            ("settings", "settings:domainsInvalidated", "settings:domainsInvalidated"),
+            ("capture", "capture.toolbarConfigChanged", "capture.toolbarConfigChanged"),
+            ("*", "updateStateChanged", "updateStateChanged"),
+        ] {
+            handle_envelope(HostEnvelope {
+                id: 0,
+                kind: "event".into(),
+                target: target.into(),
+                method: method.into(),
+                payload: json!({ "ok": true }),
+                ..Default::default()
+            });
+            match rx.try_recv().expect("expected HostEvent") {
+                HostUiCommand::HostEvent { event, .. } => {
+                    assert_eq!(event, expected);
+                }
+                other => panic!("unexpected command for {target}/{method}: {other:?}"),
+            }
+        }
     }
 }

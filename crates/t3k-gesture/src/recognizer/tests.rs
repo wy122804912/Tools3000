@@ -467,3 +467,49 @@ fn leading_inertia_trim_rescues_brief_startup_kick_and_respects_app_block() {
     assert!(blocked.blocked_by_app);
     assert!(blocked.mapping.is_none());
 }
+
+#[test]
+fn compute_effective_profile_recognition_hints_tracks_active_diagonals_and_app_disable() {
+    use crate::action::{ActionType, BuiltinCommand, GestureAction, GestureMapping};
+    use crate::profile::GestureProfile;
+
+    let mut def = GestureProfile::new("default");
+    def.mappings.push(GestureMapping {
+        id: "DR".to_string(),
+        enabled: true,
+        gesture_code: "DR".to_string(),
+        action: GestureAction::builtin("关闭标签页", BuiltinCommand::CloseTab),
+        instant_execute: false,
+        silent_toast: false,
+    });
+    def.mappings.push(GestureMapping {
+        id: "UL".to_string(),
+        enabled: true,
+        gesture_code: "UL".to_string(),
+        action: GestureAction::builtin("最小化", BuiltinCommand::MinimizeWindow),
+        instant_execute: false,
+        silent_toast: false,
+    });
+
+    let hints_def = compute_effective_profile_recognition_hints(None, Some(&def), "", false);
+    assert!(hints_def.has_diagonal(Direction::DownRight));
+    assert!(hints_def.has_diagonal(Direction::UpLeft));
+    assert!(!hints_def.has_diagonal(Direction::UpRight));
+
+    // 应用级显式禁用 DR 后，DR 位必须被剥离，不污染该应用的正交扇区
+    let mut app = GestureProfile::new("demo");
+    app.mappings.push(GestureMapping {
+        id: "DR".to_string(),
+        enabled: false,
+        gesture_code: "DR".to_string(),
+        action: GestureAction {
+            action_type: ActionType::None,
+            ..Default::default()
+        },
+        instant_execute: false,
+        silent_toast: false,
+    });
+    let hints_app = compute_effective_profile_recognition_hints(Some(&app), Some(&def), "", false);
+    assert!(!hints_app.has_diagonal(Direction::DownRight));
+    assert!(hints_app.has_diagonal(Direction::UpLeft));
+}

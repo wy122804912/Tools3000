@@ -332,7 +332,7 @@ impl SettingsAppView {
                     }
                     this.invoke_host_action_and_refresh(
                         "app.checkForUpdates",
-                        json!({}),
+                        json!({ "force": true }),
                         i18n::tr_zh_str("已向发布通道发起最新版本检查"),
                         "about",
                         cx,
@@ -639,7 +639,7 @@ impl SettingsAppView {
                                                                 }
                                                                 this.invoke_host_action_and_refresh(
                                                                     "app.checkForUpdates",
-                                                                    json!({}),
+                                                                    json!({ "force": true }),
                                                                     i18n::tr_zh_str("已恢复更新提醒并正在重新检查最新版本"),
                                                                     "about",
                                                                     cx,

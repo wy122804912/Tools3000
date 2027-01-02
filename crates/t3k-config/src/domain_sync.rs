@@ -1,9 +1,9 @@
 //! 配置层自动脏域合并同步桥 (SSOT)。
 //!
 //! 100% 对照原 C++ `ConfigDomainSyncBridge.cpp`：
-//! 1. 32 个配置前缀精准收敛至 25 个标准同步域；
+//! 1. 38 个配置前缀精准收敛至 31 个标准同步域；
 //! 2. `*` 通配吸收全部具体脏域，避免重复派发；
-//! 3. 严格静默忽略高频内部非设置路径（`onboarding` / `stats` / `windowPlacement` / `history` / `app/*`）；
+//! 3. 严格静默忽略高频内部非设置路径（`onboarding` / `windowPlacement` / `history` / `app/*`）；
 //! 4. 消费者未连接时 0 开销静默跳过，绝不唤醒隐藏 UI 宿主进程。
 
 use std::collections::BTreeSet;
@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::constants::WILDCARD_NOTIFICATION_KEY;
 
-/// 全仓 32 配置前缀 -> 25 标准同步域映射单一事实源。
+/// 全仓 38 配置前缀 -> 31 标准同步域映射单一事实源。
 pub const DOMAIN_PREFIX_TABLE: &[(&str, &str)] = &[
     ("capture", "capture"),
     ("screenshot", "capture"),
@@ -46,12 +46,18 @@ pub const DOMAIN_PREFIX_TABLE: &[(&str, &str)] = &[
     ("backup", "backup"),
     ("workflows", "workflows"),
     ("superPanel", "workflows"),
+    ("todo", "todo"),
+    ("update", "update"),
+    ("autoTheme", "autoTheme"),
+    ("network", "network"),
+    ("features", "features"),
+    ("stats", "stats"),
 ];
 
 fn is_ignored_internal_prefix(first_segment: &str, normalized: &str) -> bool {
     matches!(
         first_segment,
-        "onboarding" | "stats" | "windowPlacement" | "history" | "app"
+        "onboarding" | "windowPlacement" | "history" | "app"
     ) || normalized == "app/onboardingCompleted"
 }
 
@@ -258,23 +264,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mapping_table_has_exact_32_prefixes_converging_to_25_domains() {
-        assert_eq!(DOMAIN_PREFIX_TABLE.len(), 32);
+    fn mapping_table_has_exact_38_prefixes_converging_to_31_domains() {
+        assert_eq!(DOMAIN_PREFIX_TABLE.len(), 38);
         let unique_domains: BTreeSet<&str> = DOMAIN_PREFIX_TABLE.iter().map(|(_, d)| *d).collect();
-        assert_eq!(unique_domains.len(), 25);
+        assert_eq!(unique_domains.len(), 31);
 
-        // 别名收敛校验
+        // 别名收敛校验与新增 6 域校验
         assert_eq!(map_config_key_to_sync_domain("/screenshot/format"), Some("capture"));
         assert_eq!(map_config_key_to_sync_domain("picasa_viewer/zoom"), Some("picasa"));
         assert_eq!(map_config_key_to_sync_domain("/capsLayer/enabled"), Some("keyboard_remapper"));
         assert_eq!(map_config_key_to_sync_domain("/superPanel/items"), Some("workflows"));
         assert_eq!(map_config_key_to_sync_domain("/remote_boost/fps"), Some("remote"));
+        assert_eq!(map_config_key_to_sync_domain("/todo/defaultList"), Some("todo"));
+        assert_eq!(map_config_key_to_sync_domain("/update/channel"), Some("update"));
+        assert_eq!(map_config_key_to_sync_domain("/autoTheme/mode"), Some("autoTheme"));
+        assert_eq!(map_config_key_to_sync_domain("/network/airgapMode"), Some("network"));
+        assert_eq!(map_config_key_to_sync_domain("/features/pin/enabled"), Some("features"));
+        assert_eq!(map_config_key_to_sync_domain("/stats/today"), Some("stats"));
         assert_eq!(map_config_key_to_sync_domain("*"), Some("*"));
 
         // 高频内部路径必须 100% 静默忽略
         for ignored in [
             "/onboarding/microGuides/tip1",
-            "/stats/today",
             "/windowPlacement/main",
             "/history/recent",
             "/app/onboardingCompleted",
@@ -313,18 +324,33 @@ mod tests {
         bridge.on_config_key_changed("/capture/format");
         assert_eq!(schedule_count.load(Ordering::SeqCst), 0);
 
-        // 消费者上线：多键合并排序去重，仅调度 1 次
+        // 消费者上线：多键合并排序去重，仅调度 1 次；新增 6 域均可正常收集
         consumer_active.store(true, Ordering::Release);
         bridge.on_config_key_changed("/screenshot/format");
         bridge.on_config_key_changed("/capture/quality");
         bridge.on_config_key_changed("/general/theme");
-        bridge.on_config_key_changed("/stats/clicks"); // 静默忽略
+        bridge.on_config_key_changed("/todo/showCompleted");
+        bridge.on_config_key_changed("/update/channel");
+        bridge.on_config_key_changed("/autoTheme/mode");
+        bridge.on_config_key_changed("/network/airgapMode");
+        bridge.on_config_key_changed("/features/screenshot/enabled");
+        bridge.on_config_key_changed("/stats/clicks");
+        bridge.on_config_key_changed("/history/recent"); // 静默忽略
         assert_eq!(schedule_count.load(Ordering::SeqCst), 1);
 
         bridge.flush_pending();
         assert_eq!(
             emitted.lock().unwrap().as_slice(),
-            &[vec!["capture".to_string(), "general".to_string()]]
+            &[vec![
+                "autoTheme".to_string(),
+                "capture".to_string(),
+                "features".to_string(),
+                "general".to_string(),
+                "network".to_string(),
+                "stats".to_string(),
+                "todo".to_string(),
+                "update".to_string(),
+            ]]
         );
 
         // 通配 "*" 必须吸收此前和后续所有具体域

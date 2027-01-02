@@ -291,7 +291,45 @@ impl FeatureModule for ActionsFeatureModule {
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
             let res = pipe.execute_four_stage_pipeline_with_options(&wf, &ctx, Some(sample), true);
-            serde_json::to_value(res).map_err(|e| RpcError::new("SERIALIZE_ERROR", e.to_string()))
+            let mut val = serde_json::to_value(res)
+                .map_err(|e| RpcError::new("SERIALIZE_ERROR", e.to_string()))?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("id".to_string(), json!(wf.id));
+                let existing_provider = obj
+                    .get("providerUsed")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if existing_provider.is_empty() {
+                    let inferred_provider = if wf.steps.iter().any(|s| s == "translate") {
+                        pipe.config
+                            .get_value("/translate/activeProfileId")
+                            .and_then(|v| {
+                                v.as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            })
+                            .or_else(|| {
+                                pipe.config
+                                    .get_value("/translate/provider")
+                                    .and_then(|v| {
+                                        v.as_str()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string)
+                                    })
+                            })
+                            .unwrap_or_else(|| "local_offline".to_string())
+                    } else if wf.steps.iter().any(|s| s == "ocr_vlm") {
+                        "custom_vlm".to_string()
+                    } else {
+                        "local_offline".to_string()
+                    };
+                    obj.insert("providerUsed".to_string(), json!(inferred_provider));
+                }
+            }
+            Ok(val)
         })?;
 
         let pipe = Arc::clone(&self.pipeline);
@@ -530,5 +568,204 @@ mod tests {
         });
         assert!(!resp.ok);
         assert_eq!(resp.error.unwrap().code, "E_APPROVAL_REQUIRED");
+    }
+
+    #[test]
+    fn workflow_dry_run_blocks_external_script_lua_and_image_side_effects_without_spawning() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (mut reg, pipe) = make_registry_with_verifier(None);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "t3k_dry_run_sec_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let sentinel_ext = temp_dir.join("sentinel_ext.txt");
+        let sentinel_lua = temp_dir.join("sentinel_lua.txt");
+        let sentinel_img = temp_dir.join("sentinel_img.txt");
+        let _ = std::fs::remove_file(&sentinel_ext);
+        let _ = std::fs::remove_file(&sentinel_lua);
+        let _ = std::fs::remove_file(&sentinel_img);
+
+        let handler_invocations = Arc::new(AtomicUsize::new(0));
+        let inv_lua = Arc::clone(&handler_invocations);
+        let lua_path = sentinel_lua.clone();
+        pipe.register_text_step("lua_inline", move |_, _, _| {
+            inv_lua.fetch_add(1, Ordering::SeqCst);
+            let _ = std::fs::write(&lua_path, b"lua_ran");
+            Ok("LUA_RAN".to_string())
+        });
+        let inv_named = Arc::clone(&handler_invocations);
+        let lua_named_path = sentinel_lua.clone();
+        pipe.set_lua_named_step_handler(Arc::new(move |_, _, _, _| {
+            inv_named.fetch_add(1, Ordering::SeqCst);
+            let _ = std::fs::write(&lua_named_path, b"lua_named_ran");
+            Ok("LUA_NAMED_RAN".to_string())
+        }));
+
+        for img_step in [
+            "image_save",
+            "image_copy",
+            "image_translate",
+            "ocr",
+            "ocr_extract",
+            "ocr_vlm",
+            "qr_decode",
+        ] {
+            let inv_img = Arc::clone(&handler_invocations);
+            let img_path = sentinel_img.clone();
+            pipe.register_text_step(img_step, move |_, _, _| {
+                inv_img.fetch_add(1, Ordering::SeqCst);
+                let _ = std::fs::write(&img_path, b"img_ran");
+                Ok("IMG_RAN".to_string())
+            });
+        }
+
+        // 1. external_script（含真实 PowerShell 写哨兵指令）在 dryRun 下绝不能派生进程或建文件
+        let ps_code = format!(
+            "Set-Content -Path '{}' -Value 'pwned' -NoNewline",
+            sentinel_ext.to_string_lossy().replace('\'', "''")
+        );
+        let ext_resp = reg.dispatch_rpc(&RpcRequest {
+            method: "workflow.dryRun".to_string(),
+            trace_id: "dry-ext-1".to_string(),
+            payload: json!({
+                "id": "workflow.dry_ext",
+                "name": "External Dry Run",
+                "steps": ["external_script"],
+                "externalScript": {
+                    "interpreter": "powershell",
+                    "scriptCode": ps_code,
+                    "timeoutMs": 3000
+                },
+                "sampleInput": "hello"
+            }),
+        });
+        assert!(ext_resp.ok);
+        let ext_data = ext_resp.data.expect("ext dryRun data");
+        assert_eq!(ext_data["success"], json!(true));
+        assert!(
+            ext_data["output"]
+                .as_str()
+                .unwrap_or("")
+                .contains("[DRY-RUN PLAN] step=external_script"),
+            "unexpected dryRun output: {:?}",
+            ext_data["output"]
+        );
+        assert!(!sentinel_ext.exists(), "external_script 哨兵文件被创建，说明派生了外部进程");
+
+        // 2. lua_inline + lua:<name> + image_save + 其他视觉/OCR 副作用步骤全部拦截
+        let side_effect_resp = reg.dispatch_rpc(&RpcRequest {
+            method: "workflow.dryRun".to_string(),
+            trace_id: "dry-side-1".to_string(),
+            payload: json!({
+                "id": "workflow.dry_side_effects",
+                "name": "Side Effects Dry Run",
+                "steps": [
+                    "lua_inline",
+                    "lua:my_custom_hook",
+                    "image_save",
+                    "image_copy",
+                    "image_translate",
+                    "ocr",
+                    "ocr_extract",
+                    "ocr_vlm",
+                    "qr_decode"
+                ],
+                "luaScript": "return 'boom'",
+                "sampleInput": "sample"
+            }),
+        });
+        assert!(side_effect_resp.ok);
+        let side_data = side_effect_resp.data.expect("side effects dryRun data");
+        assert_eq!(side_data["success"], json!(true));
+        assert_eq!(side_data["stepTraces"].as_array().map(Vec::len), Some(9));
+        assert_eq!(
+            handler_invocations.load(Ordering::SeqCst),
+            0,
+            "dryRun 不得执行任何脚本或图像桥接处理器"
+        );
+        assert!(!sentinel_lua.exists(), "lua 哨兵文件被创建");
+        assert!(!sentinel_img.exists(), "image/ocr 哨兵文件被创建");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn workflow_dry_run_keeps_pure_text_transforms_working_for_preview() {
+        let (mut reg, _pipe) = make_registry_with_verifier(None);
+
+        let clean_resp = reg.dispatch_rpc(&RpcRequest {
+            method: "workflow.dryRun".to_string(),
+            trace_id: "dry-clean-1".to_string(),
+            payload: json!({
+                "id": "preset.clean_copy",
+                "sampleInput": "  Hello\nworld   Tools3000  "
+            }),
+        });
+        assert!(clean_resp.ok);
+        let clean_data = clean_resp.data.expect("clean_copy dryRun data");
+        assert_eq!(clean_data["success"], json!(true));
+        assert_eq!(clean_data["id"], json!("preset.clean_copy"));
+        assert!(
+            clean_data
+                .get("providerUsed")
+                .and_then(Value::as_str)
+                .is_some()
+        );
+        assert_eq!(clean_data["output"], json!("Hello world Tools3000"));
+
+        let draft_resp = reg.dispatch_rpc(&RpcRequest {
+            method: "workflow.dryRun".to_string(),
+            trace_id: "dry-text-2".to_string(),
+            payload: json!({
+                "id": "workflow.text_preview",
+                "steps": ["clean_newlines", "normalize_spaces", "trim_text", "to_snake_case"],
+                "sampleInput": "  Hello\nWorldAPI  "
+            }),
+        });
+        assert!(draft_resp.ok);
+        let draft_data = draft_resp.data.expect("text preview dryRun data");
+        assert_eq!(draft_data["success"], json!(true));
+        assert_eq!(draft_data["id"], json!("workflow.text_preview"));
+        assert!(
+            draft_data
+                .get("providerUsed")
+                .and_then(Value::as_str)
+                .is_some()
+        );
+        assert_eq!(draft_data["output"], json!("hello_world_api"));
+    }
+
+    #[test]
+    fn zh_convert_hotkey_alias_syncs_both_canonical_and_legacy_paths() {
+        use crate::constants::{
+            ZH_CONVERT_HOTKEY_ALIAS_PATH, ZH_CONVERT_HOTKEY_PATH, ZH_CONVERT_PRESET_ID,
+        };
+
+        let store = Arc::new(ConfigStore::new());
+        store
+            .set_value(ZH_CONVERT_HOTKEY_ALIAS_PATH, json!("Ctrl+Alt+Z"))
+            .unwrap();
+        let pipe = Arc::new(ActionPipelineEngine::new(Arc::clone(&store)));
+
+        let preset = pipe.find_workflow_by_id(ZH_CONVERT_PRESET_ID).unwrap();
+        assert_eq!(preset.hotkey, "Ctrl+Alt+Z");
+
+        let mut updated = preset;
+        updated.hotkey = "Alt+Shift+Z".to_string();
+        pipe.save_user_workflow(updated).unwrap();
+        assert_eq!(
+            store.get_value(ZH_CONVERT_HOTKEY_PATH),
+            Some(json!("Alt+Shift+Z"))
+        );
+        assert_eq!(
+            store.get_value(ZH_CONVERT_HOTKEY_ALIAS_PATH),
+            Some(json!("Alt+Shift+Z"))
+        );
     }
 }

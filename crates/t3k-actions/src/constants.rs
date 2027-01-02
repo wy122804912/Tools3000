@@ -34,7 +34,10 @@ pub const TRANSLATE_IN_PLACE_HOTKEY_PATH: &str = "/hotkeys/Translate In-Place";
 pub const TRANSLATE_IN_PLACE_DEFAULT_HOTKEY: &str = "Alt+Shift+X";
 
 pub const ZH_CONVERT_PRESET_ID: &str = "preset.zh_convert_replace";
+pub const ZH_CONVERT_HOTKEY_NAME: &str = "Convert Chinese Script";
+pub const ZH_CONVERT_HOTKEY_ALIAS_NAME: &str = "QuickTranslateZhConvert";
 pub const ZH_CONVERT_HOTKEY_PATH: &str = "/hotkeys/Convert Chinese Script";
+pub const ZH_CONVERT_HOTKEY_ALIAS_PATH: &str = "/hotkeys/QuickTranslateZhConvert";
 
 pub const BROWSER_WHEEL_PULSE_STEPS: u32 = 24;
 pub const BROWSER_WHEEL_PULSE_DETENT: i16 = 120 * 12;

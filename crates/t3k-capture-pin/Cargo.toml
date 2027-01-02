@@ -11,18 +11,28 @@ description = "Tools3000 纯 Rust 2024 桌面贴图系统（缩放/自适应/磁
 name = "t3k_capture_pin"
 crate-type = ["rlib"]
 
+[features]
+default = ["full"]
+client = ["dep:png", "t3k-capture-markup/client"]
+full = [
+    "dep:t3k-graphics",
+    "dep:gif",
+    "dep:png",
+    "t3k-capture-markup/windows-pal",
+]
+
 [dependencies]
-t3k-capture-markup = { path = "../t3k-capture-markup" }
+t3k-capture-markup = { path = "../t3k-capture-markup", default-features = false }
 t3k-config = { path = "../t3k-config" }
 t3k-extension-sdk = { path = "../t3k-extension-sdk" }
-t3k-graphics = { path = "../t3k-graphics" }
+t3k-graphics = { path = "../t3k-graphics", optional = true }
 t3k-logging = { path = "../t3k-logging" }
 t3k-system = { path = "../t3k-system" }
-gif = "0.13"
-png = "0.17"
+gif = { version = "0.13", optional = true }
+png = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-windows = { package = "windows", version = "0.101.0", features = [
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_System_Threading",

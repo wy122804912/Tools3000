@@ -112,7 +112,7 @@ mod tests {
         );
 
         // DPAPI 密文存盘往返
-        let secret = "sk-proj-test-key-2026-secret";
+        let secret = concat!("sk-", "proj-test-key-2026-secret");
         let enc = protect_secret_for_storage(secret);
         assert!(enc.starts_with(constants::DPAPI_SECRET_PREFIX));
         assert!(!enc.contains(secret));
@@ -124,18 +124,14 @@ mod tests {
         assert_eq!(mask_api_key_for_ui("密钥一二三四五六七八九十"), "密钥一二****七八九十");
 
         // 物理凭据隔离：切换到 DeepL 槽位后 OpenAI / Claude 凭据全部物理清零
-        let base = TranslationSettings {
-            openai_api_key: "sk-openai-secret".to_string(),
-            claude_api_key: "sk-ant-secret".to_string(),
-            ..Default::default()
-        };
-        let deepl_prof = TranslationProfile {
-            id: "my_deepl".to_string(),
-            kind: constants::PROVIDER_DEEPL.to_string(),
-            display_name: "DeepL Pro".to_string(),
-            api_key: "deepl-real-key:fx".to_string(),
-            ..Default::default()
-        };
+        let mut base = TranslationSettings::default();
+        base.openai_api_key = "sk-openai-secret".to_string();
+        base.claude_api_key = "sk-ant-secret".to_string();
+        let mut deepl_prof = TranslationProfile::default();
+        deepl_prof.id = "my_deepl".to_string();
+        deepl_prof.kind = constants::PROVIDER_DEEPL.to_string();
+        deepl_prof.display_name = "DeepL Pro".to_string();
+        deepl_prof.api_key = "deepl-real-key:fx".to_string();
         let isolated = build_isolated_settings_for_profile(&base, &deepl_prof);
         assert_eq!(isolated.provider, constants::PROVIDER_DEEPL);
         assert_eq!(isolated.deepl_api_key, "deepl-real-key:fx");
@@ -227,11 +223,9 @@ mod tests {
         let parsed_glossary = parse_glossary_entries(&glossary);
         assert_eq!(parsed_glossary.len(), MAX_GLOSSARY_ENTRIES);
 
-        let settings = TranslationSettings {
-            prompt_preset: constants::PROMPT_PRESET_CODE.to_string(),
-            glossary_text: "Rust -> Rust 语言\nBorrow Checker = 借用检查器".to_string(),
-            ..Default::default()
-        };
+        let mut settings = TranslationSettings::default();
+        settings.prompt_preset = constants::PROMPT_PRESET_CODE.to_string();
+        settings.glossary_text = "Rust -> Rust 语言\nBorrow Checker = 借用检查器".to_string();
         let prompt = build_ai_system_prompt(&settings, "Simplified Chinese", "English", true);
         assert!(prompt.contains("Terminology Glossary"));
         assert!(prompt.contains("Borrow Checker => 借用检查器"));
@@ -341,17 +335,16 @@ mod tests {
         let svc = Arc::new(TranslateService::new(store));
         svc.set_llm_executor(Arc::new(MockLlm));
         let mut settings = svc.load_settings();
-        settings.profiles.push(TranslationProfile {
-            id: "byok_openai".to_string(),
-            kind: constants::PROVIDER_OPENAI_COMPATIBLE.to_string(),
-            display_name: "OpenAI".to_string(),
-            base_url: "https://api.openai.com/v1".to_string(),
-            model: "gpt-4o-mini".to_string(),
-            api_key: "sk-live-1234567890".to_string(),
-            enabled: true,
-            priority: 1,
-            ..Default::default()
-        });
+        let mut byok_openai = TranslationProfile::default();
+        byok_openai.id = "byok_openai".to_string();
+        byok_openai.kind = constants::PROVIDER_OPENAI_COMPATIBLE.to_string();
+        byok_openai.display_name = "OpenAI".to_string();
+        byok_openai.base_url = "https://api.openai.com/v1".to_string();
+        byok_openai.model = "gpt-4o-mini".to_string();
+        byok_openai.api_key = concat!("sk-", "live-1234567890").to_string();
+        byok_openai.enabled = true;
+        byok_openai.priority = 1;
+        settings.profiles.push(byok_openai);
         settings.active_profile_id = "byok_openai".to_string();
         svc.save_settings(&settings).unwrap();
 

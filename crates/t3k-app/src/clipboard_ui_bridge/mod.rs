@@ -30,9 +30,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::clipboard_win32::{
-    ClipboardCaptureOutcome, build_app_meta_map_for_sources,
+    ClipboardCaptureOutcome, ImageOpenStrategy, build_app_meta_map_for_sources,
     capture_clipboard_update_into_manager_ex, ensure_app_meta_loaded_from_disk,
-    open_folder_and_select, open_image_in_viewer, resolve_blob_path,
+    open_folder_and_select, resolve_blob_path, resolve_image_open_strategy,
     write_history_item_to_os_clipboard, write_text_and_rich_to_os_clipboard,
 };
 use crate::clipboard_win32_focus::{
@@ -43,7 +43,9 @@ use crate::clipboard_win32_focus::{
 };
 use crate::input_exec;
 use crate::managed_registry::ResidentRole;
-use crate::runtime_inbound::clipboard_toggle::find_clipboard_window_hwnd;
+use crate::runtime_inbound::clipboard_toggle::{
+    find_clipboard_window_hwnd, query_clipboard_window_rect,
+};
 use crate::runtime_wiring::{P1RuntimeCoordinator, monotonic_ms};
 use crate::settings_compat_rpc::enumerate_system_monitors;
 
@@ -86,6 +88,7 @@ pub(crate) struct ClipboardBridgeUiState {
     pub(crate) last_group_id: String,
     pub(crate) last_limit: usize,
     pub(crate) active_preview_image_id: u64,
+    pub(crate) active_hover_preview_image_id: u64,
     pub(crate) previous_foreground_hwnd: isize,
     pub(crate) current_show_epoch: u64,
     pub(crate) in_native_drag: bool,
@@ -116,6 +119,7 @@ impl Default for ClipboardBridgeUiState {
             last_group_id: String::new(),
             last_limit: CLIPBOARD_DEFAULT_QUERY_LIMIT,
             active_preview_image_id: 0,
+            active_hover_preview_image_id: 0,
             previous_foreground_hwnd: 0,
             current_show_epoch: 0,
             in_native_drag: false,
@@ -394,21 +398,34 @@ pub fn compute_clipboard_popup_rect(
     overlay_nav::resolve_target_placement(&input, &[mon], "PRIMARY").rect
 }
 
-pub(crate) fn send_clipboard_cmd(coord: &P1RuntimeCoordinator, method: &str, payload: Value) {
-    let _ = coord.registry().send_resident_envelope(
+pub(crate) fn try_send_clipboard_cmd(
+    coord: &P1RuntimeCoordinator,
+    method: &str,
+    payload: Value,
+) -> bool {
+    coord.registry().send_resident_envelope(
         ResidentRole::GpuiHost,
         &HostEnvelope::cmd("clipboard", method, payload),
         OutboundPriority::ControlHigh,
-    );
+    )
 }
 
-/// 将 `ClipboardSettings` 持久化写回 `ConfigStore` (`/clipboard`) 并同步 `/plugins/clipboard/enabled` 与 P2 GPUI 面板。
+pub(crate) fn send_clipboard_cmd(coord: &P1RuntimeCoordinator, method: &str, payload: Value) {
+    let _ = try_send_clipboard_cmd(coord, method, payload);
+}
+
+/// 将 `ClipboardSettings` 持久化增量合并写回 `ConfigStore` (`/clipboard`，使用 RFC 7396 `merge_patch`
+/// 严防抹除 `/clipboard/dlp` 与 `fixedRelX`/`fixedRelY`/`lastRelX`/`lastRelY`)，
+/// 并同步 `/plugins/clipboard/enabled`、`domain_sync` 与 P2 GPUI 面板。
 pub fn persist_and_broadcast_clipboard_settings(
     coord: &P1RuntimeCoordinator,
     settings: &ClipboardSettings,
 ) {
     if let Ok(val) = serde_json::to_value(settings) {
-        let _ = coord.config_store().set_value("/clipboard", val);
+        let _ = coord
+            .config_store()
+            .merge_patch(&json!({ "clipboard": val }), "/clipboard");
+        coord.notify_domain_sync("/clipboard");
     }
     if coord
         .config_store()
@@ -419,6 +436,7 @@ pub fn persist_and_broadcast_clipboard_settings(
         let _ = coord
             .config_store()
             .set_value("/plugins/clipboard/enabled", json!(settings.enabled));
+        coord.notify_domain_sync("/plugins/clipboard/enabled");
     }
     push_clipboard_settings_to_gpui(coord);
 }
@@ -430,6 +448,32 @@ pub fn push_clipboard_settings_to_gpui(coord: &P1RuntimeCoordinator) {
         .is_some()
     {
         send_clipboard_cmd(coord, "setSettings", build_clipboard_settings_payload(coord));
+        send_clipboard_cmd(coord, "setWindowState", build_window_state_payload(coord));
+        send_clipboard_cmd(
+            coord,
+            "setQueueState",
+            coord.clipboard_mgr().paste_queue().to_json(),
+        );
+    }
+}
+
+/// 语言或主题热切换后，向活跃 P2 `GpuiHost` 推送完整 `clipboard.setAppearance`
+/// （携带 `dark`、`accentColor`、`surfaceMaterial`、`uiScale`、`languageTag`、`isRtl`，绝不覆盖冲掉暗黑模式）。
+pub fn push_clipboard_appearance_to_gpui(coord: &P1RuntimeCoordinator) {
+    if coord
+        .registry()
+        .resident_pid(ResidentRole::GpuiHost)
+        .is_some()
+    {
+        let _ = coord.registry().send_resident_envelope(
+            ResidentRole::GpuiHost,
+            &HostEnvelope::cmd(
+                "clipboard",
+                "setAppearance",
+                build_clipboard_appearance_payload(coord),
+            ),
+            OutboundPriority::ControlHigh,
+        );
     }
 }
 
@@ -437,9 +481,16 @@ fn build_clipboard_settings_payload(coord: &P1RuntimeCoordinator) -> Value {
     let s = coord.clipboard_mgr().get_settings();
     let pin_hk = coord
         .config_store()
-        .get_value("/hotkeys/pinPaste")
+        .get_value("/hotkeys/Pin Paste")
+        .or_else(|| coord.config_store().get_value("/hotkeys/pinPaste"))
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| "F3".to_string());
+    let invoke_hk = coord
+        .config_store()
+        .get_value("/hotkeys/Clipboard")
+        .or_else(|| coord.config_store().get_value("/hotkeys/clipboard"))
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "Alt+V".to_string());
     json!({
         "autoPaste": s.auto_paste,
         "plainTextByDefault": s.plain_text_by_default,
@@ -460,10 +511,18 @@ fn build_clipboard_settings_payload(coord: &P1RuntimeCoordinator) -> Value {
         "hoverPreviewMode": s.hover_preview_mode,
         "windowPositionMode": s.window_position_mode,
         "lockWindowBounds": s.lock_window_bounds,
+        "windowWidthDip": s.window_width_dip,
+        "windowHeightDip": s.window_height_dip,
+        "singlePaneWidthDip": s.single_pane_width_dip,
+        "splitPaneWidthDip": s.split_pane_width_dip,
+        "pasteQueueShowOverlay": s.paste_queue_show_overlay,
         "pasteQueuePasteHotkey": s.paste_queue_paste_hotkey,
         "pasteQueueRecordHotkey": s.paste_queue_record_hotkey,
+        "pasteQueueAutoFillHotkey": s.paste_queue_auto_fill_hotkey,
         "pasteQueueHijackCtrlV": s.paste_queue_hijack_ctrl_v,
+        "pasteQueueTabDelayMs": s.paste_queue_tab_delay_ms,
         "pinPasteHotkey": pin_hk,
+        "hotkey": invoke_hk,
         "trashRetentionDays": s.trash_retention_days,
     })
 }
@@ -932,6 +991,15 @@ pub fn show_clipboard_window_with_sync(
     source: &str,
     preserve_focus: bool,
 ) {
+    let _ = try_show_clipboard_window_with_sync(coord, source, preserve_focus);
+}
+
+/// 可向调用方返回失败原因的剪贴板窗口呼出同步入口。
+pub(crate) fn try_show_clipboard_window_with_sync(
+    coord: &Arc<P1RuntimeCoordinator>,
+    source: &str,
+    preserve_focus: bool,
+) -> Result<(), String> {
     ensure_app_meta_loaded_from_disk(coord.clipboard_mgr().data_dir());
     sync_system_clipboard_if_needed(coord);
 
@@ -1003,7 +1071,7 @@ pub fn show_clipboard_window_with_sync(
         }
         overlay_nav::set_keyboard_nav_armed(false);
         t3k_warn!("拉起 GpuiHost 以显示剪贴板失败: {err}");
-        return;
+        return Err(format!("GpuiHost ensure_resident failed: {err}"));
     }
 
     let blobs_dir = coord.clipboard_mgr().blobs_dir();
@@ -1136,7 +1204,9 @@ pub fn show_clipboard_window_with_sync(
     let (left, top, right, bottom) = placement.rect;
     let dpi = placement.target_dpi;
     if let Ok(mut g) = bridge_ui_state().lock() {
+        g.last_window_rect = Some((left, top, right, bottom));
         g.last_window_dpi = dpi.max(96);
+        g.active_hover_preview_image_id = 0;
     }
     let fixed_locked = s.window_position_mode == "fixed" && s.has_fixed_anchor;
     if !preserve_focus {
@@ -1144,7 +1214,7 @@ pub fn show_clipboard_window_with_sync(
             .registry()
             .grant_foreground_if_needed(ResidentRole::GpuiHost, false);
     }
-    send_clipboard_cmd(
+    if !try_send_clipboard_cmd(
         coord,
         "show",
         json!({
@@ -1164,7 +1234,9 @@ pub fn show_clipboard_window_with_sync(
             "uiScale": ui_scale,
             "showEpoch": epoch,
         }),
-    );
+    ) {
+        return Err("send clipboard show envelope failed".to_string());
+    }
 
     // 阶段 2：后台补推全量列表（最多 5000 条），避免阻塞首屏弹出延迟
     if !trash_mode {
@@ -1201,6 +1273,7 @@ pub fn show_clipboard_window_with_sync(
                 }
             });
     }
+    Ok(())
 }
 
 /// 捕获当前剪贴板窗口几何作为固定落位锚点（供设置页 `clipboard.captureFixedPlacement` 调用）。
@@ -1266,13 +1339,72 @@ pub fn hide_clipboard_window_and_mark(coord: &P1RuntimeCoordinator, source: &str
         g.focused = false;
         g.pending_reveal = false;
         g.in_size_move = false;
+        g.active_hover_preview_image_id = 0;
     }
     overlay_nav::invalidate_pending_focus_requests();
     overlay_nav::clear_cached_modal_typing();
     overlay_nav::arm_interactive_focus_grace(0);
     overlay_nav::set_keyboard_nav_armed(false);
     overlay_nav::clear_consumed_nav_vks();
+    if coord
+        .registry()
+        .resident_pid(ResidentRole::OverlayHost)
+        .is_some()
+    {
+        let _ = coord.registry().send_resident_envelope(
+            ResidentRole::OverlayHost,
+            &HostEnvelope::cmd("clipboard", "hoverPreviewHide", json!({})),
+            OutboundPriority::ControlHigh,
+        );
+    }
     send_clipboard_cmd(coord, "hide", json!({ "source": source }));
+}
+
+pub(crate) fn set_active_hover_preview_image_id(image_id: u64) {
+    if let Ok(mut g) = bridge_ui_state().lock() {
+        g.active_hover_preview_image_id = image_id;
+    }
+}
+
+pub(crate) fn is_clipboard_ready_for_hover_preview() -> bool {
+    bridge_ui_state()
+        .lock()
+        .map(|g| g.visible && !g.in_size_move && !g.in_native_drag && !g.in_modal_dialog)
+        .unwrap_or(false)
+}
+
+/// 纯策略：判定剪贴板窗口当前上下文是否应直接消费 `F3` 贴图热键（1:1 对齐 `v1.7.25`）。
+pub const fn should_consume_contextual_clipboard_pin_paste(
+    visible: bool,
+    pinned: bool,
+    focused: bool,
+    active_preview_image_id: u64,
+) -> Option<u64> {
+    if visible && active_preview_image_id != 0 && (!pinned || focused) {
+        Some(active_preview_image_id)
+    } else {
+        None
+    }
+}
+
+/// 当历史剪贴板可见且当前聚焦/非置顶选中了图片项时，消费全局 `F3` 贴图热键直接贴出该选中图片。
+pub fn try_consume_contextual_clipboard_pin_paste(coord: &Arc<P1RuntimeCoordinator>) -> bool {
+    let target_id = bridge_ui_state()
+        .lock()
+        .ok()
+        .and_then(|g| {
+            should_consume_contextual_clipboard_pin_paste(
+                g.visible,
+                g.pinned,
+                g.focused,
+                g.active_preview_image_id,
+            )
+        });
+    let Some(item_id) = target_id else {
+        return false;
+    };
+    dispatch_pin_clipboard_item_to_overlay(coord, item_id, false, false, None);
+    true
 }
 
 fn arm_paste_keep_open_grace() {
@@ -1738,12 +1870,15 @@ fn apply_adaptive_mode_width_resize(coord: &P1RuntimeCoordinator, settings: &Cli
     if settings.lock_window_bounds {
         return;
     }
-    let (rect_opt, dpi, maximized) = bridge_ui_state()
+    let (mut rect_opt, dpi, maximized) = bridge_ui_state()
         .lock()
         .map(|g| (g.last_window_rect, g.last_window_dpi, g.maximized))
         .unwrap_or((None, 96, false));
     if maximized {
         return;
+    }
+    if rect_opt.is_none() {
+        rect_opt = query_clipboard_window_rect(coord.registry().resident_pid(ResidentRole::GpuiHost));
     }
     let Some((left, top, _right, bottom)) = rect_opt else {
         return;
@@ -1905,6 +2040,40 @@ mod inbound_events;
 pub(crate) use inbound_events::handle_gpui_inbound_event;
 
 /// 统一执行托盘菜单 (`tray.action`) 与超级面板 (`superpanel:actionInvoked`) 动作，彻底告别空转。
+fn send_gpui_resident_cmd(
+    coord: &Arc<P1RuntimeCoordinator>,
+    now_ms: u64,
+    grant_fg: bool,
+    target: &str,
+    method: &str,
+    payload: Value,
+) -> Result<(), String> {
+    let _ = coord.check_and_recover_hung_resident(ResidentRole::GpuiHost, now_ms);
+    coord
+        .registry()
+        .ensure_resident(
+            ResidentRole::GpuiHost,
+            Some(Arc::clone(coord.bridge())),
+            None,
+            false,
+            now_ms,
+        )
+        .map_err(|e| format!("GpuiHost ensure_resident failed: {e}"))?;
+    if grant_fg {
+        let _ = coord
+            .registry()
+            .grant_foreground_if_needed(ResidentRole::GpuiHost, false);
+    }
+    if !coord.registry().send_resident_envelope(
+        ResidentRole::GpuiHost,
+        &HostEnvelope::cmd(target, method, payload),
+        OutboundPriority::ControlHigh,
+    ) {
+        return Err(format!("send_resident_envelope({target}.{method}) failed"));
+    }
+    Ok(())
+}
+
 pub(crate) fn execute_tray_or_panel_action(
     coord: &Arc<P1RuntimeCoordinator>,
     action: &str,
@@ -1915,19 +2084,9 @@ pub(crate) fn execute_tray_or_panel_action(
         .get("source")
         .and_then(Value::as_str)
         .unwrap_or("");
+
     match action {
         "openSettings" | "settings" => {
-            let _ = coord.check_and_recover_hung_resident(ResidentRole::GpuiHost, now_ms);
-            let _ = coord.registry().ensure_resident(
-                ResidentRole::GpuiHost,
-                Some(Arc::clone(coord.bridge())),
-                None,
-                false,
-                now_ms,
-            );
-            let _ = coord
-                .registry()
-                .grant_foreground_if_needed(ResidentRole::GpuiHost, false);
             let page = payload
                 .get("page")
                 .or_else(|| payload.get("navId"))
@@ -1948,52 +2107,43 @@ pub(crate) fn execute_tray_or_panel_action(
             } else {
                 ("show", json!({}))
             };
-            let _ = coord.registry().send_resident_envelope(
-                ResidentRole::GpuiHost,
-                &HostEnvelope::cmd("settings", cmd, cmd_payload),
-                OutboundPriority::ControlHigh,
-            );
+            send_gpui_resident_cmd(coord, now_ms, true, "settings", cmd, cmd_payload)?;
         }
         "openAbout" | "about" => {
-            let _ = coord.check_and_recover_hung_resident(ResidentRole::GpuiHost, now_ms);
-            let _ = coord.registry().ensure_resident(
-                ResidentRole::GpuiHost,
-                Some(Arc::clone(coord.bridge())),
-                None,
-                false,
+            send_gpui_resident_cmd(
+                coord,
                 now_ms,
-            );
-            let _ = coord.registry().send_resident_envelope(
-                ResidentRole::GpuiHost,
-                &HostEnvelope::cmd("settings", "navigate", json!({ "page": "about" })),
-                OutboundPriority::ControlHigh,
-            );
+                false,
+                "settings",
+                "navigate",
+                json!({ "page": "about" }),
+            )?;
         }
-        "search" => coord.dispatch_named_hotkey_action("Toggle Search"),
+        "search" => {
+            crate::runtime_inbound::try_dispatch_named_hotkey_action(coord, "Toggle Search")?;
+        }
         "todo" => {
-            let _ = coord.check_and_recover_hung_resident(ResidentRole::GpuiHost, now_ms);
-            let _ = coord.registry().ensure_resident(
-                ResidentRole::GpuiHost,
-                Some(Arc::clone(coord.bridge())),
-                None,
-                false,
-                now_ms,
-            );
-            let _ = coord.registry().send_resident_envelope(
-                ResidentRole::GpuiHost,
-                &HostEnvelope::cmd("todo", "show", json!({})),
-                OutboundPriority::ControlHigh,
-            );
+            send_gpui_resident_cmd(coord, now_ms, false, "todo", "show", json!({}))?;
         }
-        "clipboard" => show_clipboard_window_with_sync(coord, "tray", false),
-        "screenshot" | "capture" => coord.dispatch_named_hotkey_action("Screenshot"),
-        "recording" | "record" => coord.dispatch_named_hotkey_action("Record"),
-        "ocr" => coord.dispatch_named_hotkey_action("OCR"),
-        "pin_paste" | "pinPaste" => coord.dispatch_named_hotkey_action("Pin Paste"),
+        "clipboard" => {
+            try_show_clipboard_window_with_sync(coord, "tray", false)?;
+        }
+        "screenshot" | "capture" => {
+            crate::runtime_inbound::try_dispatch_named_hotkey_action(coord, "Screenshot")?;
+        }
+        "recording" | "record" => {
+            crate::runtime_inbound::try_dispatch_named_hotkey_action(coord, "Record")?;
+        }
+        "ocr" => {
+            crate::runtime_inbound::try_dispatch_named_hotkey_action(coord, "OCR")?;
+        }
+        "pin_paste" | "pinPaste" => {
+            crate::runtime_inbound::try_dispatch_named_hotkey_action(coord, "Pin Paste")?;
+        }
         "translate" if source == "trayLeftClick" => {
             // 1:1 对齐 main:src/main.cpp:1991-1995：托盘左键快捷“翻译”弹出轻量划词/剪贴板快译浮窗，而非独立大工作台
             let c_bg = Arc::clone(coord);
-            let _ = thread::Builder::new()
+            thread::Builder::new()
                 .name("t3k-tray-quick-tr".to_string())
                 .spawn(move || {
                     let mut pt = POINT::default();
@@ -2032,25 +2182,18 @@ pub(crate) fn execute_tray_or_panel_action(
                             OutboundPriority::ControlHigh,
                         );
                     }
-                });
+                })
+                .map_err(|e| format!("spawn tray quick translate failed: {e}"))?;
         }
         "translate" | "translator" => {
-            let _ = coord.check_and_recover_hung_resident(ResidentRole::GpuiHost, now_ms);
-            let _ = coord.registry().ensure_resident(
-                ResidentRole::GpuiHost,
-                Some(Arc::clone(coord.bridge())),
-                None,
-                false,
-                now_ms,
-            );
-            let _ = coord.registry().send_resident_envelope(
-                ResidentRole::GpuiHost,
-                &HostEnvelope::cmd("translator", "show", json!({})),
-                OutboundPriority::ControlHigh,
-            );
+            send_gpui_resident_cmd(coord, now_ms, false, "translator", "show", json!({}))?;
         }
-        "screenAnnotator" => coord.dispatch_named_hotkey_action("Screen Annotator"),
-        "pauseGesture" => coord.dispatch_named_hotkey_action("Pause Gestures"),
+        "screenAnnotator" => {
+            crate::runtime_inbound::try_dispatch_named_hotkey_action(coord, "Screen Annotator")?;
+        }
+        "pauseGesture" => {
+            crate::runtime_inbound::try_dispatch_named_hotkey_action(coord, "Pause Gestures")?;
+        }
         "emergencyFlush" => {
             let _ = input_exec::execute_emergency_modifier_flush();
             coord.arbitrator().set_context_bit(
@@ -2076,14 +2219,25 @@ pub(crate) fn execute_tray_or_panel_action(
                 trace_id: "tray-elev".to_string(),
                 payload: json!({}),
             });
+            let cancelled = resp
+                .data
+                .as_ref()
+                .and_then(|d| d.get("cancelled").and_then(Value::as_bool))
+                == Some(true);
             let confirmed = resp.ok
                 && resp.data.as_ref().is_some_and(|d| {
-                    d.get("success").and_then(Value::as_bool) == Some(true)
-                        && d.get("cancelled").and_then(Value::as_bool) != Some(true)
+                    d.get("success").and_then(Value::as_bool) == Some(true) && !cancelled
                 });
-            if confirmed {
-                coord.post_close_to_bound_hwnd();
+            if !confirmed {
+                return Err(if cancelled {
+                    "restartElevated cancelled by user".to_string()
+                } else {
+                    resp.error
+                        .map(|e| e.message)
+                        .unwrap_or_else(|| "restartElevated failed".to_string())
+                });
             }
+            coord.post_close_to_bound_hwnd();
         }
         "restartDemoted" => {
             let resp = coord.bridge().dispatch_sync(RpcRequest {
@@ -2091,31 +2245,260 @@ pub(crate) fn execute_tray_or_panel_action(
                 trace_id: "tray-dem".to_string(),
                 payload: json!({}),
             });
+            let cancelled = resp
+                .data
+                .as_ref()
+                .and_then(|d| d.get("cancelled").and_then(Value::as_bool))
+                == Some(true);
             let confirmed = resp.ok
                 && resp.data.as_ref().is_some_and(|d| {
-                    d.get("success").and_then(Value::as_bool) == Some(true)
-                        && d.get("cancelled").and_then(Value::as_bool) != Some(true)
+                    d.get("success").and_then(Value::as_bool) == Some(true) && !cancelled
                 });
-            if confirmed {
-                coord.post_close_to_bound_hwnd();
+            if !confirmed {
+                return Err(if cancelled {
+                    "restartDemoted cancelled by user".to_string()
+                } else {
+                    resp.error
+                        .map(|e| e.message)
+                        .unwrap_or_else(|| "restartDemoted failed".to_string())
+                });
             }
+            coord.post_close_to_bound_hwnd();
         }
         "exit" | "quit" => {
-            let _ = coord.bridge().dispatch_sync(RpcRequest {
+            let resp = coord.bridge().dispatch_sync(RpcRequest {
                 method: "app.requestQuit".to_string(),
                 trace_id: "tray-exit".to_string(),
                 payload: json!({}),
             });
+            if !resp.ok {
+                return Err(resp
+                    .error
+                    .map(|e| e.message)
+                    .unwrap_or_else(|| "app.requestQuit failed".to_string()));
+            }
             coord.post_close_to_bound_hwnd();
         }
+        other if other.starts_with("preset.") || other.starts_with("workflow.") => {
+            let last_ctx = crate::runtime_inbound::superpanel_ctx::last_captured_context();
+            let mut wf_payload = json!({ "id": other });
+            if let Some(obj) = wf_payload.as_object_mut() {
+                if let Some(param) = payload
+                    .get("param")
+                    .or_else(|| payload.get("commandParam"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    obj.insert("param".to_string(), json!(param));
+                }
+                let input_text = payload
+                    .get("input")
+                    .or_else(|| payload.get("text"))
+                    .or_else(|| payload.get("selectedText"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        if !last_ctx.selected_text.is_empty() {
+                            last_ctx.selected_text.clone()
+                        } else {
+                            last_ctx.clipboard_text.clone()
+                        }
+                    });
+                if !input_text.is_empty() {
+                    obj.insert("input".to_string(), json!(input_text));
+                }
+                let files = payload
+                    .get("files")
+                    .or_else(|| payload.get("selectedFiles"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        last_ctx
+                            .selected_files
+                            .iter()
+                            .map(|f| json!(f))
+                            .collect()
+                    });
+                if !files.is_empty() {
+                    obj.insert("files".to_string(), Value::Array(files));
+                }
+                let ctx_val = payload.get("context").cloned().unwrap_or_else(|| {
+                    json!({
+                        "activeApp": last_ctx.foreground_process,
+                        "windowTitle": last_ctx.foreground_title,
+                        "editable": last_ctx.is_editable_focus,
+                        "selectedText": last_ctx.selected_text,
+                        "selectedFiles": last_ctx.selected_files,
+                    })
+                });
+                obj.insert("context".to_string(), ctx_val);
+                if let Some(draft_id) = payload.get("approvedDraftId") {
+                    obj.insert("approvedDraftId".to_string(), draft_id.clone());
+                }
+                if let Some(ext) = payload.get("externalChannel") {
+                    obj.insert("externalChannel".to_string(), ext.clone());
+                }
+            }
+            let resp = coord.bridge().dispatch_sync(RpcRequest {
+                method: "workflow.execute".to_string(),
+                trace_id: "superpanel-wf".to_string(),
+                payload: wf_payload,
+            });
+            if !resp.ok {
+                return Err(resp
+                    .error
+                    .map(|e| format!("{}: {}", e.code, e.message))
+                    .unwrap_or_else(|| format!("workflow.execute failed: {other}")));
+            }
+        }
         other => {
+            let param = payload
+                .get("param")
+                .or_else(|| payload.get("commandParam"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
             input_exec::execute_builtin_command_code(
                 other,
-                "",
+                param,
                 coord.actions_bus(),
                 coord.bridge(),
-            );
+            )?;
         }
     }
-    Ok(json!({ "dispatched": action }))
+    Ok(json!({ "success": true, "dispatched": action }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::composition::{HostBootConfig, HostCompositionRoot};
+    use t3k_isolation::RuntimeNamespace;
+
+    fn make_bridge_test_root(tag: &str) -> (HostCompositionRoot, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("t3k_clip_mod_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ns = RuntimeNamespace::from_lookup(|_| None);
+        ns.prefix = format!("T3kClipMod_{tag}_{}", std::process::id());
+        ns.allow_scm_service = false;
+        let root = HostCompositionRoot::bootstrap(HostBootConfig::for_probe(ns, dir.clone()))
+            .expect("bootstrap");
+        (root, dir)
+    }
+
+    #[test]
+    fn persist_clipboard_settings_uses_merge_patch_preserving_dlp_and_fixed_rel_anchors() {
+        let _guard = overlay_nav::test_global_focus_state_lock();
+        let (root, dir) = make_bridge_test_root("MergePatch");
+        let coord = root.coordinator();
+        let cfg = coord.config_store();
+        let _ = cfg.set_value("/clipboard/dlp/ttlSeconds", json!(600));
+        let _ = cfg.set_value("/clipboard/dlp/excludePasswordManagers", json!(true));
+        let _ = cfg.set_value("/clipboard/fixedRelX", json!(0.25));
+        let _ = cfg.set_value("/clipboard/fixedRelY", json!(0.35));
+        let _ = cfg.set_value("/clipboard/lastRelX", json!(0.4));
+        let _ = cfg.set_value("/clipboard/lastRelY", json!(0.5));
+
+        let mut s = coord.clipboard_mgr().get_settings();
+        s.window_width_dip = 920;
+        s.lock_window_bounds = true;
+        persist_and_broadcast_clipboard_settings(&coord, &s);
+
+        assert_eq!(cfg.get_value("/clipboard/dlp/ttlSeconds"), Some(json!(600)));
+        assert_eq!(
+            cfg.get_value("/clipboard/dlp/excludePasswordManagers"),
+            Some(json!(true))
+        );
+        assert_eq!(cfg.get_value("/clipboard/fixedRelX"), Some(json!(0.25)));
+        assert_eq!(cfg.get_value("/clipboard/fixedRelY"), Some(json!(0.35)));
+        assert_eq!(cfg.get_value("/clipboard/lastRelX"), Some(json!(0.4)));
+        assert_eq!(cfg.get_value("/clipboard/lastRelY"), Some(json!(0.5)));
+        assert_eq!(cfg.get_value("/clipboard/windowWidthDip"), Some(json!(920)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appearance_and_settings_payloads_keep_dark_theme_and_hotkey_geometry_fields() {
+        let _guard = overlay_nav::test_global_focus_state_lock();
+        let (root, dir) = make_bridge_test_root("AppearanceHotSync");
+        let coord = root.coordinator();
+        let cfg = coord.config_store();
+        let _ = cfg.set_value("/general/theme", json!("dark"));
+        let _ = cfg.set_value("/general/accentColor", json!("cyan"));
+        let _ = cfg.set_value("/general/surfaceMaterial", json!("acrylic"));
+        let _ = cfg.set_value("/general/uiScale", json!(1.25));
+        let _ = cfg.set_value("/general/language", json!("ar"));
+        let _ = cfg.set_value("/hotkeys/Clipboard", json!("Ctrl+Shift+V"));
+
+        let app = build_clipboard_appearance_payload(&coord);
+        assert_eq!(app["dark"], json!(true));
+        assert_eq!(app["accentColor"], json!("cyan"));
+        assert_eq!(app["surfaceMaterial"], json!("acrylic"));
+        assert_eq!(app["uiScale"], json!(1.25));
+        assert_eq!(app["languageTag"], json!("ar"));
+        assert_eq!(app["isRtl"], json!(true));
+
+        let mut s = coord.clipboard_mgr().get_settings();
+        s.window_width_dip = 880;
+        s.window_height_dip = 620;
+        s.lock_window_bounds = true;
+        s.paste_queue_show_overlay = false;
+        s.paste_queue_auto_fill_hotkey = "Ctrl+Shift+Tab".to_string();
+        coord.clipboard_mgr().update_settings(s);
+
+        let sp = build_clipboard_settings_payload(&coord);
+        assert_eq!(sp["windowWidthDip"], json!(880));
+        assert_eq!(sp["windowHeightDip"], json!(620));
+        assert_eq!(sp["lockWindowBounds"], json!(true));
+        assert_eq!(sp["pasteQueueShowOverlay"], json!(false));
+        assert_eq!(sp["pasteQueueAutoFillHotkey"], json!("Ctrl+Shift+Tab"));
+        assert_eq!(sp["hotkey"], json!("Ctrl+Shift+V"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn superpanel_action_invoked_routes_workflow_and_builtin_without_unknown_method() {
+        let _guard = overlay_nav::test_global_focus_state_lock();
+        let (root, dir) = make_bridge_test_root("SuperPanelRouting");
+        let coord = root.coordinator();
+
+        // 1. 真实 HostCompositionRoot 已挂载 workflow.execute：preset.* 必须成功命中真实工作流管线
+        let wf_res = execute_tray_or_panel_action(
+            &coord,
+            "preset.clean_copy",
+            &json!({ "input": "  hello   world  ", "param": "trim" }),
+        );
+        assert!(wf_res.is_ok(), "{wf_res:?}");
+
+        // 2. 未知 workflow.* 必须经 workflow.execute 返回 WORKFLOW_NOT_FOUND，绝非 UNKNOWN_METHOD
+        let missing_wf = execute_tray_or_panel_action(
+            &coord,
+            "workflow.nonexistent_w4d2c_check",
+            &json!({ "input": "abc" }),
+        );
+        if let Err(err) = missing_wf {
+            assert!(
+                !err.contains("UNKNOWN_METHOD"),
+                "workflow.* must route to workflow.execute rather than UNKNOWN_METHOD: {err}"
+            );
+        }
+
+        // 3. builtin.* 经 execute_builtin_command_code 调度，绝不返回 UNKNOWN_METHOD
+        let builtin_res = execute_tray_or_panel_action(&coord, "builtin.open_settings", &json!({}));
+        if let Err(err) = builtin_res {
+            assert!(!err.contains("UNKNOWN_METHOD"), "unexpected UNKNOWN_METHOD: {err}");
+        }
+
+        // 4. 验证 inbound_events 的 superpanel:actionInvoked 端到端入口不丢弃 preset.*/workflow.*
+        crate::clipboard_ui_bridge::handle_gpui_inbound_event(
+            &coord,
+            &HostEnvelope::event(
+                "superpanel",
+                "actionInvoked",
+                json!({ "actionId": "preset.clean_copy", "input": "a   b" }),
+            ),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

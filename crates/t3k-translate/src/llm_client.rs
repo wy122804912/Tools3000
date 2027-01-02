@@ -354,40 +354,36 @@ pub fn select_best_llm_profile(settings: &TranslationSettings) -> LlmEndpointSpe
     }
 
     if !settings.openai_base_url.trim().is_empty() {
-        let legacy = TranslationProfile {
-            id: PROFILE_ID_OPENAI_LEGACY.to_string(),
-            kind: PROVIDER_OPENAI_COMPATIBLE.to_string(),
-            display_name: if settings.openai_model.trim().is_empty() {
-                "OpenAI Compatible".to_string()
-            } else {
-                settings.openai_model.clone()
-            },
-            base_url: settings.openai_base_url.clone(),
-            model: settings.openai_model.clone(),
-            api_key: settings.openai_api_key.clone(),
-            enabled: true,
-            ..Default::default()
+        let mut legacy = TranslationProfile::default();
+        legacy.id = PROFILE_ID_OPENAI_LEGACY.to_string();
+        legacy.kind = PROVIDER_OPENAI_COMPATIBLE.to_string();
+        legacy.display_name = if settings.openai_model.trim().is_empty() {
+            "OpenAI Compatible".to_string()
+        } else {
+            settings.openai_model.clone()
         };
+        legacy.base_url = settings.openai_base_url.clone();
+        legacy.model = settings.openai_model.clone();
+        legacy.api_key = settings.openai_api_key.clone();
+        legacy.enabled = true;
         if let Some(spec) = try_build_spec_from_profile(&legacy, settings.timeout_ms) {
             return spec;
         }
     }
 
     if !settings.claude_api_key.trim().is_empty() {
-        let legacy = TranslationProfile {
-            id: PROFILE_ID_CLAUDE_LEGACY.to_string(),
-            kind: PROVIDER_CLAUDE.to_string(),
-            display_name: if settings.claude_model.trim().is_empty() {
-                "Claude".to_string()
-            } else {
-                settings.claude_model.clone()
-            },
-            base_url: settings.claude_base_url.clone(),
-            model: settings.claude_model.clone(),
-            api_key: settings.claude_api_key.clone(),
-            enabled: true,
-            ..Default::default()
+        let mut legacy = TranslationProfile::default();
+        legacy.id = PROFILE_ID_CLAUDE_LEGACY.to_string();
+        legacy.kind = PROVIDER_CLAUDE.to_string();
+        legacy.display_name = if settings.claude_model.trim().is_empty() {
+            "Claude".to_string()
+        } else {
+            settings.claude_model.clone()
         };
+        legacy.base_url = settings.claude_base_url.clone();
+        legacy.model = settings.claude_model.clone();
+        legacy.api_key = settings.claude_api_key.clone();
+        legacy.enabled = true;
         if let Some(spec) = try_build_spec_from_profile(&legacy, settings.timeout_ms) {
             return spec;
         }

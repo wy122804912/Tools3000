@@ -69,6 +69,11 @@ impl FeatureModule for OcrTranslateModule {
                     section_pointer: "/ocr".to_string(),
                     schema_version: 1,
                     defaults: json!({
+                        "engine": "auto",
+                        "modelTier": "mobile",
+                        "scriptMode": "auto",
+                        "language": "auto",
+                        "safeCpuMode": false,
                         "capturePresentation": "workbench",
                         "lineBreakMode": "preserve",
                         "computeBackend": "auto",

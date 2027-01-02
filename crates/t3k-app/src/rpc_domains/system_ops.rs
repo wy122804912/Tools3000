@@ -841,8 +841,27 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     let cfg_dem = root.config();
     let sync_dem = root.domain_sync();
     let sd_dem = root.shutdown();
+    let ns_dem = root.namespace().prefix.clone();
     root.register_host_fn("app.restartDemoted", move |_req| {
         let _ = cfg_dem.set_value("/general/runAsAdmin", json!(false));
+        // 降权重启前正持有高权限：若已开启自启，0 UAC 原地将 HighestAvailable 计划任务切换为普通权限 HKCU Run
+        if cfg_dem
+            .get_value("/general/autoStart")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            && let Ok(exe_path) = std::env::current_exe()
+        {
+            let _ = crate::autostart_manager::apply_autostart(
+                true,
+                &exe_path,
+                &ns_dem,
+                false,
+                false,
+                false,
+                None,
+            );
+        }
+        sync_dem.on_config_key_changed("/general/runAsAdmin");
         sync_dem.flush_pending();
         match crate::elevation::launch_unelevated_successor(&[]) {
             Ok(pid) => {
@@ -872,6 +891,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         match crate::elevation::launch_elevated_successor(&[], false) {
             Ok(()) => {
                 let _ = cfg_elv.set_value("/general/runAsAdmin", json!(true));
+                sync_elv.on_config_key_changed("/general/runAsAdmin");
                 sync_elv.flush_pending();
                 sd_elv.request_manual_quit();
                 Ok(json!({
@@ -924,6 +944,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     let sync_cimp = root.domain_sync();
     let comp_cimp = root.compliance();
     let dir_cimp = data_dir.clone();
+    let ns_cimp = root.namespace().prefix.clone();
     root.register_host_fn("config.import", move |req| {
         let patch_val = if let Some(path) = req
             .payload
@@ -936,7 +957,12 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
                 .map_err(|e| RpcError::new("CONFIG_IMPORT_READ_FAILED", e.to_string()))?;
             serde_json::from_str::<Value>(&raw)
                 .map_err(|e| RpcError::new("CONFIG_IMPORT_INVALID_JSON", e.to_string()))?
-        } else if let Some(obj) = req.payload.get("config").or_else(|| req.payload.get("patch")) {
+        } else if let Some(obj) = req
+            .payload
+            .get("config")
+            .or_else(|| req.payload.get("patch"))
+            .or_else(|| req.payload.get("data"))
+        {
             obj.clone()
         } else {
             return Err(RpcError::new("INVALID_PARAMS", "missing 'path' or 'config'"));
@@ -950,9 +976,43 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         let before = cfg_cimp.snapshot();
         let rb = write_rollback_snapshot(&dir_cimp, &before).ok();
         let changed = cfg_cimp
-            .merge_patch(&patch_val, "config.import")
+            .merge_patch(&patch_val, t3k_config::constants::WILDCARD_NOTIFICATION_KEY)
             .map_err(|e| RpcError::new("CONFIG_IMPORT_FAILED", e))?;
+        if patch_val.pointer("/general/autoStart").is_some()
+            && let Ok(exe_path) = std::env::current_exe()
+        {
+            let desired = cfg_cimp
+                .get_value("/general/autoStart")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let want_admin = cfg_cimp
+                .get_value("/general/runAsAdmin")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if crate::autostart_manager::apply_autostart(
+                desired,
+                &exe_path,
+                &ns_cimp,
+                false,
+                want_admin,
+                false,
+                None,
+            )
+            .is_err()
+            {
+                let real = crate::autostart_manager::query_autostart_status(
+                    &exe_path,
+                    &ns_cimp,
+                    false,
+                    false,
+                    want_admin,
+                    true,
+                );
+                let _ = cfg_cimp.set_value("/general/autoStart", json!(real.enabled));
+            }
+        }
         if changed {
+            sync_cimp.on_config_key_changed(t3k_config::constants::WILDCARD_NOTIFICATION_KEY);
             sync_cimp.flush_pending();
         }
         comp_cimp.record_audit("config.import", "root", "ok", "L2");
@@ -968,19 +1028,18 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     let sync_crst = root.domain_sync();
     let comp_crst = root.compliance();
     let dir_crst = data_dir.clone();
+    let ns_crst = root.namespace().prefix.clone();
     root.register_host_fn("config.reset", move |req| {
         let domain = req
             .payload
             .get("domain")
             .and_then(Value::as_str)
-            .map(str::trim)
             .unwrap_or("");
-        let ptr = if domain.is_empty() || domain == "/" {
+        let trimmed = domain.trim().trim_matches('/');
+        let ptr = if trimmed.is_empty() {
             "/".to_string()
-        } else if domain.starts_with('/') {
-            domain.to_string()
         } else {
-            format!("/{domain}")
+            format!("/{trimmed}")
         };
         if let Err(err) = comp_crst.check_write_pointer(&ptr) {
             comp_crst.record_audit("config.reset", &ptr, err.error_code(), "L2");
@@ -997,10 +1056,41 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
                     "cannot reset root config while GPO policies are locked",
                 ));
             }
-            let _ = cfg_crst.replace_root(json!({}), "config.reset");
+            let _ = cfg_crst.reset();
+        } else if ptr == "/search" {
+            let preserved_token = cfg_crst
+                .get_value("/search/pipeToken")
+                .and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+            let next_search = match preserved_token {
+                Some(tok) => json!({ "pipeToken": tok }),
+                None => json!({}),
+            };
+            let _ = cfg_crst.set_value(&ptr, next_search);
+        } else if ptr == "/search/pipeToken" {
+            let preserved_token = cfg_crst
+                .get_value("/search/pipeToken")
+                .and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+            if preserved_token.is_none() {
+                let _ = cfg_crst.set_value(&ptr, json!(""));
+            }
         } else {
             let _ = cfg_crst.set_value(&ptr, json!({}));
         }
+        // 重置全局或常规设置时同步清除 OS 开机自启项，杜绝 UI 显示关闭但系统仍自启的假状态
+        if (ptr == "/" || ptr == "/general")
+            && let Ok(exe_path) = std::env::current_exe()
+        {
+            let _ = crate::autostart_manager::apply_autostart(
+                false,
+                &exe_path,
+                &ns_crst,
+                false,
+                false,
+                false,
+                None,
+            );
+        }
+        sync_crst.on_config_key_changed(t3k_config::constants::WILDCARD_NOTIFICATION_KEY);
         sync_crst.flush_pending();
         comp_crst.record_audit("config.reset", &ptr, "ok", "L2");
         Ok(json!({
@@ -1226,6 +1316,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             "file_locksmith" => {
                 let _ = cfg_plug.set_value("/general/shellMenuLocksmithEnabled", json!(enabled));
                 let _ = cfg_plug.set_value("/fileLocksmith/enabled", json!(enabled));
+                sync_plug.on_config_key_changed("/general/shellMenuLocksmithEnabled");
                 sync_plug.on_config_key_changed("/fileLocksmith/enabled");
                 let _ = super::shell_menu_ops::sync_shell_integration_from_config(
                     &cfg_plug, &ns_plug, false,
@@ -1689,10 +1780,18 @@ mod tests {
     use t3k_isolation::RuntimeNamespace;
 
     fn make_sys_test_root(tag: &str) -> HostCompositionRoot {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SYS_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SYS_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let mut ns = RuntimeNamespace::from_lookup(|_| None);
-        ns.prefix = format!("T3kSysOps_{tag}_{}", std::process::id());
+        ns.prefix = format!("T3kSysOps_{tag}_{}_{}_{}", std::process::id(), nanos, seq);
         ns.allow_scm_service = false;
         let data_dir = std::env::temp_dir().join(&ns.prefix);
+        let _ = std::fs::remove_dir_all(&data_dir);
         HostCompositionRoot::bootstrap(crate::composition::HostBootConfig::for_probe(ns, data_dir))
             .expect("bootstrap")
     }
@@ -1780,5 +1879,193 @@ mod tests {
                 .resident_pid(crate::managed_registry::ResidentRole::SearchService)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn config_import_accepts_pre_parsed_config_object_without_path_reread() {
+        let root = make_sys_test_root("CfgImportObj");
+        let resp = root.dispatch_rpc(RpcRequest {
+            method: "config.import".to_string(),
+            trace_id: "ci-obj-1".to_string(),
+            payload: json!({
+                "config": {
+                    "general": {
+                        "language": "ja-JP"
+                    }
+                }
+            }),
+        });
+        assert!(resp.ok, "config.import failed: {:?}", resp);
+        assert_eq!(resp.data.unwrap()["success"], json!(true));
+        assert_eq!(root.config().get_value("/general/language"), Some(json!("ja-JP")));
+    }
+
+    #[test]
+    fn config_reset_preserves_search_pipe_token_and_notifies_wildcard() {
+        let root = make_sys_test_root("CfgResetToken");
+        root.config()
+            .set_value("/search/pipeToken", json!("t3k-secret-pipe-token"))
+            .unwrap();
+        root.config()
+            .set_value("/search/maxResults", json!(42))
+            .unwrap();
+        root.config()
+            .set_value("/general/language", json!("fr-FR"))
+            .unwrap();
+
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let obs_ref = std::sync::Arc::clone(&observed);
+        let _sub = root.config().on_change(move |key| {
+            obs_ref.lock().unwrap().push(key.to_string());
+        });
+
+        // 1. Reset /search preserves /search/pipeToken while clearing other /search keys
+        let rst_search = root.dispatch_rpc(RpcRequest {
+            method: "config.reset".to_string(),
+            trace_id: "cr-s-1".to_string(),
+            payload: json!({ "domain": "search" }),
+        });
+        assert!(rst_search.ok, "{rst_search:?}");
+        assert_eq!(
+            root.config().get_value("/search/pipeToken"),
+            Some(json!("t3k-secret-pipe-token"))
+        );
+        assert_eq!(root.config().get_value("/search/maxResults"), None);
+
+        // 1b. Reset "/search/" (trailing slash) normalizes to "/search", avoids creating "" key, and preserves pipeToken
+        root.config()
+            .set_value("/search/maxResults", json!(88))
+            .unwrap();
+        let rst_search_slash = root.dispatch_rpc(RpcRequest {
+            method: "config.reset".to_string(),
+            trace_id: "cr-s-slash".to_string(),
+            payload: json!({ "domain": "/search/" }),
+        });
+        assert!(rst_search_slash.ok, "{rst_search_slash:?}");
+        assert_eq!(rst_search_slash.data.unwrap()["pointer"], json!("/search"));
+        assert_eq!(
+            root.config().get_value("/search/pipeToken"),
+            Some(json!("t3k-secret-pipe-token"))
+        );
+        assert_eq!(root.config().get_value("/search/maxResults"), None);
+        assert_eq!(
+            root.config()
+                .get_value("/search")
+                .and_then(|v| v.as_object().and_then(|m| m.get("")).cloned()),
+            None
+        );
+
+        // 1c. Direct reset on "/search/pipeToken" or "search/pipeToken/" never erases non-empty pipeToken
+        for direct in ["/search/pipeToken", "search/pipeToken/"] {
+            let rst_tok = root.dispatch_rpc(RpcRequest {
+                method: "config.reset".to_string(),
+                trace_id: "cr-tok-direct".to_string(),
+                payload: json!({ "domain": direct }),
+            });
+            assert!(rst_tok.ok, "{rst_tok:?}");
+            assert_eq!(
+                root.config().get_value("/search/pipeToken"),
+                Some(json!("t3k-secret-pipe-token"))
+            );
+        }
+
+        // 2. Reset "/" preserves /search/pipeToken and notifies "*"
+        let rst_root = root.dispatch_rpc(RpcRequest {
+            method: "config.reset".to_string(),
+            trace_id: "cr-r-1".to_string(),
+            payload: json!({ "domain": "/" }),
+        });
+        assert!(rst_root.ok, "{rst_root:?}");
+        assert_eq!(
+            root.config().get_value("/search/pipeToken"),
+            Some(json!("t3k-secret-pipe-token"))
+        );
+        assert!(
+            observed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|k| k == t3k_config::constants::WILDCARD_NOTIFICATION_KEY)
+        );
+    }
+
+    #[test]
+    fn plugins_set_enabled_file_locksmith_syncs_plugin_and_shell_menu_keys() {
+        let root = make_sys_test_root("PluginLocksmithSync");
+        let off = root.dispatch_rpc(RpcRequest {
+            method: "plugins.setEnabled".to_string(),
+            trace_id: "fl-1".to_string(),
+            payload: json!({ "id": "file_locksmith", "enabled": false }),
+        });
+        assert!(off.ok, "{off:?}");
+        assert_eq!(root.config().get_value("/plugins/file_locksmith/enabled"), Some(json!(false)));
+        assert_eq!(root.config().get_value("/general/shellMenuLocksmithEnabled"), Some(json!(false)));
+        assert_eq!(root.config().get_value("/fileLocksmith/enabled"), Some(json!(false)));
+    }
+
+    #[test]
+    fn config_reset_root_and_search_persist_pipe_token_across_reopen() {
+        let dir = std::env::temp_dir().join(format!("t3k_sys_reset_reopen_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+
+        let mut ns = t3k_isolation::RuntimeNamespace::from_lookup(|_| None);
+        ns.prefix = format!("T3kSysResetReopen_{}", std::process::id());
+        ns.allow_scm_service = false;
+
+        {
+            let root = crate::composition::HostCompositionRoot::bootstrap(
+                crate::composition::HostBootConfig {
+                    namespace: ns,
+                    data_dir: dir.clone(),
+                    bin_dir: dir.clone(),
+                    probe_mode: false,
+                },
+            )
+            .expect("bootstrap non-probe root");
+            root.config()
+                .set_value("/search/pipeToken", json!("persist-tok-987654"))
+                .unwrap();
+            root.config()
+                .set_value("/search/maxResults", json!(88))
+                .unwrap();
+            root.config()
+                .set_value("/general/theme", json!("dark"))
+                .unwrap();
+            root.coordinator().flush_persisted_config_now();
+
+            // 1. 重置 /search 后 /search/pipeToken 保留、/search/maxResults 清除并持久落盘
+            let r_search = root.dispatch_rpc(RpcRequest {
+                method: "config.reset".to_string(),
+                trace_id: "cr-reopen-s".to_string(),
+                payload: json!({ "domain": "/search" }),
+            });
+            assert!(r_search.ok, "{r_search:?}");
+            assert_eq!(
+                root.config().get_value("/search/pipeToken"),
+                Some(json!("persist-tok-987654"))
+            );
+            assert_eq!(root.config().get_value("/search/maxResults"), None);
+
+            // 2. 重置 "/" 后 /search/pipeToken 保留、/general/theme 清除并持久落盘
+            let r_root = root.dispatch_rpc(RpcRequest {
+                method: "config.reset".to_string(),
+                trace_id: "cr-reopen-r".to_string(),
+                payload: json!({ "domain": "/" }),
+            });
+            assert!(r_root.ok, "{r_root:?}");
+            root.coordinator().flush_persisted_config_now();
+            root.coordinator().shutdown_and_flush(false);
+        }
+
+        let (reopened, _) = t3k_config::PersistedConfigManager::open(&dir.join("config")).unwrap();
+        assert_eq!(
+            reopened.store().get_value("/search/pipeToken"),
+            Some(json!("persist-tok-987654"))
+        );
+        assert_eq!(reopened.store().get_value("/search/maxResults"), None);
+        assert_eq!(reopened.store().get_value("/general/theme"), None);
+        reopened.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

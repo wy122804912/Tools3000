@@ -7,7 +7,7 @@
 //!      `AllowSetForegroundWindow`（`preserveFocus=true` 绝不抢焦）；
 //!    - 支持 P1 <-> P2 / P1 <-> P3 OVERLAPPED 双管会话管理与 P3 异常退出 `<= 50ms` 立即重建信号；
 //! 2. `EphemeralWorker`（`Tools3000_Worker.exe` 9 模式 + `Tools3000_Service.exe --ifilter-worker`）：
-//!    - 强制纳入 `t3k_ipc::JobObjectGuard` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)；
+//!    - 强制纳入 `crate::window_manager_ctrl::lifecycle::JobObjectGuard` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)；
 //!    - 连续崩溃触发熔断器，**绝不无脑自动重启**；
 //!    - 拉起 `shell-dialog` / `shell-menu` 时立即二次调用 `AllowSetForegroundWindow(worker_pid)`；
 //! 3. `ElevatedSuccessor`：便携态提权/降权继任者实例交接。
@@ -22,6 +22,7 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,8 +30,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use t3k_ipc::{
     DuplexPipeHostSession, DuplexPipeNames, FrameLimit, HostEnvelope, InboundHostCallback,
-    InboundHostRpcInterceptor, JobObjectGuard, MessageBridge, OutboundPriority,
+    InboundHostRpcInterceptor, MessageBridge, OutboundPriority,
 };
+use crate::window_manager_ctrl::lifecycle::JobObjectGuard;
 use t3k_isolation::{
     RuntimeNamespace, build_medium_il_demoted_token, probe_current_process_privilege,
     probe_current_session_identity,
@@ -65,12 +67,12 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-pub(crate) const EXE_HOST_CORE: &str = "Tools3000.exe";
-const EXE_GPUI_HOST: &str = "Tools3000_GpuiHost.exe";
-const EXE_OVERLAY_HOST: &str = "Tools3000_Overlay.exe";
-const EXE_WORKER: &str = "Tools3000_Worker.exe";
-const EXE_SEARCH_SERVICE: &str = "Tools3000_Service.exe";
-pub(crate) const EXE_VIEWER: &str = "Tools3000_Picasa_Viewer.exe";
+pub(crate) const EXE_HOST_CORE: &str = crate::constants::EXE_HOST_CORE;
+const EXE_GPUI_HOST: &str = crate::constants::EXE_GPUI_HOST;
+const EXE_OVERLAY_HOST: &str = crate::constants::EXE_OVERLAY_HOST;
+const EXE_WORKER: &str = crate::constants::EXE_WORKER;
+const EXE_SEARCH_SERVICE: &str = crate::constants::EXE_SEARCH_SERVICE;
+pub(crate) const EXE_VIEWER: &str = crate::constants::EXE_VIEWER;
 
 const EPHEMERAL_BREAKER_WINDOW_MS: u64 = 60_000;
 const EPHEMERAL_BREAKER_MAX_FAILURES: usize = 2;
@@ -476,12 +478,22 @@ impl ManagedProcessBackend for Win32ManagedProcessBackend {
         if pid == 0 {
             return false;
         }
-        let ok = if let Ok(h) = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+        let ok = if let Ok(h) =
+            unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) }
+        {
             let res = unsafe { TerminateProcess(h, 1).is_ok() };
+            let exited = if res {
+                unsafe { WaitForSingleObject(h, 1500) == WAIT_OBJECT_0 }
+            } else {
+                unsafe { WaitForSingleObject(h, 0) == WAIT_OBJECT_0 }
+            };
+            if res && !exited {
+                t3k_warn!("TerminateProcess 后等待子进程退出内核表超时 (1500ms): pid={pid}");
+            }
             unsafe {
                 let _ = CloseHandle(h);
             }
-            res
+            res || exited
         } else {
             false
         };
@@ -774,6 +786,8 @@ struct RegistryInner {
 pub struct ManagedChildRegistry {
     backend: Arc<dyn ManagedProcessBackend>,
     inner: Mutex<RegistryInner>,
+    shutting_down: AtomicBool,
+    search_wake_inflight: AtomicBool,
     gpui_launch_gate: Mutex<()>,
     overlay_launch_gate: Mutex<()>,
     search_launch_gate: Mutex<()>,
@@ -823,7 +837,83 @@ impl ManagedChildRegistry {
             gpui_launch_gate: Mutex::new(()),
             overlay_launch_gate: Mutex::new(()),
             search_launch_gate: Mutex::new(()),
+            shutting_down: AtomicBool::new(false),
+            search_wake_inflight: AtomicBool::new(false),
         }
+    }
+
+    /// 非阻塞按需唤醒搜索服务（严守 `DEMAND_START` 红线，合并并发唤醒，避免首呼搜索窗阻塞 1s 等待 SCM）。
+    pub fn ensure_search_service_async(
+        self: &Arc<Self>,
+        trigger: SearchLifecycleTrigger,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("registry is shutting down".to_string());
+        }
+        let (ns_allow, force_portable, cached_pid) = {
+            let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                g.namespace.allow_scm_service,
+                g.force_portable_search_service,
+                g.residents.get(&ResidentRole::SearchService).and_then(|s| s.pid),
+            )
+        };
+        let decision = evaluate_demand_start_guard(
+            trigger,
+            "user_query",
+            false,
+            &ViewportFilterOptions::default(),
+            ns_allow || force_portable,
+        );
+        if !decision.allow_start_service {
+            return Err(format!(
+                "DEMAND_START 拦截非显式搜索触发启动 Tools3000_Service.exe: {}",
+                decision.reason
+            ));
+        }
+        if let Some(pid) = cached_pid
+            && self.backend.is_pid_alive(pid)
+        {
+            return Ok(());
+        }
+        if self
+            .search_wake_inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let this = Arc::clone(self);
+        if let Err(err) = std::thread::Builder::new()
+            .name("t3k-search-wake".to_string())
+            .spawn(move || {
+                struct InflightReset<'a>(&'a AtomicBool);
+                impl Drop for InflightReset<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = InflightReset(&this.search_wake_inflight);
+                let _ = this.ensure_resident(
+                    ResidentRole::SearchService,
+                    None,
+                    Some(trigger),
+                    true,
+                    now_ms,
+                );
+            })
+        {
+            self.search_wake_inflight.store(false, Ordering::Release);
+            return Err(format!("spawn search wake thread failed: {err}"));
+        }
+        Ok(())
+    }
+
+    /// 查询注册表是否已进入停机回收阶段。
+    #[inline]
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
     }
 
     fn launch_gate(&self, role: ResidentRole) -> &Mutex<()> {
@@ -914,15 +1004,19 @@ impl ManagedChildRegistry {
         now_ms: u64,
     ) -> Result<u32, String> {
         let _launch_guard = self.launch_gate(role).lock().unwrap_or_else(|p| p.into_inner());
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("registry is shutting down".to_string());
+        }
 
         if role == ResidentRole::SearchService {
             let trig = search_trigger.unwrap_or(SearchLifecycleTrigger::AppStartup);
-            let (ns_allow, force_portable, is_prod_ns) = {
+            let (ns_allow, force_portable, is_prod_ns, cached_pid) = {
                 let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 (
                     g.namespace.allow_scm_service,
                     g.force_portable_search_service,
                     g.namespace.prefix == t3k_isolation::constants::PROD_NAMESPACE_PREFIX,
+                    g.residents.get(&ResidentRole::SearchService).and_then(|s| s.pid),
                 )
             };
             let decision = evaluate_demand_start_guard(
@@ -938,19 +1032,34 @@ impl ManagedChildRegistry {
                     decision.reason
                 ));
             }
+            if let Some(pid) = cached_pid
+                && self.backend.is_pid_alive(pid)
+            {
+                return Ok(pid);
+            }
             // 标准安装版优先经 Windows SCM 唤醒 LocalSystem `Tools3000_SearchService`，
-            // 秒级直读 NTFS MFT 与 ProgramData DB，彻底避免普通权限退化全盘暴力遍历！
+            // 并立即将真实 SCM PID 缓存至 residents 表，后续显式搜索 0ms 命中！
             if ns_allow
                 && !force_portable
                 && is_prod_ns
                 && let Some(scm_pid) = self.backend.try_start_installed_scm_search_service()
             {
+                let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if !self.shutting_down.load(Ordering::Acquire) {
+                    let entry = g.residents.entry(ResidentRole::SearchService).or_default();
+                    entry.pid = Some(scm_pid);
+                    entry.connected_since_ms = now_ms.max(1);
+                    entry.launch_count = entry.launch_count.saturating_add(1);
+                }
                 return Ok(scm_pid);
             }
         }
 
         let (req, pipe_names_opt, inbound_opt, rpc_intercept_opt, pending_rpcs) = {
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if self.shutting_down.load(Ordering::Acquire) {
+                return Err("registry is shutting down".to_string());
+            }
             g.manually_stopped_residents.remove(&role);
             if let Some(st) = g.residents.get(&role)
                 && let Some(pid) = st.pid
@@ -1117,8 +1226,25 @@ impl ManagedChildRegistry {
 
         let has_pipe = pipe_session.is_some();
         let outcome = self.backend.spawn(&req)?;
+        if self.shutting_down.load(Ordering::Acquire) {
+            if let Some(sess) = pipe_session {
+                let _ = sess.send_envelope(&HostEnvelope::shutdown(), OutboundPriority::ControlHigh);
+                sess.stop();
+            }
+            let _ = self.backend.terminate_pid(outcome.pid);
+            return Err("registry is shutting down".to_string());
+        }
         let spawn_listener = {
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if self.shutting_down.load(Ordering::Acquire) {
+                drop(g);
+                if let Some(sess) = pipe_session {
+                    let _ = sess.send_envelope(&HostEnvelope::shutdown(), OutboundPriority::ControlHigh);
+                    sess.stop();
+                }
+                let _ = self.backend.terminate_pid(outcome.pid);
+                return Err("registry is shutting down".to_string());
+            }
             let entry = g.residents.entry(role).or_default();
             entry.pid = Some(outcome.pid);
             entry.connected_since_ms = now_ms.max(1);
@@ -1138,7 +1264,7 @@ impl ManagedChildRegistry {
             let wait_res = wait_for_resident_pipe_handshake(
                 sig,
                 Duration::from_millis(GPUI_PIPE_HANDSHAKE_TIMEOUT_MS),
-                || self.backend.is_pid_alive(outcome.pid),
+                || !self.shutting_down.load(Ordering::Acquire) && self.backend.is_pid_alive(outcome.pid),
                 || {
                     self.inner
                         .lock()
@@ -1148,6 +1274,23 @@ impl ManagedChildRegistry {
                         .is_some_and(DuplexPipeHostSession::is_running)
                 },
             );
+            if self.shutting_down.load(Ordering::Acquire) {
+                let sess_opt = {
+                    let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(st) = g.residents.get_mut(&role)
+                        && st.pid == Some(outcome.pid)
+                    {
+                        st.pid = None;
+                    }
+                    g.resident_pipes.remove(&role)
+                };
+                if let Some(sess) = sess_opt {
+                    let _ = sess.send_envelope(&HostEnvelope::shutdown(), OutboundPriority::ControlHigh);
+                    sess.stop();
+                }
+                let _ = self.backend.terminate_pid(outcome.pid);
+                return Err("registry is shutting down".to_string());
+            }
             if let Err(reason) = wait_res {
                 t3k_warn!(
                     "{:?} (pid={}) 双工管道就绪等待未常规收敛: {reason}",
@@ -1288,6 +1431,34 @@ impl ManagedChildRegistry {
         } else {
             false
         }
+    }
+
+    /// 终结并回收实锤假死的常驻宿主：
+    /// 1. 持短锁校验 `residents[role].pid == Some(expected_pid)`，清空 `pid` 与 `connected_since_ms`
+    ///    （保留 `last_recovery_ms` 15s 冷却戳，且严禁写入 `manually_stopped_residents`）；
+    /// 2. 摘出并解锁后向旧双工管道发送 `shutdown` 并停止会话；
+    /// 3. 解锁调用 `backend.terminate_pid(expected_pid)` 真实终结旧假死进程，确保后续 `ensure_resident` 自动重拉。
+    pub fn terminate_hung_resident(&self, role: ResidentRole, expected_pid: u32) -> bool {
+        if expected_pid == 0 {
+            return false;
+        }
+        let sess_opt = {
+            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(st) = g.residents.get_mut(&role) else {
+                return false;
+            };
+            if st.pid != Some(expected_pid) {
+                return false;
+            }
+            st.pid = None;
+            st.connected_since_ms = 0;
+            g.resident_pipes.remove(&role)
+        };
+        if let Some(sess) = sess_opt {
+            let _ = sess.send_envelope(&HostEnvelope::shutdown(), OutboundPriority::ControlHigh);
+            sess.stop();
+        }
+        self.backend.terminate_pid(expected_pid)
     }
 
     /// 为指定常驻宿主复制一份用于内核退出监听的进程 `HANDLE`（调用方负责 `CloseHandle`）。
@@ -1525,6 +1696,7 @@ impl ManagedChildRegistry {
 
     /// 停机回收所有由 P1 直接托管的 UI 与短命子进程（严守 `DEMAND_START`，绝不停止独立 SearchService）。
     pub fn shutdown_all(&self) {
+        self.shutting_down.store(true, Ordering::Release);
         let (pids, pipes) = {
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             g.manually_stopped_residents.insert(ResidentRole::GpuiHost);
@@ -1954,5 +2126,230 @@ mod tests {
         let pids: Vec<u32> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         assert!(pids.windows(2).all(|w| w[0] == w[1]));
         assert_eq!(backend.spawns.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn shutdown_all_blocks_new_ensure_resident_and_terminates_concurrent_spawn() {
+        struct RaceBackend {
+            next_pid: AtomicU32,
+            terminated: Mutex<Vec<u32>>,
+            on_spawn: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        }
+        impl ManagedProcessBackend for RaceBackend {
+            fn is_current_process_elevated(&self) -> bool {
+                false
+            }
+            fn spawn(&self, _req: &ManagedSpawnRequest) -> Result<ManagedSpawnOutcome, String> {
+                let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
+                if let Some(hook) = self.on_spawn.lock().unwrap().take() {
+                    hook();
+                }
+                Ok(ManagedSpawnOutcome {
+                    pid,
+                    launched_demoted_medium_il: false,
+                    bound_to_job_object: false,
+                    foreground_granted: false,
+                })
+            }
+            fn is_pid_alive(&self, _pid: u32) -> bool {
+                true
+            }
+            fn terminate_pid(&self, pid: u32) -> bool {
+                self.terminated.lock().unwrap().push(pid);
+                true
+            }
+            fn allow_set_foreground(&self, _pid: u32) -> bool {
+                true
+            }
+        }
+
+        // 1. 并发在 backend.spawn 返回前触发 shutdown_all：必须立刻 terminate_pid 并发子进程并报错拒绝入表
+        let mut ns = RuntimeNamespace::from_lookup(|_| None);
+        ns.prefix = "T3kShutdownRace".to_string();
+        ns.allow_scm_service = false;
+        let backend = Arc::new(RaceBackend {
+            next_pid: AtomicU32::new(8100),
+            terminated: Mutex::new(Vec::new()),
+            on_spawn: Mutex::new(None),
+        });
+        let reg = Arc::new(ManagedChildRegistry::with_backend(
+            ns,
+            PathBuf::from(r"C:\bin"),
+            PathBuf::from(r"C:\data"),
+            backend.clone(),
+        ));
+        let reg_hook = Arc::clone(&reg);
+        *backend.on_spawn.lock().unwrap() = Some(Box::new(move || {
+            reg_hook.shutdown_all();
+        }));
+
+        let err = reg
+            .ensure_resident(ResidentRole::GpuiHost, None, None, true, 1000)
+            .unwrap_err();
+        assert_eq!(err, "registry is shutting down");
+        assert_eq!(*backend.terminated.lock().unwrap(), vec![8100]);
+        assert_eq!(reg.resident_pid(ResidentRole::GpuiHost), None);
+
+        // 2. shutdown_all 后再次 ensure_resident 直接短路失败，不再调用 spawn
+        let err2 = reg
+            .ensure_resident(ResidentRole::OverlayHost, None, None, true, 1100)
+            .unwrap_err();
+        assert_eq!(err2, "registry is shutting down");
+        assert_eq!(backend.next_pid.load(Ordering::Relaxed), 8101);
+    }
+
+    #[test]
+    fn win32_backend_terminate_pid_waits_for_kernel_process_exit() {
+        let cmd_path = PathBuf::from(r"C:\Windows\System32\cmd.exe");
+        if !cmd_path.is_file() {
+            return;
+        }
+        let backend = Win32ManagedProcessBackend::new();
+        let req = ManagedSpawnRequest {
+            semantics: ChildSemanticsClass::EphemeralWorker,
+            executable: cmd_path,
+            args: vec![
+                "/c".to_string(),
+                "ping".to_string(),
+                "-n".to_string(),
+                "10".to_string(),
+                "127.0.0.1".to_string(),
+            ],
+            env_vars: Vec::new(),
+            require_medium_il_demotion: false,
+            attach_job_object: true,
+            grant_foreground_to_child: false,
+        };
+        let out = backend.spawn(&req).unwrap();
+        assert!(backend.is_pid_alive(out.pid));
+        assert!(backend.terminate_pid(out.pid));
+        assert!(!backend.is_pid_alive(out.pid));
+        assert!(
+            !backend
+                .tracked_handles
+                .lock()
+                .unwrap()
+                .contains_key(&out.pid)
+        );
+    }
+
+    #[test]
+    fn terminate_hung_resident_kills_old_pid_clears_pipe_preserves_cooldown_and_respawns() {
+        let mut ns = RuntimeNamespace::from_lookup(|_| None);
+        ns.prefix = format!("T3kHungRec_{}", std::process::id());
+        ns.allow_scm_service = false;
+        let backend = Arc::new(MockManagedBackend::new(false));
+        let reg = ManagedChildRegistry::with_backend(
+            ns,
+            PathBuf::from(r"C:\bin"),
+            PathBuf::from(r"C:\data"),
+            backend.clone(),
+        );
+
+        let bridge = Arc::new(MessageBridge::new());
+        let pid1 = reg
+            .ensure_resident(ResidentRole::GpuiHost, Some(Arc::clone(&bridge)), None, true, 1_000)
+            .unwrap();
+        assert_eq!(reg.resident_pid(ResidentRole::GpuiHost), Some(pid1));
+        assert!(
+            reg.inner
+                .lock()
+                .unwrap()
+                .resident_pipes
+                .contains_key(&ResidentRole::GpuiHost)
+        );
+
+        // 1. expected_pid 不匹配时绝不误杀也绝不清空当前活跃槽位
+        assert!(!reg.terminate_hung_resident(ResidentRole::GpuiHost, pid1 + 77));
+        assert_eq!(reg.resident_pid(ResidentRole::GpuiHost), Some(pid1));
+        assert!(backend.terminated.lock().unwrap().is_empty());
+
+        // 2. 度过 3000ms 启动宽限期后评估假死回收记录 15s 冷却戳，再真实终结旧 PID 并释放旧管道
+        let reclaim_pid = reg
+            .evaluate_resident_hung_recovery(ResidentRole::GpuiHost, 10_000)
+            .expect("should allow hung recovery after startup grace");
+        assert_eq!(reclaim_pid, pid1);
+        assert!(reg.terminate_hung_resident(ResidentRole::GpuiHost, reclaim_pid));
+        assert_eq!(reg.resident_pid(ResidentRole::GpuiHost), None);
+        assert_eq!(*backend.terminated.lock().unwrap(), vec![pid1]);
+        assert!(
+            !reg.inner
+                .lock()
+                .unwrap()
+                .resident_pipes
+                .contains_key(&ResidentRole::GpuiHost)
+        );
+
+        // 3. 紧接着调用 ensure_resident 必须真实拉起新实例 pid2 != pid1（绝不能返回已假死的 pid1）
+        let pid2 = reg
+            .ensure_resident(ResidentRole::GpuiHost, Some(Arc::clone(&bridge)), None, false, 12_000)
+            .unwrap();
+        assert_ne!(pid2, pid1);
+        assert_eq!(reg.resident_pid(ResidentRole::GpuiHost), Some(pid2));
+
+        // 4. last_recovery_ms 冷却戳必须被保留：距离 10_000ms 未满 15_000ms 时节流拦截，满 15_000ms 后才放行
+        assert_eq!(
+            reg.evaluate_resident_hung_recovery(ResidentRole::GpuiHost, 16_000),
+            None
+        );
+        assert_eq!(
+            reg.evaluate_resident_hung_recovery(ResidentRole::GpuiHost, 25_000),
+            Some(pid2)
+        );
+
+        // 5. terminate_hung_resident 绝不标记 manually_stopped_residents（OverlayHost 重建后仍保持自愈语义）
+        let ov_pid = reg
+            .ensure_resident(ResidentRole::OverlayHost, Some(Arc::clone(&bridge)), None, true, 26_000)
+            .unwrap();
+        assert!(reg.terminate_hung_resident(ResidentRole::OverlayHost, ov_pid));
+        let ov_pid2 = reg
+            .ensure_resident(ResidentRole::OverlayHost, Some(bridge), None, true, 26_500)
+            .unwrap();
+        assert_ne!(ov_pid2, ov_pid);
+        assert_eq!(
+            reg.on_resident_unexpected_exit(ResidentRole::OverlayHost, true, 27_000),
+            ResidentExitAction::ImmediateRebuildRequired {
+                role: ResidentRole::OverlayHost
+            }
+        );
+
+        reg.shutdown_all();
+    }
+
+    #[test]
+    fn ensure_search_service_async_enforces_demand_start_and_caches_pid() {
+        let mut ns = RuntimeNamespace::from_lookup(|_| None);
+        ns.prefix = format!("T3kSearchAsync_{}", std::process::id());
+        ns.allow_scm_service = false;
+        let backend = Arc::new(MockManagedBackend::new(false));
+        let reg = Arc::new(ManagedChildRegistry::with_backend(
+            ns,
+            PathBuf::from(r"C:\bin"),
+            PathBuf::from(r"C:\data"),
+            backend,
+        ));
+        reg.set_force_portable_search_service(true);
+
+        // 非显式触发必须被 DEMAND_START 同步拦截且不派生线程
+        assert!(
+            reg.ensure_search_service_async(SearchLifecycleTrigger::AppStartup, 1_000)
+                .is_err()
+        );
+        assert!(reg.resident_pid(ResidentRole::SearchService).is_none());
+
+        // 显式触发异步唤醒后缓存真实 PID
+        reg.ensure_search_service_async(SearchLifecycleTrigger::ExplicitUserQuery, 2_000)
+            .expect("explicit query must wake search service asynchronously");
+        for _ in 0..50 {
+            if reg.resident_pid(ResidentRole::SearchService).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid = reg
+            .resident_pid(ResidentRole::SearchService)
+            .expect("search service pid must be cached");
+        assert!(pid >= 5000);
+        reg.shutdown_all();
     }
 }

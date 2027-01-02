@@ -8,6 +8,7 @@ members = [
     "crates/t3k-clipboard-ui-core",
     "crates/t3k-logging",
     "crates/t3k-system",
+    "crates/t3k-color",
     "crates/t3k-config",
     "crates/t3k-i18n",
     "crates/t3k-hooks",
@@ -53,7 +54,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.7.25"
+version = "1.7.26"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-only"
@@ -61,7 +62,10 @@ license = "GPL-3.0-only"
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-# 微软官方 2026 最新 windows-rs 0.101.0 模块化生态（全仓 24 个 crate 统一收口）
+fast_image_resize = "6"
+png = "0.17"
+t3k-color = { path = "crates/t3k-color" }
+# 微软官方 2026 最新 windows-rs 0.101.0 模块化生态（纯 Rust 2024 · 全仓 50 个 Workspace Crate 统一收口）
 windows = "0.101.0"
 windows-core = "0.101.0"
 windows-version = "0.101.0"
@@ -75,9 +79,9 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
-# 全仓统一 Release 策略：
+# 全仓统一 Release 策略（纯 Rust 2024 · 50 个 Workspace Crate · 7 个原生可执行产物 · 16 重静态门禁）：
 # - 统一 panic = "unwind" 以 100% 守护 GPUI 与原生子进程 FFI catch_unwind 契约；
-# - 全部 13 个 crate 100% 共享仓库根唯一 target/release/ 缓存（绝不新增额外 profile 目录占磁盘）；
+# - 全部 50 个 Workspace Crate 100% 共享仓库根唯一 target/release/ 缓存（绝不新增额外 profile 目录占磁盘）；
 # - 默认本地开发/试跑关闭 ThinLTO 并开启增量编译（GPUI 增量重编从 ~5min 直降至 ~20s）；
 # - 云端正式发版 (.github/workflows/release.yml) 与本地正式直发显式注入
 #   CARGO_PROFILE_RELEASE_LTO=thin + CARGO_PROFILE_RELEASE_INCREMENTAL=false，确保对外正式版保持极致紧凑体量。
@@ -97,3 +101,39 @@ opt-level = 3
 
 [profile.release.package.tools3000_content_rs]
 opt-level = 3
+
+# 视觉/像素计算热点 crate 与核心 SIMD/FFT/矢量光栅底座显式启用 opt-level = 3，
+# 解锁 LLVM 自动循环向量化与展开（保持 UI 壳为 opt-level = "s" 兼顾安装包体量）
+[profile.release.package.t3k-graphics]
+opt-level = 3
+
+[profile.release.package.t3k-capture-scroll]
+opt-level = 3
+
+[profile.release.package.t3k-capture-markup]
+opt-level = 3
+
+[profile.release.package.t3k-capture-pin]
+opt-level = 3
+
+[profile.release.package.t3k-capture-record]
+opt-level = 3
+
+[profile.release.package.t3k-ocr]
+opt-level = 3
+
+[profile.release.package.t3k-media-worker]
+opt-level = 3
+
+[profile.release.package.fast_image_resize]
+opt-level = 3
+
+[profile.release.package.rustfft]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.tools3000_cli]
+opt-level = "z"
+codegen-units = 1

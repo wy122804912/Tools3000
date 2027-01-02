@@ -1586,8 +1586,18 @@ impl TodoAppView {
         let vid = view_id.to_string();
         let queue = self.async_outcomes.clone();
         call_rpc("todo", "todo.browseThemeImage", json!({}), move |val| {
+            let canceled = val
+                .get("canceled")
+                .or_else(|| val.get("cancelled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if canceled {
+                return;
+            }
             let path = val
-                .get("path")
+                .get("selectedPath")
+                .or_else(|| val.get("path"))
+                .or_else(|| val.get("filePath"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1846,7 +1856,8 @@ impl TodoAppView {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let path = val
-                .get("path")
+                .get("selectedPath")
+                .or_else(|| val.get("path"))
                 .or_else(|| val.get("filePath"))
                 .and_then(Value::as_str)
                 .map(str::trim)

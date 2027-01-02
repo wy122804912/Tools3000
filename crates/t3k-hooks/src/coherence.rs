@@ -11,7 +11,9 @@ use std::ptr::null_mut;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
     OpenFileMappingW, PAGE_READWRITE, UnmapViewOfFile,
@@ -148,6 +150,13 @@ impl SharedInputCoherence {
                 return false;
             };
             if hmap.is_invalid() {
+                return false;
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(hmap);
+                t3k_logging::t3k_warn!(
+                    "[InputCoherence] CreateFileMappingW rejected existing mapping (ERROR_ALREADY_EXISTS) for name={mapping_name}"
+                );
                 return false;
             }
             let view = MapViewOfFile(
@@ -433,6 +442,50 @@ mod tests {
         client.notify_alt_combo_consumed();
         assert!(host.poll_alt_combo_changed(&mut last_seq));
         assert_eq!(last_seq, 1);
+
+        client.shutdown();
+        host.shutdown();
+    }
+
+    #[test]
+    fn ensure_host_created_for_name_rejects_already_existing_mapping_fail_closed() {
+        let pid = unsafe { GetCurrentProcessId() };
+        let name = format!(r"Local\Tools3000_InputCoherence_UT_{pid}_squat_guard");
+        let host1 = SharedInputCoherence::new();
+        let host2 = SharedInputCoherence::new();
+
+        assert!(host1.ensure_host_created_for_name(&name));
+        host1.set_capture_active(true);
+
+        // 同名共享内存已存在时，CreateFileMappingW 命中 ERROR_ALREADY_EXISTS 必须闭环拒收并关闭句柄，
+        // 绝不可覆盖或清零既有宿主映射。
+        assert!(!host2.ensure_host_created_for_name(&name));
+        assert!(host1.is_capture_active());
+
+        host1.shutdown();
+        assert!(host2.ensure_host_created_for_name(&name));
+        host2.shutdown();
+    }
+
+    #[test]
+    fn open_for_name_ignores_stale_error_already_exists_while_host_create_fails_closed() {
+        use windows::Win32::Foundation::SetLastError;
+
+        let pid = unsafe { GetCurrentProcessId() };
+        let name = format!(r"Local\Tools3000_InputCoherence_UT_{pid}_stale_last_error");
+        let host = SharedInputCoherence::new();
+        let squatter = SharedInputCoherence::new();
+        let client = SharedInputCoherence::new();
+
+        assert!(host.ensure_host_created_for_name(&name));
+        // 宿主机已创建同名映射，二次 ensure_host_created_for_name 必须因 ERROR_ALREADY_EXISTS 闭环拒收
+        assert!(!squatter.ensure_host_created_for_name(&name));
+
+        // 即使同线程先前 Win32 调用遗留了 LastError = ERROR_ALREADY_EXISTS，客户端 open_for_name 仍须成功打开
+        unsafe {
+            SetLastError(ERROR_ALREADY_EXISTS);
+        }
+        assert!(client.open_for_name(&name));
 
         client.shutdown();
         host.shutdown();

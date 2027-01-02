@@ -195,7 +195,41 @@ pub fn read_portable_compat_custom_data_dir_txt(exe_dir: &Path) -> Option<PathBu
         return None;
     }
     let p = PathBuf::from(&cleaned);
-    (p.is_absolute() && is_local_drive_subdirectory(&cleaned)).then_some(p)
+    let safe_local = p.is_absolute()
+        && is_local_drive_subdirectory(&cleaned)
+        && !p
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        && !path_contains_reparse_point(&p);
+    safe_local.then_some(p)
+}
+
+fn is_safe_env_data_dir_candidate(
+    cleaned: &str,
+    path: &Path,
+    windows_dir: Option<&Path>,
+) -> bool {
+    if !path.is_absolute()
+        || is_unc_or_device_path(cleaned)
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    if !is_local_drive_subdirectory(cleaned) {
+        return false;
+    }
+    if let Some(w) = windows_dir
+        && is_under_directory_prefix(
+            &normalize_compare_path(cleaned),
+            &normalize_compare_path(&w.to_string_lossy()),
+        )
+    {
+        return false;
+    }
+    !path_contains_reparse_point(path)
 }
 
 /// 4 级优先级数据目录核心解析函数（支持可注入可写校验器，100% 离线确定性单测）。
@@ -206,15 +240,17 @@ pub fn resolve_data_dir_with_probe<F>(
 where
     F: FnMut(&Path) -> bool,
 {
-    // 1. 环境变量最高优先级（`TOOLS3000_DATA_ROOT` -> `TOOLS3000_DATA_DIR`，仅接受绝对路径）
+    // 1. 环境变量最高优先级（`TOOLS3000_DATA_ROOT` -> `TOOLS3000_DATA_DIR`）：
+    //    仅接受绝对本地安全子目录，拒绝 `%SystemRoot%`、重解析点、UNC/设备路径及 `..` 穿越，
+    //    同时保持 `.sandbox` 与单测临时目录正常放行。
     for raw in [&input.env_data_root, &input.env_data_dir]
         .into_iter()
         .flatten()
     {
         let cleaned = trim_path_text(raw);
         if !cleaned.is_empty() {
-            let path = PathBuf::from(cleaned);
-            if path.is_absolute() {
+            let path = PathBuf::from(&cleaned);
+            if is_safe_env_data_dir_candidate(&cleaned, &path, input.windows_dir.as_deref()) {
                 return ResolvedDataDir {
                     path,
                     source: DataDirSource::EnvOverride,
@@ -485,6 +521,48 @@ mod tests {
         );
         assert_eq!(r_sys.source, DataDirSource::DefaultStandard);
         assert!(r_sys.registry_fallback_active);
+
+        let _ = fs::remove_dir_all(&exe_dir);
+    }
+
+    #[test]
+    fn tier1_env_override_rejects_system_root_unc_traversal_and_allows_sandbox_temp() {
+        let exe_dir = unique_dir("env_guard");
+        let default_root = exe_dir.join("LocalAppData");
+        let sandbox_dir = exe_dir.join(".sandbox").join("appdata");
+        fs::create_dir_all(&sandbox_dir).unwrap();
+
+        // 1. 拒绝 %SystemRoot% 子路径
+        let evil_sys = resolve_data_dir_with_probe(
+            &DataDirResolveInput {
+                env_data_root: Some(r"C:\Windows\Temp\evil_root".to_string()),
+                env_data_dir: Some(sandbox_dir.to_string_lossy().to_string()),
+                exe_dir: exe_dir.clone(),
+                default_local_appdata_root: default_root.clone(),
+                namespace_prefix: "Tools3000RustDev".to_string(),
+                registry_data_dir: None,
+                windows_dir: Some(PathBuf::from(r"C:\Windows")),
+            },
+            |_| false,
+        );
+        // DATA_ROOT 被安全拦截后，合法的 DATA_DIR (.sandbox) 仍可安全生效
+        assert_eq!(evil_sys.source, DataDirSource::EnvOverride);
+        assert_eq!(evil_sys.path, sandbox_dir);
+
+        // 2. 拒绝 UNC 共享与 `..` 路径穿越
+        let evil_unc = resolve_data_dir_with_probe(
+            &DataDirResolveInput {
+                env_data_root: Some(r"\\evil-server\share\data".to_string()),
+                env_data_dir: Some(r"C:\Temp\..\Windows\System32".to_string()),
+                exe_dir: exe_dir.clone(),
+                default_local_appdata_root: default_root.clone(),
+                namespace_prefix: "Tools3000RustDev".to_string(),
+                registry_data_dir: None,
+                windows_dir: Some(PathBuf::from(r"C:\Windows")),
+            },
+            |_| false,
+        );
+        assert_eq!(evil_unc.source, DataDirSource::DefaultStandard);
 
         let _ = fs::remove_dir_all(&exe_dir);
     }

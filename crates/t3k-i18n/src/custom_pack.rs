@@ -690,7 +690,17 @@ pub fn read_bounded_custom_pack_file(path: &Path) -> Option<(Vec<u8>, u64, i64)>
     Some((buf, meta.len(), modified_unix))
 }
 
-pub(crate) fn load_custom_pack_meta_from_file(
+/// 已加载的自定义语言包完整快照（元数据 + 扁平化 `ui` 键 + `native` 覆盖键）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedCustomLanguagePack {
+    pub meta: CustomLanguagePackMeta,
+    pub file_path: PathBuf,
+    pub ui_entries: HashMap<String, String>,
+    pub native_entries: HashMap<String, String>,
+}
+
+/// 从指定路径读取并解析自定义语言包元数据（限流 10MB、抗重解析点）。
+pub fn load_custom_pack_meta_from_file(
     path: &Path,
 ) -> Option<(CustomLanguagePackMeta, bool, String)> {
     let (bytes, _, _) = read_bounded_custom_pack_file(path)?;
@@ -704,7 +714,33 @@ pub(crate) fn load_custom_pack_meta_from_file(
     errors.is_empty().then_some(parsed)
 }
 
-pub(crate) fn load_custom_pack_native_entries_from_file(path: &Path) -> HashMap<String, String> {
+fn flatten_ui_entries_recursive(
+    node: &serde_json::Map<String, Value>,
+    prefix: &str,
+    depth: usize,
+    out: &mut HashMap<String, String>,
+) {
+    if depth > MAX_UI_NESTING_DEPTH {
+        return;
+    }
+    for (k, val) in node {
+        let key_path = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
+        match val {
+            Value::Object(child) => flatten_ui_entries_recursive(child, &key_path, depth + 1, out),
+            Value::String(s) if !s.is_empty() => {
+                out.insert(key_path, s.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 从指定路径安全加载自定义语言包 `native` 覆盖条目（自动跳过非字符串或空条目）。
+pub fn load_custom_pack_native_entries_from_file(path: &Path) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let Some((bytes, _, _)) = read_bounded_custom_pack_file(path) else {
         return out;
@@ -728,6 +764,66 @@ pub(crate) fn load_custom_pack_native_entries_from_file(path: &Path) -> HashMap<
         }
     }
     out
+}
+
+/// 从指定路径安全加载自定义语言包扁平化 `ui` 条目（限制最大 16 层嵌套）。
+pub fn load_custom_pack_ui_entries_from_file(path: &Path) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some((bytes, _, _)) = read_bounded_custom_pack_file(path) else {
+        return out;
+    };
+    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let Ok(text) = std::str::from_utf8(stripped) else {
+        return out;
+    };
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(text) else {
+        return out;
+    };
+    let Some(Value::Object(ui_map)) = root.get("ui") else {
+        return out;
+    };
+    flatten_ui_entries_recursive(ui_map, "", 0, &mut out);
+    out
+}
+
+/// 从指定自定义语言包目录按安全 ID 加载完整语言包快照（10MB 限流 + 元数据校验 + 抗路径穿越）。
+pub fn load_custom_pack_from_dir(custom_dir: &Path, id: &str) -> Option<LoadedCustomLanguagePack> {
+    let file_path = resolve_custom_pack_file_path_in_dir(custom_dir, id)?;
+    let (bytes, _, _) = read_bounded_custom_pack_file(&file_path)?;
+    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let text = std::str::from_utf8(stripped).ok()?;
+    let doc: Value = serde_json::from_str(text).ok()?;
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut emoji_count = 0usize;
+    let (meta, _, _) = parse_meta_from_doc(&doc, &mut errors, &mut warnings, &mut emoji_count)?;
+    if !errors.is_empty() {
+        return None;
+    }
+
+    let mut ui_entries = HashMap::new();
+    if let Some(ui_map) = doc.get("ui").and_then(Value::as_object) {
+        flatten_ui_entries_recursive(ui_map, "", 0, &mut ui_entries);
+    }
+
+    let mut native_entries = HashMap::new();
+    if let Some(native_map) = doc.get("native").and_then(Value::as_object) {
+        for (k, v) in native_map {
+            if let Some(s) = v.as_str()
+                && !k.is_empty()
+                && !s.is_empty()
+            {
+                native_entries.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+
+    Some(LoadedCustomLanguagePack {
+        meta,
+        file_path,
+        ui_entries,
+        native_entries,
+    })
 }
 
 fn count_ui_leaf_strings(node: &serde_json::Map<String, Value>, depth: usize) -> usize {
@@ -922,5 +1018,47 @@ mod tests {
             "智能消除",
             "Inpaint"
         ));
+    }
+
+    #[test]
+    fn loads_custom_pack_payload_and_ui_entries_from_dir() {
+        let dir = std::env::temp_dir().join(format!("t3k_i18n_load_pack_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pack_path = dir.join("uk-UA.t3klang.json");
+        fs::write(
+            &pack_path,
+            r#"{
+                "schemaVersion": 1,
+                "meta": {
+                    "id": "uk-UA",
+                    "name": "Ukrainian",
+                    "nativeName": "Українська",
+                    "dir": "ltr",
+                    "baseLocale": "ru-RU"
+                },
+                "ui": {
+                    "general": { "title": "Загальні" },
+                    "nested": { "sub": { "label": "Мітка" } }
+                },
+                "native": {
+                    "保存||Save": "Зберегти"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = load_custom_pack_from_dir(&dir, "uk-UA").expect("should load uk-UA pack");
+        assert_eq!(loaded.meta.id, "uk-UA");
+        assert_eq!(loaded.ui_entries.get("general.title").map(String::as_str), Some("Загальні"));
+        assert_eq!(loaded.ui_entries.get("nested.sub.label").map(String::as_str), Some("Мітка"));
+        assert_eq!(loaded.native_entries.get("保存||Save").map(String::as_str), Some("Зберегти"));
+        assert_eq!(
+            load_custom_pack_ui_entries_from_file(&pack_path).get("general.title").map(String::as_str),
+            Some("Загальні")
+        );
+        assert!(load_custom_pack_from_dir(&dir, "../evil").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

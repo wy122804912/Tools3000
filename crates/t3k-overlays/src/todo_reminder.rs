@@ -13,7 +13,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use t3k_graphics::RectI;
+use t3k_system::RectI;
 use t3k_system::clamp_text_scale_factor;
 
 /// 单条到期未确认待办提醒条目。

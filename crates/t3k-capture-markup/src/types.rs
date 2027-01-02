@@ -3,12 +3,14 @@
 //! 严格零 OpenCV、零 Emoji，所有结构支持 `serde` 无损往返序列化（用于 `#464` Sidecar 持久化）。
 
 use serde::{Deserialize, Serialize};
-use t3k_graphics::{ColorF, RectI};
+use t3k_system::{ColorF, RectI};
 
 use crate::constants::{
     DEFAULT_TEXT_LOGICAL_FONT_SIZE, MAGNIFIER_CALLOUT_OFFSET_THRESHOLD_PX, MAGNIFIER_MAX_RADIUS,
-    MAGNIFIER_MAX_SCALE, MAGNIFIER_MIN_RADIUS, MAGNIFIER_MIN_SCALE, MAX_UNDO_HISTORY_DEPTH,
+    MAGNIFIER_MIN_RADIUS, MAX_UNDO_HISTORY_DEPTH,
 };
+#[cfg(feature = "windows-pal")]
+use crate::constants::{MAGNIFIER_MAX_SCALE, MAGNIFIER_MIN_SCALE};
 
 /// 整数像素二维坐标点（用于矢量标注控制点与轨迹点，兼容负坐标扩展画布）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -922,6 +924,7 @@ impl MarkupElement {
     }
 
     /// 计算包含引出线、源取景框、箭尖、旋转外接 AABB 与棒棒糖旋转柄在内的完整渲染脏区包围盒（D-03）。
+    #[cfg(feature = "windows-pal")]
     pub fn dirty_bounds(&self) -> RectI {
         let dpi = self.dpi_scale.clamp(1.0, 4.0);
         let handle_pad = (16.0 * dpi).ceil() as i32;
@@ -991,21 +994,28 @@ impl MarkupElement {
         (15.0 * eff_scale).round().max(1.0) as i32
     }
 
-    /// 计算序号徽章有效综合缩放系数（`size_scale * dpi_scale`）。
+    /// 计算不含 DPI 的纯序号尺寸倍率（`0.20..=3.00`，与 `number_size_scale` 同单位）。
+    #[inline]
+    pub fn effective_number_size_scale(&self) -> f32 {
+        #[cfg(feature = "windows-pal")]
+        {
+            crate::number_badge::resolve_number_size_scale(self.thickness, self.number_size_scale)
+        }
+        #[cfg(not(feature = "windows-pal"))]
+        {
+            if self.number_size_scale > 0.0 {
+                return self.number_size_scale.clamp(0.20, 3.00);
+            }
+            let thick = if self.thickness > 0.0 { self.thickness } else { 2.0 };
+            (0.76 + thick * 0.08).clamp(0.80, 3.00)
+        }
+    }
+
+    /// 计算序号徽章有效综合缩放系数（`size_scale * dpi_scale`，已含单次 DPI）。
     #[inline]
     pub fn effective_number_scale(&self) -> f32 {
         let dpi = self.dpi_scale.clamp(1.0, 4.0);
-        let size_scale = if self.number_size_scale > 0.0 {
-            self.number_size_scale.clamp(0.20, 3.00)
-        } else {
-            let thick = if self.thickness > 0.0 {
-                self.thickness
-            } else {
-                2.0
-            };
-            (0.76 + thick * 0.08).clamp(0.80, 3.00)
-        };
-        size_scale * dpi
+        self.effective_number_size_scale() * dpi
     }
 
     /// 整体平移图元全部坐标点（用于外扩画布原点重映射）。
@@ -1362,6 +1372,7 @@ impl MarkupDocument {
 
     /// 全标注智能橡皮擦：自由路径局部非破坏性劈断，几何图元命中即整元移除。
     /// `record_undo = false` 时静默更新，供拖拽结束后由 `commit_replace_all` 单次入栈。
+    #[cfg(feature = "windows-pal")]
     pub fn erase_at_point(&mut self, pt: (f32, f32), radius: f32, record_undo: bool) -> bool {
         let mut next_id = self.next_element_id;
         let Some(rebuilt) =

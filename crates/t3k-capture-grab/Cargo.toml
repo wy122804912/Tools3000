@@ -11,8 +11,17 @@ description = "Tools3000 多屏 DirectComposition 硬件采图、纯 Rust 视觉
 name = "t3k_capture_grab"
 crate-type = ["rlib"]
 
+[features]
+default = ["full"]
+client = []
+full = [
+    "dep:t3k-graphics",
+    "windows/Win32_Graphics_Imaging",
+    "windows/Win32_UI_Accessibility",
+]
+
 [dependencies]
-t3k-graphics = { path = "../t3k-graphics" }
+t3k-graphics = { path = "../t3k-graphics", optional = true }
 t3k-system = { path = "../t3k-system" }
 t3k-logging = { path = "../t3k-logging" }
 t3k-config = { path = "../t3k-config" }
@@ -20,12 +29,9 @@ t3k-hooks = { path = "../t3k-hooks" }
 t3k-extension-sdk = { path = "../t3k-extension-sdk" }
 serde.workspace = true
 serde_json.workspace = true
-windows = { package = "windows", version = "0.101.0", features = [
+windows = { workspace = true, features = [
     "Win32_Foundation",
-    "Win32_Graphics_Direct2D_Common",
-    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
-    "Win32_Graphics_Imaging",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
@@ -35,7 +41,6 @@ windows = { package = "windows", version = "0.101.0", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
-    "Win32_UI_Accessibility",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }

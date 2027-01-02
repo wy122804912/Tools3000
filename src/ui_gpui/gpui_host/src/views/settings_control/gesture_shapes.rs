@@ -1314,11 +1314,12 @@ impl SettingsAppView {
                                                 if is_ipc_connected() {
                                                     let pts_json: Vec<Value> =
                                                         pts.iter().map(|&(x, y)| json!([x, y])).collect();
+                                                    let custom_id = format!("custom_{}", now_epoch_ms());
                                                     let dirty = this.async_dirty.clone();
                                                     call_rpc(
                                                         "settings",
                                                         "gesture.saveCustomShape",
-                                                        json!({ "name": nm, "points": pts_json }),
+                                                        json!({ "id": custom_id, "name": nm, "points": pts_json }),
                                                         move |v| push_shapes_async("gst_shape_save", v, &dirty),
                                                     );
                                                     this.notify_async_dirty();

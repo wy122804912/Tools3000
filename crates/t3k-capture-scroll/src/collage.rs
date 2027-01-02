@@ -10,9 +10,15 @@
 //! Copyright (c) 2026 Yy1 (yuan278501381) & Tools3000 contributors. GPL-3.0 License.
 
 use serde::{Deserialize, Serialize};
-use t3k_graphics::{ImageBuf, PixelFormat, RectI, gaussian_blur_separable};
+#[cfg(feature = "full")]
+use t3k_graphics::gaussian_blur_separable;
+#[cfg(any(test, feature = "full"))]
+use t3k_system::PixelFormat;
+use t3k_system::{ImageBuf, RectI};
+#[cfg(feature = "full")]
 use tiny_skia::{FillRule, Mask, Path, PathBuilder, Transform};
 
+#[cfg(feature = "full")]
 use crate::scroll_pan_2d::resize_image_high_quality;
 
 pub const MAX_COLLAGE_TILES: usize = 36;
@@ -525,6 +531,7 @@ impl CollageLayoutEngine {
     }
 
     /// 高清合成最终拼图画布（`Bgra8Straight`，含 `tiny-skia` 真抗锯齿圆角掩码与柔和阴影）。
+    #[cfg(feature = "full")]
     pub fn compose_collage(
         items: &[CollageTileItem],
         raw_opts: CollageStyleOptions,
@@ -582,6 +589,7 @@ impl CollageLayoutEngine {
     }
 
     /// 将 `Bgra8Straight` / `Bgr8` / `Gray8` 图像无损编码为标准 PNG 字节流（纯 Rust `png` crate）。
+    #[cfg(feature = "full")]
     pub fn encode_png(image: &ImageBuf) -> Result<Vec<u8>, String> {
         let bgra = image.convert_to(PixelFormat::Bgra8Straight).to_tight();
         let w = bgra.width();
@@ -612,6 +620,7 @@ impl CollageLayoutEngine {
     }
 }
 
+#[cfg(feature = "full")]
 fn fill_background(canvas: &mut ImageBuf, bg: CollageBackgroundStyle) {
     let w = canvas.width();
     let h = canvas.height();
@@ -632,6 +641,7 @@ fn fill_background(canvas: &mut ImageBuf, bg: CollageBackgroundStyle) {
     }
 }
 
+#[cfg(feature = "full")]
 fn fill_solid(canvas: &mut ImageBuf, bgra: [u8; 4]) {
     for y in 0..canvas.height() {
         let row = canvas.row_mut(y);
@@ -641,6 +651,7 @@ fn fill_solid(canvas: &mut ImageBuf, bgra: [u8; 4]) {
     }
 }
 
+#[cfg(feature = "full")]
 fn fill_diagonal_gradient_rgb(
     canvas: &mut ImageBuf,
     w: u32,
@@ -671,6 +682,7 @@ fn fill_diagonal_gradient_rgb(
 }
 
 /// 使用 `tiny-skia` 构建高精度抗锯齿圆角矩形 Alpha 掩膜。
+#[cfg(feature = "full")]
 fn build_rounded_rect_mask(width: u32, height: u32, radius: f32) -> Option<Mask> {
     if radius <= 0.5 {
         return None;
@@ -681,6 +693,7 @@ fn build_rounded_rect_mask(width: u32, height: u32, radius: f32) -> Option<Mask>
     Some(mask)
 }
 
+#[cfg(feature = "full")]
 fn build_rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     let rad = r.clamp(0.0, (w * 0.5).min(h * 0.5));
     // 三次贝塞尔圆弧逼近魔数 k = 4/3 * (sqrt(2) - 1)
@@ -701,6 +714,7 @@ fn build_rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Pat
     pb.finish()
 }
 
+#[cfg(feature = "full")]
 fn draw_soft_drop_shadow(
     canvas: &mut ImageBuf,
     x0: u32,
@@ -761,6 +775,7 @@ fn draw_soft_drop_shadow(
     }
 }
 
+#[cfg(feature = "full")]
 fn blit_tile_with_mask(
     canvas: &mut ImageBuf,
     tile: &ImageBuf,
@@ -835,6 +850,7 @@ mod tests {
         assert_eq!(r360, src);
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn collage_composes_rounded_grid_with_transparent_corners_and_valid_png_export() {
         let tile_a = CollageTileItem::new(
@@ -887,6 +903,7 @@ mod tests {
         assert!(!snapped.guides.is_empty());
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn collage_color_ssot_and_preset_steps_match_authoritative_main() {
         assert_eq!(COLLAGE_GAP_PRESETS, [0, 8, 12, 20, 32]);

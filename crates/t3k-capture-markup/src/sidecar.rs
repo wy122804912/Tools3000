@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use t3k_clipboard::ClipboardImagesDeletedEvent;
 use t3k_config::ConfigStore;
-use t3k_graphics::{ImageBuf, PixelFormat};
+use t3k_system::{ImageBuf, PixelFormat};
 use t3k_logging::{t3k_info, t3k_warn};
 use t3k_system::events::{EventBus, ScopedSubscription};
 use t3k_system::fs_atomic::{atomic_write_bytes, ensure_directory_safe_no_reparse};
@@ -28,6 +28,7 @@ use crate::constants::{
     CONFIG_KEEP_EDITABLE_LAYERS, CONFIG_REANNOTATE_CLIPBOARD_POLICY,
     SIDECAR_DEFAULT_MAX_ENTRIES, SIDECAR_DEFAULT_MAX_TOTAL_BYTES, SIDECAR_SCHEMA_VERSION,
 };
+#[cfg(feature = "graphics-pal")]
 use crate::rasterizer::MarkupRasterizer;
 use crate::types::MarkupElement;
 
@@ -590,6 +591,7 @@ impl MarkupSidecarStore {
     }
 
     /// 离线还原贴图用无水印干净合成图与可编辑矢量图层（供 F3 / 贴图 / 历史剪贴板复用）。
+    #[cfg(feature = "graphics-pal")]
     pub fn restore_clean_pin_from_sidecar(
         &self,
         rendered_image: &ImageBuf,

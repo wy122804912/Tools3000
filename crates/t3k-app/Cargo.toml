@@ -22,6 +22,8 @@ default = ["lua-runtime"]
 lua-runtime = ["t3k-lua/lua-runtime", "t3k-text-expander/lua-scripting"]
 # 仅正式对外云端发版显式启用正式版命名空间前缀；开发默认强制隔离前缀
 prod-namespace = ["t3k-isolation/prod-namespace"]
+# 仅本地 E2E 测试按需显式启用测试钩子环境变量（回环网关、测试公钥与伪装版本）；默认与正式 Release 构建严禁包含
+test-hooks = []
 
 [dependencies]
 t3k-isolation = { path = "../t3k-isolation" }
@@ -48,18 +50,18 @@ t3k-clipboard = { path = "../t3k-clipboard" }
 t3k-dialog = { path = "../t3k-dialog" }
 t3k-gesture = { path = "../t3k-gesture" }
 t3k-search = { path = "../t3k-search" }
-t3k-overlays = { path = "../t3k-overlays" }
-t3k-capture-grab = { path = "../t3k-capture-grab" }
-t3k-capture-markup = { path = "../t3k-capture-markup" }
-t3k-capture-pin = { path = "../t3k-capture-pin" }
-t3k-capture-scroll = { path = "../t3k-capture-scroll" }
-t3k-capture-record = { path = "../t3k-capture-record" }
+t3k-overlays = { path = "../t3k-overlays", default-features = false, features = ["client"] }
+t3k-capture-grab = { path = "../t3k-capture-grab", default-features = false, features = ["client"] }
+t3k-capture-markup = { path = "../t3k-capture-markup", default-features = false, features = ["client"] }
+t3k-capture-pin = { path = "../t3k-capture-pin", default-features = false, features = ["client"] }
+t3k-capture-scroll = { path = "../t3k-capture-scroll", default-features = false, features = ["client"] }
+t3k-capture-record = { path = "../t3k-capture-record", default-features = false, features = ["client"] }
 # 严守冷启 0 重型 DLL 红线：仅启用 client，绝不启用 worker-ort (onnxruntime) 或 ui (t3k-graphics)
 t3k-ocr = { path = "../t3k-ocr", default-features = false, features = ["client"] }
 serde.workspace = true
 serde_json.workspace = true
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
-png = "0.17"
+png.workspace = true
 aes-gcm = "0.11.1"
 pbkdf2 = "0.13"
 sha2 = "0.11.3"
@@ -73,19 +75,36 @@ getrandom = "0.4"
 zeroize = "1.9"
 base64 = "0.22"
 windows-sys = { version = "0.61.2", features = [
- "Win32_Foundation", "Win32_Security", "Win32_Security_Authentication_Identity",
- "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_System_Com",
- "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_System_Threading",
- "Win32_System_DataExchange", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation",
- "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs",
- "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem",
- "Win32_NetworkManagement_IpHelper","Win32_Networking_WinSock"
-]}
-windows = { package = "windows", version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_System_Memory",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_DataExchange",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+] }
+windows = { workspace = true, features = [
     "Security_Credentials_UI",
-    "Win32_UI_Controls_Dialogs", "Win32_Graphics_Gdi", "Win32_System_Shutdown",
-    "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_Shutdown",
     "Win32_System_WinRT",
+    "Win32_UI_Controls_Dialogs",
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Media_Multimedia",
@@ -93,12 +112,15 @@ windows = { package = "windows", version = "0.101.0", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_System_Com",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_SystemServices",
+    "Win32_System_TaskScheduler",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Accessibility",

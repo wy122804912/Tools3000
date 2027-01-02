@@ -10,10 +10,12 @@ use t3k_extension_sdk::{
     ActivationPolicy, CompatDimension, ConfigSectionSpec, FaultDomain, FeatureModule, HotkeySpec,
     ModuleDescriptor, RpcRegistrationError, RpcRouter,
 };
-use t3k_graphics::RectI;
+use t3k_system::RectI;
 use t3k_logging::t3k_info;
 
-use crate::history::{CaptureHistory, CaptureRegionHistory};
+#[cfg(feature = "full")]
+use crate::history::CaptureHistory;
+use crate::history::CaptureRegionHistory;
 use crate::multi_monitor::{
     CAPTURE_OVERLAY_RENDERER_CONFIG_KEY, CaptureOverlayRendererPreference,
 };
@@ -35,6 +37,7 @@ pub const RPC_CAPTURE_FORMAT_FILENAME: &str = "captureGrab.formatFilename";
 pub struct CaptureGrabFeatureModule {
     renderer_pref: Arc<Mutex<CaptureOverlayRendererPreference>>,
     region_history: Arc<Mutex<CaptureRegionHistory>>,
+    #[cfg(feature = "full")]
     capture_history: Arc<Mutex<CaptureHistory>>,
 }
 
@@ -49,6 +52,7 @@ impl CaptureGrabFeatureModule {
         Self {
             renderer_pref: Arc::new(Mutex::new(CaptureOverlayRendererPreference::Auto)),
             region_history: Arc::new(Mutex::new(CaptureRegionHistory::new())),
+            #[cfg(feature = "full")]
             capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
         }
     }
@@ -57,6 +61,7 @@ impl CaptureGrabFeatureModule {
         &self.region_history
     }
 
+    #[cfg(feature = "full")]
     pub fn capture_history(&self) -> &Arc<Mutex<CaptureHistory>> {
         &self.capture_history
     }
@@ -151,6 +156,7 @@ impl FeatureModule for CaptureGrabFeatureModule {
                 Ok(json!({ "recorded": ok }))
             })?;
         }
+        #[cfg(feature = "full")]
         {
             let ch = Arc::clone(&self.capture_history);
             router.register_fn(CAPTURE_GRAB_MODULE_ID, RPC_CAPTURE_LIST_HISTORY, move |_| {

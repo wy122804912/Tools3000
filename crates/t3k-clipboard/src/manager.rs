@@ -87,6 +87,8 @@ pub struct ClipboardSettings {
     pub paste_queue_hijack_ctrl_v: bool,
     pub paste_queue_show_overlay: bool,
     pub paste_queue_tab_delay_ms: u32,
+    #[serde(skip)]
+    pub dlp_ttl_seconds: u64,
 }
 
 impl Default for ClipboardSettings {
@@ -142,6 +144,7 @@ impl Default for ClipboardSettings {
             paste_queue_hijack_ctrl_v: false,
             paste_queue_show_overlay: true,
             paste_queue_tab_delay_ms: DEFAULT_PASTE_QUEUE_TAB_DELAY_MS,
+            dlp_ttl_seconds: 0,
         }
     }
 }
@@ -271,7 +274,66 @@ impl ClipboardManager {
             let mut cur = self.settings.lock().unwrap_or_else(|p| p.into_inner());
             *cur = next.clone();
         }
+        if next.dlp_ttl_seconds > 0 {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let _ = self.purge_expired_by_ttl(next.dlp_ttl_seconds, now_ms);
+        }
         next
+    }
+
+    /// 根据 DLP `ttlSeconds` 策略清理已过期的剪贴板条目（直接移出历史并清出回收站防敏感滞留）。
+    pub fn purge_expired_by_ttl(&self, ttl_seconds: u64, now_ms: u64) -> usize {
+        if ttl_seconds == 0 || now_ms == 0 {
+            return 0;
+        }
+        let ttl_ms = ttl_seconds.saturating_mul(1000);
+        let cutoff_ms = now_ms.saturating_sub(ttl_ms);
+        let raw = self
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .query_json_with_options("", "all", "", 5000, 0, false);
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            return 0;
+        };
+        let Some(items) = parsed.get("items").and_then(Value::as_array) else {
+            return 0;
+        };
+        let expired_ids: Vec<u64> = items
+            .iter()
+            .filter_map(|item| {
+                let id = item.get("id").and_then(Value::as_u64).filter(|&v| v != 0)?;
+                let ts = item
+                    .get("updatedAt")
+                    .or_else(|| item.get("createdAt"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                (ts > 0 && ts < cutoff_ms).then_some(id)
+            })
+            .collect();
+        if expired_ids.is_empty() {
+            return 0;
+        }
+
+        let (removed, img_evt) = {
+            let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+            let rel_json = store.collect_image_files_for_delete_json(&expired_ids, false, false);
+            let evt = self.collect_deleted_images_snapshot(&rel_json);
+            let del = store.delete_items_batch(&expired_ids, false);
+            let _ = store.purge_trash_items(&expired_ids);
+            (del as usize, evt)
+        };
+        if removed > 0 {
+            self.publish_deleted_images_if_any(img_evt);
+            self.event_bus.publish(&ClipboardHistoryChangedEvent {
+                reason: "dlp_ttl_expired".to_string(),
+                item_id: None,
+            });
+        }
+        removed
     }
 
     /// 评估系统剪贴板更新通知是否通过 85ms 去抖与旁路守卫。
@@ -745,6 +807,14 @@ impl ClipboardManager {
         offset: usize,
         exclude_pinned: bool,
     ) -> Value {
+        let ttl = self.get_settings().dlp_ttl_seconds;
+        if ttl > 0 {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let _ = self.purge_expired_by_ttl(ttl, now_ms);
+        }
         let raw = self
             .store
             .lock()
@@ -1379,6 +1449,14 @@ impl ClipboardModule {
         if let Some(v) = payload.get("pasteQueueTabDelayMs").and_then(Value::as_u64) {
             cur.paste_queue_tab_delay_ms = v as u32;
         }
+        if let Some(v) = payload
+            .pointer("/dlp/ttlSeconds")
+            .or_else(|| payload.get("dlpTtlSeconds"))
+            .or_else(|| payload.get("ttlSeconds"))
+            .and_then(Value::as_u64)
+        {
+            cur.dlp_ttl_seconds = v;
+        }
     }
 }
 
@@ -1703,65 +1781,6 @@ impl FeatureModule for ClipboardModule {
             }
             let _ = mgr.drain_paste_queue_auto_fill_tab();
             Ok(mgr.paste_queue().to_json())
-        })?;
-
-        // ── history.* ──
-        let mgr = Arc::clone(&self.manager);
-        router.register_fn(MODULE_ID, "history.getAll", move |req| {
-            let limit = req
-                .payload
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(200) as usize;
-            let offset = req
-                .payload
-                .get("offset")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
-            let kind = req
-                .payload
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("all");
-            Ok(mgr.query_items_json("", kind, "", limit, offset, false))
-        })?;
-
-        let mgr = Arc::clone(&self.manager);
-        router.register_fn(MODULE_ID, "history.remove", move |req| {
-            let id = req.payload.get("id").and_then(Value::as_u64).unwrap_or(0);
-            if id == 0 {
-                return Err(RpcError::new("INVALID_PARAMS", "history entry id is required"));
-            }
-            let removed = mgr.delete_item(id);
-            Ok(json!({ "success": removed, "id": id }))
-        })?;
-
-        let mgr = Arc::clone(&self.manager);
-        router.register_fn(MODULE_ID, "history.clear", move |req| {
-            let keep_pinned = req
-                .payload
-                .get("keepPinned")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let removed = mgr.clear_history(keep_pinned);
-            Ok(json!({ "success": true, "removed": removed, "keepPinned": keep_pinned }))
-        })?;
-
-        let mgr = Arc::clone(&self.manager);
-        router.register_fn(MODULE_ID, "history.setStarred", move |req| {
-            let id = req.payload.get("id").and_then(Value::as_u64).unwrap_or(0);
-            let starred = req
-                .payload
-                .get("starred")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if id == 0 {
-                return Err(RpcError::new("INVALID_PARAMS", "history entry id is required"));
-            }
-            match mgr.set_pinned(id, starred) {
-                Some(pinned) => Ok(json!({ "success": true, "id": id, "starred": pinned })),
-                None => Err(RpcError::new("NOT_FOUND", "history entry not found")),
-            }
         })?;
 
         Ok(())

@@ -61,7 +61,7 @@ impl WorkerCommand {
     }
 }
 
-/// `WorkerCommand::SetConfig` 可选配置载荷（UTF-8 JSON `{"language": ..., "modelDir": ...}`）。
+/// `WorkerCommand::SetConfig` 可选配置载荷（UTF-8 JSON `{"language": ..., "modelDir": ..., "engine": ...}`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetConfigPayload {
@@ -69,6 +69,16 @@ pub struct SetConfigPayload {
     pub language: Option<String>,
     #[serde(default)]
     pub model_dir: Option<String>,
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub model_tier: Option<String>,
+    #[serde(default)]
+    pub script_mode: Option<String>,
+    #[serde(default)]
+    pub compute_backend: Option<String>,
+    #[serde(default)]
+    pub safe_cpu_mode: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -775,6 +785,11 @@ mod tests {
         let cfg = SetConfigPayload {
             language: Some("cyrillic".to_string()),
             model_dir: Some(r"D:\Tools3000Data\models\ocr".to_string()),
+            engine: None,
+            model_tier: None,
+            script_mode: None,
+            compute_backend: None,
+            safe_cpu_mode: None,
         };
         write_set_config(&mut wire, &cfg).unwrap();
 

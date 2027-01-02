@@ -557,7 +557,10 @@ impl SettingsAppView {
             "fileLocksmith:stateChanged" => {
                 self.invalidate_single_sync_domain("file_locksmith", cx);
             }
-            "keycast:configChanged" => {
+            "keycast:configChanged"
+            | "keycast:stateChanged"
+            | "keycast.stateChanged"
+            | "keycast.configChanged" => {
                 self.invalidate_single_sync_domain("keycast", cx);
             }
             "spotlight:stateChanged" => {
@@ -604,7 +607,7 @@ impl SettingsAppView {
                     self.domains.insert("_policy_locks".into(), unpacked);
                     cx.notify();
                 } else {
-                    self.fetch_rpc_into("_policy_locks", "config.get", json!({ "key": "/_policyLocks" }), cx);
+                    self.fetch_rpc_into("_policy_locks", "general.getPolicyStatus", json!({}), cx);
                 }
             }
             "features:changed" | "features.changed" => {
@@ -647,7 +650,7 @@ impl SettingsAppView {
         self.fetch_rpc_into("_hotkeys", "hotkey.getAll", json!({}), cx);
         self.fetch_rpc_into("_hotkey_exclusions", "hotkey.getExclusions", json!({}), cx);
         self.fetch_rpc_into("_features_cfg", "config.get", json!({ "key": "/features" }), cx);
-        self.fetch_rpc_into("_policy_locks", "config.get", json!({ "key": "/_policyLocks" }), cx);
+        self.fetch_rpc_into("_policy_locks", "general.getPolicyStatus", json!({}), cx);
         self.fetch_domain_for_page(&cur_page, cx);
         let searching = !self.search_query.trim().is_empty();
         self.ensure_domains_hydrated_for_global_query(searching, self.modified_only, cx);
@@ -965,7 +968,7 @@ impl SettingsAppView {
         }
         self.fetch_rpc_into("_stats_palette_pref", "config.get", json!({ "key": "/stats/heatmapPalette" }), cx);
         self.fetch_rpc_into("_features_cfg", "config.get", json!({ "key": "/features" }), cx);
-        self.fetch_rpc_into("_policy_locks", "config.get", json!({ "key": "/_policyLocks" }), cx);
+        self.fetch_rpc_into("_policy_locks", "general.getPolicyStatus", json!({}), cx);
         self.fetch_rpc_into(
             settings_modals::FB_HISTORY_DOMAIN_KEY,
             "feedback.getHistory",
@@ -1017,7 +1020,7 @@ impl SettingsAppView {
             "capture" => {
                 self.fetch_rpc_into("capture", "capture.getSettings", json!({}), cx);
                 self.fetch_rpc_into("_features_cfg", "config.get", json!({ "key": "/features" }), cx);
-                self.fetch_rpc_into("_policy_locks", "config.get", json!({ "key": "/_policyLocks" }), cx);
+                self.fetch_rpc_into("_policy_locks", "general.getPolicyStatus", json!({}), cx);
                 self.fetch_rpc_into("_editable_layers_stats", "capture.getEditableLayersStats", json!({}), cx);
                 self.fetch_rpc_into("recording", "recording.getSettings", json!({}), cx);
                 self.fetch_rpc_into("ocr", "ocr.getSettings", json!({}), cx);
@@ -1032,7 +1035,7 @@ impl SettingsAppView {
             "ocr" => {
                 self.fetch_rpc_into("ocr", "ocr.getSettings", json!({}), cx);
                 self.fetch_rpc_into("_features_cfg", "config.get", json!({ "key": "/features" }), cx);
-                self.fetch_rpc_into("_policy_locks", "config.get", json!({ "key": "/_policyLocks" }), cx);
+                self.fetch_rpc_into("_policy_locks", "general.getPolicyStatus", json!({}), cx);
                 self.fetch_rpc_into("_ocr_status", "ocr.getStatus", json!({}), cx);
                 self.fetch_rpc_into("translate", "translate.getSettings", json!({}), cx);
                 self.fetch_rpc_into("_inpaint_status", "capture.getInpaintModelStatus", json!({}), cx);

@@ -7,11 +7,11 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use base64::Engine as _;
 use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
-use pbkdf2::pbkdf2_hmac;
+use pbkdf2::pbkdf2_hmac_array;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::constants::{
     APP_SECRET_DPAPI_PREFIX, BACKUP_ENVELOPE_FORMAT, BACKUP_SCHEMA_VERSION, DPAPI_PREFIX,
@@ -78,10 +78,7 @@ pub fn hmac_sha256_raw(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut mac = <HmacSha256 as HmacKeyInit>::new_from_slice(key)
         .expect("HMAC-SHA256 accepts any key length");
     mac.update(data);
-    let result = mac.finalize().into_bytes();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&result);
-    out
+    mac.finalize().into_bytes().into()
 }
 
 /// 计算 HMAC-SHA256 64 位小写十六进制摘要。
@@ -95,6 +92,13 @@ pub fn generate_random_bytes(out: &mut [u8]) -> Result<(), &'static str> {
         return Err("empty_random_buffer");
     }
     getrandom::fill(out).map_err(|_| "rng_failed")
+}
+
+/// 直接由系统 CSPRNG 生成 128-bit（32 位小写十六进制）随机令牌，零中间零数组字面量。
+pub fn generate_random_hex_128() -> Result<String, &'static str> {
+    let hi = getrandom::u64().map_err(|_| "rng_failed")?;
+    let lo = getrandom::u64().map_err(|_| "rng_failed")?;
+    Ok(format!("{hi:016x}{lo:016x}"))
 }
 
 /// Windows DPAPI 当前登录用户加密（输出 `"dpapi:v1:<base64>"`）。
@@ -258,17 +262,15 @@ pub fn encrypt_envelope(plaintext_utf8: &str, passphrase_utf8: &str) -> Result<S
     generate_random_bytes(&mut salt)?;
     generate_random_bytes(&mut nonce_bytes)?;
 
-    let mut key_bytes = [0u8; 32];
-    pbkdf2_hmac::<Sha256>(
+    let key_bytes = Zeroizing::new(pbkdf2_hmac_array::<Sha256, 32>(
         passphrase_utf8.as_bytes(),
         &salt,
         PBKDF2_ITERATIONS,
-        &mut key_bytes,
-    );
+    ));
 
-    let key = Key::<Aes256Gcm>::from(key_bytes);
+    let key = Key::<Aes256Gcm>::from(*key_bytes);
     let cipher = Aes256Gcm::new(&key);
-    key_bytes.zeroize();
+    drop(key_bytes);
 
     let nonce = Nonce::from(nonce_bytes);
     let combined = cipher
@@ -344,16 +346,14 @@ pub fn decrypt_envelope(envelope_json: &str, passphrase_utf8: &str) -> Result<St
         return Err("corrupted_envelope_fields");
     }
 
-    let mut key_bytes = [0u8; 32];
-    pbkdf2_hmac::<Sha256>(
+    let key_bytes = Zeroizing::new(pbkdf2_hmac_array::<Sha256, 32>(
         passphrase_utf8.as_bytes(),
         &salt,
         iterations as u32,
-        &mut key_bytes,
-    );
-    let key = Key::<Aes256Gcm>::from(key_bytes);
+    ));
+    let key = Key::<Aes256Gcm>::from(*key_bytes);
     let cipher = Aes256Gcm::new(&key);
-    key_bytes.zeroize();
+    drop(key_bytes);
 
     let mut nonce_arr = [0u8; 12];
     nonce_arr.copy_from_slice(&nonce_vec);

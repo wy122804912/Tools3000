@@ -812,4 +812,32 @@ mod tests {
         assert_eq!(store.effective_log_level(), t3k_logging::LogLevel::Debug);
         assert_eq!(store.effective_log_level_str(), "debug");
     }
+
+    #[test]
+    fn replace_root_and_reset_notify_and_preserve_pipe_token() {
+        let store = ConfigStore::new();
+        store
+            .set_value(PIPE_TOKEN_POINTER, json!("tok-abc-123"))
+            .unwrap();
+        store.set_value("/general/theme", json!("dark")).unwrap();
+
+        let keys = Arc::new(Mutex::new(Vec::<String>::new()));
+        let k_c = Arc::clone(&keys);
+        store.on_change(move |k| {
+            k_c.lock().unwrap().push(k.to_string());
+        });
+
+        let reset_val = store.reset();
+        assert_eq!(
+            reset_val.pointer(PIPE_TOKEN_POINTER).and_then(Value::as_str),
+            Some("tok-abc-123")
+        );
+        assert!(!store.has("/general/theme"));
+        assert_eq!(
+            store.get_or(PIPE_TOKEN_POINTER, String::new()),
+            "tok-abc-123"
+        );
+        assert!(store.replace_root(json!({ "general": { "theme": "light" } }), "*").unwrap());
+        assert_eq!(keys.lock().unwrap().as_slice(), &["*", "*"]);
+    }
 }

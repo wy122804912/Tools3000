@@ -734,3 +734,187 @@ pub const fn search_db_scale_tier(total_records: u64) -> u8 {
 pub fn sanitize_pinned_searches_default(raw: &Value) -> Value {
     sanitize_pinned_searches_json(raw, MAX_PINNED_SEARCHES)
 }
+
+/// 4 大文档内容格式分类开关与默认后缀映射（1:1 对齐 `v1.7.25`）。
+pub const CONTENT_CATEGORY_EXT_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "contentCategory_doc",
+        &[
+            "docx", "xlsx", "pptx", "pdf", "doc", "xls", "ppt", "wps", "et", "dps", "odt", "ods",
+            "odp", "epub", "ofd", "rtf", "txt", "md", "markdown", "csv", "tsv", "eml",
+        ],
+    ),
+    (
+        "contentCategory_code",
+        &[
+            "rs", "c", "h", "cpp", "hpp", "cs", "go", "java", "kt", "py", "js", "jsx", "ts", "tsx",
+            "vue", "svelte", "html", "htm", "css", "scss", "json", "yaml", "yml", "toml", "xml",
+            "sql", "sh", "ps1", "bat", "cmd", "lua", "php", "rb", "ini", "cfg", "conf", "log",
+        ],
+    ),
+    ("contentCategory_design", &["svg", "xaml", "plist", "ch", "pld"]),
+    ("contentCategory_archive", &["zip", "7z", "rar", "tar", "gz"]),
+];
+
+/// 为发往 `Tools3000_Service.exe` 的查询统一合并配置中的排除路径、文件规则、
+/// 自定义内容扩展名与禁用内容扩展名（含设置页 4 大内容格式开关降级兼容，1:1 对齐 `v1.7.25`）。
+#[allow(clippy::too_many_arguments)]
+pub fn apply_service_query_config_defaults_raw(
+    obj: &mut serde_json::Map<String, Value>,
+    custom_content_formats: &[String],
+    disabled_content_formats: &[String],
+    disabled_content_exts: &[String],
+    custom_excluded_paths: &[String],
+    custom_excluded_file_patterns: &[String],
+    extra_fields: &serde_json::Map<String, Value>,
+    expand_env: impl Fn(&str) -> String,
+) {
+    if !obj.contains_key("contentCustomExts") {
+        let mut custom = Vec::new();
+        let mut seen = HashSet::new();
+        for ext in custom_content_formats {
+            let clean = normalize_extension_token(ext);
+            if !clean.is_empty() && seen.insert(clean.clone()) {
+                custom.push(clean);
+            }
+        }
+        if let Some(arr) = extra_fields
+            .get("contentExtensions")
+            .and_then(Value::as_array)
+        {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let clean = normalize_extension_token(s);
+                    if !clean.is_empty() && seen.insert(clean.clone()) {
+                        custom.push(clean);
+                    }
+                }
+            }
+        }
+        if !custom.is_empty() {
+            obj.insert("contentCustomExts".to_string(), json!(custom));
+        }
+    }
+
+    let mut cfg_disabled = disabled_content_formats.to_vec();
+    for ext in disabled_content_exts {
+        if !cfg_disabled.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
+            cfg_disabled.push(ext.clone());
+        }
+    }
+    for &(cat_key, exts) in CONTENT_CATEGORY_EXT_GROUPS {
+        if extra_fields.get(cat_key).and_then(Value::as_bool) == Some(false) {
+            for &ext in exts {
+                cfg_disabled.push(ext.to_string());
+            }
+        }
+    }
+    let req_view = Value::Object(obj.clone());
+    let merged_disabled = merge_disabled_content_extensions(&req_view, &cfg_disabled, 128);
+    if !merged_disabled.is_empty() || obj.contains_key("contentDisabledExts") {
+        obj.insert("contentDisabledExts".to_string(), json!(merged_disabled));
+    }
+
+    if !custom_excluded_paths.is_empty() || !custom_excluded_file_patterns.is_empty() {
+        let mut merged_ex: Vec<String> = obj
+            .get("excludes")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut seen_ex: HashSet<String> =
+            merged_ex.iter().map(|s| s.to_ascii_lowercase()).collect();
+        for p in custom_excluded_paths
+            .iter()
+            .chain(custom_excluded_file_patterns.iter())
+        {
+            let expanded = expand_env(p);
+            if !expanded.trim().is_empty() && seen_ex.insert(expanded.to_ascii_lowercase()) {
+                merged_ex.push(expanded);
+            }
+        }
+        obj.insert("excludes".to_string(), json!(merged_ex));
+    }
+}
+
+/// 归整 `search.query` 服务响应：为每条结果补齐 `resultType`，仅在非纯全文首片融合本地项并去重。
+pub fn finalize_service_query_response(
+    svc_resp: &mut Value,
+    qid: u64,
+    allow_start_service: bool,
+    is_content_only: bool,
+    req_cursor: u64,
+    local_hits: Vec<Value>,
+) {
+    let is_init = svc_resp
+        .get("initializing")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || svc_resp
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("starting"));
+    let is_cancelled = svc_resp
+        .get("cancelled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let Some(obj) = svc_resp.as_object_mut() else {
+        return;
+    };
+    let mut service_rows: Vec<Value> = obj
+        .get("results")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for row in &mut service_rows {
+        if let Some(ro) = row.as_object_mut() {
+            let is_dir = ro
+                .get("isDirectory")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            ro.entry("resultType".to_string())
+                .or_insert_with(|| json!(if is_dir { "folder" } else { "file" }));
+        }
+    }
+
+    let final_rows = if !is_content_only && req_cursor == 0 && !is_cancelled && !local_hits.is_empty() {
+        let mut merged = local_hits;
+        let mut seen_paths: HashSet<String> = merged
+            .iter()
+            .filter_map(|v| {
+                v.get("path")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_ascii_lowercase())
+            })
+            .collect();
+        for row in service_rows {
+            let dup = row
+                .get("path")
+                .and_then(Value::as_str)
+                .is_some_and(|p| !seen_paths.insert(p.to_ascii_lowercase()));
+            if !dup {
+                merged.push(row);
+            }
+        }
+        merged
+    } else {
+        service_rows
+    };
+
+    let status_str = if is_cancelled {
+        "cancelled"
+    } else if is_init {
+        "starting"
+    } else {
+        "ready"
+    };
+    obj.insert("status".to_string(), json!(status_str));
+    obj.insert("available".to_string(), json!(!is_init && !is_cancelled));
+    obj.insert("serviceTriggered".to_string(), json!(allow_start_service));
+    obj.entry("queryId".to_string()).or_insert_with(|| json!(qid));
+    obj.insert("results".to_string(), Value::Array(final_rows));
+}

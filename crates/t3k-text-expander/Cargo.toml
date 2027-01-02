@@ -24,7 +24,7 @@ t3k-lua = { path = "../t3k-lua", default-features = false }
 regex = "1"
 serde.workspace = true
 serde_json.workspace = true
-windows = { package = "windows", version = "0.101.0", features = [
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",

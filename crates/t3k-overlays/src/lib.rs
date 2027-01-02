@@ -19,6 +19,7 @@ pub mod quick_translate;
 pub mod quicklook_host;
 pub mod screen_annotator;
 pub mod spotlight;
+#[cfg(feature = "full")]
 pub mod toast;
 pub mod todo_reminder;
 
@@ -70,9 +71,12 @@ pub use spotlight::{
     FourRectClipLayout, SpotlightAnimState, SpotlightKeyboardOutcome, SpotlightOverlay,
     SpotlightSettings, TrailParticle, TrailParticleKind, ViewportBounds,
     apply_spatial_hysteresis_viewport, compute_four_rect_clip_geometry,
-    compute_fullscreen_avoidance_bounds, hsl_to_rgb, resolve_spotlight_color,
+    compute_fullscreen_avoidance_bounds, hsl_to_rgb,
     should_suppress_spotlight_keyboard_callback,
 };
+#[cfg(feature = "full")]
+pub use spotlight::resolve_spotlight_color;
+#[cfg(feature = "full")]
 pub use toast::{
     MouseDragButton, ParsedMouseDragTrigger, PasteQueueButtonId, PasteQueueLayoutMetrics,
     PasteQueueOverlay, PasteQueueSnapshot, QuickRegionMarqueeGeometry, QuickRegionMarqueeOverlay,

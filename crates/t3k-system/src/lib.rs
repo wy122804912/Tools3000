@@ -6,6 +6,7 @@
 
 pub mod audit;
 pub mod auto_theme;
+pub mod autostart_policy;
 pub mod capabilities;
 pub mod constants;
 pub mod data_dir_migration;
@@ -13,6 +14,7 @@ pub mod dpapi;
 pub mod events;
 pub mod fs_atomic;
 pub mod game_policy;
+pub mod geom_types;
 pub mod gpo_registry;
 pub mod lnk_parser;
 pub mod memory;
@@ -144,6 +146,12 @@ pub use safe_path::{
 };
 pub use shutdown::{
     FastShutdownCallbacks, FastShutdownReport, ProcessShutdownCoordinator, ShutdownState,
+};
+pub use autostart_policy::{AutoStartPolicy, AutoStartTargetDecision};
+pub use geom_types::{
+    ColorF, ImageBuf, ImageLease, MAX_SAFE_IMAGE_DIM, MonitorWorkArea, PixelFormat, PointF,
+    RectF, RectI, SizeF, convert_format, premultiply_bgra_pixel, rgb_to_luma_u8,
+    unpremultiply_bgra_pixel,
 };
 pub use stats::{
     AtomicInputStats, KeyPressRepeatFilter, StatsDeltaSnapshot, WHITELISTED_FEATURE_USAGE_CODES,

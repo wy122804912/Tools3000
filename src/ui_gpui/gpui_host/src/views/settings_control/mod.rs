@@ -102,6 +102,7 @@ mod trigger_corners;
 mod trigger_corners_model;
 mod trigger_corners_stage;
 mod window_manager;
+mod window_manager_stage;
 mod wm_layout_preview;
 mod wm_layout_support;
 

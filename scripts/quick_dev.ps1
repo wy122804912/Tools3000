@@ -64,7 +64,7 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-# 3. 同步 7 大终局二进制与运行期资产到 deploy_dist/，主动清零历史 C++/Slint/WindowKit/MediaWorker 残留
+# 3. 同步 7 大终局二进制与运行期资产到 deploy_dist/
 $profileDir = if ($DebugProfile) { "debug" } else { "release" }
 $outDir = Join-Path $ProjectRoot "target\$profileDir"
 $distDir = Join-Path $ProjectRoot "deploy_dist"
@@ -72,17 +72,9 @@ if (-not (Test-Path -LiteralPath $distDir)) {
     New-Item -ItemType Directory -Path $distDir -Force | Out-Null
 }
 
-foreach ($retired in @("Tools3000Core.dll", "Tools3000_ClipboardUi.dll", "Tools3000_WindowKit.exe", "Tools3000_MediaWorker.exe", "WebView2Loader.dll")) {
-    $p = Join-Path $distDir $retired
-    if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
-}
 Get-ChildItem -LiteralPath $distDir -File -ErrorAction SilentlyContinue | Where-Object {
-    $_.Name -like "*gtest*.dll" -or $_.Name -like "*gmock*.dll" -or $_.Name -like "Plugin_*.dll" -or $_.Name -like "Tools3000Tests*" -or $_.Extension -ieq ".pdb"
+    $_.Extension -ieq ".pdb"
 } | Remove-Item -Force -ErrorAction SilentlyContinue
-$legacyPlugins = Join-Path $distDir "plugins"
-if (Test-Path -LiteralPath $legacyPlugins) {
-    Remove-Item -LiteralPath $legacyPlugins -Recurse -Force -ErrorAction SilentlyContinue
-}
 
 $deployedBins = [System.Collections.Generic.List[string]]::new()
 foreach ($bin in $Binaries) {
@@ -96,13 +88,17 @@ foreach ($bin in $Binaries) {
     $deployedBins.Add($dst)
 }
 
-foreach ($sub in @("resources", "i18n\locales")) {
+foreach ($sub in @("resources")) {
     $srcSub = Join-Path $ProjectRoot $sub
     if (Test-Path -LiteralPath $srcSub) {
         $dstSub = Join-Path $distDir $sub
         New-Item -ItemType Directory -Path $dstSub -Force | Out-Null
         Copy-Item -Path (Join-Path $srcSub "*") -Destination $dstSub -Recurse -Force
     }
+}
+$redundantGenDir = Join-Path $distDir "resources\generated"
+if (Test-Path -LiteralPath $redundantGenDir) {
+    Remove-Item -LiteralPath $redundantGenDir -Recurse -Force
 }
 foreach ($lic in @("LICENSE", "LICENSE-EXCEPTION.md", "VERSION")) {
     $srcLic = Join-Path $ProjectRoot $lic

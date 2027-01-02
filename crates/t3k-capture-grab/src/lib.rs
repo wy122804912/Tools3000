@@ -8,20 +8,29 @@
 //! - `traits`: 依赖倒置渲染/输入扩展接口；
 //! - `module`: `CaptureGrabFeatureModule` (`FeatureModule` 实现)。
 
+#[cfg(feature = "full")]
 pub mod backend;
+#[cfg(feature = "full")]
 pub mod capture_state;
+#[cfg(feature = "full")]
 pub mod cursor_composite;
+#[cfg(feature = "full")]
 pub mod detection_motion;
+#[cfg(feature = "full")]
 pub mod dirty_bounds;
+#[cfg(feature = "full")]
 pub mod element_detector;
 pub mod focus_policy;
 pub mod history;
+#[cfg(feature = "full")]
 pub mod history_codec;
 pub mod module;
 pub mod multi_monitor;
 pub mod selection;
+#[cfg(feature = "full")]
 pub mod traits;
 
+#[cfg(feature = "full")]
 pub use backend::{
     CapturableWindowInfo, CaptureBackend, CaptureBackendError, CaptureBackendInfo,
     CaptureBackendKind, CapturePixelFormat, CaptureRegion, DisplayRotation, DxgiDuplicationBackend,
@@ -34,13 +43,16 @@ pub use backend::{
     tone_map_hdr_fp16_surface_strided, tone_map_hdr_pq10_surface,
     tone_map_hdr_pq10_surface_strided, transform_rotated_bgra_surface,
 };
+#[cfg(feature = "full")]
 pub use capture_state::{
     CaptureDeliveryPolicy, CaptureRecordSetupModel, CaptureSessionController,
     CaptureSessionVariant, HistoryRecallSessionState, LiveScreenshotSessionState,
     LongCanvasViewState, ModelessPinEditSessionState, RecordRegionSessionState,
     RecordTargetKind, RecordingDeliveryPlan,
 };
+#[cfg(feature = "full")]
 pub use cursor_composite::{blend_cursor_bgra_onto_canvas, composite_live_cursor_onto_bgra};
+#[cfg(feature = "full")]
 pub use detection_motion::{
     CROSS_WINDOW_COARSE_DEFER_MS, CursorDetectionAction, CursorDetectionContext,
     CursorVelocityTracker, DWELL_COMMIT_MAX_SPEED_PX_PER_SEC, DWELL_IDLE_COMMIT_MS,
@@ -62,6 +74,7 @@ pub use detection_motion::{
     step_selection_spring_axis, step_selection_spring_axis_with_params, step_selection_spring_rect,
     step_selection_spring_rect_with_params,
 };
+#[cfg(feature = "full")]
 pub use dirty_bounds::{
     ActivePopupOverlayState, BeautyShellFingerprint, CaptureOverlaySceneState,
     OverlayLifecycleState, OverlayModeKind, ToolbarDragSceneCache, ToolbarDragSceneCacheKey,
@@ -70,6 +83,7 @@ pub use dirty_bounds::{
     glass_shadow_padding_dips, is_toolbar_drag_scene_cache_valid, merge_visual_bounds,
     should_use_fast_glass_mode,
 };
+#[cfg(feature = "full")]
 pub use element_detector::{
     ASYNC_REFINE_AWAIT_FALLBACK_MS, ASYNC_REFINE_IN_FLIGHT_MAX_WAIT_MS,
     AsyncRefinedHierarchyResult, BrowserContentChildSnapshot, CAPTURE_OVERLAY_CLASS_NAME,
@@ -106,10 +120,12 @@ pub use focus_policy::{
     resolve_live_modifier_keys, should_reclaim_modal_focus_on_deactivate,
 };
 pub use history::{
-    AUTO_APPLY_LAST_REGION_CONFIG_KEY, CaptureHistory, CaptureHistoryEntry, CaptureHistoryMetadata,
-    CaptureRegionEntry, CaptureRegionHistory, REGION_HISTORY_ITEMS_CONFIG_KEY,
-    REGION_HISTORY_LIMIT_CONFIG_KEY,
+    AUTO_APPLY_LAST_REGION_CONFIG_KEY, CaptureRegionEntry, CaptureRegionHistory,
+    REGION_HISTORY_ITEMS_CONFIG_KEY, REGION_HISTORY_LIMIT_CONFIG_KEY,
 };
+#[cfg(feature = "full")]
+pub use history::{CaptureHistory, CaptureHistoryEntry, CaptureHistoryMetadata};
+#[cfg(feature = "full")]
 pub use history_codec::{
     decode_image_file_to_image_buf, decode_png_bytes_to_image_buf, encode_image_buf_to_png,
 };
@@ -118,8 +134,7 @@ pub use multi_monitor::{
     AlphaModeKind, CAPTURE_ELEMENT_REFINED_MSG, CAPTURE_OVERLAY_RENDERER_CONFIG_KEY,
     CaptureFrameVisualBounds, CaptureFreezeMonitorSlice, CaptureMonitorViewportSpec,
     CaptureMultiMonitorPlan, CaptureOverlayRendererPreference, CaptureViewportDirtyPlan,
-    CompositionSwapChainSpec, HostFramePresentReport, MultiMonitorOverlayHost,
-    MultiMonitorViewportRuntime, PhysicalMonitorArea, PointerCoalesceDecision, PointerCoalescer,
+    CompositionSwapChainSpec, PhysicalMonitorArea, PointerCoalesceDecision, PointerCoalescer,
     SoftwareFallbackRebuildPlan, SwapEffectKind, WS_EX_LAYERED_FLAG,
     WS_EX_NOREDIRECTIONBITMAP_FLAG, WS_EX_TOOLWINDOW_FLAG, WS_EX_TOPMOST_FLAG,
     build_capture_monitor_viewports, build_dcomp_swap_chain_spec, build_freeze_capture_slices,
@@ -133,6 +148,10 @@ pub use multi_monitor::{
     translate_logical_to_screen, translate_screen_to_logical,
     translate_viewport_client_to_logical,
 };
+#[cfg(feature = "full")]
+pub use multi_monitor::{
+    HostFramePresentReport, MultiMonitorOverlayHost, MultiMonitorViewportRuntime,
+};
 pub use selection::{
     ASPECT_RATIO_POPUP_DISPLAY_ORDER, AspectRatioPreset, CaptureFilenameTemplate,
     DEFAULT_CAPTURE_FILENAME_TEMPLATE, FilenameLocalTime, FilenameTemplateContext, HitArea,
@@ -141,6 +160,7 @@ pub use selection::{
     resolve_adjusted_selection_rect, resolve_aspect_ratio_value, resolve_constrained_drag_end,
     should_pan_selection_during_drag, swap_aspect_ratio_preset,
 };
+#[cfg(feature = "full")]
 pub use traits::{
     NoopOverlayInputHandler, NoopOverlaySceneRenderer, OverlayInputEvent, OverlayInputHandler,
     OverlayInputOutcome, OverlayRenderOutput, OverlaySceneContext, OverlaySceneRenderer,

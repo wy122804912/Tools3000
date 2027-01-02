@@ -36,8 +36,6 @@ const IGNORED_DIRS = new Set([
 // 仅这些核心解析模块允许直接访问系统 LOCALAPPDATA / APPDATA 以实现标准安装回退与一次性无损迁移。
 const SSOT_PATH_RESOLVER_FILES = new Set([
   'crates/t3k-system/src/paths.rs',
-  'crates/t3k-service/src/storage.rs',
-  'crates/t3k-service/src/history.rs',
   'crates/t3k-service/src/query/history.rs',
   'src/ui_shared/win32_shell/src/portable_paths.rs',
   'src/cli/src/config.rs',
@@ -300,6 +298,12 @@ function main() {
         `[INFO] 便携路径棘轮可收紧: ${rel} 当前命中 ${actual} 处（原上限 ${cap}），建议更新 PENDING_MIGRATION_RATCHET`,
       );
     }
+  }
+
+  if (files.length === 0 || scannedFiles === 0 || ssotSkipped === 0) {
+    violations.push(
+      `[Fail-Closed] 便携路径门禁扫描异常 (files=${files.length}, scanned=${scannedFiles}, ssot=${ssotSkipped})，禁止空扫描放行`,
+    );
   }
 
   if (violations.length > 0) {

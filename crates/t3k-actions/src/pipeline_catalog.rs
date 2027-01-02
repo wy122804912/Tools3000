@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use serde_json::{Value, json};
+use t3k_i18n::{UiLanguage, resolve_ui_language};
 
 use crate::constants::{
     CFG_SUPER_PANEL_HIDDEN_BUILTINS, RECOMMENDED_MOUSE_DRAG_TRIGGERS,
@@ -701,22 +702,8 @@ impl ActionPipelineEngine {
 
     fn is_ui_language_chinese(&self) -> bool {
         let lang = self.config.get_or("/general/language", "auto".to_string());
-        let low = lang.trim().to_ascii_lowercase();
-        if low.is_empty() || low == "auto" || low == "system" {
-            #[cfg(windows)]
-            {
-                #[link(name = "kernel32")]
-                unsafe extern "system" {
-                    fn GetUserDefaultUILanguage() -> u16;
-                }
-                return (unsafe { GetUserDefaultUILanguage() } & 0x03FF) == 0x0004;
-            }
-            #[cfg(not(windows))]
-            {
-                return true;
-            }
-        }
-        low.starts_with("zh")
+        let ui_lang: UiLanguage = resolve_ui_language(&lang);
+        ui_lang.is_chinese()
     }
 
     /// 构造 `workflow.getAll` 完整目录响应（1:1 对齐 `main:ActionPipelineEngine::buildCatalogJson`）。
@@ -771,5 +758,40 @@ impl ActionPipelineEngine {
             "superPanelBuiltins": self.build_super_panel_builtins_json(is_zh),
             "hiddenBuiltinIds": self.get_super_panel_hidden_builtin_ids(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use t3k_config::ConfigStore;
+
+    use super::*;
+
+    #[test]
+    fn ui_language_resolution_uses_t3k_i18n_consistently() {
+        let store = Arc::new(ConfigStore::new());
+        let engine = ActionPipelineEngine::new(Arc::clone(&store));
+
+        for tag in ["zh-CN", "zh-TW", "zh", "chs", "cht"] {
+            store
+                .set_value("/general/language", Value::String(tag.to_string()))
+                .unwrap();
+            assert!(
+                engine.is_ui_language_chinese(),
+                "tag {tag} should resolve to Chinese UI"
+            );
+        }
+
+        for tag in ["en-US", "ja-JP", "ko-KR", "ar-SA", "de-DE"] {
+            store
+                .set_value("/general/language", Value::String(tag.to_string()))
+                .unwrap();
+            assert!(
+                !engine.is_ui_language_chinese(),
+                "tag {tag} should resolve to non-Chinese UI"
+            );
+        }
     }
 }

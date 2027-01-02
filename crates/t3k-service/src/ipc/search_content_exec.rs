@@ -293,6 +293,23 @@ where
 
     let rel = assess_content_relevance(&snippets, &plan.content_terms, plan.case_sensitive);
     let hist = hist_snap.lookup(&cand.full_path);
+    // MFT 冷索引初始 file_size / 时间戳可能为 0：文件刚刚被本函数读入 OS Page Cache，
+    // 微秒级按需补齐实盘 size / creationTime / lastWriteTime，杜绝内容命中结果全部显示 "0 B"。
+    let (mut eff_size, mut eff_create, mut eff_write) =
+        (cand.file_size, cand.creation_time, cand.last_write_time);
+    if (eff_size == 0 || eff_write == 0 || eff_create == 0)
+        && let Some((sz, ct, mt)) = query_disk_file_metadata_no_open(&cand.full_path)
+    {
+        if eff_size == 0 {
+            eff_size = sz;
+        }
+        if eff_create == 0 {
+            eff_create = ct;
+        }
+        if eff_write == 0 {
+            eff_write = mt;
+        }
+    }
     let snips_json: Vec<Value> = snippets
         .iter()
         .map(|s| {
@@ -309,9 +326,9 @@ where
         "name": cand.file_name,
         "path": cand.full_path,
         "isDirectory": false,
-        "size": cand.file_size,
-        "creationTime": cand.creation_time,
-        "lastWriteTime": cand.last_write_time,
+        "size": eff_size,
+        "creationTime": eff_create,
+        "lastWriteTime": eff_write,
         "lastAccessTime": 0,
         "attributes": 0,
         "runCount": hist.run_count,

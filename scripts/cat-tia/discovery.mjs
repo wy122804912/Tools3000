@@ -76,28 +76,6 @@ const E2E_DEPENDENCY_TO_CRATES = Object.freeze({
 });
 
 /**
- * 智能解码日志文件（兼容 UTF-16LE / UTF-16BE / UTF-8 BOM）
- */
-export function readTextSmartEncoding(filePath) {
-  const buf = fs.readFileSync(filePath);
-  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
-    return buf.subarray(2).toString('utf16le');
-  }
-  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
-    const swapped = Buffer.allocUnsafe(buf.length - 2);
-    for (let i = 2; i + 1 < buf.length; i += 2) {
-      swapped[i - 2] = buf[i + 1];
-      swapped[i - 1] = buf[i];
-    }
-    return swapped.toString('utf16le');
-  }
-  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
-    return buf.subarray(3).toString('utf8');
-  }
-  return buf.toString('utf8');
-}
-
-/**
  * 构建仓库小写路径 -> 真实路径索引
  */
 function buildRepoCaseMap(projectRoot) {
@@ -117,68 +95,6 @@ function buildRepoCaseMap(projectRoot) {
   const rootCargoCfg = path.join(projectRoot, '.cargo', 'config.toml');
   if (fs.existsSync(rootCargoCfg)) caseMap.set(rootCargoCfg.toLowerCase(), rootCargoCfg);
   return caseMap;
-}
-
-/**
- * 通用 MSBuild .tlog 读取依赖解析辅助工具（保留供单元测试兼容调用）
- * @returns {{ files: string[], hasTlog: boolean }}
- */
-export function parseTargetTlogInputs(projectRoot, buildDir, config, targetName, caseMap) {
-  const tlogDir = path.join(buildDir, `${targetName}.dir`, config, `${targetName}.tlog`);
-  if (!fs.existsSync(tlogDir)) {
-    return { files: [], hasTlog: false };
-  }
-
-  let tlogFiles;
-  try {
-    tlogFiles = fs.readdirSync(tlogDir).filter((f) =>
-      /^(cl|link|lib)\.read\.\d+\.tlog$/i.test(f)
-    );
-  } catch {
-    return { files: [], hasTlog: false };
-  }
-
-  if (tlogFiles.length === 0) {
-    return { files: [], hasTlog: false };
-  }
-
-  const rootLower = path.resolve(projectRoot).toLowerCase().replace(/[\\/]+$/, '') + path.sep;
-  const buildLower = path.resolve(buildDir).toLowerCase().replace(/[\\/]+$/, '') + path.sep;
-  const found = new Set();
-
-  for (const tf of tlogFiles) {
-    let text;
-    try {
-      text = readTextSmartEncoding(path.join(tlogDir, tf));
-    } catch {
-      continue;
-    }
-    const lines = text.split(/\r?\n/);
-    for (let rawLine of lines) {
-      rawLine = rawLine.trim();
-      if (!rawLine || rawLine.startsWith('#')) continue;
-      if (rawLine.startsWith('^')) {
-        const parts = rawLine.slice(1).split('|');
-        for (const p of parts) {
-          const norm = p.trim().replace(/\//g, path.sep);
-          const lower = norm.toLowerCase();
-          if (lower.startsWith(rootLower) && !lower.startsWith(buildLower)) {
-            const canonical = caseMap.get(lower);
-            if (canonical) found.add(canonical);
-          }
-        }
-        continue;
-      }
-      const norm = rawLine.replace(/\//g, path.sep);
-      const lower = norm.toLowerCase();
-      if (lower.startsWith(rootLower) && !lower.startsWith(buildLower)) {
-        const canonical = caseMap.get(lower);
-        if (canonical) found.add(canonical);
-      }
-    }
-  }
-
-  return { files: [...found], hasTlog: found.size > 0 };
 }
 
 function expandDirList(projectRoot, relEntries, extensions = null) {
@@ -392,6 +308,7 @@ export function discoverStaticGateUnits(projectRoot) {
     'check-portable-paths.mjs': () => [...rustSourceFiles],
     'check-settings-contract.mjs': () => [
       path.join(projectRoot, 'src', 'ui_shared', 'settings_model', 'src', 'schema.rs'),
+      ...walkFiles(path.join(projectRoot, 'src', 'ui_shared', 'settings_model', 'src', 'schema'), { extensions: RUST_SOURCE_EXTS }),
       ...walkFiles(path.join(projectRoot, 'crates', 't3k-config', 'src'), { extensions: RUST_SOURCE_EXTS }),
       path.join(projectRoot, 'src', 'ui_gpui', 'gpui_host', 'src', 'views', 'settings_domain_sync.rs'),
       ...walkFiles(path.join(projectRoot, 'src', 'ui_gpui', 'gpui_host', 'src', 'views', 'settings_view'), { extensions: RUST_SOURCE_EXTS }),
@@ -403,6 +320,14 @@ export function discoverStaticGateUnits(projectRoot) {
       ...walkFiles(path.join(projectRoot, 'docs')),
       ...walkFiles(path.join(projectRoot, 'resources')),
       ...walkFiles(path.join(projectRoot, 'tests', 'fixtures')),
+    ].filter((p) => fs.existsSync(p)),
+    'check-security-hygiene.mjs': () => [
+      ...rustSourceFiles,
+      path.join(projectRoot, '.github', 'secret_scanning.yml'),
+      ...walkFiles(path.join(projectRoot, 'scripts')),
+      ...walkFiles(path.join(projectRoot, 'tests')),
+      ...walkFiles(path.join(projectRoot, 'infra')),
+      ...walkFiles(path.join(projectRoot, 'packaging')),
     ].filter((p) => fs.existsSync(p)),
   };
 
@@ -673,6 +598,175 @@ export function analyzeImpactAndSafety(projectRoot, units, changedRelFiles) {
   };
 }
 
+function collectLocalJsImports(fileAbs) {
+  const deps = [];
+  let src = '';
+  try {
+    src = fs.readFileSync(fileAbs, 'utf8');
+  } catch {
+    return deps;
+  }
+  const dir = path.dirname(fileAbs);
+  for (const m of src.matchAll(/from\s+['"](\.[^'"]+)['"]|import\s*\(\s*['"](\.[^'"]+)['"]\s*\)/g)) {
+    const relSpec = m[1] || m[2];
+    if (!relSpec) continue;
+    const candidate = path.resolve(dir, relSpec);
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      deps.push(candidate);
+    }
+  }
+  return deps;
+}
+
+/**
+ * 4. 自发现全仓 Node 原生测试单元（覆盖 tests/cat-tia/*.test.mjs、infra/update-worker/test/*.test.mjs、scripts/**\/*.test.mjs）
+ */
+export function discoverNodeTestUnits(projectRoot) {
+  const units = [];
+  const seenFiles = new Set();
+
+  const catTiaTestDir = path.join(projectRoot, 'tests', 'cat-tia');
+  const engineTestFile = path.join(catTiaTestDir, 'engine.test.mjs');
+  if (fs.existsSync(engineTestFile)) {
+    seenFiles.add(path.resolve(engineTestFile).toLowerCase());
+    const engineInputs = [
+      ...walkFiles(path.join(projectRoot, 'scripts', 'cat-tia')),
+      ...walkFiles(catTiaTestDir),
+      path.join(projectRoot, 'scripts', 'WorkspaceLock.ps1'),
+      path.join(projectRoot, 'scripts', 'ReleaseHelpers.ps1'),
+      path.join(projectRoot, 'scripts', 'release.ps1'),
+      path.join(projectRoot, 'scripts', 'test.ps1'),
+      path.join(projectRoot, 'scripts', 'gates', 'check-compat-invariants.mjs'),
+      path.join(projectRoot, 'scripts', 'gates', 'run-static-gates.mjs'),
+    ].filter((p) => fs.existsSync(p));
+    units.push({
+      id: 'engine:cat-tia',
+      kind: 'node-test',
+      testFileAbs: engineTestFile,
+      tier: TEST_TIER.FAST,
+      resourcePool: RESOURCE_POOL.CPU_PARALLEL,
+      versionSensitive: false,
+      inputFiles: [...new Set(engineInputs)],
+    });
+  }
+
+  const hygieneTestFile = path.join(catTiaTestDir, 'resource-hygiene.test.mjs');
+  if (fs.existsSync(hygieneTestFile)) {
+    seenFiles.add(path.resolve(hygieneTestFile).toLowerCase());
+    const hygieneInputs = [
+      hygieneTestFile,
+      path.join(projectRoot, 'scripts', 'gates', 'check-resource-hygiene.mjs'),
+      path.join(projectRoot, 'scripts', 'gates', 'Invoke-KernelResourceHygieneAudit.ps1'),
+      path.join(projectRoot, 'scripts', 'gates', 'run-static-gates.mjs'),
+      path.join(projectRoot, 'scripts', 'benchmark_auto.ps1'),
+      path.join(projectRoot, 'scripts', 'verify-packaged-smoke.ps1'),
+      path.join(projectRoot, 'tests', 'benchmark', 'scenarios_registry.json'),
+      path.join(projectRoot, 'tests', 'benchmark', 'memory_bench', 'measure_memory.ps1'),
+      path.join(projectRoot, 'scripts', 'cat-tia', 'discovery.mjs'),
+      path.join(projectRoot, 'scripts', 'cat-tia', 'engine.mjs'),
+    ].filter((p) => fs.existsSync(p));
+    units.push({
+      id: 'engine:resource-hygiene',
+      kind: 'node-test',
+      testFileAbs: hygieneTestFile,
+      tier: TEST_TIER.FAST,
+      resourcePool: RESOURCE_POOL.CPU_PARALLEL,
+      versionSensitive: false,
+      inputFiles: [...new Set(hygieneInputs)],
+    });
+  }
+
+  for (const extraCatTest of walkFiles(catTiaTestDir, { extensions: new Set(['.mjs']) })
+    .filter((f) => f.endsWith('.test.mjs'))
+    .sort()) {
+    const key = path.resolve(extraCatTest).toLowerCase();
+    if (seenFiles.has(key)) continue;
+    seenFiles.add(key);
+    const relNoExt = toPosixRel(projectRoot, extraCatTest).replace(/\.test\.mjs$/, '');
+    units.push({
+      id: `node-test:${relNoExt}`,
+      kind: 'node-test',
+      testFileAbs: extraCatTest,
+      tier: TEST_TIER.FAST,
+      resourcePool: RESOURCE_POOL.CPU_PARALLEL,
+      versionSensitive: false,
+      inputFiles: [...new Set([extraCatTest, ...collectLocalJsImports(extraCatTest)])],
+    });
+  }
+
+  // infra/update-worker/test/*.test.mjs
+  const workerDir = path.join(projectRoot, 'infra', 'update-worker');
+  const workerTestDir = path.join(workerDir, 'test');
+  const workerTests = walkFiles(workerTestDir, { extensions: new Set(['.mjs']) })
+    .filter((f) => f.endsWith('.test.mjs'))
+    .sort();
+  if (fs.existsSync(workerTestDir) && workerTests.length === 0) {
+    throw new Error('[ERROR] [CAT-TIA] Fail-Closed: infra/update-worker/test 存在但未发现 *.test.mjs');
+  }
+  const workerAllInputs = walkFiles(workerDir);
+  for (const tf of workerTests) {
+    const key = path.resolve(tf).toLowerCase();
+    if (seenFiles.has(key)) continue;
+    seenFiles.add(key);
+    const relNoExt = toPosixRel(projectRoot, tf).replace(/\.test\.mjs$/, '');
+    units.push({
+      id: `node-test:${relNoExt}`,
+      kind: 'node-test',
+      testFileAbs: tf,
+      tier: TEST_TIER.FAST,
+      resourcePool: RESOURCE_POOL.CPU_PARALLEL,
+      versionSensitive: false,
+      inputFiles: [...new Set([tf, ...workerAllInputs])],
+    });
+  }
+
+  // scripts/**/*.test.mjs
+  const scriptsDir = path.join(projectRoot, 'scripts');
+  const scriptTests = walkFiles(scriptsDir, { extensions: new Set(['.mjs']) })
+    .filter((f) => f.endsWith('.test.mjs'))
+    .sort();
+  if (fs.existsSync(path.join(scriptsDir, 'github')) && scriptTests.length === 0) {
+    throw new Error('[ERROR] [CAT-TIA] Fail-Closed: scripts/ 存在但未发现 *.test.mjs');
+  }
+  for (const tf of scriptTests) {
+    const key = path.resolve(tf).toLowerCase();
+    if (seenFiles.has(key)) continue;
+    seenFiles.add(key);
+    const rel = toPosixRel(projectRoot, tf);
+    const relNoExt = rel.replace(/\.test\.mjs$/, '');
+    const siblingFiles = walkFiles(path.dirname(tf), { extensions: new Set(['.mjs', '.js']) })
+      .filter((f) => !f.endsWith('.test.mjs'));
+    const inputs = new Set([tf, ...collectLocalJsImports(tf), ...siblingFiles]);
+    const isIssueTriage = rel.endsWith('scripts/github/issue-triage.test.mjs');
+    if (isIssueTriage) {
+      const versionFile = path.join(projectRoot, 'VERSION');
+      if (fs.existsSync(versionFile)) inputs.add(versionFile);
+    }
+    units.push({
+      id: `node-test:${relNoExt}`,
+      kind: 'node-test',
+      testFileAbs: tf,
+      tier: TEST_TIER.FAST,
+      resourcePool: RESOURCE_POOL.CPU_PARALLEL,
+      versionSensitive: isIssueTriage,
+      inputFiles: [...inputs],
+    });
+  }
+
+  if (
+    fs.existsSync(catTiaTestDir) &&
+    fs.existsSync(workerTestDir) &&
+    fs.existsSync(path.join(scriptsDir, 'github')) &&
+    units.length < 12
+  ) {
+    throw new Error(
+      `[ERROR] [CAT-TIA] Fail-Closed: Node 测试自发现数量不足 (${units.length} < 12)`,
+    );
+  }
+
+  return units;
+}
+
 /**
  * 全仓纯 Rust 自发现总入口
  */
@@ -687,56 +781,7 @@ export function discoverAllUnits(projectRoot, { scopes = null } = {}) {
   }
   if (want('gates')) {
     units.push(...discoverStaticGateUnits(projectRoot));
-  }
-  if (want('gates')) {
-    const catTiaTestDir = path.join(projectRoot, 'tests', 'cat-tia');
-    const engineTestFile = path.join(catTiaTestDir, 'engine.test.mjs');
-    if (fs.existsSync(engineTestFile)) {
-      const engineInputs = [
-        ...walkFiles(path.join(projectRoot, 'scripts', 'cat-tia')),
-        ...walkFiles(catTiaTestDir),
-        path.join(projectRoot, 'scripts', 'WorkspaceLock.ps1'),
-        path.join(projectRoot, 'scripts', 'ReleaseHelpers.ps1'),
-        path.join(projectRoot, 'scripts', 'release.ps1'),
-        path.join(projectRoot, 'scripts', 'test.ps1'),
-        path.join(projectRoot, 'scripts', 'gates', 'check-compat-invariants.mjs'),
-        path.join(projectRoot, 'scripts', 'gates', 'run-static-gates.mjs'),
-      ].filter((p) => fs.existsSync(p));
-      units.push({
-        id: 'engine:cat-tia',
-        kind: 'node-test',
-        testFileAbs: engineTestFile,
-        tier: TEST_TIER.FAST,
-        resourcePool: RESOURCE_POOL.CPU_PARALLEL,
-        versionSensitive: false,
-        inputFiles: [...new Set(engineInputs)],
-      });
-    }
-
-    const hygieneTestFile = path.join(catTiaTestDir, 'resource-hygiene.test.mjs');
-    if (fs.existsSync(hygieneTestFile)) {
-      const hygieneInputs = [
-        hygieneTestFile,
-        path.join(projectRoot, 'scripts', 'gates', 'check-resource-hygiene.mjs'),
-        path.join(projectRoot, 'scripts', 'gates', 'Invoke-KernelResourceHygieneAudit.ps1'),
-        path.join(projectRoot, 'scripts', 'gates', 'run-static-gates.mjs'),
-        path.join(projectRoot, 'scripts', 'benchmark_auto.ps1'),
-        path.join(projectRoot, 'scripts', 'verify-packaged-smoke.ps1'),
-        path.join(projectRoot, 'tests', 'benchmark', 'scenarios_registry.json'),
-        path.join(projectRoot, 'tests', 'benchmark', 'memory_bench', 'measure_memory.ps1'),
-        path.join(projectRoot, 'scripts', 'cat-tia', 'discovery.mjs'),
-        path.join(projectRoot, 'scripts', 'cat-tia', 'engine.mjs'),
-      ].filter((p) => fs.existsSync(p));
-      units.push({
-        id: 'engine:resource-hygiene',
-        kind: 'node-test',
-        testFileAbs: hygieneTestFile,
-        tier: TEST_TIER.FAST,
-        resourcePool: RESOURCE_POOL.CPU_PARALLEL,
-        versionSensitive: false,
-        inputFiles: [...new Set(hygieneInputs)],
-      });
-    }
+    units.push(...discoverNodeTestUnits(projectRoot));
   }
   if (want('e2e')) {
     units.push(...discoverE2eUnits(projectRoot));

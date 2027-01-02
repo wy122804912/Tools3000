@@ -136,6 +136,8 @@ impl StartupLaunchIntent {
 #[serde(rename_all = "camelCase")]
 pub struct HostCliOptions {
     pub minimized: bool,
+    /// 是否由系统开机自启通道 (`--autostart`) 拉起（用于启用两段式错峰调度）。
+    pub autostart_launch: bool,
     pub open_settings: bool,
     pub open_search: bool,
     pub open_clipboard: bool,
@@ -154,6 +156,10 @@ pub struct HostCliOptions {
     pub migrate_data_dir: Option<PathBuf>,
     pub register_autostart: bool,
     pub unregister_autostart: bool,
+    /// 跨账户 UAC 安装/提权辅助时指定的目标桌面交互用户名（`--for-user <User>`）。
+    pub autostart_for_user: Option<String>,
+    /// 显式覆盖 `--register-autostart` 的权限模式（`--autostart-admin` / `--autostart-standard`）。
+    pub autostart_admin_override: Option<bool>,
     pub update_shortcuts: bool,
     pub unlock_path: Option<PathBuf>,
     pub quicklook_path: Option<PathBuf>,
@@ -216,8 +222,12 @@ impl HostCliOptions {
             let lower = flag_part.to_ascii_lowercase();
 
             match lower.as_str() {
-                "--minimized" | "--silent" | "--autostart" | "-m" => {
+                "--minimized" | "--silent" | "-m" => {
                     opts.minimized = true;
+                }
+                "--autostart" => {
+                    opts.minimized = true;
+                    opts.autostart_launch = true;
                 }
                 "--settings" => {
                     opts.open_settings = true;
@@ -297,6 +307,19 @@ impl HostCliOptions {
                 }
                 "--unregister-autostart" => {
                     opts.unregister_autostart = true;
+                }
+                "--autostart-admin" => {
+                    opts.autostart_admin_override = Some(true);
+                }
+                "--autostart-standard" => {
+                    opts.autostart_admin_override = Some(false);
+                }
+                "--for-user" => {
+                    let val = take_option_value("--for-user", inline_val, args, &mut i)?;
+                    if val.trim().is_empty() {
+                        return Err(CliParseError::MissingValue("--for-user"));
+                    }
+                    opts.autostart_for_user = Some(val.trim().to_string());
                 }
                 "--update-shortcuts" => {
                     opts.update_shortcuts = true;
@@ -634,11 +657,24 @@ mod tests {
         assert!(up.update_shortcuts);
         assert!(!up.register_autostart);
 
-        let reg = HostCliOptions::parse_args(&["--register-autostart"]).unwrap();
+        let reg = HostCliOptions::parse_args(&[
+            "--register-autostart",
+            "--autostart-admin",
+            "--for-user",
+            "Alice",
+        ])
+        .unwrap();
         assert!(reg.register_autostart);
+        assert_eq!(reg.autostart_admin_override, Some(true));
+        assert_eq!(reg.autostart_for_user.as_deref(), Some("Alice"));
 
         let unreg = HostCliOptions::parse_args(&["--unregister-autostart"]).unwrap();
         assert!(unreg.unregister_autostart);
+
+        let boot = HostCliOptions::parse_args(&["--autostart", "--no-elevate"]).unwrap();
+        assert!(boot.minimized);
+        assert!(boot.autostart_launch);
+        assert!(boot.no_elevate);
 
         let unlock = HostCliOptions::parse_args(&["--unlock", r"C:\Temp\locked.txt"]).unwrap();
         assert_eq!(unlock.unlock_path, Some(PathBuf::from(r"C:\Temp\locked.txt")));

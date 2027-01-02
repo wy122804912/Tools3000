@@ -342,22 +342,30 @@ mod tests {
             .collect();
         assert_eq!(core_ids, vec!["clipboard"]);
 
-        let hist_all = reg.dispatch_rpc(&RpcRequest {
-            method: "history.getAll".to_string(),
+        let q_resp = reg.dispatch_rpc(&RpcRequest {
+            method: "clipboard.queryItems".to_string(),
             trace_id: "cb-1".to_string(),
             payload: json!({ "limit": 10 }),
         });
-        assert!(hist_all.ok);
-        let items = hist_all.data.unwrap()["items"].as_array().cloned().unwrap();
+        assert!(q_resp.ok);
+        let items = q_resp.data.unwrap()["items"].as_array().cloned().unwrap();
         assert_eq!(items.len(), 1);
 
-        let star = reg.dispatch_rpc(&RpcRequest {
-            method: "history.setStarred".to_string(),
-            trace_id: "cb-2".to_string(),
-            payload: json!({ "id": item_id, "starred": true }),
+        // P0-12: ClipboardModule 不再注册截图域 history.*，避免与截图历史串台
+        let hist_unreg = reg.dispatch_rpc(&RpcRequest {
+            method: "history.getAll".to_string(),
+            trace_id: "cb-1b".to_string(),
+            payload: json!({}),
         });
-        assert!(star.ok);
-        assert_eq!(star.data.unwrap()["starred"], Value::Bool(true));
+        assert!(!hist_unreg.ok);
+
+        let pin = reg.dispatch_rpc(&RpcRequest {
+            method: "clipboard.togglePin".to_string(),
+            trace_id: "cb-2".to_string(),
+            payload: json!({ "id": item_id }),
+        });
+        assert!(pin.ok);
+        assert_eq!(pin.data.unwrap()["pinned"], Value::Bool(true));
 
         let clear_keep = reg.dispatch_rpc(&RpcRequest {
             method: "clipboard.clearHistory".to_string(),
@@ -374,6 +382,18 @@ mod tests {
         });
         assert!(pq_resp.ok);
         assert_eq!(pq_resp.data.unwrap()["added"], 2);
+
+        // P0-24: DLP ttlSeconds 过期自动清理验证
+        let hydrated = mgr.hydrate_from_config_value(&json!({ "dlp": { "ttlSeconds": 60 } }));
+        assert_eq!(hydrated.dlp_ttl_seconds, 60);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let purged = mgr.purge_expired_by_ttl(60, now_ms + 120_000);
+        assert_eq!(purged, 1);
+        let after_purge = mgr.query_items_json("", "all", "", 10, 0, false);
+        assert_eq!(after_purge["items"].as_array().unwrap().len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

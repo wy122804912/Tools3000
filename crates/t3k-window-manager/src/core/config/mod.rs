@@ -1283,14 +1283,18 @@ impl WindowKitConfig {
         all
     }
 
-    /// 4 级确定性布局解析链（支持虚拟桌面、显示器专属、横竖屏方向默认与全局兜底）
+    /// 4 级确定性布局解析链（支持虚拟桌面、显示器专属（PnP EDID + `device_name` 双键兜底）、横竖屏方向默认与全局兜底）
     pub fn resolve_layout_for_monitor(
         &self,
         mon: &MonitorInfo,
         desktop_id: Option<&str>,
     ) -> &ZoneLayout {
         let orientation = MonitorOrientation::from_rect(mon.physical_rect);
-        self.layout_for_monitor_with_orientation(&mon.id, desktop_id, Some(orientation))
+        self.layout_for_monitor_candidates_with_orientation(
+            &[&mon.id, &mon.device_name],
+            desktop_id,
+            Some(orientation),
+        )
     }
 
     /// 兼容旧签名（不带方向时仅按 monitor + desktop + active_layout_id 解析）
@@ -1305,24 +1309,45 @@ impl WindowKitConfig {
         desktop_id: Option<&str>,
         orientation: Option<MonitorOrientation>,
     ) -> &ZoneLayout {
-        // 1. 若开启按虚拟桌面绑定，优先精确匹配 monitor_id + desktop_id
+        self.layout_for_monitor_candidates_with_orientation(&[monitor_id], desktop_id, orientation)
+    }
+
+    pub fn layout_for_monitor_candidates_with_orientation(
+        &self,
+        monitor_candidates: &[&str],
+        desktop_id: Option<&str>,
+        orientation: Option<MonitorOrientation>,
+    ) -> &ZoneLayout {
+        let non_empty: Vec<&str> = monitor_candidates
+            .iter()
+            .copied()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        // 1. 若开启按虚拟桌面绑定，优先按候选 ID 顺序匹配 monitor_id + desktop_id
         if self.snap_zones.per_virtual_desktop
             && let Some(did) = desktop_id
-                && let Some(binding) = self.snap_zones.monitor_bindings.iter().find(|b| {
-                    b.monitor_id.eq_ignore_ascii_case(monitor_id)
+        {
+            for cand in &non_empty {
+                if let Some(binding) = self.snap_zones.monitor_bindings.iter().find(|b| {
+                    b.monitor_id.eq_ignore_ascii_case(cand)
                         && !b.desktop_id.is_empty()
                         && b.desktop_id.eq_ignore_ascii_case(did)
-                })
-                    && let Some(layout) = self.find_layout(&binding.layout_id) {
-                        return layout;
-                    }
-        // 2. 匹配按显示器绑定（不限虚拟桌面）
-        if let Some(binding) = self.snap_zones.monitor_bindings.iter().find(|b| {
-            b.monitor_id.eq_ignore_ascii_case(monitor_id) && b.desktop_id.is_empty()
-        })
-            && let Some(layout) = self.find_layout(&binding.layout_id) {
+                }) && let Some(layout) = self.find_layout(&binding.layout_id)
+                {
+                    return layout;
+                }
+            }
+        }
+        // 2. 匹配按显示器绑定（不限虚拟桌面，优先主 ID 再退至 device_name）
+        for cand in &non_empty {
+            if let Some(binding) = self.snap_zones.monitor_bindings.iter().find(|b| {
+                b.monitor_id.eq_ignore_ascii_case(cand) && b.desktop_id.is_empty()
+            }) && let Some(layout) = self.find_layout(&binding.layout_id)
+            {
                 return layout;
             }
+        }
         // 3. 按显示器实际横/竖屏方向自动匹配默认布局星标
         if let Some(ori) = orientation
             && let Some(layout) = self.snap_zones.layouts.iter().find(|l| match ori {

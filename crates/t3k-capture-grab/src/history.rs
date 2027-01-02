@@ -11,19 +11,30 @@
 //!    - 1:1 对齐 `/capture/regionHistoryItems` 配置契约（兼容对象格式 `{id,l,t,r,b,name,pinned,updatedAt}` 与旧 4 元数组 `[l,t,r,b]`），支持 `ConfigStore` 与沙箱 `config.json` 原子持久化；
 //!    - `R / Shift+R` 双向回溯游标与外接副屏拔除自动回落主屏中心安全裁剪 (`sanitize_to_bounds`)。
 
-use std::collections::{HashSet, VecDeque};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(feature = "full")]
+use std::collections::HashSet;
+use std::collections::VecDeque;
+use std::path::Path;
+#[cfg(feature = "full")]
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+#[cfg(feature = "full")]
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use t3k_config::ConfigStore;
-use t3k_graphics::{ImageBuf, PixelFormat, RectI, resize_area};
+use t3k_system::RectI;
+#[cfg(feature = "full")]
+use t3k_graphics::{ImageBuf, PixelFormat, resize_area};
+#[cfg(feature = "full")]
 use t3k_logging::{t3k_info, t3k_warn};
 use t3k_system::fs_atomic::atomic_write_bytes;
 use t3k_system::paths::resolve_current_app_data_directory;
 
+#[cfg(feature = "full")]
 use crate::backend::CaptureRegion;
+#[cfg(feature = "full")]
 use crate::history_codec::{
     MAX_DECODE_IMAGE_BYTES, MIN_VALID_IMAGE_BYTES, decode_image_file_to_image_buf,
     decode_png_bytes_to_image_buf, encode_image_buf_to_png,
@@ -36,6 +47,7 @@ pub const AUTO_APPLY_LAST_REGION_CONFIG_KEY: &str = "/capture/autoApplyLastRegio
 // ── CaptureHistory ───────────────────────────────────────────────────────────
 
 /// 水合后的截图历史单条完整视图（调用 `get_hydrated` / `get_hydrated_by_id` 按需解码产出）。
+#[cfg(feature = "full")]
 #[derive(Debug, Clone)]
 pub struct CaptureHistoryEntry {
     pub id: u64,
@@ -55,6 +67,7 @@ pub struct CaptureHistoryEntry {
 }
 
 /// 内部常驻存储条目：绝不裸存未压缩全尺寸 BGRA（仅保留压缩 PNG 流或磁盘路径 + 160px 缩略图）。
+#[cfg(feature = "full")]
 #[derive(Debug, Clone)]
 struct StoredHistoryEntry {
     id: u64,
@@ -76,6 +89,7 @@ struct StoredHistoryEntry {
     starred: bool,
 }
 
+#[cfg(feature = "full")]
 impl StoredHistoryEntry {
     fn resident_bytes(&self) -> usize {
         self.compressed_png.len()
@@ -91,6 +105,7 @@ impl StoredHistoryEntry {
 }
 
 /// 零解码轻量元数据（供 F3 历史贴图去重与 IPC 列表展示）。
+#[cfg(feature = "full")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureHistoryMetadata {
@@ -106,6 +121,7 @@ pub struct CaptureHistoryMetadata {
     pub starred: bool,
 }
 
+#[cfg(feature = "full")]
 fn has_readable_backing_file(path_str: &str) -> bool {
     if path_str.is_empty() {
         return false;
@@ -118,6 +134,7 @@ fn has_readable_backing_file(path_str: &str) -> bool {
         && meta.len() <= MAX_DECODE_IMAGE_BYTES
 }
 
+#[cfg(feature = "full")]
 fn is_safe_cache_file_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("entry_") else {
         return false;
@@ -128,6 +145,7 @@ fn is_safe_cache_file_name(name: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
+#[cfg(feature = "full")]
 fn default_history_cache_dir() -> PathBuf {
     resolve_current_app_data_directory()
         .path
@@ -136,6 +154,7 @@ fn default_history_cache_dir() -> PathBuf {
 }
 
 /// 截图历史环形缓存管理器（默认 20 条、16 MiB 内存预算 + 压缩 PNG + `cache/capture_history/index.json` 原子持久化）。
+#[cfg(feature = "full")]
 #[derive(Debug)]
 pub struct CaptureHistory {
     entries: VecDeque<StoredHistoryEntry>,
@@ -149,12 +168,14 @@ pub struct CaptureHistory {
     loaded_cache_dir: Option<PathBuf>,
 }
 
+#[cfg(feature = "full")]
 impl Default for CaptureHistory {
     fn default() -> Self {
         Self::new(Self::DEFAULT_MAX_SIZE, Self::DEFAULT_MAX_MEMORY_BYTES)
     }
 }
 
+#[cfg(feature = "full")]
 impl CaptureHistory {
     pub const DEFAULT_MAX_SIZE: usize = 20;
     /// 16 MiB 默认内存预算（压缩 PNG + 160px 缩略图，零未压缩 BGRA 裸存）。
@@ -1527,6 +1548,7 @@ impl CaptureRegionHistory {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "full")]
     #[test]
     fn capture_history_fingerprint_and_starred_eviction_exemption() {
         let bgra = ImageBuf::filled_bgra(32, 32, PixelFormat::Bgra8Straight, [10, 20, 30, 255]).unwrap();
@@ -1575,6 +1597,7 @@ mod tests {
         assert_eq!(hist.len(), 3);
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn capture_history_png_compression_disk_persistence_hydration_and_budget_eviction() {
         let dir = std::env::temp_dir().join(format!(

@@ -2,7 +2,7 @@
 //! 轻量翻译浮窗 (`QuickTranslatePopup`) 与 5 道护栏静默原位替换 (`InPlaceTextReplacer`) 策略引擎。
 
 use serde::{Deserialize, Serialize};
-use t3k_graphics::RectI;
+use t3k_system::RectI;
 
 /// L2 文本选区探针三态结果。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

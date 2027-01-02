@@ -15,8 +15,8 @@ use t3k_config::ConfigStore;
 use t3k_ipc::{HostEnvelope, OutboundPriority};
 use t3k_translate::constants::PROVIDER_OPENAI_COMPATIBLE;
 use t3k_translate::{
-    SingleEngineExecutor, TranslationProfile, TranslationSettings, is_keyless_public_openai_url,
-    is_loopback_http_url, load_settings_from_store,
+    TranslationProfile, TranslationSettings, is_keyless_public_openai_url, is_loopback_http_url,
+    load_settings_from_store,
 };
 
 use super::compliance_guard::ComplianceGuard;
@@ -135,6 +135,10 @@ pub fn execute_overlay_translate_batch(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("zh-CN");
+    let bypass_cache = payload
+        .get("bypassCache")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let endpoint_override = payload
         .get("endpointOverride")
         .and_then(Value::as_str)
@@ -162,7 +166,15 @@ pub fn execute_overlay_translate_batch(
                 "error": "E_AIRGAP_BLOCKED: loopback endpointOverride blocked by airgap mode",
             });
         }
-        return execute_loopback_override(config, compliance, ep, &texts, source_lang, target_lang);
+        return execute_loopback_override(
+            config,
+            compliance,
+            ep,
+            &texts,
+            source_lang,
+            target_lang,
+            bypass_cache,
+        );
     }
 
     let settings = load_settings_from_store(config);
@@ -174,7 +186,15 @@ pub fn execute_overlay_translate_batch(
         .filter(|s| !s.is_empty());
     let engine_id = resolve_requested_or_primary_engine_id(&settings, requested_engine);
     let exec = shared_overlay_executor(config, compliance);
-    translate_texts_with_executor(&exec, &engine_id, &texts, source_lang, target_lang, &settings)
+    translate_texts_with_executor(
+        &exec,
+        &engine_id,
+        &texts,
+        source_lang,
+        target_lang,
+        &settings,
+        bypass_cache,
+    )
 }
 
 fn resolve_requested_or_primary_engine_id(
@@ -191,6 +211,7 @@ fn resolve_requested_or_primary_engine_id(
             return prof.id.clone();
         }
         return match low.as_str() {
+            "free_auto" | "auto_free" => "auto_free".to_string(),
             "edge" | "edge_free" => "edge_free".to_string(),
             "google" | "google_free" => "google_free".to_string(),
             "index" | "index_translate" => "index_translate".to_string(),
@@ -207,6 +228,7 @@ fn execute_loopback_override(
     texts: &[String],
     source_lang: &str,
     target_lang: &str,
+    bypass_cache: bool,
 ) -> Value {
     let low = ep.to_ascii_lowercase();
     if low.contains("/translate_a/single") {
@@ -221,21 +243,21 @@ fn execute_loopback_override(
             source_lang,
             target_lang,
             &settings,
+            bypass_cache,
         );
     }
 
     if low.ends_with("/v1") || low.ends_with("/chat/completions") {
         let mut settings = load_settings_from_store(config);
-        settings.profiles.push(TranslationProfile {
-            id: "overlay_loopback_test".to_string(),
-            kind: PROVIDER_OPENAI_COMPATIBLE.to_string(),
-            display_name: "Loopback Mock".to_string(),
-            base_url: ep.to_string(),
-            model: "mock-translate".to_string(),
-            api_key: "loopback-mock-key".to_string(),
-            enabled: true,
-            ..Default::default()
-        });
+        let mut prof = TranslationProfile::default();
+        prof.id = "overlay_loopback_test".to_string();
+        prof.kind = PROVIDER_OPENAI_COMPATIBLE.to_string();
+        prof.display_name = "Loopback Mock".to_string();
+        prof.base_url = ep.to_string();
+        prof.model = "mock-translate".to_string();
+        prof.api_key = "loopback-mock-key".to_string();
+        prof.enabled = true;
+        settings.profiles.push(prof);
         let exec =
             WinHttpSingleEngineExecutor::new(Arc::clone(config), Some(Arc::clone(compliance)));
         return translate_texts_with_executor(
@@ -245,6 +267,7 @@ fn execute_loopback_override(
             source_lang,
             target_lang,
             &settings,
+            bypass_cache,
         );
     }
 
@@ -341,7 +364,7 @@ fn resolve_primary_engine_id(settings: &TranslationSettings) -> String {
         return active.to_string();
     }
     let prov = settings.provider.trim();
-    if !prov.is_empty() && prov != "auto_free" {
+    if !prov.is_empty() && prov != "auto_free" && !prov.eq_ignore_ascii_case("free_auto") {
         if prov == "openai_compatible" && settings.openai_api_key.trim().is_empty() {
             // 保留免 Key 公开兼容端点（如 Index-Translate）与本机回环端点（如 Ollama），绝不误回退 free_primary
             let base = settings.openai_base_url.trim();
@@ -378,6 +401,7 @@ fn translate_batch_recursive(
     source_lang: &str,
     target_lang: &str,
     settings: &TranslationSettings,
+    bypass_cache: bool,
 ) -> Result<(Vec<String>, Vec<String>), String> {
     if texts.is_empty() {
         return Ok((Vec::new(), Vec::new()));
@@ -387,7 +411,14 @@ fn translate_batch_recursive(
         if item.trim().is_empty() {
             return Ok((vec![item.clone()], vec![source_lang.to_string()]));
         }
-        let res = exec.translate_single(engine_id, item, source_lang, target_lang, settings);
+        let res = exec.translate_single_with_options(
+            engine_id,
+            item,
+            source_lang,
+            target_lang,
+            settings,
+            bypass_cache,
+        );
         if !res.success {
             return Err(format!("{}: {}", res.error_code, res.error_detail));
         }
@@ -404,7 +435,14 @@ fn translate_batch_recursive(
     let total_chars: usize = texts.iter().map(|s| s.chars().count()).sum();
     if total_chars <= MAX_BATCH_JOIN_CHARS && texts.iter().all(|t| !t.contains('\n')) {
         let joined = texts.join("\n");
-        let batch_res = exec.translate_single(engine_id, &joined, source_lang, target_lang, settings);
+        let batch_res = exec.translate_single_with_options(
+            engine_id,
+            &joined,
+            source_lang,
+            target_lang,
+            settings,
+            bypass_cache,
+        );
         if batch_res.success {
             let split: Vec<String> = batch_res
                 .translated_text
@@ -435,6 +473,7 @@ fn translate_batch_recursive(
         source_lang,
         target_lang,
         settings,
+        bypass_cache,
     )?;
     let (right_tr, right_det) = translate_batch_recursive(
         exec,
@@ -443,6 +482,7 @@ fn translate_batch_recursive(
         source_lang,
         target_lang,
         settings,
+        bypass_cache,
     )?;
     left_tr.extend(right_tr);
     left_det.extend(right_det);
@@ -456,8 +496,17 @@ fn translate_texts_with_executor(
     source_lang: &str,
     target_lang: &str,
     settings: &TranslationSettings,
+    bypass_cache: bool,
 ) -> Value {
-    match translate_batch_recursive(exec, engine_id, texts, source_lang, target_lang, settings) {
+    match translate_batch_recursive(
+        exec,
+        engine_id,
+        texts,
+        source_lang,
+        target_lang,
+        settings,
+        bypass_cache,
+    ) {
         Ok((translations, detected)) => json!({
             "ok": true,
             "translations": translations,
@@ -622,17 +671,14 @@ mod tests {
 
     #[test]
     fn requested_engine_id_overrides_primary_settings_cleanly() {
-        let mut settings = TranslationSettings {
-            provider: "edge_free".to_string(),
-            ..Default::default()
-        };
-        settings.profiles.push(TranslationProfile {
-            id: "deepl_work".to_string(),
-            kind: "deepl".to_string(),
-            display_name: "DeepL Work".to_string(),
-            enabled: true,
-            ..Default::default()
-        });
+        let mut settings = TranslationSettings::default();
+        settings.provider = "edge_free".to_string();
+        let mut prof = TranslationProfile::default();
+        prof.id = "deepl_work".to_string();
+        prof.kind = "deepl".to_string();
+        prof.display_name = "DeepL Work".to_string();
+        prof.enabled = true;
+        settings.profiles.push(prof);
         assert_eq!(resolve_requested_or_primary_engine_id(&settings, None), "edge_free");
         assert_eq!(
             resolve_requested_or_primary_engine_id(&settings, Some("google_free")),
@@ -642,5 +688,121 @@ mod tests {
             resolve_requested_or_primary_engine_id(&settings, Some("deepl")),
             "deepl_work"
         );
+        settings.provider = "free_auto".to_string();
+        settings.free_primary = "google".to_string();
+        assert_eq!(
+            resolve_requested_or_primary_engine_id(&settings, None),
+            "google_free"
+        );
+        assert_eq!(
+            resolve_requested_or_primary_engine_id(&settings, Some("free_auto")),
+            "auto_free"
+        );
+    }
+
+    #[test]
+    fn overlay_translate_batch_respects_bypass_cache_flag() {
+        let cfg = Arc::new(ConfigStore::new());
+        let compliance = Arc::new(ComplianceGuard::open(None, true));
+        let req_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !stop_bg.load(Ordering::Relaxed) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        let n = req_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        let body = json!({
+                            "choices": [{ "message": { "content": format!("译文#{n}") } }]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        cfg.set_value(
+            "/translate/profiles",
+            json!([{
+                "id": "ov_bypass_test",
+                "kind": "openai_compatible",
+                "displayName": "Loopback Bypass",
+                "baseUrl": format!("http://{addr}/v1"),
+                "model": "mock-gpt",
+                "apiKey": "sk-good",
+                "enabled": true,
+                "priority": 1
+            }]),
+        )
+        .unwrap();
+        cfg.set_value("/translate/activeProfileId", json!("ov_bypass_test"))
+            .unwrap();
+
+        let r1 = execute_overlay_translate_batch(
+            &cfg,
+            &compliance,
+            &json!({
+                "texts": ["Hello"],
+                "sourceLang": "en",
+                "targetLang": "zh-CN",
+                "bypassCache": false
+            }),
+        );
+        assert_eq!(r1["ok"], json!(true));
+        assert_eq!(r1["translations"], json!(["译文#1"]));
+        assert_eq!(req_count.load(Ordering::SeqCst), 1);
+
+        // bypassCache = false 命中缓存
+        let r2 = execute_overlay_translate_batch(
+            &cfg,
+            &compliance,
+            &json!({
+                "texts": ["Hello"],
+                "sourceLang": "en",
+                "targetLang": "zh-CN",
+                "bypassCache": false
+            }),
+        );
+        assert_eq!(r2["translations"], json!(["译文#1"]));
+        assert_eq!(req_count.load(Ordering::SeqCst), 1);
+
+        // bypassCache = true 必须穿透缓存重新发起真实请求
+        let r3 = execute_overlay_translate_batch(
+            &cfg,
+            &compliance,
+            &json!({
+                "texts": ["Hello"],
+                "sourceLang": "en",
+                "targetLang": "zh-CN",
+                "bypassCache": true
+            }),
+        );
+        assert_eq!(r3["ok"], json!(true));
+        assert_eq!(r3["translations"], json!(["译文#2"]));
+        assert_eq!(req_count.load(Ordering::SeqCst), 2);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
     }
 }

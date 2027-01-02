@@ -160,6 +160,8 @@ pub const ASYNC_RPC_METHODS: &[&str] = &[
     "backup.syncNow",
     "windowManager.browseExecutable",
     "windowManager.browseFolder",
+    "windowManager.captureWorkspace",
+    "windowManager.startWorkspaceCapture",
     // 同源防阻塞：剪贴板历史查询与 OLE 拖放纳入异步池
     "clipboard.setDriveSync",
     "devToolbox.open",
@@ -171,6 +173,9 @@ pub const ASYNC_RPC_METHODS: &[&str] = &[
     "dialog.pickFiles",
     "dialog.pickFolder",
     "dialog.saveFile",
+    "spotlight.trigger",
+    "spotlight.dismiss",
+    "screenAnnotator.toggle",
 ];
 
 /// 向 `HostCompositionRoot` 注册全部 204 条 `main` 补齐路由 + R3 新增合规/审批/拖拽路由。
@@ -193,6 +198,7 @@ pub fn register_all(root: &HostCompositionRoot) -> Result<(), String> {
         bridge.mark_method_async(async_method);
     }
     register_studio_cancel_rpc(root)?;
+    register_lua_execute_rpc(root)?;
     Ok(())
 }
 
@@ -286,6 +292,136 @@ pub(crate) fn dispatch_p4_worker_job(
     dispatch_p4_worker_job_with_opts(reg, &resolve_host_bin_dir(), data_dir, mode, job_payload, 60_000)
 }
 
+pub(crate) fn normalize_shell_dialog_job_and_result(
+    job_payload: Option<&mut Value>,
+    result: Option<&mut Value>,
+) {
+    if let Some(Value::Object(obj)) = job_payload {
+        let has_initial_dir = obj
+            .get("initialDirectory")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_initial_dir {
+            let fallback_dir = ["initialPath", "initialDir", "dir", "directory"]
+                .iter()
+                .find_map(|k| {
+                    obj.get(*k)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            if let Some(dir) = fallback_dir {
+                obj.insert("initialDirectory".to_string(), json!(dir));
+            }
+        }
+    }
+
+    if let Some(Value::Object(obj)) = result {
+        let cancelled = obj
+            .get("cancelled")
+            .and_then(Value::as_bool)
+            .or_else(|| obj.get("canceled").and_then(Value::as_bool))
+            .unwrap_or(false);
+        let runtime_failed = obj.get("timedOut").and_then(Value::as_bool) == Some(true)
+            || obj.get("workerAvailable").and_then(Value::as_bool) == Some(false)
+            || obj
+                .get("exitCode")
+                .and_then(Value::as_i64)
+                .is_some_and(|c| c != 0)
+            || (obj.get("ranOutOfProcess").and_then(Value::as_bool) == Some(false)
+                && obj.get("error").is_some());
+        let ok_flag = if runtime_failed {
+            false
+        } else {
+            obj.get("ok")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| obj.get("success").and_then(Value::as_bool).unwrap_or(true))
+        };
+        let success = ok_flag && !cancelled;
+
+        let mut selected_paths: Vec<String> = obj
+            .get("selectedPaths")
+            .or_else(|| obj.get("paths"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let selected_path = obj
+            .get("selectedPath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                obj.get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| selected_paths.first().cloned());
+
+        if selected_paths.is_empty()
+            && let Some(ref p) = selected_path
+        {
+            selected_paths.push(p.clone());
+        }
+
+        obj.insert("success".to_string(), json!(success));
+        obj.entry("ok".to_string()).or_insert_with(|| json!(ok_flag));
+        obj.entry("accepted".to_string())
+            .or_insert_with(|| json!(success));
+        obj.insert("cancelled".to_string(), json!(cancelled));
+        obj.insert("canceled".to_string(), json!(cancelled));
+
+        let sp_str = selected_path.as_deref().unwrap_or("");
+        if obj
+            .get("selectedPath")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            obj.insert("selectedPath".to_string(), json!(sp_str));
+        }
+        if obj
+            .get("path")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            obj.insert("path".to_string(), json!(sp_str));
+        }
+        if let Some(ref p) = selected_path
+            && obj
+                .get("exePath")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            obj.insert("exePath".to_string(), json!(p));
+        }
+        if obj
+            .get("selectedPaths")
+            .and_then(Value::as_array)
+            .is_none_or(|a| a.is_empty())
+        {
+            obj.insert("selectedPaths".to_string(), json!(selected_paths));
+        }
+        if obj
+            .get("paths")
+            .and_then(Value::as_array)
+            .is_none_or(|a| a.is_empty())
+        {
+            obj.insert("paths".to_string(), json!(selected_paths));
+        }
+    }
+}
+
 pub(crate) fn dispatch_p4_worker_job_with_opts(
     reg: &ManagedChildRegistry,
     bin_dir: &Path,
@@ -300,6 +436,9 @@ pub(crate) fn dispatch_p4_worker_job_with_opts(
     let job_path = jobs_dir.join(format!("job_{}_{}_{}.json", mode.as_flag(), std::process::id(), seq));
     let out_path = jobs_dir.join(format!("out_{}_{}_{}.json", mode.as_flag(), std::process::id(), seq));
 
+    if mode == WorkerMode::ShellDialog {
+        normalize_shell_dialog_job_and_result(Some(&mut job_payload), None);
+    }
     if let Some(obj) = job_payload.as_object_mut() {
         obj.entry("outputPath".to_string())
             .or_insert_with(|| json!(out_path.display().to_string()));
@@ -319,7 +458,7 @@ pub(crate) fn dispatch_p4_worker_job_with_opts(
 
     let worker_exe = bin_dir.join(EXE_WORKER);
     if !worker_exe.is_file() {
-        return json!({
+        let mut err_val = json!({
             "success": false,
             "cancelled": false,
             "ranOutOfProcess": false,
@@ -329,15 +468,23 @@ pub(crate) fn dispatch_p4_worker_job_with_opts(
             "outputPath": resolved_out_path.display().to_string(),
             "error": "Tools3000_Worker.exe not present in bin directory",
         });
+        if mode == WorkerMode::ShellDialog {
+            normalize_shell_dialog_job_and_result(None, Some(&mut err_val));
+        }
+        return err_val;
     }
 
     if let Ok(text) = serde_json::to_string_pretty(&job_payload)
         && atomic_write_str(&job_path, &text).is_err()
     {
-        return json!({
+        let mut err_val = json!({
             "success": false,
             "error": "failed to write worker job file",
         });
+        if mode == WorkerMode::ShellDialog {
+            normalize_shell_dialog_job_and_result(None, Some(&mut err_val));
+        }
+        return err_val;
     }
 
     let mut extra_args = vec![
@@ -457,12 +604,16 @@ pub(crate) fn dispatch_p4_worker_job_with_opts(
         Ok(o) => o,
         Err(err) => {
             let _ = std::fs::remove_file(&job_path);
-            return json!({
+            let mut err_val = json!({
                 "success": false,
                 "ranOutOfProcess": false,
                 "mode": mode.as_flag(),
                 "error": err,
             });
+            if mode == WorkerMode::ShellDialog {
+                normalize_shell_dialog_job_and_result(None, Some(&mut err_val));
+            }
+            return err_val;
         }
     };
     let wait_res = wait_res.expect("wait_res populated when spawn succeeded");
@@ -474,7 +625,7 @@ pub(crate) fn dispatch_p4_worker_job_with_opts(
     base.insert("foregroundGranted".to_string(), json!(outcome.foreground_granted));
     base.insert("mode".to_string(), json!(mode.as_flag()));
 
-    let result_val = match wait_res {
+    let mut result_val = match wait_res {
         Ok(None) => {
             let _ = reg.terminate_pid(outcome.pid);
             reg.reap_pid(outcome.pid);
@@ -555,6 +706,10 @@ pub(crate) fn dispatch_p4_worker_job_with_opts(
         }
     };
 
+    if mode == WorkerMode::ShellDialog {
+        normalize_shell_dialog_job_and_result(None, Some(&mut result_val));
+    }
+
     let _ = std::fs::remove_file(&job_path);
     if resolved_out_path == out_path {
         let _ = std::fs::remove_file(&out_path);
@@ -617,6 +772,13 @@ fn register_studio_cancel_rpc(root: &HostCompositionRoot) -> Result<(), String> 
     root.register_host_fn("overlay.cancelStudioExport", |_req| {
         let signaled = cancel_active_studio_exports();
         Ok(json!({ "success": true, "signaledCount": signaled }))
+    })
+}
+
+fn register_lua_execute_rpc(root: &HostCompositionRoot) -> Result<(), String> {
+    let coord_lua = root.coordinator();
+    root.register_host_fn("lua.execute", move |req| {
+        coord_lua.invoke_lua_execute(&req.payload)
     })
 }
 
@@ -903,7 +1065,44 @@ pub(crate) fn open_whitelisted_url(raw_url: &str) -> Result<(), RpcError> {
         .map_err(|e| RpcError::new("OPEN_URL_FAILED", e.to_string()))
 }
 
+/// 递归规范化 JSON 值（对象键按字典序排序），确保跨通道计算的摘要 100% 确定性一致。
+pub(crate) fn canonicalize_json_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut sorted = std::collections::BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.clone(), canonicalize_json_value(v));
+            }
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+/// 基于规范 JSON `{ "id": wf_id, "input": ..., "context": ... }` 计算 L3 工作流参数绑定 SHA-256 摘要。
+pub(crate) fn compute_l3_workflow_payload_hash(wf_id: &str, payload: &Value) -> String {
+    let input_val = payload.get("input").and_then(Value::as_str).unwrap_or("");
+    let ctx_val = payload
+        .get("context")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let canonical = canonicalize_json_value(&json!({
+        "id": wf_id.trim(),
+        "input": input_val,
+        "context": ctx_val,
+    }));
+    let serialized = serde_json::to_string(&canonical).unwrap_or_default();
+    t3k_update::compute_sha256_hex(serialized.as_bytes())
+}
+
 /// 将任意高危动作流草稿提交至 L3 人类审批队列（队列上限 5、500ms 防误触冷静期，非阻塞推送 P2）。
+#[cfg(test)]
 pub(crate) fn submit_l3_approval_draft(
     reg: &Arc<ManagedChildRegistry>,
     bridge: &Arc<MessageBridge>,
@@ -911,10 +1110,22 @@ pub(crate) fn submit_l3_approval_draft(
     actions: Vec<ProposedAction>,
     trace_id: &str,
 ) -> Result<Value, RpcError> {
+    submit_l3_approval_draft_with_binding(reg, bridge, summary, actions, trace_id, None, None)
+}
+
+pub(crate) fn submit_l3_approval_draft_with_binding(
+    reg: &Arc<ManagedChildRegistry>,
+    bridge: &Arc<MessageBridge>,
+    summary: &str,
+    actions: Vec<ProposedAction>,
+    trace_id: &str,
+    workflow_id: Option<&str>,
+    payload_hash: Option<&str>,
+) -> Result<Value, RpcError> {
     let now = monotonic_now_ms();
     let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
     let draft_id = format!("draft-{}-{seq}", std::process::id());
-    let draft = PendingActionDraft::new(
+    let mut draft = PendingActionDraft::new(
         draft_id.clone(),
         std::process::id(),
         trace_id.to_string(),
@@ -922,13 +1133,18 @@ pub(crate) fn submit_l3_approval_draft(
         actions,
         now,
     );
+    let norm_wf = workflow_id.map(str::trim).filter(|s| !s.is_empty());
+    let norm_hash = payload_hash.map(str::trim).filter(|s| !s.is_empty());
+    if norm_wf.is_some() || norm_hash.is_some() {
+        draft = draft.with_binding(norm_wf.unwrap_or(""), norm_hash.unwrap_or(""));
+    }
     let expires_at = draft.expires_at_ms;
     {
         let mut q = l3_approval_queue().lock().unwrap_or_else(|p| p.into_inner());
         q.enqueue(draft.clone(), now)
             .map_err(|e| RpcError::new(e.code.as_str(), e.message))?;
     }
-    let event_payload = json!({
+    let mut event_payload = json!({
         "draftId": draft.draft_id,
         "summary": draft.summary,
         "actions": draft.actions.iter().map(|a| json!({
@@ -939,6 +1155,9 @@ pub(crate) fn submit_l3_approval_draft(
         })).collect::<Vec<_>>(),
         "expiresAtMs": expires_at,
     });
+    if let Some(wf) = norm_wf {
+        event_payload["workflowId"] = json!(wf);
+    }
     // 绝不在提交流程同步阻塞等待 P2 启动/渲染（若 P2 在线直接发信封，否则后台唤醒通知）。
     let env = HostEnvelope::cmd("workflow", "pendingApproval", event_payload);
     if !reg.send_resident_envelope(ResidentRole::GpuiHost, &env, OutboundPriority::ControlHigh) {
@@ -1003,10 +1222,18 @@ mod tests {
     use super::*;
 
     fn make_full_test_root(tag: &str) -> HostCompositionRoot {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static RPC_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = RPC_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let mut ns = RuntimeNamespace::from_lookup(|_| None);
-        ns.prefix = format!("T3kRpcDomains_{tag}_{}", std::process::id());
+        ns.prefix = format!("T3kRpcDomains_{tag}_{}_{}_{}", std::process::id(), nanos, seq);
         ns.allow_scm_service = false;
         let data_dir = std::env::temp_dir().join(&ns.prefix);
+        let _ = std::fs::remove_dir_all(&data_dir);
         HostCompositionRoot::bootstrap(crate::composition::HostBootConfig::for_probe(
             ns, data_dir,
         ))
@@ -1389,11 +1616,16 @@ mod tests {
         assert!(!lw.ok);
         assert_eq!(lw.error.unwrap().code, "E_AIRGAP_BLOCKED");
 
+        let sample_png = tmp.join("sample_vlm.png");
+        let png_bytes = crate::clipboard_win32::encode_rgba_to_png(1, 1, &[255, 255, 255, 255])
+            .expect("encode synthetic 1x1 png fixture");
+        std::fs::write(&sample_png, &png_bytes).unwrap();
+
         let vlm_blocked = root.dispatch_rpc(RpcRequest {
             method: "ocr.recognizeVlm".to_string(),
             trace_id: "m6-vlm-block".to_string(),
             payload: json!({
-                "path": sample_txt.display().to_string(),
+                "path": sample_png.display().to_string(),
                 "baseUrl": "https://api.example.com/v1",
                 "model": "gpt-4o-mini",
             }),
@@ -1405,7 +1637,7 @@ mod tests {
             method: "ocr.recognizeVlm".to_string(),
             trace_id: "m6-vlm".to_string(),
             payload: json!({
-                "path": sample_txt.display().to_string(),
+                "path": sample_png.display().to_string(),
                 "baseUrl": "https://api.example.com/v1",
                 "model": "gpt-4o-mini",
                 "fallbackLocal": true,
@@ -1795,5 +2027,225 @@ mod tests {
                 "ASYNC_RPC_METHODS must include '{required}' to prevent P1 pipe reader head-of-line blocking"
             );
         }
+    }
+
+    #[test]
+    fn l3_draft_atomic_consumption_blocks_replay_and_parameter_tampering() {
+        let root = make_full_test_root("L3Atomic");
+
+        // 1. 提案并绑定 workflowId="preset.clean_copy" 与规范参数 (input + context)
+        let prop1 = root.dispatch_rpc(RpcRequest {
+            method: "workflow.proposeDraft".to_string(),
+            trace_id: "l3-p1".to_string(),
+            payload: json!({
+                "summary": "clean text",
+                "workflowId": "preset.clean_copy",
+                "input": "hello   world",
+                "context": { "activeApp": "notepad.exe" },
+                "actions": [{ "kind": "workflow", "target": "preset.clean_copy" }],
+            }),
+        });
+        assert!(prop1.ok, "proposeDraft failed: {:?}", prop1.error);
+        let d1 = prop1.data.unwrap()["draftId"].as_str().unwrap().to_string();
+
+        // 越过 500ms 冷静期后人类批准（不传 workflowId，仅核准入队）
+        std::thread::sleep(std::time::Duration::from_millis(550));
+        let app1 = root.dispatch_rpc(RpcRequest {
+            method: "workflow.approveDraft".to_string(),
+            trace_id: "l3-a1".to_string(),
+            payload: json!({ "draftId": d1 }),
+        });
+        assert!(app1.ok, "approveDraft failed: {:?}", app1.error);
+        let app1_data = app1.data.unwrap();
+        assert!(app1_data.get("executionOk").is_none());
+
+        // 1a. 参数篡改 (input 被改) 必须被 l3_verifier 拒绝 E_APPROVAL_REQUIRED
+        let tampered_input = root.dispatch_rpc(RpcRequest {
+            method: "workflow.execute".to_string(),
+            trace_id: "l3-t1".to_string(),
+            payload: json!({
+                "id": "preset.clean_copy",
+                "input": "TAMPERED",
+                "context": { "activeApp": "notepad.exe" },
+                "approvedDraftId": d1,
+                "externalChannel": true,
+            }),
+        });
+        assert!(!tampered_input.ok);
+        assert_eq!(tampered_input.error.unwrap().code, "E_APPROVAL_REQUIRED");
+
+        // 1b. 跨工作流篡改 (id 被改) 必须被拒绝
+        let tampered_wf = root.dispatch_rpc(RpcRequest {
+            method: "workflow.execute".to_string(),
+            trace_id: "l3-t2".to_string(),
+            payload: json!({
+                "id": "preset.send_to_todo",
+                "input": "hello   world",
+                "context": { "activeApp": "notepad.exe" },
+                "approvedDraftId": d1,
+                "externalChannel": true,
+            }),
+        });
+        assert!(!tampered_wf.ok);
+        assert_eq!(tampered_wf.error.unwrap().code, "E_APPROVAL_REQUIRED");
+
+        // 1c. 原始匹配参数首次执行放行成功，并原子置为 Executed
+        let exec_ok = root.dispatch_rpc(RpcRequest {
+            method: "workflow.execute".to_string(),
+            trace_id: "l3-e1".to_string(),
+            payload: json!({
+                "id": "preset.clean_copy",
+                "input": "hello   world",
+                "context": { "activeApp": "notepad.exe" },
+                "approvedDraftId": d1,
+                "externalChannel": true,
+            }),
+        });
+        assert!(exec_ok.ok, "expected first approved execution to pass: {:?}", exec_ok.error);
+
+        let st_after = root.dispatch_rpc(RpcRequest {
+            method: "workflow.approvalStatus".to_string(),
+            trace_id: "l3-st1".to_string(),
+            payload: json!({ "draftId": d1 }),
+        });
+        assert_eq!(st_after.data.unwrap()["status"], json!("executed"));
+
+        // 1d. 120s 内二次重放同 draftId 必须被拒 E_APPROVAL_REQUIRED
+        let replay = root.dispatch_rpc(RpcRequest {
+            method: "workflow.execute".to_string(),
+            trace_id: "l3-r1".to_string(),
+            payload: json!({
+                "id": "preset.clean_copy",
+                "input": "hello   world",
+                "context": { "activeApp": "notepad.exe" },
+                "approvedDraftId": d1,
+                "externalChannel": true,
+            }),
+        });
+        assert!(!replay.ok);
+        assert_eq!(replay.error.unwrap().code, "E_APPROVAL_REQUIRED");
+
+        // 2. approveDraft 传非空 workflowId 时自动带 requireApproval=true 执行并消费草案，防止事后重放
+        let prop2 = root.dispatch_rpc(RpcRequest {
+            method: "workflow.proposeDraft".to_string(),
+            trace_id: "l3-p2".to_string(),
+            payload: json!({
+                "summary": "auto exec on approve",
+                "actions": [{ "kind": "workflow", "target": "preset.clean_copy" }],
+            }),
+        });
+        assert!(prop2.ok);
+        let d2 = prop2.data.unwrap()["draftId"].as_str().unwrap().to_string();
+        std::thread::sleep(std::time::Duration::from_millis(550));
+        let app2 = root.dispatch_rpc(RpcRequest {
+            method: "workflow.approveDraft".to_string(),
+            trace_id: "l3-a2".to_string(),
+            payload: json!({ "draftId": d2, "workflowId": "preset.clean_copy" }),
+        });
+        assert!(app2.ok);
+        assert_eq!(app2.data.unwrap()["executionOk"], json!(true));
+
+        let replay2 = root.dispatch_rpc(RpcRequest {
+            method: "workflow.execute".to_string(),
+            trace_id: "l3-r2".to_string(),
+            payload: json!({
+                "id": "preset.clean_copy",
+                "approvedDraftId": d2,
+                "externalChannel": true,
+            }),
+        });
+        assert!(!replay2.ok);
+        assert_eq!(replay2.error.unwrap().code, "E_APPROVAL_REQUIRED");
+    }
+
+    #[test]
+    fn p0_g3_shell_dialog_adapter_normalizes_inputs_mirrors_aliases_and_reserves_lua_execute() {
+        for (alias, dir) in [
+            ("initialPath", r"C:\init\a"),
+            ("initialDir", r"C:\init\b"),
+            ("dir", r"C:\init\c"),
+            ("directory", r"C:\init\d"),
+        ] {
+            let mut job = json!({ "mode": "pick_folder", alias: dir });
+            normalize_shell_dialog_job_and_result(Some(&mut job), None);
+            assert_eq!(job["initialDirectory"], json!(dir));
+        }
+
+        // 1. 成功选中多文件：保留规范字段并镜像 path / paths / canceled / exePath
+        let mut ok_res = json!({
+            "ok": true,
+            "accepted": true,
+            "cancelled": false,
+            "selectedPath": r"C:\tools\app.exe",
+            "selectedPaths": [r"C:\tools\app.exe", r"C:\tools\helper.dll"],
+        });
+        normalize_shell_dialog_job_and_result(None, Some(&mut ok_res));
+        assert_eq!(ok_res["success"], json!(true));
+        assert_eq!(ok_res["ok"], json!(true));
+        assert_eq!(ok_res["accepted"], json!(true));
+        assert_eq!(ok_res["cancelled"], json!(false));
+        assert_eq!(ok_res["canceled"], json!(false));
+        assert_eq!(ok_res["selectedPath"], json!(r"C:\tools\app.exe"));
+        assert_eq!(ok_res["path"], json!(r"C:\tools\app.exe"));
+        assert_eq!(ok_res["exePath"], json!(r"C:\tools\app.exe"));
+        assert_eq!(
+            ok_res["paths"],
+            json!([r"C:\tools\app.exe", r"C:\tools\helper.dll"])
+        );
+
+        // 2. 用户取消（exitCode=0 但 ok=false, cancelled=true）：success 必须为 false，且空路径不写 exePath
+        let mut cancel_res = json!({
+            "exitCode": 0,
+            "ok": false,
+            "accepted": false,
+            "cancelled": true,
+            "selectedPath": "",
+            "selectedPaths": [],
+        });
+        normalize_shell_dialog_job_and_result(None, Some(&mut cancel_res));
+        assert_eq!(cancel_res["success"], json!(false));
+        assert_eq!(cancel_res["cancelled"], json!(true));
+        assert_eq!(cancel_res["canceled"], json!(true));
+        assert_eq!(cancel_res["path"], json!(""));
+        assert_eq!(cancel_res["paths"], json!([]));
+        assert!(cancel_res.get("exePath").is_none());
+
+        // 3. lua.execute 生产路由默认由 P1RuntimeCoordinator::bootstrap/wire_hot_corner_interceptor 装配，
+        //    未装配时安全拒绝 (LUA_RUNTIME_UNAVAILABLE)，注入自定义钩子后可直接调用
+        let root = make_full_test_root("LuaHook");
+        let default_wired = root.dispatch_rpc(RpcRequest {
+            method: "lua.execute".to_string(),
+            trace_id: "lua-0".to_string(),
+            payload: json!({ "script": "return 1 + 1" }),
+        });
+        if cfg!(feature = "lua-runtime") {
+            assert!(default_wired.ok, "HostCompositionRoot 默认应装配 lua.execute");
+            assert_eq!(default_wired.data.unwrap()["success"], json!(true));
+        } else {
+            assert!(!default_wired.ok);
+            assert_eq!(default_wired.error.unwrap().code, "LUA_RUNTIME_UNAVAILABLE");
+        }
+
+        root.coordinator().clear_lua_execute_handler_for_test();
+        let unattached = root.dispatch_rpc(RpcRequest {
+            method: "lua.execute".to_string(),
+            trace_id: "lua-1".to_string(),
+            payload: json!({ "script": "return 1 + 1" }),
+        });
+        assert!(!unattached.ok);
+        assert_eq!(unattached.error.unwrap().code, "LUA_RUNTIME_UNAVAILABLE");
+
+        root.coordinator()
+            .set_lua_execute_handler(Arc::new(|payload| {
+                let code = payload.get("script").and_then(Value::as_str).unwrap_or("");
+                Ok(json!({ "success": true, "echo": code }))
+            }));
+        let attached = root.dispatch_rpc(RpcRequest {
+            method: "lua.execute".to_string(),
+            trace_id: "lua-2".to_string(),
+            payload: json!({ "script": "print('ok')" }),
+        });
+        assert!(attached.ok);
+        assert_eq!(attached.data.unwrap()["echo"], json!("print('ok')"));
     }
 }

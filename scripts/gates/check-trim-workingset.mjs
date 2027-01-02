@@ -66,8 +66,7 @@ for (const file of files) {
   // 排除内存修剪原语自身定义实现文件
   if (
     rel === 'crates/t3k-system/src/memory.rs' ||
-    rel === 'crates/t3k-system/src/power_policy.rs' ||
-    rel === 'src/ui_shared/win32_shell/src/memory.rs'
+    rel === 'crates/t3k-system/src/power_policy.rs'
   ) {
     continue;
   }
@@ -130,6 +129,13 @@ for (const file of files) {
       errorCount++;
     }
   }
+}
+
+if (files.length === 0 || checkedCallSites === 0) {
+  console.error(
+    `[ERROR] [Fail-Closed] 内存修剪静态门禁扫描数为零 (files=${files.length}, callSites=${checkedCallSites})，禁止空扫描放行！`,
+  );
+  process.exit(1);
 }
 
 if (errorCount > 0) {

@@ -22,19 +22,20 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, GWL_EXSTYLE,
-    GetWindowRect, HCURSOR, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
-    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO,
-    IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IsIconic, IsWindow, IsZoomed, LoadCursorW,
-    MA_NOACTIVATE, MINMAXINFO, MNC_CLOSE, NCCALCSIZE_PARAMS, RegisterClassExW, SC_CONTEXTHELP,
-    SC_KEYMENU, SET_WINDOW_POS_FLAGS, SM_CXCURSOR, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetWindowLongPtrW, SetWindowPos,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_HELP, WM_MENUCHAR, WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCPAINT, WM_SYSCOMMAND, WNDCLASSEXW, WNDPROC, WS_BORDER,
-    WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_CLIENTEDGE,
-    WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    CS_DBLCLKS, CreateIconIndirect, CreateWindowExW, DestroyIcon, GWL_EXSTYLE,
+    GWL_STYLE, GetWindowRect, HCURSOR, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST,
+    ICONINFO, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IsIconic, IsWindow, IsZoomed,
+    LoadCursorW, MA_NOACTIVATE, MINMAXINFO, MNC_CLOSE, NCCALCSIZE_PARAMS, RegisterClassExW,
+    SC_CONTEXTHELP, SC_KEYMENU, SET_WINDOW_POS_FLAGS, SM_CXCURSOR, STYLESTRUCT, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor,
+    SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DPICHANGED,
+    WM_DWMCOMPOSITIONCHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HELP, WM_MENUCHAR,
+    WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCPAINT,
+    WM_STYLECHANGING, WM_SYSCOMMAND, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::PCWSTR;
 
@@ -149,6 +150,13 @@ pub fn ensure_window_class_registered(class_name: &str, wnd_proc: WNDPROC) -> Re
     Ok(())
 }
 
+/// 判定当前环境是否应为无边框原生窗启用 DirectComposition (`WS_EX_NOREDIRECTIONBITMAP`) 硬件合成路径。
+/// 启用后可配合 `MARGINS(0,0,0,0)` 原生透出 Win11 硬件 Mica/MicaAlt/Acrylic，彻底免疫 `MARGINS(-1)` 顶部强调色标题栏伪影。
+#[inline]
+pub fn should_use_dcomp_for_native_window() -> bool {
+    !cfg!(test) && crate::dcomp_presenter::DCompPresenter::should_prefer_dcomp()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn create_frameless_popup_window(
     class_name: &str,
@@ -164,7 +172,10 @@ pub fn create_frameless_popup_window(
     let cls_w = to_wide(class_name);
     let title_w = to_wide(title);
     let style = build_frameless_popup_style(resizable);
-    let ex_style = build_frameless_popup_ex_style(tool_window, topmost, no_activate);
+    let mut ex_style = build_frameless_popup_ex_style(tool_window, topmost, no_activate);
+    if should_use_dcomp_for_native_window() {
+        ex_style = WINDOW_EX_STYLE(ex_style.0 | WS_EX_NOREDIRECTIONBITMAP.0);
+    }
     let w = rect.width().max(120);
     let h = rect.height().max(64);
     unsafe {
@@ -193,6 +204,7 @@ pub fn create_frameless_popup_window(
 
 #[inline]
 pub fn window_dpi(hwnd: HWND) -> u32 {
+    // dpi-ssot: physical Win32 window frame metrics & DWM corner radius DPI
     unsafe { GetDpiForWindow(hwnd).max(96) }
 }
 
@@ -205,7 +217,9 @@ pub fn scaled_radius_px(hwnd: HWND, radius_dip: i32) -> i32 {
     ((radius_dip as f32 * dpi as f32 / 96.0).round() as i32).max(2)
 }
 
-/// 施加跨 Win10 / Server 2019+ / Win11 硬件/RGN 圆角与暗色标题栏属性双保险，并同步 DWM Backdrop 缓存
+/// 施加跨 Win10 / Server 2019+ / Win11 硬件/RGN 圆角与暗色属性双保险，
+/// 并通过 `DwmBackdropCache::sync_frameless_dcomp_window` 同步零边距 `MARGINS(0)`、中性边框色、
+/// `DWMWA_CAPTION_COLOR = NONE` 与五档硬件 Backdrop（永久禁绝 `MARGINS(-1)` 防顶部强调色条带）。
 pub fn apply_frameless_chrome(
     hwnd: HWND,
     dark: bool,
@@ -217,14 +231,33 @@ pub fn apply_frameless_chrome(
     if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
         return;
     }
+    let hub = OverlayThemeHub::global();
+    let mut snap = hub.snapshot();
+    if !hub.has_host_theme_snapshot() {
+        snap.effective_dark = dark;
+    }
+    let effective_dark = snap.effective_dark;
     let is_max = maximized || unsafe { IsZoomed(hwnd).as_bool() };
     let radius_px = if is_max || radius_dip <= 0 {
         0
     } else {
         scaled_radius_px(hwnd, radius_dip)
     };
-    apply_cross_os_popup_chrome(hwnd, dark, width_px.max(1), height_px.max(1), radius_px);
-    DwmBackdropCache::global().sync_window(hwnd, &OverlayThemeHub::global().snapshot());
+    apply_cross_os_popup_chrome(
+        hwnd,
+        effective_dark,
+        width_px.max(1),
+        height_px.max(1),
+        radius_px,
+    );
+    DwmBackdropCache::global().sync_frameless_dcomp_window(hwnd, &snap);
+}
+
+/// 窗口销毁时注销 DWM Backdrop 缓存项，防止 HWND 复用造成脏状态。
+pub fn forget_frameless_chrome(hwnd: HWND) {
+    if !hwnd.0.is_null() {
+        DwmBackdropCache::global().forget_window(hwnd);
+    }
 }
 
 pub fn refresh_frameless_chrome_from_window(hwnd: HWND, dark: bool, radius_dip: i32) {
@@ -345,6 +378,17 @@ pub fn handle_frameless_chrome_message(
     unsafe {
         match msg {
             WM_ERASEBKGND => Some(LRESULT(1)),
+            WM_STYLECHANGING => {
+                if lparam.0 != 0 {
+                    let ss = &mut *(lparam.0 as *mut STYLESTRUCT);
+                    if wparam.0 as i32 == GWL_STYLE.0 {
+                        ss.styleNew = strip_frameless_caption_style(ss.styleNew);
+                    } else if wparam.0 as i32 == GWL_EXSTYLE.0 {
+                        ss.styleNew = strip_frameless_ex_style(ss.styleNew);
+                    }
+                }
+                Some(LRESULT(0))
+            }
             WM_NCCALCSIZE => {
                 if wparam.0 != 0 && lparam.0 != 0 && IsZoomed(hwnd).as_bool() {
                     let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
@@ -360,8 +404,9 @@ pub fn handle_frameless_chrome_message(
                 Some(LRESULT(0))
             }
             WM_NCACTIVATE => {
+                // 严禁调用 DefWindowProcW(hwnd, WM_NCACTIVATE, ...)，避免在 WS_THICKFRAME 窗上触发系统强调色顶条重绘
                 if !IsIconic(hwnd).as_bool() {
-                    return Some(DefWindowProcW(hwnd, msg, wparam, LPARAM(-1)));
+                    return Some(LRESULT(1));
                 }
                 None
             }
@@ -831,5 +876,38 @@ mod tests {
                 assert!(DestroyIcon(HICON(raw as *mut c_void)).is_ok());
             }
         }
+    }
+
+    #[test]
+    fn frameless_chrome_blocks_ncactivate_and_strips_caption_on_stylechanging() {
+        let cfg = FramelessChromeSpec::default();
+        assert_eq!(
+            handle_frameless_chrome_message(
+                HWND::default(),
+                WM_NCACTIVATE,
+                WPARAM(1),
+                LPARAM(0),
+                cfg,
+            ),
+            Some(LRESULT(1)),
+            "WM_NCACTIVATE 必须直接返回 TRUE(1)，严禁交由 DefWindowProcW 重绘原生系统强调色标题栏"
+        );
+
+        let mut ss = STYLESTRUCT {
+            styleOld: WS_POPUP.0 | WS_THICKFRAME.0,
+            styleNew: WS_POPUP.0 | WS_THICKFRAME.0 | WS_CAPTION.0 | WS_BORDER.0 | WS_DLGFRAME.0,
+        };
+        let res = handle_frameless_chrome_message(
+            HWND::default(),
+            WM_STYLECHANGING,
+            WPARAM(GWL_STYLE.0 as usize),
+            LPARAM(&mut ss as *mut STYLESTRUCT as isize),
+            cfg,
+        );
+        assert_eq!(res, Some(LRESULT(0)));
+        assert_eq!(ss.styleNew & WS_CAPTION.0, 0);
+        assert_eq!(ss.styleNew & WS_BORDER.0, 0);
+        assert_eq!(ss.styleNew & WS_DLGFRAME.0, 0);
+        assert_ne!(ss.styleNew & WS_THICKFRAME.0, 0);
     }
 }

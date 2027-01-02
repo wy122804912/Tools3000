@@ -393,26 +393,62 @@ pub fn handle_pin_opacity_wheel_fine(pin_id: u64, delta: i16, fine: bool) {
     }
 }
 
-fn resync_pin_after_transform(inst: &mut PinHostInstance) {
+fn resync_pin_after_transform(
+    inst: &mut PinHostInstance,
+    geometry_changed: bool,
+    hide_batch: &mut PinHideBatch,
+) {
+    let was_collapsed = inst.collapsed;
+    let anchor_rect = if geometry_changed && was_collapsed && !inst.fold_capsule_moved {
+        inst.unfolded_rect.unwrap_or(inst.rect)
+    } else {
+        inst.rect
+    };
+    if geometry_changed {
+        if was_collapsed {
+            inst.collapsed = false;
+            inst.fold_hover_since_ms = 0;
+            inst.fold_peek.visible = false;
+            inst.unfolded_rect = None;
+            inst.fold_crop_plan = None;
+            inst.border_chrome.visible =
+                inst.border_chrome.show_border || inst.border_chrome.show_shadow;
+            hide_batch.push(
+                format!("pin_fold_{}", inst.pin_id),
+                inst.fold_peek.hwnd_raw,
+            );
+        }
+        // 旋转/翻转会改变像素坐标系，立即清空过期 OCR 行与划选框状态
+        inst.ocr_lines.clear();
+        inst.ocr_selected_rects.clear();
+        inst.ocr_selected_text.clear();
+        inst.ocr_drag_start = None;
+        inst.ocr_drag_end = None;
+        inst.ocr_selection_mode = false;
+        inst.live_ocr_auto_triggered = false;
+    }
+
     inst.ensure_hot_image_materialized();
     inst.rebuild_transformed_cache();
-    let new_w = ((inst.base_width as f32) * inst.zoom_scale)
-        .round()
-        .max(40.0) as i32;
-    let new_h = ((inst.base_height as f32) * inst.zoom_scale)
-        .round()
-        .max(40.0) as i32;
-    let cx = inst.rect.left + inst.rect.width() / 2;
-    let cy = inst.rect.top + inst.rect.height() / 2;
-    inst.rect = RectI::from_xywh(cx - new_w / 2, cy - new_h / 2, new_w, new_h);
+    if !inst.collapsed {
+        let new_w = ((inst.base_width as f32) * inst.zoom_scale)
+            .round()
+            .max(40.0) as i32;
+        let new_h = ((inst.base_height as f32) * inst.zoom_scale)
+            .round()
+            .max(40.0) as i32;
+        let cx = anchor_rect.left + anchor_rect.width() / 2;
+        let cy = anchor_rect.top + anchor_rect.height() / 2;
+        inst.rect = RectI::from_xywh(cx - new_w / 2, cy - new_h / 2, new_w, new_h);
+    }
     let _ = sync_pin_main_window(inst, false);
-    if inst.border_chrome.visible {
+    if inst.border_chrome.visible && !inst.collapsed {
         let _ = sync_pin_border_chrome(inst);
     }
-    if inst.floating_bar.visible && !inst.note_popup.open {
+    if inst.floating_bar.visible && !inst.note_popup.open && !inst.collapsed {
         let _ = sync_pin_floating_bar(inst);
     }
-    if inst.translate_bar.visible {
+    if inst.translate_bar.visible && !inst.collapsed {
         let _ = sync_pin_translate_bar_window(inst);
     }
     sync_pin_metadata_throttled(inst, true);
@@ -420,56 +456,80 @@ fn resync_pin_after_transform(inst: &mut PinHostInstance) {
 
 pub fn rotate_pin_cw(pin_id: u64) {
     stop_pin_zoom_session(pin_id, false, false);
-    let mut reg = pin_registry().lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(inst) = reg.instances.get_mut(&pin_id) {
-        inst.rotation_deg = (inst.rotation_deg + 90).rem_euclid(360);
-        resync_pin_after_transform(inst);
+    let mut hide_batch = PinHideBatch::default();
+    {
+        let mut reg = pin_registry().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(inst) = reg.instances.get_mut(&pin_id) {
+            inst.rotation_deg = (inst.rotation_deg + 90).rem_euclid(360);
+            resync_pin_after_transform(inst, true, &mut hide_batch);
+        }
     }
+    hide_batch.execute_unlocked();
 }
 
 pub fn rotate_pin_ccw(pin_id: u64) {
     stop_pin_zoom_session(pin_id, false, false);
-    let mut reg = pin_registry().lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(inst) = reg.instances.get_mut(&pin_id) {
-        inst.rotation_deg = (inst.rotation_deg + 270).rem_euclid(360);
-        resync_pin_after_transform(inst);
+    let mut hide_batch = PinHideBatch::default();
+    {
+        let mut reg = pin_registry().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(inst) = reg.instances.get_mut(&pin_id) {
+            inst.rotation_deg = (inst.rotation_deg + 270).rem_euclid(360);
+            resync_pin_after_transform(inst, true, &mut hide_batch);
+        }
     }
+    hide_batch.execute_unlocked();
 }
 
 pub fn flip_pin_horizontal(pin_id: u64) {
     stop_pin_zoom_session(pin_id, false, false);
-    let mut reg = pin_registry().lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(inst) = reg.instances.get_mut(&pin_id) {
-        inst.flip_h = !inst.flip_h;
-        resync_pin_after_transform(inst);
+    let mut hide_batch = PinHideBatch::default();
+    {
+        let mut reg = pin_registry().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(inst) = reg.instances.get_mut(&pin_id) {
+            inst.flip_h = !inst.flip_h;
+            resync_pin_after_transform(inst, true, &mut hide_batch);
+        }
     }
+    hide_batch.execute_unlocked();
 }
 
 pub fn flip_pin_vertical(pin_id: u64) {
     stop_pin_zoom_session(pin_id, false, false);
-    let mut reg = pin_registry().lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(inst) = reg.instances.get_mut(&pin_id) {
-        inst.flip_v = !inst.flip_v;
-        resync_pin_after_transform(inst);
+    let mut hide_batch = PinHideBatch::default();
+    {
+        let mut reg = pin_registry().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(inst) = reg.instances.get_mut(&pin_id) {
+            inst.flip_v = !inst.flip_v;
+            resync_pin_after_transform(inst, true, &mut hide_batch);
+        }
     }
+    hide_batch.execute_unlocked();
 }
 
 pub fn toggle_pin_grayscale(pin_id: u64) {
     stop_pin_zoom_session(pin_id, false, false);
-    let mut reg = pin_registry().lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(inst) = reg.instances.get_mut(&pin_id) {
-        inst.grayscale = !inst.grayscale;
-        resync_pin_after_transform(inst);
+    let mut hide_batch = PinHideBatch::default();
+    {
+        let mut reg = pin_registry().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(inst) = reg.instances.get_mut(&pin_id) {
+            inst.grayscale = !inst.grayscale;
+            resync_pin_after_transform(inst, false, &mut hide_batch);
+        }
     }
+    hide_batch.execute_unlocked();
 }
 
 pub fn toggle_pin_invert(pin_id: u64) {
     stop_pin_zoom_session(pin_id, false, false);
-    let mut reg = pin_registry().lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(inst) = reg.instances.get_mut(&pin_id) {
-        inst.inverted = !inst.inverted;
-        resync_pin_after_transform(inst);
+    let mut hide_batch = PinHideBatch::default();
+    {
+        let mut reg = pin_registry().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(inst) = reg.instances.get_mut(&pin_id) {
+            inst.inverted = !inst.inverted;
+            resync_pin_after_transform(inst, false, &mut hide_batch);
+        }
     }
+    hide_batch.execute_unlocked();
 }
 
 /// 暂停或继续动图贴图播放 (`Space` 键与右键菜单入口)。
@@ -1566,18 +1626,63 @@ pub fn copy_pin_image_to_clipboard(pin_id: u64) -> bool {
     false
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PinCopyStrategy {
+    SelectedOcrText,
+    CardSourceText,
+    RenderedImage,
+}
+
+pub(crate) fn resolve_pin_copy_strategy(inst: &PinHostInstance) -> PinCopyStrategy {
+    let in_markup_or_preview =
+        !inst.markup_elements.is_empty() || inst.text_replace_mode || inst.crop_mode;
+    if !in_markup_or_preview && !inst.ocr_selected_text.is_empty() {
+        PinCopyStrategy::SelectedOcrText
+    } else if inst.is_text_card
+        && !inst.pinned_source_text.is_empty()
+        && !in_markup_or_preview
+        && !inst.translate_bar.showing_translation
+    {
+        PinCopyStrategy::CardSourceText
+    } else {
+        PinCopyStrategy::RenderedImage
+    }
+}
+
 pub fn copy_pin_ocr_or_image(pin_id: u64) -> bool {
-    let sel_text = {
+    let (strategy, sel_text, source_text_fallback) = {
         let reg = pin_registry().lock().unwrap_or_else(|p| p.into_inner());
         reg.instances
             .get(&pin_id)
-            .map(|inst| inst.ocr_selected_text.clone())
-            .unwrap_or_default()
+            .map(|inst| {
+                let strat = resolve_pin_copy_strategy(inst);
+                (
+                    strat,
+                    if strat == PinCopyStrategy::SelectedOcrText {
+                        inst.ocr_selected_text.clone()
+                    } else {
+                        String::new()
+                    },
+                    if strat == PinCopyStrategy::CardSourceText {
+                        inst.pinned_source_text.clone()
+                    } else {
+                        String::new()
+                    },
+                )
+            })
+            .unwrap_or((PinCopyStrategy::RenderedImage, String::new(), String::new()))
     };
-    if !sel_text.is_empty() {
-        write_unicode_text_to_clipboard(&sel_text)
-    } else {
-        copy_pin_image_to_clipboard(pin_id)
+    match strategy {
+        PinCopyStrategy::SelectedOcrText => write_unicode_text_to_clipboard(&sel_text),
+        PinCopyStrategy::CardSourceText => {
+            let ok = write_unicode_text_to_clipboard(&source_text_fallback);
+            if ok {
+                let msg = OverlayI18n::global().tr("已复制原文", "Copied original text");
+                show_pin_toast(&msg);
+            }
+            ok
+        }
+        PinCopyStrategy::RenderedImage => copy_pin_image_to_clipboard(pin_id),
     }
 }
 
@@ -1774,6 +1879,16 @@ pub fn open_translate_settings_panel() {
     }
 }
 
+/// 通知主宿主打开截图/贴图设置面板（贴图右键菜单「打开贴图设置...」入口）。
+pub fn open_pin_settings_panel() {
+    if OverlayIpcClient::global().has_pipe_session() {
+        let _ = OverlayIpcClient::global().notify_host(
+            "settings.open",
+            serde_json::json!({ "page": "capture", "tab": "pin_region" }),
+        );
+    }
+}
+
 pub fn dissolve_pin_group(group_id: i32) {
     {
         let mut reg = pin_registry().lock().unwrap_or_else(|p| p.into_inner());
@@ -1793,7 +1908,7 @@ pub fn dissolve_pin_group(group_id: i32) {
             reg.global_group_bar.active_filter = -1;
             reg.group_manager.active_filter = -1;
         }
-        let _ = reg.group_manager.set_group_name(group_id, None);
+        let _ = reg.group_manager.reset_group_meta(group_id);
     }
     refresh_global_group_bar_window();
 }
@@ -1893,7 +2008,7 @@ pub fn adjust_pin_opacity_by_delta(pin_id: u64, delta: f32) {
 }
 
 pub fn auto_group_ungrouped_pins(pin_id: u64) {
-    let ungrouped: Vec<u64> = {
+    let mut ungrouped: Vec<u64> = {
         let reg = pin_registry().lock().unwrap_or_else(|p| p.into_inner());
         reg.instances
             .iter()
@@ -1904,6 +2019,7 @@ pub fn auto_group_ungrouped_pins(pin_id: u64) {
     if ungrouped.is_empty() {
         return;
     }
+    ungrouped.sort_unstable();
     let gid = create_new_group_and_assign(if ungrouped.contains(&pin_id) {
         pin_id
     } else {
@@ -1911,5 +2027,367 @@ pub fn auto_group_ungrouped_pins(pin_id: u64) {
     });
     for id in ungrouped {
         assign_pin_to_group(id, gid);
+    }
+}
+
+/// 重置全部分组自定义名称与配色并刷新贴图边框及全局导览栏。
+pub fn reset_all_pin_groups_meta() {
+    {
+        let mut reg = pin_registry().lock().unwrap_or_else(|p| p.into_inner());
+        let _ = reg.group_manager.reset_all_group_meta();
+        for inst in reg.instances.values_mut() {
+            if !inst.group_id.trim().is_empty()
+                && inst.border_chrome.visible
+                && !inst.collapsed
+            {
+                let _ = sync_pin_border_chrome(inst);
+            }
+        }
+    }
+    trigger_global_group_bar_transient_peek(2600);
+    refresh_global_group_bar_window();
+}
+
+fn extract_ipc_group_id(obj: &serde_json::Map<String, serde_json::Value>) -> Option<i32> {
+    obj.get("id")
+        .or_else(|| obj.get("groupId"))
+        .and_then(|v| v.as_i64())
+        .filter(|&g| (1..=32).contains(&g))
+        .map(|g| g as i32)
+}
+
+/// 主线程处理来自 P1 `capture.pinGroupControl` 的全部 15 类分组/排布/显隐同步指令。
+pub fn dispatch_ipc_pin_group_control_on_main_thread(payload: &serde_json::Value) {
+    use super::{
+        arrange_all_pins, arrange_group_pins, close_all_pins, set_all_pins_hidden,
+        toggle_all_pins_visibility,
+    };
+    if let Some(meta) = payload.get("updateGroupMeta").and_then(|v| v.as_object())
+        && let Some(gid) = extract_ipc_group_id(meta)
+    {
+        if let Some(name) = meta.get("name").and_then(|v| v.as_str()) {
+            rename_pin_group(gid, name.to_string());
+        }
+        if let Some(hex) = meta.get("colorHex").and_then(|v| v.as_str()) {
+            let trimmed = hex.trim();
+            if !trimmed.is_empty() {
+                set_pin_group_color_preset(gid, trimmed.to_string());
+            }
+        }
+        if meta.get("name").is_none() && meta.get("colorHex").is_none() {
+            trigger_global_group_bar_transient_peek(2600);
+            refresh_global_group_bar_window();
+        }
+    }
+    if let Some(rn) = payload.get("renameGroup").and_then(|v| v.as_object())
+        && let Some(gid) = extract_ipc_group_id(rn)
+        && let Some(name) = rn.get("name").and_then(|v| v.as_str())
+    {
+        rename_pin_group(gid, name.to_string());
+    }
+    if let Some(rc) = payload.get("recolorGroup").and_then(|v| v.as_object())
+        && let Some(gid) = extract_ipc_group_id(rc)
+        && let Some(hex) = rc.get("colorHex").and_then(|v| v.as_str())
+    {
+        set_pin_group_color_preset(gid, hex.trim().to_string());
+    }
+    if let Some(gid) = payload.get("resetGroupMeta").and_then(|v| v.as_i64())
+        && (1..=32).contains(&gid)
+    {
+        reset_pin_group_meta(gid as i32);
+    }
+    if payload
+        .get("resetAllGroupMeta")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        reset_all_pin_groups_meta();
+    }
+    if let Some(mode_raw) = payload.get("setGroupBarMode").and_then(|v| v.as_str()) {
+        let mode = match mode_raw.trim().to_ascii_lowercase().as_str() {
+            "always" => PinGroupBarDisplayMode::Always,
+            "auto_peek" | "autopeek" | "auto" => PinGroupBarDisplayMode::AutoPeek,
+            _ => PinGroupBarDisplayMode::Off,
+        };
+        set_global_group_bar_mode(mode);
+    }
+    if payload
+        .get("createNewGroup")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        trigger_global_group_bar_transient_peek(2600);
+        refresh_global_group_bar_window();
+    }
+    if payload
+        .get("autoGroupUngrouped")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        auto_group_ungrouped_pins(0);
+    }
+    if let Some(gid) = payload.get("arrangeGroup").and_then(|v| v.as_i64())
+        && (1..=32).contains(&gid)
+    {
+        arrange_group_pins(gid as i32);
+    }
+    if let Some(gid) = payload.get("dissolveGroup").and_then(|v| v.as_i64())
+        && (1..=32).contains(&gid)
+    {
+        dissolve_pin_group(gid as i32);
+    }
+    if let Some(gid) = payload.get("closeGroup").and_then(|v| v.as_i64())
+        && (1..=32).contains(&gid)
+    {
+        close_group_pins(gid as i32);
+    }
+    if let Some(gid) = payload.get("filterGroup").and_then(|v| v.as_i64())
+        && (gid == -1 || gid == 0 || (1..=32).contains(&gid))
+    {
+        set_global_group_filter(gid as i32);
+    }
+    if payload
+        .get("arrangeAll")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        arrange_all_pins();
+    }
+    if let Some(hide) = payload.get("hideAll").and_then(|v| v.as_bool()) {
+        set_all_pins_hidden(hide);
+    } else if payload
+        .get("toggleHideAll")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        toggle_all_pins_visibility();
+    }
+    if payload
+        .get("closeAll")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        close_all_pins();
+    }
+}
+
+/// 主线程处理显式路由的 `capture.*` 动作（覆盖 OCR、窗口/全屏/延迟/指定区域截图、区域工作流与长截图 E2E 控制）。
+pub fn dispatch_ipc_capture_action_on_main_thread(action: &str, payload: &serde_json::Value) {
+    let norm = action.strip_prefix("capture.").unwrap_or(action);
+    match norm {
+        "triggerOcr" | "startOcr" => {
+            if let Err(err) =
+                crate::capture::live_window::show_capture_overlay_live_for_role(false, true)
+            {
+                t3k_logging::t3k_warn!("P3 capture.{norm} overlay display failed: {err}");
+            }
+        }
+        "triggerActiveWindow" | "triggerFullscreen" | "triggerWithRegion" | "runRegionWorkflow" => {
+            let is_ocr = payload
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m.eq_ignore_ascii_case("ocr"));
+            if let Err(err) =
+                crate::capture::live_window::show_capture_overlay_live_for_role(false, is_ocr)
+            {
+                t3k_logging::t3k_warn!("P3 capture.{norm} overlay display failed: {err}");
+            }
+        }
+        "triggerDelayed" => {
+            let delay_ms = payload
+                .get("delayMs")
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    payload
+                        .get("delaySec")
+                        .and_then(|v| v.as_f64())
+                        .map(|s| (s.max(0.0) * 1000.0).round() as u64)
+                })
+                .unwrap_or(0)
+                .min(30_000);
+            if delay_ms > 0 {
+                let _ = std::thread::Builder::new()
+                    .name("t3k-delayed-cap".to_string())
+                    .spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        crate::ipc_dispatch::push_ui_command(
+                            crate::ipc_dispatch::OverlayUiCommand::ShowCaptureOverlay {
+                                is_recording: false,
+                                is_ocr: false,
+                            },
+                        );
+                    });
+            } else if let Err(err) =
+                crate::capture::live_window::show_capture_overlay_live_for_role(false, false)
+            {
+                t3k_logging::t3k_warn!("P3 capture.triggerDelayed overlay display failed: {err}");
+            }
+        }
+        "scrollCaptureE2eControl" => {
+            use crate::capture::scroll_overlay::{
+                ScrollCaptureOverlay, ScrollOverlayMode, start_scroll_capture_live,
+                stop_scroll_capture_live,
+            };
+            let sub = payload
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let parse_mode = |raw: Option<&str>| match raw
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("2d" | "omni" | "pan" | "pan2d" | "pancanvas2d") => {
+                    ScrollOverlayMode::PanCanvas2D
+                }
+                Some("horizontal" | "horizontal1d" | "horiz" | "h1d" | "1d_h") => {
+                    ScrollOverlayMode::Horizontal1D
+                }
+                _ => ScrollOverlayMode::Vertical1D,
+            };
+            match sub {
+                "start" => {
+                    let r = payload
+                        .get("rect")
+                        .or_else(|| payload.get("frameRect"))
+                        .and_then(|v| {
+                            let x = v.get("x").or_else(|| v.get("left")).and_then(|n| n.as_i64())? as i32;
+                            let y = v.get("y").or_else(|| v.get("top")).and_then(|n| n.as_i64())? as i32;
+                            let w = v.get("width").or_else(|| v.get("w")).and_then(|n| n.as_i64()).unwrap_or(620) as i32;
+                            let h = v.get("height").or_else(|| v.get("h")).and_then(|n| n.as_i64()).unwrap_or(600) as i32;
+                            Some(RectI::from_xywh(x, y, w.max(1), h.max(1)))
+                        })
+                        .unwrap_or_else(|| RectI::new(200, 140, 820, 740));
+                    let mode = parse_mode(payload.get("mode").and_then(|v| v.as_str()));
+                    let _ = start_scroll_capture_live(r, mode);
+                }
+                "stop" | "finish" => stop_scroll_capture_live(),
+                "pushFrame" => {
+                    if let Ok(mut g) = ScrollCaptureOverlay::global().lock()
+                        && g.visible
+                        && let Some(frame) =
+                            crate::native_win::capture_virtual_screen_bgra(g.capture_frame_rect)
+                    {
+                        let _ = g.push_frame(&frame);
+                    }
+                }
+                "toggleDirection" => {
+                    if let Ok(mut g) = ScrollCaptureOverlay::global().lock() {
+                        g.toggle_mode();
+                    }
+                }
+                "pause" => {
+                    if let Ok(mut g) = ScrollCaptureOverlay::global().lock() {
+                        g.toggle_pause();
+                    }
+                }
+                "setMode" => {
+                    if let Ok(mut g) = ScrollCaptureOverlay::global().lock() {
+                        g.switch_mode(parse_mode(payload.get("mode").and_then(|v| v.as_str())));
+                    }
+                }
+                _ => {
+                    t3k_logging::t3k_warn!(
+                        "P3 capture.scrollCaptureE2eControl unknown sub-action: {sub}"
+                    );
+                }
+            }
+        }
+        _ => {
+            t3k_logging::t3k_warn!("P3 capture action unhandled: {norm}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod ipc_routing_tests {
+    use super::*;
+    use serde_json::json;
+    use tools3000_ipc_client::HostEnvelope;
+
+    #[test]
+    fn ipc_dispatch_routes_pin_group_control_and_all_9_capture_actions() {
+        let _ui_guard = crate::native_win::lock_test_ui();
+        let rx = crate::ipc_dispatch::init_ui_command_channel();
+
+        crate::ipc_dispatch::dispatch_host_command(&HostEnvelope {
+            kind: "cmd".to_string(),
+            id: 0,
+            target: "capture".to_string(),
+            method: "pinGroupControl".to_string(),
+            payload: json!({
+                "autoGroupUngrouped": true,
+                "arrangeGroup": 1,
+                "hideAll": true
+            }),
+            trace_id: None,
+        });
+        match rx.try_recv().expect("PinGroupControl") {
+            crate::ipc_dispatch::OverlayUiCommand::PinGroupControl { payload } => {
+                assert_eq!(payload["autoGroupUngrouped"], json!(true));
+                assert_eq!(payload["arrangeGroup"], json!(1));
+                assert_eq!(payload["hideAll"], json!(true));
+            }
+            _ => panic!("expected PinGroupControl command"),
+        }
+
+        for action in [
+            "triggerOcr",
+            "startOcr",
+            "triggerActiveWindow",
+            "triggerFullscreen",
+            "triggerDelayed",
+            "triggerWithRegion",
+            "runRegionWorkflow",
+            "scrollCaptureE2eControl",
+        ] {
+            crate::ipc_dispatch::dispatch_host_command(&HostEnvelope {
+                kind: "cmd".to_string(),
+                id: 0,
+                target: "capture".to_string(),
+                method: action.to_string(),
+                payload: json!({ "source": "test" }),
+                trace_id: None,
+            });
+            match rx.try_recv().expect(action) {
+                crate::ipc_dispatch::OverlayUiCommand::CaptureAction { action: got, .. } => {
+                    assert_eq!(got, action);
+                }
+                _ => panic!("expected CaptureAction for {action}"),
+            }
+        }
+
+        crate::ipc_dispatch::dispatch_host_command(&HostEnvelope {
+            kind: "cmd".to_string(),
+            id: 0,
+            target: "capture".to_string(),
+            method: "undoClosePin".to_string(),
+            payload: json!({}),
+            trace_id: None,
+        });
+        assert!(matches!(
+            rx.try_recv().expect("undoClosePin"),
+            crate::ipc_dispatch::OverlayUiCommand::PinUndoClose
+        ));
+    }
+
+    #[test]
+    fn set_all_pins_hidden_and_reset_all_group_meta_are_safe_when_empty() {
+        let _ui_guard = crate::native_win::lock_test_ui();
+        super::super::set_all_pins_hidden(true);
+        assert!(
+            pin_registry()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .all_hidden_flag
+        );
+        super::super::set_all_pins_hidden(false);
+        assert!(
+            !pin_registry()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .all_hidden_flag
+        );
+        reset_all_pin_groups_meta();
     }
 }

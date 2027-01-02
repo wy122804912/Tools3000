@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use t3k_graphics::RectI;
+use t3k_system::RectI;
 
 /// 选区宽高比预设（11 项零空洞对称排布，对齐 `#478`）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

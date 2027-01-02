@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::core::Interface;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::types::{ColorF, GraphicsError, PointF, RectF};
+use crate::types::{ColorF, D2dTypeExt, GraphicsError, PointF, RectF, Vector2Ext};
 
 #[path = "vector_icons_custom.rs"]
 mod custom_icons;

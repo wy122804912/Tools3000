@@ -9,7 +9,7 @@ use gpui_kit::{Context, Focusable as _, Window};
 use serde_json::{json, Value};
 use t3k_clipboard_ui_core::a11y_theme::{clamp_ui_scale, resolve_clipboard_effective_ui_scale};
 use t3k_clipboard_ui_core::domain::parse_file_entries;
-use t3k_clipboard_ui_core::hover_preview::hover_preview_allowed_for_settings;
+use t3k_clipboard_ui_core::hover_preview::hover_preview_allowed_for_effective_pane;
 use t3k_clipboard_ui_core::i18n::LocaleBundle;
 use t3k_clipboard_ui_core::media::{DecodedMediaResult, ImageCacheKey};
 use t3k_clipboard_ui_core::protocol::{
@@ -144,6 +144,7 @@ impl ClipboardAppView {
                 (l, t, l + w, t + h)
             };
 
+        self.prefetch_visible_thumbs();
         self.sync_active_preview_and_media(cx);
         cx.notify();
 
@@ -193,6 +194,7 @@ impl ClipboardAppView {
                 "preserveFocus": preserve_focus,
             }),
         );
+        self.prefetch_visible_thumbs();
         self.sync_active_preview_and_media(cx);
         window.refresh();
         cx.notify();
@@ -264,10 +266,13 @@ impl ClipboardAppView {
         if self.trash.sync_retention_days(s.trash_retention_days) {
             emit_clipboard_action("exitTrashMode", json!({}));
         }
-        if !hover_preview_allowed_for_settings(&s) {
+        self.settings = s;
+        if !hover_preview_allowed_for_effective_pane(
+            &self.settings,
+            self.show_preview_pane_effective(),
+        ) {
             self.cancel_hover_preview_now();
         }
-        self.settings = s;
         self.sync_win32_resize_policy();
         cx.notify();
     }
@@ -343,6 +348,7 @@ impl ClipboardAppView {
         self.items = snap.items;
         self.selection = SelectionState::default();
         self.clamp_list_scroll();
+        self.prefetch_visible_thumbs();
         self.sync_active_preview_and_media(cx);
         cx.notify();
     }

@@ -10,7 +10,6 @@ use t3k_config::ConfigStore;
 use t3k_graphics::{ImageBuf, PixelFormat, RectI, rgb_to_luma_u8};
 use tiny_skia::{BlendMode, Color, FillRule, LineCap, LineJoin, Paint, Rect, Stroke, Transform};
 
-use crate::constants::{CONFIG_LEGACY_WATERMARK_ENABLED, CONFIG_WATERMARK_ENABLED};
 use crate::rasterizer::{
     build_rounded_rect_path, image_buf_to_pixmap, pixmap_to_image_buf, sample_region_luminance,
 };
@@ -138,29 +137,12 @@ impl WatermarkRenderer {
 
     /// 读取全局静态截图水印启用开关（兼容旧键 `/capture/watermark/enabled` 并叠加 `policy_forced`）。
     pub fn is_global_enabled(config: &ConfigStore, policy_forced: bool) -> bool {
-        if policy_forced {
-            return true;
-        }
-        if config.has(CONFIG_WATERMARK_ENABLED) {
-            return config.get_or(CONFIG_WATERMARK_ENABLED, false);
-        }
-        if config.has(CONFIG_LEGACY_WATERMARK_ENABLED) {
-            let legacy = config.get_or(CONFIG_LEGACY_WATERMARK_ENABLED, false);
-            let _ = config.set_value(CONFIG_WATERMARK_ENABLED, serde_json::Value::Bool(legacy));
-            let _ = config.remove(CONFIG_LEGACY_WATERMARK_ENABLED);
-            return legacy;
-        }
-        false
+        crate::preferences::is_global_watermark_enabled(config, policy_forced)
     }
 
     /// 写入全局静态截图水印启用开关（同步清理历史错键；若受企业组策略强制锁定时拒绝关闭并返回 `false`）。
     pub fn set_global_enabled(config: &ConfigStore, enabled: bool, policy_forced: bool) -> bool {
-        if policy_forced && !enabled {
-            return false;
-        }
-        let _ = config.set_value(CONFIG_WATERMARK_ENABLED, serde_json::Value::Bool(enabled));
-        let _ = config.remove(CONFIG_LEGACY_WATERMARK_ENABLED);
-        true
+        crate::preferences::set_global_watermark_enabled(config, enabled, policy_forced)
     }
 
     /// 计算单点角标在画布内的像素包围盒（供点击命中与拖拽布局）。

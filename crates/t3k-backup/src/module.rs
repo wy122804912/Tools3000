@@ -39,6 +39,21 @@ pub trait ClipboardBackupProvider: Send + Sync {
     fn restore_clipboard(&self, payload: &Value, scope: &BackupScope) -> Result<usize, String>;
 }
 
+/// 本地备份包导出保存对话框回调（供 P1 `t3k-app` 注入 P4 `ShellDialog` 保存框）。
+///
+/// 参数依次为 `(default_file_name, encrypt, auto_select_path_for_test)`；用户取消返回 `Ok(None)`。
+pub type ExportSaveDialogFn =
+    Arc<dyn Fn(&str, bool, Option<&str>) -> Result<Option<PathBuf>, String> + Send + Sync>;
+
+struct AppliedPackageOutcome {
+    pre_restore_path: String,
+    restored_api_secrets: i32,
+    todo_restored: bool,
+    todo_tasks_restored: usize,
+    scripts_restored: usize,
+    clipboard_restored_items: usize,
+}
+
 struct CollectedSidecars {
     scripts: BTreeMap<String, String>,
     todo_json: Option<Value>,
@@ -55,6 +70,7 @@ pub struct BackupService {
     data_dir: Mutex<Option<PathBuf>>,
     transport_override: Mutex<Option<Arc<dyn BackupTransport>>>,
     clipboard_provider: Mutex<Option<Arc<dyn ClipboardBackupProvider>>>,
+    export_save_dialog: Mutex<Option<ExportSaveDialogFn>>,
     on_todo_restored: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     on_config_restored: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -67,9 +83,18 @@ impl BackupService {
             data_dir: Mutex::new(None),
             transport_override: Mutex::new(None),
             clipboard_provider: Mutex::new(None),
+            export_save_dialog: Mutex::new(None),
             on_todo_restored: Mutex::new(None),
             on_config_restored: Mutex::new(None),
         }
+    }
+
+    pub fn set_export_save_dialog(&self, cb: ExportSaveDialogFn) {
+        let mut guard = match self.export_save_dialog.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *guard = Some(cb);
     }
 
     pub fn set_config_file_path(&self, path: PathBuf) {
@@ -272,7 +297,7 @@ impl BackupService {
         extracted: &ExtractedBackupPackage,
         resolved: &ResolvedBackupConfig,
         scope_override: Option<&BackupScope>,
-    ) -> Result<(String, i32, bool, usize, usize), String> {
+    ) -> Result<AppliedPackageOutcome, String> {
         let effective_scope = scope_override
             .map(BackupScope::sanitized)
             .unwrap_or_else(|| resolved.settings.scope.sanitized());
@@ -312,6 +337,7 @@ impl BackupService {
         }
 
         let mut todo_restored = false;
+        let mut todo_tasks_restored = 0usize;
         let mut scripts_restored = 0usize;
         let mut clipboard_restored_items = 0usize;
         if let Some(data_dir) = self.effective_data_dir() {
@@ -405,6 +431,10 @@ impl BackupService {
                 {
                     let _ = atomic_write_str(&wal_path, "");
                     todo_restored = true;
+                    todo_tasks_restored = compacted
+                        .get("tasks")
+                        .and_then(Value::as_array)
+                        .map_or(extracted.summary.todo_task_count.max(0) as usize, Vec::len);
                 }
             }
 
@@ -453,13 +483,14 @@ impl BackupService {
             cb();
         }
 
-        Ok((
+        Ok(AppliedPackageOutcome {
             pre_restore_path,
             restored_api_secrets,
             todo_restored,
+            todo_tasks_restored,
             scripts_restored,
             clipboard_restored_items,
-        ))
+        })
     }
 
     /// 读取脱敏云备份设置（绝不回传明文密码/秘钥/口令）。
@@ -930,16 +961,20 @@ impl BackupService {
             passphrase_override
         };
         let extracted = verify_and_extract_package(&raw, effective_pass).map_err(str::to_string)?;
-        let (pre_restore_path, restored_secrets, todo_restored, scripts_restored, clip_items) =
-            self.apply_extracted_package(&extracted, &resolved, scope_override)?;
+        let out = self.apply_extracted_package(&extracted, &resolved, scope_override)?;
+        let path_str = path.display().to_string();
         Ok(json!({
             "success": true,
-            "path": path.display().to_string(),
-            "preRestoreBackupPath": pre_restore_path,
-            "restoredApiSecrets": restored_secrets,
-            "todoRestored": todo_restored,
-            "scriptsRestored": scripts_restored,
-            "clipboardRestoredItems": clip_items,
+            "path": path_str,
+            "filePath": path_str,
+            "preRestoreBackupPath": out.pre_restore_path,
+            "restoredApiSecrets": out.restored_api_secrets,
+            "todoRestored": out.todo_restored,
+            "restoredTodoTasks": out.todo_tasks_restored,
+            "scriptsRestored": out.scripts_restored,
+            "restoredGestureScripts": out.scripts_restored,
+            "clipboardRestoredItems": out.clipboard_restored_items,
+            "restoredClipboardItems": out.clipboard_restored_items,
             "summary": extracted.summary,
         }))
     }
@@ -1190,17 +1225,19 @@ impl BackupService {
             passphrase_override
         };
         let extracted = verify_and_extract_package(&raw, effective_pass).map_err(str::to_string)?;
-        let (pre_restore_path, restored_secrets, todo_restored, scripts_restored, clip_items) =
-            self.apply_extracted_package(&extracted, &resolved, scope_override)?;
+        let out = self.apply_extracted_package(&extracted, &resolved, scope_override)?;
 
         Ok(json!({
             "success": true,
             "snapshotName": snapshot_id,
-            "preRestoreBackupPath": pre_restore_path,
-            "restoredApiSecrets": restored_secrets,
-            "todoRestored": todo_restored,
-            "scriptsRestored": scripts_restored,
-            "clipboardRestoredItems": clip_items,
+            "preRestoreBackupPath": out.pre_restore_path,
+            "restoredApiSecrets": out.restored_api_secrets,
+            "todoRestored": out.todo_restored,
+            "restoredTodoTasks": out.todo_tasks_restored,
+            "scriptsRestored": out.scripts_restored,
+            "restoredGestureScripts": out.scripts_restored,
+            "clipboardRestoredItems": out.clipboard_restored_items,
+            "restoredClipboardItems": out.clipboard_restored_items,
             "preservedLocalPaths": scope_override
                 .map(|s| s.preserve_machine_local_paths)
                 .unwrap_or(resolved.settings.scope.preserve_machine_local_paths),
@@ -1434,32 +1471,89 @@ impl FeatureModule for BackupFeatureModule {
             );
             let wire = serialize_backup_wire_bytes(&env, encrypt, passphrase)
                 .map_err(|e| RpcError::new("EXPORT_FAILED", e))?;
-            if let Some(target_path) = req
+            let explicit_path = req
                 .payload
                 .get("path")
                 .or_else(|| req.payload.get("outputPath"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                let p = PathBuf::from(target_path);
-                if !is_safe_backup_local_path(&p) {
+                .map(PathBuf::from);
+            let target_path = if let Some(p) = explicit_path {
+                p
+            } else {
+                let dlg_opt = svc
+                    .export_save_dialog
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let Some(dlg_fn) = dlg_opt else {
                     return Err(RpcError::new(
-                        "UNSAFE_EXPORT_PATH",
-                        "export target path must be a safe local absolute path",
+                        "INVALID_PARAMS",
+                        "missing export 'path' and no save dialog configured",
                     ));
+                };
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let stamp = format_unix_as_amz_date(now_unix);
+                let ext = if encrypt {
+                    ENCRYPTED_BACKUP_FILE_EXTENSION
+                } else {
+                    BACKUP_FILE_EXTENSION
+                };
+                let default_name = format!("{BACKUP_FILE_PREFIX}{stamp}{ext}");
+                let auto_sel = req
+                    .payload
+                    .get("autoSelectPathForTest")
+                    .and_then(Value::as_str);
+                match dlg_fn(&default_name, encrypt, auto_sel) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => {
+                        return Ok(json!({
+                            "success": true,
+                            "cancelled": true,
+                            "snapshotName": "",
+                            "filePath": "",
+                            "path": "",
+                            "bytesTransferred": 0,
+                            "bytesWritten": 0,
+                            "encrypted": encrypt,
+                        }));
+                    }
+                    Err(err) => return Err(RpcError::new("EXPORT_DIALOG_FAILED", err)),
                 }
-                atomic_write_str(&p, &wire)
-                    .map_err(|e| RpcError::new("EXPORT_WRITE_FAILED", e.to_string()))?;
-                return Ok(json!({
-                    "success": true,
-                    "path": p.display().to_string(),
-                    "bytesWritten": wire.len(),
-                    "encrypted": encrypt,
-                    "packageBytes": wire,
-                }));
+            };
+
+            if !is_safe_backup_local_path(&target_path) {
+                return Err(RpcError::new(
+                    "UNSAFE_EXPORT_PATH",
+                    "export target path must be a safe local absolute path",
+                ));
             }
-            Ok(json!({ "success": true, "packageBytes": wire, "encrypted": encrypt }))
+            if let Some(parent) = target_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            atomic_write_str(&target_path, &wire)
+                .map_err(|e| RpcError::new("EXPORT_WRITE_FAILED", e.to_string()))?;
+            let path_str = target_path.display().to_string();
+            let snapshot_name = target_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("backup.t3kpack")
+                .to_string();
+            Ok(json!({
+                "success": true,
+                "cancelled": false,
+                "snapshotName": snapshot_name,
+                "filePath": path_str,
+                "path": path_str,
+                "bytesTransferred": wire.len(),
+                "bytesWritten": wire.len(),
+                "encrypted": encrypt,
+                "packageBytes": wire,
+            }))
         })?;
 
         let svc = Arc::clone(&self.service);
@@ -1480,5 +1574,82 @@ impl FeatureModule for BackupFeatureModule {
     fn on_activate(&self) -> Result<(), String> {
         t3k_info!("[INFO] t3k-backup 模块已按需惰性激活");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use t3k_extension_sdk::{ModuleRegistry, RpcRequest};
+
+    #[test]
+    fn export_local_package_invokes_save_dialog_and_returns_aligned_fields_and_import_counts() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("t3k_bkp_mod_{nanos}"));
+        let data_dir = dir.join("data");
+        let scripts_dir = data_dir.join("gestures").join("scripts");
+        let todo_dir = data_dir.join("todo");
+        fs::create_dir_all(&scripts_dir).unwrap();
+        fs::create_dir_all(&todo_dir).unwrap();
+        fs::write(scripts_dir.join("hello.lua"), "return 'ok'").unwrap();
+        fs::write(
+            todo_dir.join("todo.db.json"),
+            r#"{"lists":[{"id":"l1","name":"Inbox"}],"tasks":[{"id":"t1","list_id":"l1","title":"Task 1"},{"id":"t2","list_id":"l1","title":"Task 2"}]}"#,
+        )
+        .unwrap();
+
+        let cfg = Arc::new(ConfigStore::new());
+        cfg.set_value("/general/theme", json!("dark")).unwrap();
+        let svc = Arc::new(BackupService::new(Arc::clone(&cfg)));
+        svc.set_data_dir(data_dir.clone());
+        svc.set_config_file_path(data_dir.join("config").join("config.json"));
+
+        // 1. Save dialog cancelled -> returns cancelled: true and writes nothing
+        svc.set_export_save_dialog(Arc::new(|_, _, _| Ok(None)));
+        let mut reg = ModuleRegistry::new();
+        reg.register(Box::new(BackupFeatureModule::new(Arc::clone(&svc))))
+            .unwrap();
+        let cancel_resp = reg.dispatch_rpc(&RpcRequest {
+            method: "backup.exportLocalPackage".to_string(),
+            trace_id: "bkp-cancel".to_string(),
+            payload: json!({ "encrypt": false }),
+        });
+        assert!(cancel_resp.ok);
+        let cancel_data = cancel_resp.data.unwrap();
+        assert_eq!(cancel_data["cancelled"], json!(true));
+        assert_eq!(cancel_data["bytesTransferred"], json!(0));
+
+        // 2. Save dialog picks path -> writes package & returns snapshotName/filePath/bytesTransferred + compat
+        let out_file = dir.join("exported.t3kpack");
+        let out_file_clone = out_file.clone();
+        svc.set_export_save_dialog(Arc::new(move |_, _, _| Ok(Some(out_file_clone.clone()))));
+        let ok_resp = reg.dispatch_rpc(&RpcRequest {
+            method: "backup.exportLocalPackage".to_string(),
+            trace_id: "bkp-ok".to_string(),
+            payload: json!({ "encrypt": false }),
+        });
+        assert!(ok_resp.ok);
+        let ok_data = ok_resp.data.unwrap();
+        assert_eq!(ok_data["cancelled"], json!(false));
+        assert_eq!(ok_data["snapshotName"], json!("exported.t3kpack"));
+        assert_eq!(ok_data["filePath"], json!(out_file.display().to_string()));
+        assert_eq!(ok_data["path"], json!(out_file.display().to_string()));
+        let bytes = ok_data["bytesTransferred"].as_u64().unwrap();
+        assert!(bytes > 0);
+        assert_eq!(ok_data["bytesWritten"], json!(bytes));
+        assert!(out_file.is_file());
+
+        // 3. Import back -> restoredGestureScripts / restoredTodoTasks / restoredClipboardItems match actual counts
+        let import_res = svc.import_local_package(&out_file, "").unwrap();
+        assert_eq!(import_res["restoredGestureScripts"], json!(1));
+        assert_eq!(import_res["scriptsRestored"], json!(1));
+        assert_eq!(import_res["restoredTodoTasks"], json!(2));
+        assert_eq!(import_res["todoRestored"], json!(true));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

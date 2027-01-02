@@ -16,10 +16,11 @@ pub(crate) mod win32_probe;
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use t3k_actions::BuiltinCommandBus;
@@ -33,7 +34,11 @@ use t3k_gesture::{
     resolve_special_target_bypass,
 };
 use t3k_hooks::MouseHookEvent;
-use t3k_ipc::{HostEnvelope, MessageBridge, OutboundPriority};
+use t3k_ipc::{
+    DEFAULT_GESTURE_TRAIL_CAPACITY, GestureTrailRingView, GestureTrailShmSlot, HostEnvelope,
+    MessageBridge, NamedWakeEvent, OutboundPriority, SharedMemoryMapping, gesture_trail_shm_name,
+    gesture_trail_shm_total_bytes, gesture_trail_wake_event_name,
+};
 use t3k_logging::t3k_info;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::System::Threading::{
@@ -52,6 +57,22 @@ use crate::input_exec::{monotonic_epoch_ms, monotonic_ms};
 use crate::managed_registry::{ManagedChildRegistry, ResidentRole};
 
 const MAX_ACTION_QUEUE_LEN: usize = 32;
+/// 异步上下文同步等待预算（毫秒，1:1 对齐 `v1.7.25` `ensureTrackingContextResolvedLocked(15)`）。
+const ASYNC_CONTEXT_SYNC_WAIT_MS: u64 = 15;
+
+type WatchdogSignalPair = (Mutex<()>, Condvar);
+
+/// 全局前台窗口变更 0ms 唤醒槽（供 `DialogWin32Host` 的 `EVENT_SYSTEM_FOREGROUND` 零开销唤醒手势看门狗）。
+static FOREGROUND_WATCHDOG_CV: OnceLock<Mutex<Weak<WatchdogSignalPair>>> = OnceLock::new();
+
+pub(crate) fn notify_global_foreground_changed() {
+    if let Some(cell) = FOREGROUND_WATCHDOG_CV.get()
+        && let Ok(guard) = cell.try_lock()
+        && let Some(cv_pair) = guard.upgrade()
+    {
+        cv_pair.1.notify_one();
+    }
+}
 
 pub(crate) type HotkeyDispatchCallback = Arc<dyn Fn(&str) + Send + Sync + 'static>;
 
@@ -156,6 +177,59 @@ impl ColdWakeTrailBarrier {
     }
 }
 
+/// P1 -> P3 手势高频轨迹点无锁 32KB SHM 直通生产端（彻底消灭高频 `trailPoint` JSON 序列化与管道排队）。
+struct GestureTrailShmProducer {
+    _mapping: SharedMemoryMapping,
+    ring: GestureTrailRingView,
+    wake_event: NamedWakeEvent,
+}
+
+impl GestureTrailShmProducer {
+    fn create_for_namespace(ns_prefix: &str) -> Option<Self> {
+        let pid = std::process::id();
+        let shm_name = gesture_trail_shm_name(ns_prefix, pid);
+        let ev_name = gesture_trail_wake_event_name(ns_prefix, pid);
+        let total = gesture_trail_shm_total_bytes(DEFAULT_GESTURE_TRAIL_CAPACITY);
+        let mut mapping = SharedMemoryMapping::create_named_rw_exclusive(&shm_name, total).ok()?;
+        let base = NonNull::new(mapping.as_mut_ptr()?)?;
+        let ring = unsafe {
+            GestureTrailRingView::init_in_buffer(base, DEFAULT_GESTURE_TRAIL_CAPACITY as u32).ok()?
+        };
+        let wake_event = NamedWakeEvent::create_named(&ev_name).ok()?;
+        Some(Self {
+            _mapping: mapping,
+            ring,
+            wake_event,
+        })
+    }
+
+    #[inline]
+    fn push_points(&self, epoch: u64, points: &[TrackPoint], timestamp_ms: u32) {
+        if points.is_empty() {
+            return;
+        }
+        for &pt in points {
+            let _ = self.ring.try_push(GestureTrailShmSlot {
+                epoch,
+                x: pt.x,
+                y: pt.y,
+                flags: 0,
+                timestamp_ms,
+                _reserved: [0; 2],
+            });
+        }
+        self.wake_event.signal();
+    }
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct LastSentTrailMeta {
+    epoch: u64,
+    hud_label: String,
+    recognized: bool,
+    cancelled: bool,
+}
+
 /// 四线程无锁手势运行时控制器。
 pub struct GestureRuntime {
     shared: Arc<GestureSharedState>,
@@ -169,9 +243,17 @@ pub struct GestureRuntime {
     hotkey_dispatch: HotkeyDispatchCallback,
     action_queue: Arc<(Mutex<VecDeque<ActionJob>>, Condvar)>,
     context_slot: Arc<(Mutex<Option<ContextJob>>, Condvar)>,
+    /// 异步上下文已落地代际信号（供 `ensure_tracking_context_resolved(15ms)` 零忙等同步）。
+    context_done: Arc<(Mutex<u64>, Condvar)>,
     watchdog_cv: Arc<(Mutex<()>, Condvar)>,
     bypass_cache: Arc<Mutex<BypassEvalCache>>,
     cold_wake_barrier: Arc<Mutex<ColdWakeTrailBarrier>>,
+    trail_shm: Option<GestureTrailShmProducer>,
+    last_trail_meta: Mutex<LastSentTrailMeta>,
+    /// 记录最近一次推送给 P3 的全屏录制横幅状态，用于精确捕获上升沿/下降沿。
+    last_screen_record_banner_on: AtomicBool,
+    /// 最近一次同步清屏屏障时间戳（用于截屏动作前确保 P3 管道 `trailHideImmediate` 严格先落地）。
+    last_trail_hide_sync_ms: AtomicU64,
     keep_warm_enabled: Arc<AtomicBool>,
     packet_counter: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
@@ -216,6 +298,11 @@ impl GestureRuntime {
             Arc::clone(&shared),
             Arc::clone(&hook_filter),
         )));
+        let trail_shm = if cfg!(test) {
+            None
+        } else {
+            GestureTrailShmProducer::create_for_namespace(&registry.namespace_prefix())
+        };
         let rt = Arc::new(Self {
             shared,
             hook_filter,
@@ -228,14 +315,25 @@ impl GestureRuntime {
             hotkey_dispatch,
             action_queue: Arc::new((Mutex::new(VecDeque::with_capacity(16)), Condvar::new())),
             context_slot: Arc::new((Mutex::new(None), Condvar::new())),
+            context_done: Arc::new((Mutex::new(0), Condvar::new())),
             watchdog_cv: Arc::new((Mutex::new(()), Condvar::new())),
             bypass_cache: Arc::new(Mutex::new(BypassEvalCache::default())),
             cold_wake_barrier: Arc::new(Mutex::new(ColdWakeTrailBarrier::default())),
+            trail_shm,
+            last_trail_meta: Mutex::new(LastSentTrailMeta::default()),
+            last_screen_record_banner_on: AtomicBool::new(false),
+            last_trail_hide_sync_ms: AtomicU64::new(0),
             keep_warm_enabled: Arc::new(AtomicBool::new(true)),
             packet_counter,
             running: Arc::new(AtomicBool::new(false)),
             workers: Mutex::new(Vec::new()),
         });
+        if let Ok(mut slot) = FOREGROUND_WATCHDOG_CV
+            .get_or_init(|| Mutex::new(Weak::new()))
+            .lock()
+        {
+            *slot = Arc::downgrade(&rt.watchdog_cv);
+        }
         rt.sync_hook_filter_from_shared();
         rt
     }
@@ -438,6 +536,42 @@ impl GestureRuntime {
         let (rocker_on, rl, lr, rm, lm) = self.shared.compute_rocker_bindings_for_profile(None);
         self.hook_filter
             .set_rocker_bindings(rocker_on, rl, lr, rm, lm);
+        // `#499` 同步桌面/任务栏空白处左键双击 (`LDBL`) 钩子布防位
+        self.hook_filter
+            .set_left_double_click_armed(self.shared.has_any_enabled_empty_space_double_click());
+        // `#331` 配置变更/恢复/切键时自动复位 SendInput 熔断器，避免偶发杀软拦截永久锁死触发键
+        if s.enabled && !paused_effective {
+            self.shared.reinject_guard().clear_all();
+            self.hook_filter.set_reinject_blocked_button_mask(0);
+        }
+
+        // 全屏手势直绘录制横幅上升沿/下降沿自动联动 P3
+        let prev_sr = self
+            .last_screen_record_banner_on
+            .swap(s.screen_recording, Ordering::AcqRel);
+        if s.screen_recording && !prev_sr {
+            if let Ok(mut eng) = self.engine.lock() {
+                eng.mark_screen_record_started();
+            }
+            let banner = "屏幕录制手势中：按住触发键划出轨迹或按滚轮/摇杆，按 Esc 取消";
+            self.send_overlay_gesture_cmd_with_wake(
+                "setScreenRecordBanner",
+                json!({ "text": banner }),
+            );
+        } else if !s.screen_recording && prev_sr {
+            if let Ok(mut eng) = self.engine.lock() {
+                eng.clear_screen_record_session();
+            }
+            let _ = self.registry.send_resident_envelope(
+                ResidentRole::OverlayHost,
+                &HostEnvelope::cmd(
+                    "gesture",
+                    "finishScreenRecordBanner",
+                    json!({ "capturedLabel": "" }),
+                ),
+                OutboundPriority::ControlHigh,
+            );
+        }
 
         // 同步任务栏 / 桌面 0ms 直通位
         let profiles = self.shared.profiles_snapshot();
@@ -510,6 +644,67 @@ impl GestureRuntime {
         );
     }
 
+    /// 带惰性唤醒的 P3 手势指令派发（用于独立居中 OSD 与全屏录制顶部横幅）。
+    fn send_overlay_gesture_cmd_with_wake(&self, method: &str, payload: serde_json::Value) {
+        let env = HostEnvelope::cmd("gesture", method, payload);
+        if !self.registry.send_resident_envelope(
+            ResidentRole::OverlayHost,
+            &env,
+            OutboundPriority::ControlHigh,
+        ) {
+            let reg = Arc::clone(&self.registry);
+            let br = Arc::clone(&self.bridge);
+            let ts = monotonic_ms();
+            let _ = thread::Builder::new()
+                .name("t3k-gest-osd-wake".to_string())
+                .spawn(move || {
+                    if reg
+                        .ensure_resident(ResidentRole::OverlayHost, Some(br), None, true, ts)
+                        .is_ok()
+                    {
+                        let _ = reg.send_resident_envelope(
+                            ResidentRole::OverlayHost,
+                            &env,
+                            OutboundPriority::ControlHigh,
+                        );
+                    }
+                });
+        }
+    }
+
+    /// 1:1 对齐 `v1.7.25` `ensureTrackingContextResolvedLocked(15ms)`：
+    /// 松手 / 摇杆 / 滚轮 / 后缀关键事件到达时，若后台 `GestureContextWorker` 尚未落地本笔上下文，最多等待 15ms。
+    fn ensure_tracking_context_resolved(&self, max_wait_ms: u64) {
+        let target_epoch = match self.engine.lock() {
+            Ok(eng) => {
+                if !eng.is_tracking() || eng.is_profile_resolved() {
+                    return;
+                }
+                eng.current_context_epoch()
+            }
+            Err(_) => return,
+        };
+        if target_epoch == 0 {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+        let (lock, cv) = &*self.context_done;
+        let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+        while *g < target_epoch && self.running.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next_g, res) = cv
+                .wait_timeout(g, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|p| p.into_inner());
+            g = next_g;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+
     fn dispatch_worker_loop(&self) {
         unsafe {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -562,6 +757,23 @@ impl GestureRuntime {
                     modifiers: cached_mods,
                     edge_zone: cached_edge,
                 };
+
+                // 关键终结/组合事件到达前同步等待异步上下文（上限 15ms，彻底消灭极速划动误用 default Profile 或漏黑名单）
+                if is_tracking
+                    && matches!(
+                        ev_ty,
+                        MouseEventType::RightUp
+                            | MouseEventType::MiddleUp
+                            | MouseEventType::X1Up
+                            | MouseEventType::X2Up
+                            | MouseEventType::LeftDown
+                            | MouseEventType::MiddleDown
+                            | MouseEventType::WheelUp
+                            | MouseEventType::WheelDown
+                    )
+                {
+                    self.ensure_tracking_context_resolved(ASYNC_CONTEXT_SYNC_WAIT_MS);
+                }
 
                 effects.clear();
                 if let Ok(mut eng) = self.engine.lock() {
@@ -659,7 +871,7 @@ impl GestureRuntime {
                         None => (true, None, hwnd.0 as usize),
                         Some(pname) => {
                             let prof_opt = (!pname.is_empty()).then_some(pname);
-                            // 专业右键软件自动避让（未显式开启右键时交由 Profile 判断）
+                            // 专业右键软件自动避让（覆盖全部触发模式，除非用户在专属 Profile 显式开启右键）
                             let pro_blocked = settings.auto_bypass_pro_right_click_apps
                                 && is_professional_right_click_app_process(&ctx.process_name)
                                 && prof_opt.as_deref().is_none_or(|n| {
@@ -667,7 +879,7 @@ impl GestureRuntime {
                                         .profile_snapshot(n)
                                         .is_none_or(|p| p.get_trigger_state("right") != TriggerModeState::Enabled)
                                 });
-                            (pro_blocked && self.hook_filter.trigger_mode() == TriggerMode::RightOnly, prof_opt, hwnd.0 as usize)
+                            (pro_blocked, prof_opt, hwnd.0 as usize)
                         }
                     }
                 }
@@ -686,6 +898,15 @@ impl GestureRuntime {
                     },
                     &mut effects,
                 );
+            }
+            {
+                let (dlock, dcv) = &*self.context_done;
+                if let Ok(mut done_ep) = dlock.lock()
+                    && job.epoch > *done_ep
+                {
+                    *done_ep = job.epoch;
+                }
+                dcv.notify_all();
             }
             if !effects.is_empty() {
                 self.apply_effects(effects);
@@ -728,11 +949,29 @@ impl GestureRuntime {
                 self.refresh_foreground_bypass(rev_changed);
             }
 
-            // 3. 追踪态驱动看门狗（初始超时 / 停顿取消 / UIPI 漏发抬起 / 10s 无语 / 15s 熔断）
+            // 3. 追踪态驱动看门狗（初始超时 / 停顿取消 / UIPI 漏发抬起 / 8s 无语 / 15s 熔断）
             if self.hook_filter.is_tracking() {
                 let mut effects = Vec::new();
                 if let Ok(mut eng) = self.engine.lock() {
                     eng.on_watchdog_tick(&mut effects);
+                }
+                if !effects.is_empty() {
+                    self.apply_effects(effects);
+                }
+            }
+
+            // 4. 全屏直绘手势录制态：监听 VK_ESCAPE 取消与 30s 自动超时退出
+            if self.hook_filter.is_screen_record_mode() {
+                let esc_down = self.probe.is_vk_physically_down(0x1B);
+                let mut effects = Vec::new();
+                let exited = self
+                    .engine
+                    .lock()
+                    .map(|mut eng| eng.check_screen_record_watchdog(esc_down, &mut effects))
+                    .unwrap_or(false);
+                if exited {
+                    self.last_screen_record_banner_on.store(false, Ordering::Release);
+                    self.sync_hook_filter_from_shared();
                 }
                 if !effects.is_empty() {
                     self.apply_effects(effects);
@@ -788,6 +1027,7 @@ impl GestureRuntime {
         let mut bypass_mask = 0u32;
         let mut fullscreen_bypass = false;
         let mut from_remote_vm = false;
+        let mut active_profile_for_rocker: Option<String> = None;
 
         if is_gesture_exempt_interactive_class_name(&ctx.class_name) {
             bypass_all = true;
@@ -807,6 +1047,7 @@ impl GestureRuntime {
                     None => bypass_all = true,
                     Some(pname) => {
                         let prof_opt = (!pname.is_empty()).then_some(pname);
+                        active_profile_for_rocker = prof_opt.clone();
                         let is_pro = s.auto_bypass_pro_right_click_apps
                             && is_professional_right_click_app_process(&ctx.process_name);
                         let explicit_prof = prof_opt
@@ -840,6 +1081,19 @@ impl GestureRuntime {
                         if key_disabled("left") {
                             bypass_mask |= GestureTriggerMask::LEFT;
                         }
+                        // P1-6: 补齐 4 方向边缘中键单击按应用禁用位
+                        if key_disabled("edge_top_middle_click") {
+                            bypass_mask |= GestureTriggerMask::EDGE_TOP_MIDDLE_CLICK;
+                        }
+                        if key_disabled("edge_bottom_middle_click") {
+                            bypass_mask |= GestureTriggerMask::EDGE_BOTTOM_MIDDLE_CLICK;
+                        }
+                        if key_disabled("edge_left_middle_click") {
+                            bypass_mask |= GestureTriggerMask::EDGE_LEFT_MIDDLE_CLICK;
+                        }
+                        if key_disabled("edge_right_middle_click") {
+                            bypass_mask |= GestureTriggerMask::EDGE_RIGHT_MIDDLE_CLICK;
+                        }
                     }
                 }
             }
@@ -870,7 +1124,10 @@ impl GestureRuntime {
             self.hook_filter
                 .set_rocker_bindings(false, false, false, false, false);
         } else {
-            let (on, rl, lr, rm, lm) = self.shared.compute_rocker_bindings_for_profile(None);
+            // P1-6: 传入当前前台专属 Profile，单应用专属摇杆配置与禁用立即生效
+            let (on, rl, lr, rm, lm) = self
+                .shared
+                .compute_rocker_bindings_for_profile(active_profile_for_rocker.as_deref());
             self.hook_filter.set_rocker_bindings(on, rl, lr, rm, lm);
         }
 
@@ -917,6 +1174,14 @@ impl GestureRuntime {
                     trail_width,
                     trail_outline_width,
                 } => {
+                    if let Ok(mut meta) = self.last_trail_meta.lock() {
+                        *meta = LastSentTrailMeta {
+                            epoch,
+                            hud_label: hud_label.clone(),
+                            recognized,
+                            cancelled: false,
+                        };
+                    }
                     let pts_json: Vec<serde_json::Value> =
                         points.iter().map(|p| json!([p.x, p.y])).collect();
                     let env = HostEnvelope::cmd(
@@ -1042,6 +1307,34 @@ impl GestureRuntime {
                     recognized,
                     cancelled,
                 } => {
+                    let is_waking = self
+                        .cold_wake_barrier
+                        .lock()
+                        .ok()
+                        .is_some_and(|b| b.waking_epoch == epoch && epoch != 0);
+                    let meta_unchanged = self.last_trail_meta.lock().ok().is_some_and(|mut m| {
+                        let same = m.epoch == epoch
+                            && m.hud_label == hud_label
+                            && m.recognized == recognized
+                            && m.cancelled == cancelled;
+                        if !same {
+                            m.epoch = epoch;
+                            m.hud_label = hud_label.clone();
+                            m.recognized = recognized;
+                            m.cancelled = cancelled;
+                        }
+                        same
+                    });
+                    if !is_waking
+                        && let Some(ref shm) = self.trail_shm
+                    {
+                        shm.push_points(epoch, &points, monotonic_ms() as u32);
+                        if meta_unchanged {
+                            // 纯坐标增量走无锁 32KB SHM + NamedWakeEvent 直通 P3 高优 MMCSS 线程，
+                            // 彻底消灭高频点 JSON 序列化与命名管道排队（CPU 100% 满载跟手对标 WGestures 2）！
+                            continue;
+                        }
+                    }
                     let pts_json: Vec<serde_json::Value> =
                         points.iter().map(|p| json!([p.x, p.y])).collect();
                     let env = HostEnvelope::cmd(
@@ -1077,6 +1370,9 @@ impl GestureRuntime {
                     cancelled,
                     fade_enabled,
                 } => {
+                    if let Ok(mut meta) = self.last_trail_meta.lock() {
+                        *meta = LastSentTrailMeta::default();
+                    }
                     let env = HostEnvelope::cmd(
                         "gesture",
                         "trailEnd",
@@ -1115,6 +1411,8 @@ impl GestureRuntime {
                         ),
                         OutboundPriority::ControlHigh,
                     );
+                    self.last_trail_hide_sync_ms
+                        .store(monotonic_ms(), Ordering::Release);
                 }
                 EngineEffect::TrailCancel { epoch } => {
                     if let Ok(mut b) = self.cold_wake_barrier.lock() {
@@ -1124,6 +1422,30 @@ impl GestureRuntime {
                         ResidentRole::OverlayHost,
                         &HostEnvelope::cmd("gesture", "trailCancel", json!({ "epoch": epoch })),
                         OutboundPriority::ControlHigh,
+                    );
+                }
+                EngineEffect::StandaloneToast {
+                    text,
+                    icon,
+                    hold_ms,
+                    fade_out_ms,
+                } => {
+                    self.send_overlay_gesture_cmd_with_wake(
+                        "standaloneToast",
+                        json!({
+                            "text": text,
+                            "icon": icon,
+                            "holdMs": hold_ms,
+                            "fadeOutMs": fade_out_ms,
+                        }),
+                    );
+                }
+                EngineEffect::FinishScreenRecordBanner { captured_label } => {
+                    self.last_screen_record_banner_on
+                        .store(false, Ordering::Release);
+                    self.send_overlay_gesture_cmd_with_wake(
+                        "finishScreenRecordBanner",
+                        json!({ "capturedLabel": captured_label }),
                     );
                 }
                 EngineEffect::ReinjectClick { trigger } => {
@@ -1161,13 +1483,37 @@ impl GestureRuntime {
                         spatial,
                     });
                 }
-                EngineEffect::ScreenRecordCaptured { code, label } => {
+                EngineEffect::ScreenRecordCaptured {
+                    code,
+                    label,
+                    edge,
+                    trigger_button,
+                    modifiers,
+                    is_wheel,
+                    is_click,
+                    is_rocker,
+                    is_suffix,
+                    points,
+                } => {
+                    let pts_json: Vec<serde_json::Value> =
+                        points.iter().map(|p| json!([p.x, p.y])).collect();
                     let _ = self.registry.send_resident_envelope(
                         ResidentRole::GpuiHost,
                         &HostEnvelope::event(
                             "gesture",
                             "screenRecordCaptured",
-                            json!({ "code": code, "label": label }),
+                            json!({
+                                "code": code,
+                                "label": label,
+                                "edge": edge,
+                                "triggerButton": trigger_button,
+                                "modifiers": modifiers,
+                                "isWheel": is_wheel,
+                                "isClick": is_click,
+                                "isRocker": is_rocker,
+                                "isSuffix": is_suffix,
+                                "points": pts_json,
+                            }),
                         ),
                         OutboundPriority::ControlHigh,
                     );
@@ -1236,6 +1582,19 @@ impl GestureRuntime {
                     close_tab_policy,
                     spatial,
                 } => {
+                    // P0-9 截屏/录屏/OCR 前清屏同步屏障：若刚刚投递了 trailHideImmediate，
+                    // 等待至少 24ms 保障 P3 DComp 清屏 + DwmFlush 落帧后再启动抓屏，彻底消灭蓝线残影拍进底图！
+                    if action.action_type == t3k_gesture::ActionType::BuiltinCommand
+                        && action.builtin_cmd.is_screen_capture_command()
+                    {
+                        let hide_ts = self.last_trail_hide_sync_ms.swap(0, Ordering::AcqRel);
+                        if hide_ts != 0 {
+                            let elapsed = monotonic_ms().saturating_sub(hide_ts);
+                            if elapsed < 24 {
+                                thread::sleep(Duration::from_millis(24 - elapsed));
+                            }
+                        }
+                    }
                     action_dispatch::execute_gesture_action_job(
                         *action,
                         start_hwnd,

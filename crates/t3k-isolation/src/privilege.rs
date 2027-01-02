@@ -6,11 +6,13 @@ use std::ffi::c_void;
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{
-    AllocateAndInitializeSid, CREATE_RESTRICTED_TOKEN_FLAGS, CreateRestrictedToken, FreeSid,
-    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, PSID, SID_AND_ATTRIBUTES,
-    SID_IDENTIFIER_AUTHORITY, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-    TokenIntegrityLevel as WinTokenIntegrityLevel, TokenUIAccess,
+    ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, AllocateAndInitializeSid,
+    CREATE_RESTRICTED_TOKEN_FLAGS, CreateRestrictedToken, FreeSid, GetLengthSid,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, InitializeAcl, IsValidSid,
+    PSID, SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_OWNER,
+    TOKEN_QUERY, TOKEN_USER, TokenDefaultDacl, TokenIntegrityLevel as WinTokenIntegrityLevel,
+    TokenOwner, TokenUIAccess, TokenUser,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -25,6 +27,13 @@ use crate::constants::{
 
 const SE_GROUP_INTEGRITY_ATTR: u32 = 0x0000_0020;
 const DISABLE_MAX_PRIVILEGE_FLAG: u32 = 0x1;
+const SECURITY_NT_AUTHORITY_BYTES: [u8; 6] = [0, 0, 0, 0, 0, 5];
+const SECURITY_MANDATORY_LABEL_AUTHORITY_BYTES: [u8; 6] = [0, 0, 0, 0, 0, 16];
+const SECURITY_BUILTIN_DOMAIN_RID_VAL: u32 = 0x0000_0020;
+const DOMAIN_ALIAS_RID_ADMINS_VAL: u32 = 0x0000_0220;
+const SECURITY_LOCAL_SYSTEM_RID_VAL: u32 = 0x0000_0012;
+const GENERIC_ALL_RIGHTS: u32 = 0x1000_0000;
+const MAX_SID_BYTE_LEN: usize = 1024;
 
 /// R3.2 3 级权限运行档位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -207,6 +216,12 @@ pub fn query_current_process_integrity_level() -> Result<TokenIntegrityLevel, St
     query_token_integrity_level(token.0)
 }
 
+/// 探测当前进程是否处于 High-IL（或更高）提权状态。
+#[inline]
+pub fn is_current_process_elevated() -> bool {
+    probe_current_process_privilege().is_ok_and(|p| p.integrity_level.is_elevated())
+}
+
 /// 探测当前进程完整权限级别快照（用于决定运行档位与 UIPI 检查）。
 pub fn probe_current_process_privilege() -> Result<ProcessPrivilegeProbe, String> {
     let mut raw_token = HANDLE::default();
@@ -376,10 +391,42 @@ impl Drop for DemotedMediumToken {
     }
 }
 
+/// 查询令牌的 `TokenUser` 原始缓冲区并确保至少容纳 `TOKEN_USER`（返回对齐的 `u64` 缓冲与有效 `PSID`）。
+fn query_token_user_buffer(token: HANDLE) -> Result<Vec<u64>, String> {
+    let mut needed: u32 = 0;
+    unsafe {
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+    }
+    if needed == 0 || needed > 16 * 1024 {
+        return Err(format!("unexpected TokenUser size: {needed}"));
+    }
+    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; words];
+    let mut ret_len: u32 = 0;
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut ret_len,
+        )
+        .map_err(|e| format!("GetTokenInformation(TokenUser) failed: {e}"))?;
+    }
+    let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+    if user.User.Sid.0.is_null() || !unsafe { IsValidSid(user.User.Sid) }.as_bool() {
+        return Err("TokenUser returned invalid SID".to_string());
+    }
+    Ok(buf)
+}
+
 /// 基于当前进程令牌构造降权至 Medium-IL (`S-1-16-8192`) 的受限主令牌：
+/// - 禁用 `BUILTIN\Administrators` (`S-1-5-32-544`) 组权限（转为 `USE_FOR_DENY_ONLY`）；
 /// - 剥离全部特权 (`DISABLE_MAX_PRIVILEGE`)；
-/// - 强制设定 `TokenIntegrityLevel = SECURITY_MANDATORY_MEDIUM_RID (0x2000)`；
-/// - 严禁 P2/P3/P4/P6 继承 High-IL 管理员特权。
+/// - 将 `TokenOwner` 与 `TokenDefaultDacl` 重置为当前真实用户 (`TokenUser`) + `SYSTEM`，防止
+///   提权令牌原 `TokenOwner=Administrators` / `DefaultDacl` 导致降权子进程初始化 `0xC0000142`；
+/// - 使用连续字节缓冲区安全设定 `TokenIntegrityLevel = SECURITY_MANDATORY_MEDIUM_RID (0x2000)`；
+/// - 严禁 P2/P3/P4/P6 或外部脚本子进程继承 High-IL 管理员特权。
 pub fn build_medium_il_demoted_token() -> Result<DemotedMediumToken, String> {
     let mut cur_token = HANDLE::default();
     unsafe {
@@ -391,13 +438,46 @@ pub fn build_medium_il_demoted_token() -> Result<DemotedMediumToken, String> {
         .map_err(|e| format!("OpenProcessToken failed: {e}"))?;
     }
     let cur_owned = OwnedHandle(cur_token);
+    let user_buf = query_token_user_buffer(cur_owned.0)?;
+    let user_sid = unsafe { (&*(user_buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+    let user_sid_len = unsafe { GetLengthSid(user_sid) } as usize;
+    if user_sid_len == 0 || user_sid_len > MAX_SID_BYTE_LEN {
+        return Err(format!("unexpected TokenUser SID byte length: {user_sid_len}"));
+    }
+
+    // 分配 BUILTIN\Administrators (S-1-5-32-544)，放入 SidsToDisable 彻底禁用管理员组访问权
+    let nt_authority = SID_IDENTIFIER_AUTHORITY {
+        Value: SECURITY_NT_AUTHORITY_BYTES,
+    };
+    let mut admins_sid = PSID::default();
+    unsafe {
+        AllocateAndInitializeSid(
+            &nt_authority,
+            2,
+            SECURITY_BUILTIN_DOMAIN_RID_VAL,
+            DOMAIN_ALIAS_RID_ADMINS_VAL,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            &mut admins_sid,
+        )
+        .map_err(|e| format!("AllocateAndInitializeSid(Administrators) failed: {e}"))?;
+    }
+    let owned_admins_sid = OwnedAllocatedSid(admins_sid);
+    let disable_sids = [SID_AND_ATTRIBUTES {
+        Sid: owned_admins_sid.0,
+        Attributes: 0,
+    }];
 
     let mut restricted = HANDLE::default();
     unsafe {
         CreateRestrictedToken(
             cur_owned.0,
             CREATE_RESTRICTED_TOKEN_FLAGS(DISABLE_MAX_PRIVILEGE_FLAG),
-            None,
+            Some(&disable_sids),
             None,
             None,
             &mut restricted,
@@ -406,14 +486,80 @@ pub fn build_medium_il_demoted_token() -> Result<DemotedMediumToken, String> {
     }
     let restricted_owned = OwnedHandle(restricted);
 
+    // 将 TokenOwner 设为当前真实用户 SID（防止原 High-IL TokenOwner=Administrators 触发访问拒绝）
+    let token_owner = TOKEN_OWNER { Owner: user_sid };
+    unsafe {
+        SetTokenInformation(
+            restricted_owned.0,
+            TokenOwner,
+            (&token_owner as *const TOKEN_OWNER).cast::<c_void>(),
+            std::mem::size_of::<TOKEN_OWNER>() as u32,
+        )
+        .map_err(|e| format!("SetTokenInformation(TokenOwner) failed: {e}"))?;
+    }
+
+    // 分配 NT AUTHORITY\SYSTEM (S-1-5-18)，构造新 TokenDefaultDacl（User + SYSTEM: GENERIC_ALL）
+    let mut system_sid = PSID::default();
+    unsafe {
+        AllocateAndInitializeSid(
+            &nt_authority,
+            1,
+            SECURITY_LOCAL_SYSTEM_RID_VAL,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            &mut system_sid,
+        )
+        .map_err(|e| format!("AllocateAndInitializeSid(SYSTEM) failed: {e}"))?;
+    }
+    let owned_system_sid = OwnedAllocatedSid(system_sid);
+    let system_sid_len = unsafe { GetLengthSid(owned_system_sid.0) } as usize;
+
+    let ace_overhead = std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>();
+    let acl_bytes_raw =
+        std::mem::size_of::<ACL>() + (ace_overhead * 2) + user_sid_len + system_sid_len;
+    let acl_words = acl_bytes_raw.div_ceil(std::mem::size_of::<u64>());
+    let acl_bytes_aligned = acl_words * std::mem::size_of::<u64>();
+    let mut acl_buf = vec![0u64; acl_words];
+    let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
+    unsafe {
+        InitializeAcl(acl_ptr, acl_bytes_aligned as u32, ACL_REVISION)
+            .map_err(|e| format!("InitializeAcl failed: {e}"))?;
+        AddAccessAllowedAce(acl_ptr, ACL_REVISION, GENERIC_ALL_RIGHTS, user_sid)
+            .map_err(|e| format!("AddAccessAllowedAce(User) failed: {e}"))?;
+        AddAccessAllowedAce(
+            acl_ptr,
+            ACL_REVISION,
+            GENERIC_ALL_RIGHTS,
+            owned_system_sid.0,
+        )
+        .map_err(|e| format!("AddAccessAllowedAce(SYSTEM) failed: {e}"))?;
+    }
+    let default_dacl = TOKEN_DEFAULT_DACL {
+        DefaultDacl: acl_ptr,
+    };
+    unsafe {
+        SetTokenInformation(
+            restricted_owned.0,
+            TokenDefaultDacl,
+            (&default_dacl as *const TOKEN_DEFAULT_DACL).cast::<c_void>(),
+            std::mem::size_of::<TOKEN_DEFAULT_DACL>() as u32,
+        )
+        .map_err(|e| format!("SetTokenInformation(TokenDefaultDacl) failed: {e}"))?;
+    }
+
     // 分配 S-1-16-8192 (SECURITY_MANDATORY_MEDIUM_RID)
-    let authority = SID_IDENTIFIER_AUTHORITY {
-        Value: [0, 0, 0, 0, 0, 16],
+    let mandatory_authority = SID_IDENTIFIER_AUTHORITY {
+        Value: SECURITY_MANDATORY_LABEL_AUTHORITY_BYTES,
     };
     let mut medium_sid = PSID::default();
     unsafe {
         AllocateAndInitializeSid(
-            &authority,
+            &mandatory_authority,
             1,
             SECURITY_MANDATORY_MEDIUM_RID_VAL,
             0,
@@ -428,19 +574,39 @@ pub fn build_medium_il_demoted_token() -> Result<DemotedMediumToken, String> {
         .map_err(|e| format!("AllocateAndInitializeSid(Medium) failed: {e}"))?;
     }
     let owned_sid = OwnedAllocatedSid(medium_sid);
+    if !unsafe { IsValidSid(owned_sid.0) }.as_bool() {
+        return Err("AllocateAndInitializeSid(Medium) produced invalid SID".to_string());
+    }
+    let sid_len = unsafe { GetLengthSid(owned_sid.0) } as usize;
+    if sid_len == 0 || sid_len > MAX_SID_BYTE_LEN {
+        return Err(format!("unexpected Medium SID byte length: {sid_len}"));
+    }
 
+    // 分配连续字节缓冲区 [TOKEN_MANDATORY_LABEL | Medium SID 字节]，避免仅传结构体尺寸导致内核越界读
+    let label_size = std::mem::size_of::<TOKEN_MANDATORY_LABEL>();
+    let total_len = label_size + sid_len;
+    let mut tml_buf = vec![0u8; total_len];
+    let sid_dst_ptr = unsafe { tml_buf.as_mut_ptr().add(label_size) };
+    unsafe {
+        std::ptr::copy_nonoverlapping(owned_sid.0.0.cast::<u8>(), sid_dst_ptr, sid_len);
+    }
     let tml = TOKEN_MANDATORY_LABEL {
         Label: SID_AND_ATTRIBUTES {
-            Sid: owned_sid.0,
+            Sid: PSID(sid_dst_ptr.cast()),
             Attributes: SE_GROUP_INTEGRITY_ATTR,
         },
     };
     unsafe {
+        std::ptr::copy_nonoverlapping(
+            (&tml as *const TOKEN_MANDATORY_LABEL).cast::<u8>(),
+            tml_buf.as_mut_ptr(),
+            label_size,
+        );
         SetTokenInformation(
             restricted_owned.0,
             WinTokenIntegrityLevel,
-            &tml as *const TOKEN_MANDATORY_LABEL as *const c_void,
-            std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32,
+            tml_buf.as_ptr().cast::<c_void>(),
+            total_len as u32,
         )
         .map_err(|e| format!("SetTokenInformation(Medium IL) failed: {e}"))?;
     }
@@ -448,4 +614,127 @@ pub fn build_medium_il_demoted_token() -> Result<DemotedMediumToken, String> {
     let handle = restricted_owned.0;
     std::mem::forget(restricted_owned);
     Ok(DemotedMediumToken { handle })
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Security::{
+        EqualSid, TOKEN_GROUPS, TOKEN_PRIVILEGES, TokenGroups, TokenPrivileges,
+    };
+
+    use super::*;
+
+    const SE_GROUP_ENABLED_ATTR: u32 = 0x0000_0004;
+    const SE_GROUP_USE_FOR_DENY_ONLY_ATTR: u32 = 0x0000_0010;
+
+    #[test]
+    fn demoted_token_disables_administrators_sid_and_sets_medium_il() {
+        let token = build_medium_il_demoted_token().expect("build_medium_il_demoted_token");
+        assert!(!token.raw_handle().is_invalid());
+        assert!(!token.raw_handle().0.is_null());
+
+        let il = token.integrity_level().expect("query demoted IL");
+        assert!(
+            il.is_medium_or_lower(),
+            "demoted token must be Medium-IL or lower, got {il:?}"
+        );
+
+        // 验证 BUILTIN\Administrators (S-1-5-32-544) 若出现在令牌组中，必须已被禁用 (USE_FOR_DENY_ONLY 且非 ENABLED)
+        let nt_authority = SID_IDENTIFIER_AUTHORITY {
+            Value: SECURITY_NT_AUTHORITY_BYTES,
+        };
+        let mut admins_sid = PSID::default();
+        unsafe {
+            AllocateAndInitializeSid(
+                &nt_authority,
+                2,
+                SECURITY_BUILTIN_DOMAIN_RID_VAL,
+                DOMAIN_ALIAS_RID_ADMINS_VAL,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                &mut admins_sid,
+            )
+            .expect("allocate Administrators SID");
+        }
+        let owned_admins = OwnedAllocatedSid(admins_sid);
+
+        let mut needed = 0u32;
+        unsafe {
+            let _ = GetTokenInformation(token.raw_handle(), TokenGroups, None, 0, &mut needed);
+        }
+        assert!(needed > 0);
+        let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut group_buf = vec![0u64; words];
+        let mut ret_len = 0u32;
+        unsafe {
+            GetTokenInformation(
+                token.raw_handle(),
+                TokenGroups,
+                Some(group_buf.as_mut_ptr().cast()),
+                needed,
+                &mut ret_len,
+            )
+            .expect("GetTokenInformation(TokenGroups)");
+        }
+        let groups = unsafe { &*(group_buf.as_ptr().cast::<TOKEN_GROUPS>()) };
+        let count = groups.GroupCount as usize;
+        let slice = unsafe { std::slice::from_raw_parts(groups.Groups.as_ptr(), count) };
+        for g in slice {
+            if unsafe { EqualSid(g.Sid, owned_admins.0) }.is_ok() {
+                assert_eq!(
+                    g.Attributes & SE_GROUP_ENABLED_ATTR,
+                    0,
+                    "BUILTIN\\Administrators must not remain SE_GROUP_ENABLED in demoted token"
+                );
+                assert_ne!(
+                    g.Attributes & SE_GROUP_USE_FOR_DENY_ONLY_ATTR,
+                    0,
+                    "BUILTIN\\Administrators must be marked SE_GROUP_USE_FOR_DENY_ONLY"
+                );
+            }
+        }
+
+        // 验证特权已被剥离（仅允许无特权或至多 SeChangeNotifyPrivilege）
+        let mut priv_needed = 0u32;
+        unsafe {
+            let _ = GetTokenInformation(
+                token.raw_handle(),
+                TokenPrivileges,
+                None,
+                0,
+                &mut priv_needed,
+            );
+        }
+        assert!(priv_needed > 0);
+        let priv_words = (priv_needed as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut priv_buf = vec![0u64; priv_words];
+        let mut priv_ret = 0u32;
+        unsafe {
+            GetTokenInformation(
+                token.raw_handle(),
+                TokenPrivileges,
+                Some(priv_buf.as_mut_ptr().cast()),
+                priv_needed,
+                &mut priv_ret,
+            )
+            .expect("GetTokenInformation(TokenPrivileges)");
+        }
+        let privs = unsafe { &*(priv_buf.as_ptr().cast::<TOKEN_PRIVILEGES>()) };
+        // DISABLE_MAX_PRIVILEGE 会清除特权（Windows 最多保留 SeChangeNotifyPrivilege = LUID { LowPart: 23, HighPart: 0 }）
+        assert!(
+            privs.PrivilegeCount <= 1,
+            "expected <= 1 privilege after DISABLE_MAX_PRIVILEGE, got {}",
+            privs.PrivilegeCount
+        );
+    }
+
+    #[test]
+    fn is_current_process_elevated_matches_probe() {
+        let probe = probe_current_process_privilege().expect("probe_current_process_privilege");
+        assert_eq!(is_current_process_elevated(), probe.integrity_level.is_elevated());
+    }
 }

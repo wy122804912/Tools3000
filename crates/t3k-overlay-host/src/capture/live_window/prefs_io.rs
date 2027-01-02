@@ -11,20 +11,23 @@
 //!    无 Shift `/` 进历史活画布 & `,`/`.` 翻页、`Shift+/` (`?`) 展开快捷键表、方向键/WASD 分流）。
 
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde_json::{Value, json};
 use t3k_capture_grab::{AspectRatioPreset, HitArea, OverlayLifecycleState, OverlayModeKind};
 use t3k_capture_markup::{
     BeautyBackgroundType, BeautyMacTheme, BeautyShellOptions, BeautyShellStyle, MarkupColor,
-    MarkupPreferences, MarkupTool,
+    MarkupPreferences, MarkupTool, WatermarkAnchor, WatermarkMode, WatermarkRenderer,
 };
 use t3k_config::ConfigStore;
 use t3k_graphics::first_run_guide::CAPTURE_FIRST_RUN_GUIDE_TIP_ID;
 use t3k_system::fs_atomic::atomic_write_bytes;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ADD, VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F2, VK_F24, VK_LEFT, VK_LSHIFT,
-    VK_NEXT, VK_OEM_2, VK_OEM_4, VK_OEM_6, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RSHIFT, VK_SHIFT, VK_SUBTRACT, VK_TAB, VK_UP,
+    VK_MBUTTON, VK_NEXT, VK_OEM_2, VK_OEM_4, VK_OEM_6, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
+    VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RSHIFT, VK_SHIFT, VK_SUBTRACT, VK_TAB, VK_UP,
+    VK_XBUTTON1, VK_XBUTTON2,
 };
 
 use crate::capture::capture_overlay::CaptureOverlayMultiMonitor;
@@ -75,6 +78,9 @@ impl ShortcutBindingSpec {
                 "SPACE" => vk = 0x20,
                 "DEL" | "DELETE" => vk = VK_DELETE.0,
                 "BACKSPACE" | "BACK" => vk = VK_BACK.0,
+                "MOUSEMIDDLE" | "MOUSE_MIDDLE" | "MBUTTON" | "MIDDLEDOWN" => vk = VK_MBUTTON.0,
+                "MOUSEX1" | "MOUSE_X1" | "XBUTTON1" | "X1" => vk = VK_XBUTTON1.0,
+                "MOUSEX2" | "MOUSE_X2" | "XBUTTON2" | "X2" => vk = VK_XBUTTON2.0,
                 _ if up.len() == 1 => {
                     let b = up.as_bytes()[0];
                     if b.is_ascii_alphanumeric() {
@@ -167,15 +173,15 @@ impl Default for CaptureRuntimePrefs {
             copy_color_auto_exit: true,
             after_selection_action: "toolbar".to_string(),
             auto_apply_last_region: false,
-            auto_bypass_fullscreen: false,
+            auto_bypass_fullscreen: true,
             keep_editable_layers: true,
-            reannotate_clipboard_policy: "replace_base".to_string(),
+            reannotate_clipboard_policy: "append".to_string(),
             double_click_copy: true,
             double_click_copy_while_marking: true,
             detect_granularity: "standard".to_string(),
             first_run_guide_dismissed: false,
             copy_to_clipboard: true,
-            save_to_file: false,
+            save_to_file: true,
             region_cycle_key: "R".to_string(),
             action_shortcuts: CaptureActionShortcuts::default(),
         }
@@ -194,11 +200,52 @@ pub fn resolve_sandbox_config_path() -> PathBuf {
     }
 }
 
-/// 读取当前沙箱 JSON 配置根节点。
+#[derive(Default)]
+struct CachedCaptureConfigRoot {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    value: Option<Value>,
+}
+
+fn capture_config_cache() -> &'static Mutex<CachedCaptureConfigRoot> {
+    static CACHE: OnceLock<Mutex<CachedCaptureConfigRoot>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(CachedCaptureConfigRoot::default()))
+}
+
+/// 主动失效截图配置内存快照缓存（写入磁盘或外部热同步配置后调用）。
+pub fn invalidate_capture_config_cache() {
+    if let Ok(mut g) = capture_config_cache().lock() {
+        g.value = None;
+    }
+}
+
+/// 读取当前沙箱 JSON 配置根节点（带文件 `(path, len, mtime)` 内存快照缓存，热路径 0 磁盘读取与 JSON 反序列化）。
 pub fn load_capture_config_root() -> Value {
+    let cfg_path = resolve_sandbox_config_path();
+    let meta = std::fs::metadata(&cfg_path).ok();
+    let cur_len = meta.as_ref().map_or(0, |m| m.len());
+    let cur_mtime = meta.as_ref().and_then(|m| m.modified().ok());
+
+    if let Ok(g) = capture_config_cache().lock()
+        && let Some(ref cached) = g.value
+        && g.path == cfg_path
+        && g.len == cur_len
+        && g.modified == cur_mtime
+    {
+        return cached.clone();
+    }
+
     let ns = t3k_isolation::RuntimeNamespace::from_env();
     let app_dir = t3k_system::resolve_app_data_directory(&ns).path;
-    load_sandbox_config_from_dir(&app_dir)
+    let fresh = load_sandbox_config_from_dir(&app_dir);
+    if let Ok(mut g) = capture_config_cache().lock() {
+        g.path = cfg_path;
+        g.len = cur_len;
+        g.modified = cur_mtime;
+        g.value = Some(fresh.clone());
+    }
+    fresh
 }
 
 fn beauty_style_from_str(raw: &str) -> BeautyShellStyle {
@@ -248,28 +295,37 @@ fn beauty_bg_to_key(bg: BeautyBackgroundType) -> &'static str {
     }
 }
 
-/// 从 `ConfigStore` 读取美化外壳完整配置（兼容字符串键与历史数字枚举）。
+/// 从 `ConfigStore` 读取美化外壳完整配置（兼容字符串键与历史数字枚举，同时兼容嵌套与扁平键及 `padding == -1` 自动适配）。
 pub fn load_beauty_shell_from_config(store: &ConfigStore, preserve_enabled: bool) -> BeautyShellOptions {
     let mut b = BeautyShellOptions::default();
     if preserve_enabled {
         b.enabled = store.get_or("/capture/beautyShell/enabled", false)
             || store.get_or("/capture/beautyShellEnabled", false);
     }
-    if let Some(v) = store.get_value("/capture/beautyShell/style") {
+    if let Some(v) = store
+        .get_value("/capture/beautyShell/style")
+        .or_else(|| store.get_value("/capture/beautyShellStyle"))
+    {
         if let Some(s) = v.as_str() {
             b.style = beauty_style_from_str(s);
         } else if let Some(n) = v.as_i64() {
             b.style = beauty_style_from_str(&n.to_string());
         }
     }
-    if let Some(v) = store.get_value("/capture/beautyShell/macTheme") {
+    if let Some(v) = store
+        .get_value("/capture/beautyShell/macTheme")
+        .or_else(|| store.get_value("/capture/beautyShellMacTheme"))
+    {
         if let Some(s) = v.as_str() {
             b.mac_theme = beauty_mac_theme_from_str(s);
         } else if let Some(n) = v.as_i64() {
             b.mac_theme = beauty_mac_theme_from_str(&n.to_string());
         }
     }
-    if let Some(v) = store.get_value("/capture/beautyShell/bgType") {
+    if let Some(v) = store
+        .get_value("/capture/beautyShell/bgType")
+        .or_else(|| store.get_value("/capture/beautyShellBgType"))
+    {
         if let Some(s) = v.as_str() {
             b.bg_type = BeautyBackgroundType::from_key(s);
         } else if let Some(n) = v.as_u64() {
@@ -286,42 +342,71 @@ pub fn load_beauty_shell_from_config(store: &ConfigStore, preserve_enabled: bool
             };
         }
     }
-    b.padding = store.get_or("/capture/beautyShell/padding", b.padding).clamp(0, 128);
+    b.padding = store
+        .get_value("/capture/beautyShell/padding")
+        .or_else(|| store.get_value("/capture/beautyShellPadding"))
+        .and_then(|v| v.as_i64())
+        .map(|v| v as i32)
+        .unwrap_or(b.padding)
+        .clamp(-1, 128);
     b.corner_radius = store
-        .get_or("/capture/beautyShell/cornerRadius", b.corner_radius as f64)
+        .get_value("/capture/beautyShell/cornerRadius")
+        .or_else(|| store.get_value("/capture/beautyShellCornerRadius"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(b.corner_radius as f64)
         .clamp(0.0, 48.0) as f32;
     b.torn_edges_mask = store
-        .get_or("/capture/beautyShell/tornEdgesMask", b.torn_edges_mask as u64)
+        .get_value("/capture/beautyShell/tornEdgesMask")
+        .or_else(|| store.get_value("/capture/beautyShellTornEdgesMask"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(b.torn_edges_mask as u64)
         .min(0x0F) as u8;
-    b.minimal_frame_show_shadow = store.get_or(
-        "/capture/beautyShell/minimalFrameShowShadow",
-        b.minimal_frame_show_shadow,
-    );
-    b.minimal_frame_border = store.get_or(
-        "/capture/beautyShell/minimalFrameBorder",
-        b.minimal_frame_border,
-    );
+    b.minimal_frame_show_shadow = store
+        .get_value("/capture/beautyShell/minimalFrameShowShadow")
+        .or_else(|| store.get_value("/capture/beautyShellMinimalFrameShowShadow"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(b.minimal_frame_show_shadow);
+    b.minimal_frame_border = store
+        .get_value("/capture/beautyShell/minimalFrameBorder")
+        .or_else(|| store.get_value("/capture/beautyShellMinimalFrameBorder"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(b.minimal_frame_border);
     b
 }
 
-/// 将 `BeautyShellOptions` 写回 `ConfigStore`。
+/// 将 `BeautyShellOptions` 写回 `ConfigStore`（同步写嵌套键与扁平键）。
 pub fn save_beauty_shell_to_config(b: &BeautyShellOptions, store: &ConfigStore) {
+    let style_str = beauty_style_to_str(b.style);
+    let mac_str = beauty_mac_theme_to_str(b.mac_theme);
+    let bg_str = beauty_bg_to_key(b.bg_type);
     let _ = store.set_value("/capture/beautyShell/enabled", json!(b.enabled));
-    let _ = store.set_value("/capture/beautyShell/style", json!(beauty_style_to_str(b.style)));
-    let _ = store.set_value(
-        "/capture/beautyShell/macTheme",
-        json!(beauty_mac_theme_to_str(b.mac_theme)),
-    );
-    let _ = store.set_value("/capture/beautyShell/bgType", json!(beauty_bg_to_key(b.bg_type)));
+    let _ = store.set_value("/capture/beautyShellEnabled", json!(b.enabled));
+    let _ = store.set_value("/capture/beautyShell/style", json!(style_str));
+    let _ = store.set_value("/capture/beautyShellStyle", json!(style_str));
+    let _ = store.set_value("/capture/beautyShell/macTheme", json!(mac_str));
+    let _ = store.set_value("/capture/beautyShellMacTheme", json!(mac_str));
+    let _ = store.set_value("/capture/beautyShell/bgType", json!(bg_str));
+    let _ = store.set_value("/capture/beautyShellBgType", json!(bg_str));
     let _ = store.set_value("/capture/beautyShell/padding", json!(b.padding));
+    let _ = store.set_value("/capture/beautyShellPadding", json!(b.padding));
     let _ = store.set_value("/capture/beautyShell/cornerRadius", json!(b.corner_radius));
+    let _ = store.set_value("/capture/beautyShellCornerRadius", json!(b.corner_radius));
     let _ = store.set_value("/capture/beautyShell/tornEdgesMask", json!(b.torn_edges_mask));
+    let _ = store.set_value("/capture/beautyShellTornEdgesMask", json!(b.torn_edges_mask));
     let _ = store.set_value(
         "/capture/beautyShell/minimalFrameShowShadow",
         json!(b.minimal_frame_show_shadow),
     );
     let _ = store.set_value(
+        "/capture/beautyShellMinimalFrameShowShadow",
+        json!(b.minimal_frame_show_shadow),
+    );
+    let _ = store.set_value(
         "/capture/beautyShell/minimalFrameBorder",
+        json!(b.minimal_frame_border),
+    );
+    let _ = store.set_value(
+        "/capture/beautyShellMinimalFrameBorder",
         json!(b.minimal_frame_border),
     );
 }
@@ -332,9 +417,12 @@ pub fn load_runtime_prefs_from_config(store: &ConfigStore) -> CaptureRuntimePref
     let first_run_guide_dismissed = store.get_or(&tip_ptr, false)
         || store.get_or("/capture/firstRunGuideDismissed", false);
 
-    // 1:1 加载自定义动作快捷键（优先 /capture/keys/*，兼容 /capture/actionShortcuts/*）
-    let load_key = |primary: &str, alt: &str, def: &ShortcutBindingSpec| -> ShortcutBindingSpec {
-        if let Some(v) = store.get_value(primary).or_else(|| store.get_value(alt))
+    // 1:1 加载自定义动作快捷键（优先 /capture/keys/*，兼容 /capture/shortcut* 与 /capture/actionShortcuts/*）
+    let load_key = |primary: &str, flat: &str, alt: &str, def: &ShortcutBindingSpec| -> ShortcutBindingSpec {
+        if let Some(v) = store
+            .get_value(primary)
+            .or_else(|| store.get_value(flat))
+            .or_else(|| store.get_value(alt))
             && let Some(s) = v.as_str()
         {
             return ShortcutBindingSpec::parse(s);
@@ -343,20 +431,23 @@ pub fn load_runtime_prefs_from_config(store: &ConfigStore) -> CaptureRuntimePref
     };
     let defs = CaptureActionShortcuts::default();
     let action_shortcuts = CaptureActionShortcuts {
-        pin: load_key("/capture/keys/pin", "/capture/actionShortcuts/pin", &defs.pin),
-        ocr: load_key("/capture/keys/ocr", "/capture/actionShortcuts/ocr", &defs.ocr),
+        pin: load_key("/capture/keys/pin", "/capture/shortcutPin", "/capture/actionShortcuts/pin", &defs.pin),
+        ocr: load_key("/capture/keys/ocr", "/capture/shortcutOcr", "/capture/actionShortcuts/ocr", &defs.ocr),
         translate: load_key(
             "/capture/keys/translate",
+            "/capture/shortcutTranslate",
             "/capture/actionShortcuts/translate",
             &defs.translate,
         ),
         qr_code: load_key(
             "/capture/keys/qrCode",
+            "/capture/shortcutQr",
             "/capture/actionShortcuts/qrCode",
             &defs.qr_code,
         ),
         scroll_capture: load_key(
             "/capture/keys/scrollCapture",
+            "/capture/shortcutScrollCapture",
             "/capture/actionShortcuts/scrollCapture",
             &defs.scroll_capture,
         ),
@@ -370,12 +461,12 @@ pub fn load_runtime_prefs_from_config(store: &ConfigStore) -> CaptureRuntimePref
             .trim()
             .to_ascii_lowercase(),
         auto_apply_last_region: store.get_or("/capture/autoApplyLastRegion", false),
-        auto_bypass_fullscreen: store.get_or("/capture/autoBypassFullscreen", false),
+        auto_bypass_fullscreen: store.get_or("/capture/autoBypassFullscreen", true),
         keep_editable_layers: store.get_or("/capture/keepEditableLayers", true),
         reannotate_clipboard_policy: store
             .get_or(
                 "/capture/reannotateClipboardPolicy",
-                "replace_base".to_string(),
+                "append".to_string(),
             )
             .trim()
             .to_ascii_lowercase(),
@@ -387,10 +478,124 @@ pub fn load_runtime_prefs_from_config(store: &ConfigStore) -> CaptureRuntimePref
             .trim()
             .to_ascii_lowercase(),
         copy_to_clipboard: store.get_or("/capture/copyToClipboard", true),
-        save_to_file: store.get_or("/capture/saveToFile", false),
-        region_cycle_key: store.get_or("/capture/regionHistoryCycleKey", "R".to_string()),
+        save_to_file: store.get_or("/capture/saveToFile", true),
+        region_cycle_key: store
+            .get_value("/capture/regionHistoryKey")
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                store.get_value("/capture/regionHistoryCycleKey").and_then(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+            })
+            .unwrap_or_else(|| "R".to_string()),
         first_run_guide_dismissed,
         action_shortcuts,
+    }
+}
+
+fn parse_watermark_mode_value(val: &Value) -> Option<WatermarkMode> {
+    if let Some(n) = val.as_i64() {
+        return Some(match n {
+            0 => WatermarkMode::ImageLogo,
+            1 => WatermarkMode::CornerText,
+            _ => WatermarkMode::TiledTraceability,
+        });
+    }
+    if let Some(s) = val.as_str() {
+        return Some(match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "image_logo" | "imagelogo" | "image" | "logo" => WatermarkMode::ImageLogo,
+            "1" | "corner_text" | "cornertext" | "corner" | "text" => WatermarkMode::CornerText,
+            _ => WatermarkMode::TiledTraceability,
+        });
+    }
+    None
+}
+
+fn parse_watermark_anchor_value(val: &Value) -> Option<WatermarkAnchor> {
+    if let Some(n) = val.as_i64() {
+        return Some(match n {
+            0 => WatermarkAnchor::TopLeft,
+            1 => WatermarkAnchor::TopRight,
+            2 => WatermarkAnchor::BottomLeft,
+            3 => WatermarkAnchor::BottomRight,
+            4 => WatermarkAnchor::Center,
+            _ => WatermarkAnchor::CustomFree,
+        });
+    }
+    if let Some(s) = val.as_str() {
+        return Some(match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "top_left" | "topleft" => WatermarkAnchor::TopLeft,
+            "1" | "top_right" | "topright" => WatermarkAnchor::TopRight,
+            "2" | "bottom_left" | "bottomleft" => WatermarkAnchor::BottomLeft,
+            "3" | "bottom_right" | "bottomright" => WatermarkAnchor::BottomRight,
+            "4" | "center" => WatermarkAnchor::Center,
+            _ => WatermarkAnchor::CustomFree,
+        });
+    }
+    None
+}
+
+/// 从 `ConfigStore` 水合截屏水印配置（SSOT 扁平键 `/capture/watermark*` 优先，单向兼容迁移旧嵌套键 `/capture/watermark/*`）。
+pub fn load_watermark_from_config(store: &ConfigStore, ov: &mut CaptureOverlayMultiMonitor) {
+    let policy_forced = store.get_or("/capture/watermarkPolicyForced", false);
+    let enabled = WatermarkRenderer::is_global_enabled(store, policy_forced);
+    ov.watermark_enabled = enabled;
+    ov.watermark_config.enabled = enabled;
+    ov.watermark_config.policy_forced = policy_forced;
+
+    if let Some(v) = store
+        .get_value("/capture/watermarkMode")
+        .or_else(|| store.get_value("/capture/watermark/mode"))
+        && let Some(m) = parse_watermark_mode_value(&v)
+    {
+        ov.watermark_config.mode = m;
+    }
+    if let Some(v) = store
+        .get_value("/capture/watermarkAnchor")
+        .or_else(|| store.get_value("/capture/watermark/anchor"))
+        && let Some(a) = parse_watermark_anchor_value(&v)
+    {
+        ov.watermark_config.anchor = a;
+    }
+
+    let img_path = store
+        .get_value("/capture/watermarkImagePath")
+        .or_else(|| store.get_value("/capture/watermark/imagePath"))
+        .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+        .unwrap_or_default();
+    ov.watermark_config.image_path = img_path;
+
+    let wm_text = store
+        .get_value("/capture/watermarkText")
+        .or_else(|| store.get_value("/capture/watermark/textTemplate"))
+        .or_else(|| store.get_value("/capture/watermark/text"))
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_default();
+    if !wm_text.trim().is_empty() {
+        ov.watermark_config.text_template = wm_text;
+    }
+
+    if let Some(opa) = store
+        .get_value("/capture/watermarkOpacity")
+        .or_else(|| store.get_value("/capture/watermark/opacity"))
+        .and_then(|v| v.as_f64())
+    {
+        ov.watermark_config.opacity = opa.clamp(0.03, 1.0) as f32;
+    }
+    if let Some(sc) = store
+        .get_value("/capture/watermarkScale")
+        .or_else(|| store.get_value("/capture/watermark/scale"))
+        .and_then(|v| v.as_f64())
+    {
+        ov.watermark_config.scale = sc.clamp(0.35, 3.0) as f32;
     }
 }
 
@@ -426,20 +631,8 @@ pub fn load_all_capture_prefs_into_overlay(
         store.get_or("/capture/showShortcutHints", true),
     );
 
-    // 水印开关与文本/图片路径加载
-    ov.watermark_enabled = store.get_or("/capture/watermark/enabled", false);
-    ov.watermark_config.enabled = ov.watermark_enabled;
-    ov.watermark_config.image_path = store.get_or("/capture/watermark/imagePath", String::new());
-    let wm_text: String = store.get_or("/capture/watermark/textTemplate", String::new());
-    if !wm_text.trim().is_empty() {
-        ov.watermark_config.text_template = wm_text;
-    }
-    ov.watermark_config.opacity = store
-        .get_or("/capture/watermark/opacity", ov.watermark_config.opacity as f64)
-        .clamp(0.03, 1.0) as f32;
-    ov.watermark_config.scale = store
-        .get_or("/capture/watermark/scale", ov.watermark_config.scale as f64)
-        .clamp(0.4, 3.0) as f32;
+    // 水印配置按扁平键 SSOT 加载（兼容迁移旧嵌套键 `/capture/watermark/*`）
+    load_watermark_from_config(&store, ov);
 
     // 同步水合 `/recording/*` 录屏准备栏全量配置（1:1 对齐 main:PluginEntry.cpp::buildRecordSetupFromConfig）
     load_recording_setup_from_store(&store, ov);
@@ -447,8 +640,8 @@ pub fn load_all_capture_prefs_into_overlay(
 
 fn record_format_str_to_idx(raw: &str) -> usize {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "hevc" | "h265" | "mp4_hevc" | "1" => 1,
-        "webm" | "vp9" | "2" => 2,
+        "hevc" | "h265" | "mp4_hevc" | "mp4_h265" | "mp4-h265" | "1" => 1,
+        "webm" | "vp9" | "webm_vp9" | "webm-vp9" | "2" => 2,
         "gif" | "3" => 3,
         _ => 0,
     }
@@ -576,7 +769,11 @@ pub fn persist_recording_config_patch_to_path(
         let _ = std::fs::create_dir_all(parent);
     }
     let bytes = serde_json::to_vec_pretty(&snap).map_err(|e| e.to_string())?;
-    atomic_write_bytes(cfg_path, &bytes, false).map_err(|e| e.to_string())
+    let res = atomic_write_bytes(cfg_path, &bytes, false);
+    if res.is_ok() {
+        invalidate_capture_config_cache();
+    }
+    res.map_err(|e| e.to_string())
 }
 
 /// 将准备栏非单次录屏配置变更即时原子落盘并通知 P1 同步。
@@ -687,6 +884,7 @@ impl CapturePrefsFlushSnapshot {
         }
         let bytes = serde_json::to_vec_pretty(&snap).map_err(|e| e.to_string())?;
         atomic_write_bytes(&cfg_path, &bytes, false).map_err(|e| e.to_string())?;
+        invalidate_capture_config_cache();
 
         if OverlayIpcClient::global().has_pipe_session() {
             let _ = OverlayIpcClient::global().notify_host(
@@ -768,6 +966,47 @@ pub fn apply_toolbar_config_changed_payload(
     if let Some(v) = payload.get("sizeUnit").and_then(Value::as_str) {
         ov.size_unit_dp = v.eq_ignore_ascii_case("dp");
     }
+    if let Some(v) = payload
+        .get("regionHistoryKey")
+        .or_else(|| payload.get("regionHistoryCycleKey"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ov.runtime_prefs.region_cycle_key = v.to_string();
+    }
+    if let Some(v) = payload.get("watermarkPolicyForced").and_then(Value::as_bool) {
+        ov.watermark_config.policy_forced = v;
+        if v {
+            ov.watermark_enabled = true;
+            ov.watermark_config.enabled = true;
+        }
+    }
+    if let Some(v) = payload.get("watermarkEnabled").and_then(Value::as_bool) {
+        let eff = v || ov.watermark_config.policy_forced;
+        ov.watermark_enabled = eff;
+        ov.watermark_config.enabled = eff;
+    }
+    if let Some(v) = payload.get("watermarkMode").and_then(parse_watermark_mode_value) {
+        ov.watermark_config.mode = v;
+    }
+    if let Some(v) = payload.get("watermarkAnchor").and_then(parse_watermark_anchor_value) {
+        ov.watermark_config.anchor = v;
+    }
+    if let Some(v) = payload.get("watermarkText").and_then(Value::as_str)
+        && !v.trim().is_empty()
+    {
+        ov.watermark_config.text_template = v.to_string();
+    }
+    if let Some(v) = payload.get("watermarkImagePath").and_then(Value::as_str) {
+        ov.watermark_config.image_path = v.trim().to_string();
+    }
+    if let Some(v) = payload.get("watermarkOpacity").and_then(Value::as_f64) {
+        ov.watermark_config.opacity = v.clamp(0.03, 1.0) as f32;
+    }
+    if let Some(v) = payload.get("watermarkScale").and_then(Value::as_f64) {
+        ov.watermark_config.scale = v.clamp(0.35, 3.0) as f32;
+    }
     if let Some(keys) = payload
         .get("keys")
         .or_else(|| payload.get("actionShortcuts"))
@@ -788,6 +1027,21 @@ pub fn apply_toolbar_config_changed_payload(
         if let Some(s) = keys.get("scrollCapture").and_then(Value::as_str) {
             ov.runtime_prefs.action_shortcuts.scroll_capture = ShortcutBindingSpec::parse(s);
         }
+    }
+    if let Some(s) = payload.get("shortcutPin").and_then(Value::as_str) {
+        ov.runtime_prefs.action_shortcuts.pin = ShortcutBindingSpec::parse(s);
+    }
+    if let Some(s) = payload.get("shortcutOcr").and_then(Value::as_str) {
+        ov.runtime_prefs.action_shortcuts.ocr = ShortcutBindingSpec::parse(s);
+    }
+    if let Some(s) = payload.get("shortcutTranslate").and_then(Value::as_str) {
+        ov.runtime_prefs.action_shortcuts.translate = ShortcutBindingSpec::parse(s);
+    }
+    if let Some(s) = payload.get("shortcutQr").and_then(Value::as_str) {
+        ov.runtime_prefs.action_shortcuts.qr_code = ShortcutBindingSpec::parse(s);
+    }
+    if let Some(s) = payload.get("shortcutScrollCapture").and_then(Value::as_str) {
+        ov.runtime_prefs.action_shortcuts.scroll_capture = ShortcutBindingSpec::parse(s);
     }
     if let Some(v) = payload.get("showShortcutHints").and_then(Value::as_bool) {
         crate::capture::live_window::shortcut_hint::set_shortcut_hints_enabled_cache(v);
@@ -1393,5 +1647,115 @@ mod recording_setup_regression_tests {
         assert_eq!(ov.record_zoom_effect_mode, 0);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hist_063_and_hist_070_load_ssot_region_key_and_flat_watermark_keys_with_legacy_fallback() {
+        // 1) 现行 SSOT 扁平键：/capture/regionHistoryKey 与 /capture/watermarkEnabled 等
+        let flat_store = ConfigStore::from_value(json!({
+            "capture": {
+                "regionHistoryKey": "F8",
+                "watermarkEnabled": true,
+                "watermarkMode": 1,
+                "watermarkAnchor": 2,
+                "watermarkText": "CONFIDENTIAL-{user}",
+                "watermarkImagePath": "C:\\logo.png",
+                "watermarkOpacity": 0.42,
+                "watermarkScale": 1.75
+            }
+        }));
+        let prefs = load_runtime_prefs_from_config(&flat_store);
+        assert_eq!(prefs.region_cycle_key, "F8");
+
+        let mut ov = CaptureOverlayMultiMonitor::default();
+        load_watermark_from_config(&flat_store, &mut ov);
+        assert!(ov.watermark_enabled);
+        assert!(ov.watermark_config.enabled);
+        assert_eq!(ov.watermark_config.mode, WatermarkMode::CornerText);
+        assert_eq!(ov.watermark_config.anchor, WatermarkAnchor::BottomLeft);
+        assert_eq!(ov.watermark_config.text_template, "CONFIDENTIAL-{user}");
+        assert_eq!(ov.watermark_config.image_path, "C:\\logo.png");
+        assert!((ov.watermark_config.opacity - 0.42).abs() < 1e-5);
+        assert!((ov.watermark_config.scale - 1.75).abs() < 1e-5);
+
+        // 2) 旧嵌套键单向迁移回退：/capture/regionHistoryCycleKey 与 /capture/watermark/*
+        let legacy_store = ConfigStore::from_value(json!({
+            "capture": {
+                "regionHistoryCycleKey": "H",
+                "watermark": {
+                    "enabled": true,
+                    "imagePath": "C:\\legacy.png",
+                    "textTemplate": "LEGACY-{date}",
+                    "opacity": 0.3,
+                    "scale": 1.25
+                }
+            }
+        }));
+        let legacy_prefs = load_runtime_prefs_from_config(&legacy_store);
+        assert_eq!(legacy_prefs.region_cycle_key, "H");
+
+        let mut ov_legacy = CaptureOverlayMultiMonitor::default();
+        load_watermark_from_config(&legacy_store, &mut ov_legacy);
+        assert!(ov_legacy.watermark_enabled);
+        assert_eq!(ov_legacy.watermark_config.image_path, "C:\\legacy.png");
+        assert_eq!(ov_legacy.watermark_config.text_template, "LEGACY-{date}");
+        assert!((ov_legacy.watermark_config.opacity - 0.3).abs() < 1e-5);
+        assert!((ov_legacy.watermark_config.scale - 1.25).abs() < 1e-5);
+        assert_eq!(
+            legacy_store.get_value("/capture/watermarkEnabled"),
+            Some(json!(true)),
+            "旧嵌套开关应单向迁移至 /capture/watermarkEnabled"
+        );
+    }
+
+    #[test]
+    fn runtime_prefs_defaults_match_schema_ssot() {
+        let def = CaptureRuntimePrefs::default();
+        assert!(def.auto_bypass_fullscreen);
+        assert_eq!(def.reannotate_clipboard_policy, "append");
+        assert!(def.save_to_file);
+
+        let empty_loaded = load_runtime_prefs_from_config(&ConfigStore::from_value(json!({})));
+        assert!(empty_loaded.auto_bypass_fullscreen);
+        assert_eq!(empty_loaded.reannotate_clipboard_policy, "append");
+        assert!(empty_loaded.save_to_file);
+    }
+
+    #[test]
+    fn beauty_shell_padding_minus_one_flat_keys_shortcuts_and_video_formats_roundtrip() {
+        let store = ConfigStore::from_value(json!({
+            "capture": {
+                "beautyShellEnabled": true,
+                "beautyShellStyle": "macos_window",
+                "beautyShellMacTheme": "dark",
+                "beautyShellBgType": "silk_mist",
+                "beautyShellPadding": -1,
+                "beautyShellCornerRadius": 18.0,
+                "shortcutPin": "MouseMiddle",
+                "shortcutOcr": "Ctrl+MouseX1",
+                "shortcutTranslate": "Shift+MouseX2",
+                "shortcutQr": "Ctrl+Q",
+                "shortcutScrollCapture": "Shift+L"
+            }
+        }));
+        let bs = load_beauty_shell_from_config(&store, true);
+        assert!(bs.enabled);
+        assert_eq!(bs.style, BeautyShellStyle::MacOsWindow);
+        assert_eq!(bs.mac_theme, BeautyMacTheme::Dark);
+        assert_eq!(bs.bg_type, BeautyBackgroundType::SilkMist);
+        assert_eq!(bs.padding, -1, "padding == -1 (Auto) must be preserved");
+        assert!((bs.corner_radius - 18.0).abs() < 1e-4);
+
+        let rt_prefs = load_runtime_prefs_from_config(&store);
+        assert_eq!(rt_prefs.action_shortcuts.pin.vk, VK_MBUTTON.0);
+        assert!(rt_prefs.action_shortcuts.ocr.ctrl);
+        assert_eq!(rt_prefs.action_shortcuts.ocr.vk, VK_XBUTTON1.0);
+        assert!(rt_prefs.action_shortcuts.translate.shift);
+        assert_eq!(rt_prefs.action_shortcuts.translate.vk, VK_XBUTTON2.0);
+
+        assert_eq!(record_format_str_to_idx("mp4_h265"), 1);
+        assert_eq!(record_format_str_to_idx("webm_vp9"), 2);
+        assert_eq!(record_format_str_to_idx("mp4_h264"), 0);
+        assert_eq!(record_format_str_to_idx("gif"), 3);
     }
 }

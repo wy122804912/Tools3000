@@ -11,9 +11,11 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
-use t3k_graphics::RectI;
+use t3k_system::RectI;
 use windows::Win32::Foundation::{HMODULE, RECT};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::core::{BOOL, PCSTR, PCWSTR};
 
 pub const MIN_ZOOM_LEVEL: f32 = 1.25;
@@ -365,8 +367,11 @@ impl MagnificationApi {
         static API: OnceLock<Option<MagnificationApi>> = OnceLock::new();
         API.get_or_init(|| {
             let dll_w: Vec<u16> = "Magnification.dll\0".encode_utf16().collect();
-            // SAFETY: 动态加载系统 `Magnification.dll` 并校验必填导出函数指针。
-            let module = unsafe { LoadLibraryW(PCWSTR(dll_w.as_ptr())) }.ok()?;
+            // SAFETY: 动态加载系统 `Magnification.dll`（限制 System32）并校验必填导出函数指针。
+            let module = unsafe {
+                LoadLibraryExW(PCWSTR(dll_w.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            }
+            .ok()?;
             let load_sym = |name: &[u8]| -> Option<*const c_void> {
                 // SAFETY: `module` 有效且 `name` 以 NUL 结尾。
                 let proc = unsafe { GetProcAddress(module, PCSTR(name.as_ptr())) }?;
@@ -430,8 +435,18 @@ impl MagnificationApi {
         let Some(f) = self.mag_set_input_transform else {
             return false;
         };
-        let src_rc = src.to_win32();
-        let dst_rc = dest.to_win32();
+        let src_rc = RECT {
+            left: src.left,
+            top: src.top,
+            right: src.right,
+            bottom: src.bottom,
+        };
+        let dst_rc = RECT {
+            left: dest.left,
+            top: dest.top,
+            right: dest.right,
+            bottom: dest.bottom,
+        };
         // SAFETY: `src_rc` / `dst_rc` 均为当前栈上有效 RECT 指针。
         unsafe { f(BOOL::from(enabled), &src_rc, &dst_rc).as_bool() }
     }
@@ -476,6 +491,10 @@ pub struct CinemaZoomEngine {
     zoom_spring: SpringState,
     center_x_spring: SpringState,
     center_y_spring: SpringState,
+    /// 独立于弹簧位置的稳定逻辑焦点锚点（1:1 对齐 `v1.7.25` `CinemaZoomEngine.cpp`）：
+    /// 死区仅作用在 `desired_center`，彻底杜绝 `target = spring.pos` 时因 `vel != 0` 导致的过冲回摆眩晕。
+    desired_center_x: f64,
+    desired_center_y: f64,
     follow_cursor_paused: bool,
     visible_viewport: Option<RectI>,
     input_track: CinemaZoomInputTrack,
@@ -496,6 +515,8 @@ impl CinemaZoomEngine {
             zoom_spring: SpringState { pos: 1.0, vel: 0.0 },
             center_x_spring: SpringState::default(),
             center_y_spring: SpringState::default(),
+            desired_center_x: 0.0,
+            desired_center_y: 0.0,
             follow_cursor_paused: false,
             visible_viewport: None,
             input_track: CinemaZoomInputTrack::None,
@@ -676,6 +697,8 @@ impl CinemaZoomEngine {
                 pos: anchor_pt.1 as f64,
                 vel: 0.0,
             };
+            self.desired_center_x = anchor_pt.0 as f64;
+            self.desired_center_y = anchor_pt.1 as f64;
         }
         self.phase = CinemaZoomPhase::ZoomingIn;
     }
@@ -695,13 +718,24 @@ impl CinemaZoomEngine {
     pub fn adjust_zoom_by_wheel(&mut self, wheel_delta: i32) {
         if self.is_wheel_adjust_active() {
             self.target_zoom = Self::step_zoom_wheel(self.target_zoom, wheel_delta);
+            self.phase = CinemaZoomPhase::ZoomingIn;
         }
     }
 
     pub fn adjust_zoom_by_step(&mut self, delta: f32) {
         if self.is_wheel_adjust_active() {
             self.target_zoom = Self::clamp_zoom_level(self.target_zoom + delta);
+            self.phase = CinemaZoomPhase::ZoomingIn;
         }
+    }
+
+    /// 弹簧是否已完全稳定在目标倍率与目标焦点（供 VSync 线程切入静息等待）。
+    pub fn is_settled(&self) -> bool {
+        self.phase == CinemaZoomPhase::Active
+            && (self.zoom_spring.pos - self.target_zoom as f64).abs() < 0.001
+            && self.zoom_spring.vel.abs() < 0.005
+            && (self.center_x_spring.pos - self.desired_center_x).abs() < 0.3
+            && (self.center_y_spring.pos - self.desired_center_y).abs() < 0.3
     }
 
     pub fn reset_zoom_to_configured(&mut self) {
@@ -775,35 +809,51 @@ impl CinemaZoomEngine {
         }
 
         let cur_z = (self.zoom_spring.pos as f32).max(1.0);
-        if self.config.follow_cursor && !self.follow_cursor_paused {
+        // 1:1 对齐 v1.7.25 CinemaZoomEngine.cpp:573-589：
+        // 仅在非拉回且未锁镜时，基于稳定目标锚点 `desired_center_x/y`（绝非弹簧当前滞后位置）推进死区，
+        // 随后弹簧每帧单调追踪 `desired_center_x/y`，从数学上保证 0 过冲、0 反向回摆不头晕。
+        if self.phase != CinemaZoomPhase::ZoomingOut
+            && self.config.follow_cursor
+            && !self.follow_cursor_paused
+        {
+            let ref_zoom = cur_z.max(1.05);
             let (tx, ty) = Self::apply_cursor_deadzone(
-                self.center_x_spring.pos,
-                self.center_y_spring.pos,
+                self.desired_center_x,
+                self.desired_center_y,
                 cursor_pt.0 as f64,
                 cursor_pt.1 as f64,
-                cur_z,
+                ref_zoom,
                 primary_w,
                 primary_h,
                 clamp_bounds,
                 DEFAULT_CURSOR_DEADZONE_RATIO,
             );
-            if reduced_motion {
-                self.center_x_spring = SpringState { pos: tx, vel: 0.0 };
-                self.center_y_spring = SpringState { pos: ty, vel: 0.0 };
-            } else {
-                self.center_x_spring = Self::step_critically_damped_spring(
-                    self.center_x_spring,
-                    tx,
-                    PAN_FOLLOW_OMEGA,
-                    dt_sec,
-                );
-                self.center_y_spring = Self::step_critically_damped_spring(
-                    self.center_y_spring,
-                    ty,
-                    PAN_FOLLOW_OMEGA,
-                    dt_sec,
-                );
-            }
+            self.desired_center_x = tx;
+            self.desired_center_y = ty;
+        }
+
+        if reduced_motion {
+            self.center_x_spring = SpringState {
+                pos: self.desired_center_x,
+                vel: 0.0,
+            };
+            self.center_y_spring = SpringState {
+                pos: self.desired_center_y,
+                vel: 0.0,
+            };
+        } else if !self.follow_cursor_paused {
+            self.center_x_spring = Self::step_critically_damped_spring(
+                self.center_x_spring,
+                self.desired_center_x,
+                PAN_FOLLOW_OMEGA,
+                dt_sec,
+            );
+            self.center_y_spring = Self::step_critically_damped_spring(
+                self.center_y_spring,
+                self.desired_center_y,
+                PAN_FOLLOW_OMEGA,
+                dt_sec,
+            );
         }
 
         let origin = Self::compute_zoom_viewport_origin(
@@ -867,6 +917,40 @@ mod tests {
             }
         }
         assert!(!engine.is_active());
+    }
+
+    #[test]
+    fn deadzone_uses_stable_desired_center_with_zero_rebound_overshoot() {
+        let mut engine = CinemaZoomEngine::new();
+        assert!(engine.toggle((960, 540), CinemaZoomConfig::default()));
+        let bounds = RectI::new(0, 0, 1920, 1080);
+
+        // 先收敛到 2.0x 稳态
+        for _ in 0..80 {
+            let _ = engine.step_frame(0.008, (960, 540), 1920, 1080, bounds, false);
+        }
+        assert!(engine.is_settled());
+
+        // 快速向右甩出死区然后急停：相机中心必须单调递增收敛到目标，绝对不能过冲再反方向回摆（防头晕）
+        let mut prev_x = engine.center_x_spring.pos;
+        for step in 0..120 {
+            let cursor_x = if step < 8 { 960 + step * 50 } else { 1360 };
+            let _ = engine.step_frame(0.008, (cursor_x, 540), 1920, 1080, bounds, false);
+            assert!(
+                engine.center_x_spring.pos >= prev_x - 1e-6,
+                "step {step}: pan spring reversed direction ({} < {}), causing motion sickness",
+                engine.center_x_spring.pos,
+                prev_x
+            );
+            assert!(
+                engine.center_x_spring.pos <= engine.desired_center_x + 1e-4,
+                "step {step}: pan spring overshot desired_center_x ({} > {})",
+                engine.center_x_spring.pos,
+                engine.desired_center_x
+            );
+            prev_x = engine.center_x_spring.pos;
+        }
+        assert!(engine.is_settled());
     }
 
     #[test]

@@ -20,7 +20,7 @@ use t3k_ocr::ui::result_window::{OcrInPlaceStyle, OcrViewMode};
 use t3k_overlays::{AnnotatorTool, PasteQueueSnapshot};
 use tools3000_ipc_client::HostEnvelope;
 
-use crate::capture::collage_editor::{CollageEditorWindow, decode_image_file_wic};
+use crate::capture::collage_editor::decode_image_file_wic;
 use crate::capture::live_window::screen_grab::enumerate_monitor_topology;
 use crate::capture::live_window::{
     handle_ipc_edit_image_with_sidecar, handle_ipc_toolbar_config_changed,
@@ -91,6 +91,8 @@ pub enum OverlayUiCommand {
     PinToggleClickThrough { pin_id: u64 },
     PinToggleLock { pin_id: u64 },
     PinGroupBar { group_id: String, color: String, rect: RectI, count: usize },
+    PinGroupControl { payload: Value },
+    CaptureAction { action: String, payload: Value },
     PinUpdateMetadata { payload: Value },
     SetLanguage { language: String },
     ScrollStart { rect: RectI, mode: ScrollOverlayMode },
@@ -117,6 +119,7 @@ pub enum OverlayUiCommand {
     OcrShowResult {
         data: Box<OcrShowResultPayload>,
     },
+    OcrResultReady { payload: Value },
     OcrOpenDirect {
         image: Box<OcrImage>,
         page: Box<OcrPageExtraction>,
@@ -134,7 +137,7 @@ pub enum OverlayUiCommand {
     OcrCloseResult,
     OcrShowTransient { payload: Value },
     OcrHideTransient,
-    ShowToast { text: String },
+    ShowToast { text: String, duration_ms: Option<u64> },
     PasteQueueShow { snapshot: PasteQueueSnapshot },
     PasteQueueUpdateJson { payload: Value },
     PasteQueueHide,
@@ -272,34 +275,11 @@ pub fn push_ui_command(cmd: OverlayUiCommand) {
 }
 
 fn parse_rect(v: Option<&Value>, fallback: RectI) -> RectI {
-    let Some(r) = v else {
-        return fallback;
-    };
-    let x = r.get("x").or_else(|| r.get("left")).and_then(|x| x.as_i64()).unwrap_or(fallback.left as i64) as i32;
-    let y = r.get("y").or_else(|| r.get("top")).and_then(|x| x.as_i64()).unwrap_or(fallback.top as i64) as i32;
-    let w = r.get("width").and_then(|x| x.as_i64()).unwrap_or(fallback.width() as i64) as i32;
-    let h = r.get("height").and_then(|x| x.as_i64()).unwrap_or(fallback.height() as i64) as i32;
-    RectI::new(x, y, x + w.max(1), y + h.max(1))
+    crate::ipc_dispatch_extras::parse_rect_with_fallback(v, fallback)
 }
 
 fn parse_optional_ltrb_or_xywh_rect(v: Option<&Value>) -> Option<RectI> {
-    let r = v?;
-    let left = r.get("left").or_else(|| r.get("x")).and_then(Value::as_i64)? as i32;
-    let top = r.get("top").or_else(|| r.get("y")).and_then(Value::as_i64)? as i32;
-    let right = if let Some(rt) = r.get("right").and_then(Value::as_i64) {
-        rt as i32
-    } else {
-        let w = r.get("width").or_else(|| r.get("w")).and_then(Value::as_i64)?;
-        left + (w as i32).max(1)
-    };
-    let bottom = if let Some(bt) = r.get("bottom").and_then(Value::as_i64) {
-        bt as i32
-    } else {
-        let h = r.get("height").or_else(|| r.get("h")).and_then(Value::as_i64)?;
-        top + (h as i32).max(1)
-    };
-    let rect = RectI::new(left, top, right, bottom);
-    rect.is_valid().then_some(rect)
+    crate::ipc_dispatch_extras::parse_ltrb_or_xywh_rect_opt(v)
 }
 
 #[allow(dead_code)]
@@ -436,8 +416,16 @@ pub fn dispatch_host_command(env: &HostEnvelope) {
         ("capture", "hideMarquee") | (_, "capture.hideMarquee") => {
             push_ui_command(OverlayUiCommand::MarqueeHide);
         }
-        ("capture", "editImageWithSidecar") | (_, "capture.editImageWithSidecar") => {
+        ("capture", "editImageWithSidecar")
+        | ("history", "editMarkup")
+        | (_, "capture.editImageWithSidecar" | "history.editMarkup") => {
             push_ui_command(OverlayUiCommand::EditPinWithSidecar {
+                payload: payload.clone(),
+            });
+        }
+        ("capture", "pinImageFile" | "pinGifFile" | "pasteAsPin")
+        | (_, "capture.pinImageFile" | "capture.pinGifFile" | "capture.pasteAsPin") => {
+            push_ui_command(OverlayUiCommand::PinCreateOrPaste {
                 payload: payload.clone(),
             });
         }
@@ -449,33 +437,28 @@ pub fn dispatch_host_command(env: &HostEnvelope) {
         ("capture", "showHistory") | (_, "capture.showHistory") => {
             push_ui_command(OverlayUiCommand::ShowCaptureOverlay { is_recording: false, is_ocr: false });
         }
+        ("capture", "undoClosePin") | (_, "capture.undoClosePin") => {
+            push_ui_command(OverlayUiCommand::PinUndoClose);
+        }
+        ("capture", "triggerOcr" | "startOcr" | "triggerActiveWindow" | "triggerFullscreen" | "triggerDelayed" | "triggerWithRegion" | "runRegionWorkflow" | "scrollCaptureE2eControl")
+        | (_, "capture.triggerOcr" | "capture.startOcr" | "capture.triggerActiveWindow" | "capture.triggerFullscreen" | "capture.triggerDelayed" | "capture.triggerWithRegion" | "capture.runRegionWorkflow" | "capture.scrollCaptureE2eControl") => {
+            push_ui_command(OverlayUiCommand::CaptureAction {
+                action: method.to_string(),
+                payload: payload.clone(),
+            });
+        }
         ("capture", "pinGroupControl") | (_, "capture.pinGroupControl") => {
-            if payload.get("arrangeAll").and_then(|v| v.as_bool()).unwrap_or(false) {
-                push_ui_command(OverlayUiCommand::PinArrange);
+            if payload.get("action").and_then(|v| v.as_str()) == Some("status") {
+                return;
             }
-            if payload.get("toggleHideAll").and_then(|v| v.as_bool()).unwrap_or(false) {
-                push_ui_command(OverlayUiCommand::PinToggleAll);
-            }
-            if payload.get("closeAll").and_then(|v| v.as_bool()).unwrap_or(false) {
-                push_ui_command(OverlayUiCommand::PinCloseAll);
-            }
-            if let Some(meta) = payload.get("updateGroupMeta").and_then(|v| v.as_object()) {
-                let gid = meta
-                    .get("id")
-                    .and_then(|v| v.as_i64())
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "default".to_string());
-                let color = meta
-                    .get("colorHex")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("#3b82f6")
-                    .to_string();
-                push_ui_command(OverlayUiCommand::PinGroupBar {
-                    group_id: gid,
-                    color,
-                    rect: RectI::new(100, 60, 320, 96),
-                    count: 1,
-                });
+            const KEYS: &[&str] = &[
+                "createNewGroup", "autoGroupUngrouped", "arrangeGroup", "dissolveGroup",
+                "closeGroup", "filterGroup", "arrangeAll", "toggleHideAll", "hideAll",
+                "closeAll", "resetGroupMeta", "resetAllGroupMeta", "updateGroupMeta",
+                "renameGroup", "recolorGroup", "setGroupBarMode",
+            ];
+            if KEYS.iter().any(|k| payload.get(*k).is_some()) {
+                push_ui_command(OverlayUiCommand::PinGroupControl { payload: payload.clone() });
             }
         }
 
@@ -658,6 +641,11 @@ pub fn dispatch_host_command(env: &HostEnvelope) {
             push_ui_command(OverlayUiCommand::RecordingKeycastToggle { enabled });
         }
 
+        ("ocr", "resultReady") | (_, "ocr.resultReady") => {
+            push_ui_command(OverlayUiCommand::OcrResultReady {
+                payload: payload.clone(),
+            });
+        }
         ("ocr", "showResult" | "openResultWindow")
         | (_, "ocr.showResult" | "ocr.openResultWindow") => {
             let parsed = parse_ocr_show_result_payload(payload);
@@ -714,8 +702,9 @@ pub fn dispatch_host_command(env: &HostEnvelope) {
 
         ("toast", "show") | (_, "toast.show") => {
             let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let duration_ms = payload.get("durationMs").or_else(|| payload.get("holdMs")).and_then(Value::as_u64);
             if !text.is_empty() {
-                push_ui_command(OverlayUiCommand::ShowToast { text });
+                push_ui_command(OverlayUiCommand::ShowToast { text, duration_ms });
             }
         }
         ("pasteQueue", "show" | "update") | (_, "pasteQueue.show" | "pasteQueue.update") => {
@@ -761,6 +750,7 @@ pub fn dispatch_host_command(env: &HostEnvelope) {
         }
         ("spotlight", "show") | (_, "spotlight.show") => {
             if payload.get("doubleCtrlMode").is_some()
+                || payload.get("mode").is_some()
                 || payload.get("radius").is_some()
                 || payload.get("dimOpacity").is_some()
                 || payload.get("zoomFactor").is_some()
@@ -1374,15 +1364,14 @@ pub fn process_ui_command_on_main_thread(cmd: OverlayUiCommand) {
     let work = query_primary_work_area();
     match cmd {
         OverlayUiCommand::ShowCaptureOverlay { is_recording, is_ocr } => {
-            if let Ok(mut t) = global_toast_overlay().lock() {
-                t.set_capture_active(true);
-            }
-            if let Ok(mut pq) = global_paste_queue_overlay().lock() {
-                pq.set_capture_active(true);
-            }
+            if let Ok(mut t) = global_toast_overlay().lock() { t.set_capture_active(true); }
+            if let Ok(mut pq) = global_paste_queue_overlay().lock() { pq.set_capture_active(true); }
             if let Err(err) = show_capture_overlay_live_for_role(is_recording, is_ocr) {
                 t3k_warn!("P3 Overlay display failed: {err}");
             }
+            let active = crate::capture::live_window::is_capture_overlay_active();
+            if let Ok(mut t) = global_toast_overlay().lock() { t.set_capture_active(active); }
+            if let Ok(mut pq) = global_paste_queue_overlay().lock() { pq.set_capture_active(active); }
         }
         OverlayUiCommand::CaptureToggleRecording { scope } => {
             if crate::studio_ocr::recording_indicator::is_recording_active() {
@@ -1411,7 +1400,8 @@ pub fn process_ui_command_on_main_thread(cmd: OverlayUiCommand) {
             handle_ipc_toolbar_config_changed(&payload);
         }
         OverlayUiCommand::EditPinWithSidecar { payload } => {
-            handle_ipc_edit_image_with_sidecar(&payload);
+            let resolved = crate::ipc_dispatch_extras::resolve_edit_markup_payload(&payload);
+            handle_ipc_edit_image_with_sidecar(&resolved);
         }
         OverlayUiCommand::PinCreateOrPaste { payload } => {
             if let Err(err) = create_pin_from_shm_or_clipboard(&payload) {
@@ -1438,6 +1428,12 @@ pub fn process_ui_command_on_main_thread(cmd: OverlayUiCommand) {
         OverlayUiCommand::PinToggleLock { pin_id } => toggle_pin_lock(pin_id),
         OverlayUiCommand::PinGroupBar { group_id, color, rect, count } => {
             show_group_bar(&group_id, &color, rect, count);
+        }
+        OverlayUiCommand::PinGroupControl { payload } => {
+            crate::capture::pin_windows::dispatch_ipc_pin_group_control_on_main_thread(&payload);
+        }
+        OverlayUiCommand::CaptureAction { action, payload } => {
+            crate::capture::pin_windows::dispatch_ipc_capture_action_on_main_thread(&action, &payload);
         }
         OverlayUiCommand::PinUpdateMetadata { payload } => {
             if let Some(pin_id) = payload.get("pinId").and_then(|v| v.as_u64()) {
@@ -1478,28 +1474,19 @@ pub fn process_ui_command_on_main_thread(cmd: OverlayUiCommand) {
             }
         }
         OverlayUiCommand::CollageOpen { mode, paths } => {
-            if let Ok(mut g) = CollageEditorWindow::global().lock() {
-                let mut tiles: Vec<ImageBuf> = paths
-                    .iter()
-                    .filter_map(|p| decode_image_file_wic(p))
-                    .collect();
-                if tiles.is_empty()
-                    && let Some(sample) = ImageBuf::new_zeroed(320, 240, PixelFormat::Bgra8Straight)
-                {
-                    tiles.push(sample);
-                }
-                g.open_with_tiles(tiles, mode);
+            let mut tiles: Vec<ImageBuf> = paths.iter().filter_map(|p| decode_image_file_wic(p)).collect();
+            if tiles.is_empty()
+                && let Some(sample) = ImageBuf::new_zeroed(320, 240, PixelFormat::Bgra8Straight)
+            {
+                tiles.push(sample);
             }
+            crate::capture::collage_editor::open_collage_editor_unlocked(tiles, mode);
         }
         OverlayUiCommand::CollageSetMode { mode } => {
-            if let Ok(mut g) = CollageEditorWindow::global().lock() {
-                g.set_mode(mode);
-            }
+            crate::capture::collage_editor::set_collage_editor_mode_unlocked(mode);
         }
         OverlayUiCommand::CollageClose => {
-            if let Ok(mut g) = CollageEditorWindow::global().lock() {
-                g.close();
-            }
+            crate::capture::collage_editor::close_collage_editor_unlocked();
         }
         OverlayUiCommand::StudioOpenPreview {
             path,
@@ -1665,10 +1652,15 @@ pub fn process_ui_command_on_main_thread(cmd: OverlayUiCommand) {
         OverlayUiCommand::OcrShowTransient { payload } => {
             let _ = TransientResultOverlay::global().spawn_overlay_from_ipc_payload(&payload);
         }
+        OverlayUiCommand::OcrResultReady { payload } => {
+            crate::ipc_dispatch_extras::dispatch_ocr_result_ready_on_main_thread(&payload);
+        }
         OverlayUiCommand::OcrHideTransient => TransientResultOverlay::global().close_all(),
-        OverlayUiCommand::ShowToast { text } => {
+        OverlayUiCommand::ShowToast { text, duration_ms } => {
+            let cursor = query_cursor_pos_or((work.left + work.width() / 2, work.top + work.height() / 2));
+            let toast_work = crate::overlays::shared_ui::query_monitor_work_area_at_point((cursor.0, cursor.1));
             if let Ok(mut guard) = global_toast_overlay().lock() {
-                let _ = guard.show(&text, work);
+                let _ = guard.show_with_duration(&text, toast_work, duration_ms);
             }
         }
         OverlayUiCommand::PasteQueueShow { snapshot } => {
@@ -1778,7 +1770,7 @@ pub fn process_ui_command_on_main_thread(cmd: OverlayUiCommand) {
         OverlayUiCommand::SpotlightToggle => {
             if let Ok(mut g) = global_spotlight_overlay().lock() {
                 if g.is_any_active() {
-                    g.dismiss_spotlight();
+                    g.dismiss_spotlight_graceful();
                 } else {
                     let virt = query_virtual_screen_avoidance_rect();
                     g.update_virtual_desktop(virt, 16384);
@@ -1797,12 +1789,12 @@ pub fn process_ui_command_on_main_thread(cmd: OverlayUiCommand) {
             if let Ok(mut g) = global_spotlight_overlay().lock() {
                 let virt = query_virtual_screen_avoidance_rect();
                 g.update_virtual_desktop(virt, 16384);
-                let _ = g.trigger_spotlight((x, y), true);
+                let _ = g.show_by_configured_mode((x, y));
             }
         }
         OverlayUiCommand::SpotlightHide => {
             if let Ok(mut guard) = global_spotlight_overlay().lock() {
-                guard.dismiss_spotlight();
+                guard.dismiss_spotlight_graceful();
             }
         }
         OverlayUiCommand::CinemaZoom { zoom } => {
@@ -1875,7 +1867,7 @@ pub fn process_ui_command_on_main_thread(cmd: OverlayUiCommand) {
         }
         OverlayUiCommand::HotZoneHide => {
             if let Ok(mut g) = global_hot_zone_indicator().lock() {
-                g.hide();
+                g.dismiss_graceful();
             }
         }
         OverlayUiCommand::HotZoneThemeRefresh => {
@@ -2159,5 +2151,26 @@ mod tests {
             "D:\\Media"
         ])));
         assert_eq!(folders, vec!["C:\\Work".to_string(), "D:\\Media".to_string()]);
+    }
+
+    #[test]
+    fn capture_pin_image_file_dispatches_to_pin_create_or_paste() {
+        let _ui_guard = crate::native_win::lock_test_ui();
+        let rx = init_ui_command_channel();
+        dispatch_host_command(&HostEnvelope {
+            kind: "cmd".to_string(),
+            id: 0,
+            target: "capture".to_string(),
+            method: "pinImageFile".to_string(),
+            payload: json!({ "path": "C:\\demo\\shot.png" }),
+            trace_id: None,
+        });
+        let cmd = rx.try_recv().expect("PinCreateOrPaste command");
+        match cmd {
+            OverlayUiCommand::PinCreateOrPaste { payload } => {
+                assert_eq!(payload["path"], json!("C:\\demo\\shot.png"));
+            }
+            _ => panic!("unexpected command variant for capture.pinImageFile"),
+        }
     }
 }

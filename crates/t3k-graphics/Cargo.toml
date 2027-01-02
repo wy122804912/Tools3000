@@ -12,12 +12,14 @@ name = "t3k_graphics"
 crate-type = ["rlib"]
 
 [dependencies]
+t3k-color.workspace = true
 t3k-logging = { path = "../t3k-logging" }
 t3k-system = { path = "../t3k-system" }
+fast_image_resize.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 windows-numerics = "0.101.0"
-windows = { package = "windows", version = "0.101.0", features = [
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",

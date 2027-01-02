@@ -11,12 +11,13 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+#[cfg(feature = "full")]
 use t3k_graphics::{AlignedSwsBuffer, PixelFormat, SWS_ROW_ALIGNMENT, SWS_TAIL_PADDING_BYTES, SwsPreparedView};
 use t3k_logging::t3k_info;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
-    LoadLibraryExW, LoadLibraryW,
+    LoadLibraryExW,
 };
 use windows::core::{PCSTR, PCWSTR};
 
@@ -538,9 +539,22 @@ fn try_load_single_dll(search_dir: Option<&Path>, name: &str) -> Option<HMODULE>
             }
         }
     }
+    let path = Path::new(name);
     let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: 仅按需尝试定位现存 FFmpeg DLL，不存在直接返回 Err，绝不触发崩溃。
-    unsafe { LoadLibraryW(PCWSTR(wide_name.as_ptr())) }.ok()
+    let flags = fallback_load_library_flags(path);
+    // SAFETY: 仅按安全搜索标志尝试定位现存 FFmpeg DLL，绝不回退不安全的裸 LoadLibraryW。
+    unsafe { LoadLibraryExW(PCWSTR(wide_name.as_ptr()), None, flags) }.ok()
+}
+
+#[inline]
+fn fallback_load_library_flags(
+    path: &Path,
+) -> windows::Win32::System::LibraryLoader::LOAD_LIBRARY_FLAGS {
+    if path.is_absolute() {
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+    } else {
+        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+    }
 }
 
 #[derive(Default)]
@@ -1475,6 +1489,10 @@ pub fn probe_dynamic_ffmpeg_codecs() -> FfmpegCodecProbeResult {
 
 // ── 类型系统强制对齐的 SafeSwsScaler (#556 永久免疫层) ────────────────────────
 
+#[cfg(feature = "full")]
+mod safe_sws_impl {
+    use super::*;
+
 /// 对齐缓冲验证摘要（供 `#556` `394x64` 等极扁分辨率回归断言）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SafeSwsBufferAudit {
@@ -1765,6 +1783,10 @@ pub fn safe_fallback_scale_packed_bgra_or_bgr(
     let tight = dst_scratch.copy_to_tight_vec(dst_tight_row)?;
     Some((tight, src_audit, dst_audit))
 }
+}
+
+#[cfg(feature = "full")]
+pub use safe_sws_impl::*;
 
 #[cfg(test)]
 mod tests {
@@ -1854,5 +1876,17 @@ mod tests {
         assert_eq!(FFMPEG_GENERATION_BUNDLES[0].expected_avformat_major, 62);
         assert_eq!(FFMPEG_GENERATION_BUNDLES[0].expected_swscale_major, 9);
         assert_eq!(FFMPEG_GENERATION_BUNDLES[0].expected_swresample_major, 6);
+    }
+
+    #[test]
+    fn ffmpeg_fallback_load_flags_enforce_safe_search_dirs() {
+        let rel_flags = fallback_load_library_flags(Path::new("avutil-60.dll"));
+        assert_eq!(rel_flags, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+
+        let abs_flags = fallback_load_library_flags(Path::new(r"C:\ffmpeg\bin\avutil-60.dll"));
+        assert_eq!(
+            abs_flags,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+        );
     }
 }

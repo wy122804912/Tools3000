@@ -130,6 +130,13 @@ pub struct RecordingSettings {
     pub studio_click_style: i32,
     pub studio_custom_bg: String,
     pub save_directory: String,
+    pub studio_watermark_enabled: bool,
+    pub studio_watermark_mode: i32,
+    pub studio_watermark_anchor: i32,
+    pub studio_watermark_text: String,
+    pub studio_watermark_image_path: String,
+    pub studio_watermark_scale: f64,
+    pub studio_watermark_opacity: f64,
 }
 
 impl Default for RecordingSettings {
@@ -157,7 +164,7 @@ impl Default for RecordingSettings {
             hide_desktop_icons: false,
             hide_taskbar: false,
             typing_auto_zoom: false,
-            hide_indicator_in_capture: true,
+            hide_indicator_in_capture: false,
             copy_to_clipboard: false,
             studio_mode: true,
             studio_auto_zoom: true,
@@ -182,6 +189,13 @@ impl Default for RecordingSettings {
             studio_click_style: 0,
             studio_custom_bg: String::new(),
             save_directory: String::new(),
+            studio_watermark_enabled: false,
+            studio_watermark_mode: 0,
+            studio_watermark_anchor: 3,
+            studio_watermark_text: "{user} · {date} {time}".to_string(),
+            studio_watermark_image_path: String::new(),
+            studio_watermark_scale: 1.0,
+            studio_watermark_opacity: 0.88,
         }
     }
 }
@@ -199,6 +213,54 @@ impl Default for RecordingModuleState {
             record_state: RecordState::Idle,
             last_overlay_scope: None,
         }
+    }
+}
+
+pub type RecordingBeforePatchHook =
+    Arc<dyn Fn(&Value) -> Result<(), (String, String)> + Send + Sync>;
+pub type RecordingAfterPatchHook = Arc<dyn Fn(&Value) + Send + Sync>;
+
+/// 宿主侧注入的 `recording.updateSettings` 合规校验与域同步钩子（DIP：`t3k-capture-record` 不反向依赖 `compliance_guard` / `domain_sync`）。
+#[derive(Clone)]
+pub struct RecordingUpdateHooks {
+    pub before_patch: RecordingBeforePatchHook,
+    pub after_patch: RecordingAfterPatchHook,
+}
+
+type ConfigScopedUpdateHooksRegistry =
+    RwLock<HashMap<usize, (Weak<ConfigStore>, RecordingUpdateHooks)>>;
+
+fn update_hooks_registry() -> &'static ConfigScopedUpdateHooksRegistry {
+    static REG: OnceLock<ConfigScopedUpdateHooksRegistry> = OnceLock::new();
+    REG.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// 按 `Arc<ConfigStore>` 绑定 `recording.updateSettings` 的 GPO 策略门控与 `domain_sync` 回调。
+pub fn register_recording_update_hooks_for_config(
+    store: &Arc<ConfigStore>,
+    hooks: RecordingUpdateHooks,
+) {
+    let key = Arc::as_ptr(store) as usize;
+    let mut map = update_hooks_registry()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, (weak, _)| weak.strong_count() > 0);
+    map.insert(key, (Arc::downgrade(store), hooks));
+}
+
+fn lookup_recording_update_hooks_for_config(
+    store: &Arc<ConfigStore>,
+) -> Option<RecordingUpdateHooks> {
+    let key = Arc::as_ptr(store) as usize;
+    let map = update_hooks_registry()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let (weak, hooks) = map.get(&key)?;
+    let upgraded = weak.upgrade()?;
+    if Arc::ptr_eq(&upgraded, store) {
+        Some(hooks.clone())
+    } else {
+        None
     }
 }
 
@@ -514,6 +576,31 @@ fn hydrate_settings_from_value(settings: &mut RecordingSettings, value: &Value) 
     }
     if let Some(s) = obj.get("saveDirectory").and_then(Value::as_str) {
         settings.save_directory = s.to_string();
+    }
+    if let Some(b) = obj.get("studioWatermarkEnabled").and_then(Value::as_bool) {
+        settings.studio_watermark_enabled = b;
+    }
+    if let Some(v) = obj.get("studioWatermarkMode").and_then(Value::as_i64) {
+        settings.studio_watermark_mode = (v as i32).clamp(0, 2);
+    }
+    if let Some(v) = obj.get("studioWatermarkAnchor").and_then(Value::as_i64) {
+        settings.studio_watermark_anchor = (v as i32).clamp(0, 4);
+    }
+    if let Some(s) = obj.get("studioWatermarkText").and_then(Value::as_str) {
+        settings.studio_watermark_text = s.to_string();
+    }
+    if let Some(s) = obj.get("studioWatermarkImagePath").and_then(Value::as_str) {
+        settings.studio_watermark_image_path = s.to_string();
+    }
+    if let Some(v) = obj.get("studioWatermarkScale").and_then(Value::as_f64)
+        && v.is_finite()
+    {
+        settings.studio_watermark_scale = v.clamp(0.35, 2.80);
+    }
+    if let Some(v) = obj.get("studioWatermarkOpacity").and_then(Value::as_f64)
+        && v.is_finite()
+    {
+        settings.studio_watermark_opacity = v.clamp(0.04, 1.0);
     }
 }
 
@@ -898,6 +985,60 @@ fn apply_settings_patch(
                     normalized_patch.insert("saveDirectory".to_string(), json!(s));
                 }
             }
+            "studioWatermarkEnabled" => {
+                if let Some(b) = value.as_bool() {
+                    settings.studio_watermark_enabled = b;
+                    normalized_patch.insert("studioWatermarkEnabled".to_string(), json!(b));
+                }
+            }
+            "studioWatermarkMode" => {
+                if let Some(v) = value.as_i64() {
+                    settings.studio_watermark_mode = (v as i32).clamp(0, 2);
+                    normalized_patch.insert(
+                        "studioWatermarkMode".to_string(),
+                        json!(settings.studio_watermark_mode),
+                    );
+                }
+            }
+            "studioWatermarkAnchor" => {
+                if let Some(v) = value.as_i64() {
+                    settings.studio_watermark_anchor = (v as i32).clamp(0, 4);
+                    normalized_patch.insert(
+                        "studioWatermarkAnchor".to_string(),
+                        json!(settings.studio_watermark_anchor),
+                    );
+                }
+            }
+            "studioWatermarkText" => {
+                if let Some(s) = value.as_str() {
+                    settings.studio_watermark_text = s.to_string();
+                    normalized_patch.insert("studioWatermarkText".to_string(), json!(s));
+                }
+            }
+            "studioWatermarkImagePath" => {
+                if let Some(s) = value.as_str() {
+                    settings.studio_watermark_image_path = s.to_string();
+                    normalized_patch.insert("studioWatermarkImagePath".to_string(), json!(s));
+                }
+            }
+            "studioWatermarkScale" => {
+                if let Some(v) = value.as_f64() && v.is_finite() {
+                    settings.studio_watermark_scale = v.clamp(0.35, 2.80);
+                    normalized_patch.insert(
+                        "studioWatermarkScale".to_string(),
+                        json!(settings.studio_watermark_scale),
+                    );
+                }
+            }
+            "studioWatermarkOpacity" => {
+                if let Some(v) = value.as_f64() && v.is_finite() {
+                    settings.studio_watermark_opacity = v.clamp(0.04, 1.0);
+                    normalized_patch.insert(
+                        "studioWatermarkOpacity".to_string(),
+                        json!(settings.studio_watermark_opacity),
+                    );
+                }
+            }
             _ => {}
         }
     }
@@ -943,7 +1084,7 @@ impl FeatureModule for CaptureRecordFeatureModule {
             })?;
         }
 
-        // 2. recording.updateSettings（局部 RFC 7396 merge_patch 写回，绝不覆写其他 /recording/* 键）
+        // 2. recording.updateSettings（局部 RFC 7396 merge_patch 写回 + GPO 合规门控 + domain_sync，绝不覆写其他 /recording/* 键）
         {
             let st = Arc::clone(&self.state);
             let cfg_store = self.config_store.clone();
@@ -954,6 +1095,14 @@ impl FeatureModule for CaptureRecordFeatureModule {
                     let Some(obj) = req.payload.as_object() else {
                         return Ok(json!({ "success": false, "error": "no settings supplied" }));
                     };
+                    let hooks_opt = cfg_store
+                        .as_ref()
+                        .and_then(lookup_recording_update_hooks_for_config);
+                    if let Some(ref hooks) = hooks_opt
+                        && let Err((code, msg)) = (hooks.before_patch)(&req.payload)
+                    {
+                        return Err(t3k_extension_sdk::RpcError::new(code, msg));
+                    }
                     let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(store) = &cfg_store
                         && let Some(existing) = store.get_value(CAPTURE_RECORD_CONFIG_POINTER)
@@ -962,6 +1111,7 @@ impl FeatureModule for CaptureRecordFeatureModule {
                     }
                     match apply_settings_patch(&mut g.settings, obj) {
                         Ok(local_patch) => {
+                            let patch_val = Value::Object(local_patch.clone());
                             if let Some(store) = &cfg_store
                                 && !local_patch.is_empty()
                             {
@@ -969,6 +1119,9 @@ impl FeatureModule for CaptureRecordFeatureModule {
                                     &json!({ "recording": Value::Object(local_patch) }),
                                     CAPTURE_RECORD_CONFIG_POINTER,
                                 );
+                            }
+                            if let Some(ref hooks) = hooks_opt {
+                                (hooks.after_patch)(&patch_val);
                             }
                             Ok(json!({ "success": true, "error": "" }))
                         }

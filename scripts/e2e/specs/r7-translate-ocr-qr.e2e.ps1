@@ -7,7 +7,7 @@
 # @t3k-e2e-tier: release
 # @t3k-e2e-order: 63
 # @t3k-e2e-depends: t3k-app, t3k-overlay-host, tools3000_gpui_host, t3k-translate, t3k-ocr, t3k-media-worker
-# @t3k-e2e-paths: crates/t3k-translate, crates/t3k-ocr, crates/t3k-overlay-host, src/ui_gpui/gpui_host/src/views/translator_view.rs, scripts/e2e/specs/r7-translate-ocr-qr.e2e.ps1
+# @t3k-e2e-paths: crates/t3k-translate, crates/t3k-ocr, crates/t3k-overlay-host, src/ui_gpui/gpui_host/src/views/translator_view, scripts/e2e/specs/r7-translate-ocr-qr.e2e.ps1
 # @t3k-e2e-desktop: exclusive
 # @t3k-e2e-desc: R7 域6/7：验证翻译工作台、划词弹窗探针、截图原位翻译、贴图翻译条与 OCR 结果窗/QR 码识别全链路
 # -----------------------------------------------------------------------------

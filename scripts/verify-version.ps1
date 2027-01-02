@@ -66,10 +66,24 @@ if ($RootVerMatch.Groups[1].Value -ne $Version) {
     throw "根目录 Cargo.toml [workspace.package] 版本号 ($($RootVerMatch.Groups[1].Value)) 与根目录 VERSION ($Version) 不一致"
 }
 
-# 2. 校验各应用/共享成员及全部 crates/* 成员 Cargo.toml 继承自根 Workspace 或与 VERSION 严格一致
-Assert-WorkspaceOrExplicitCargoVersion -CargoTomlPath (Join-Path $ProjectRoot "src\viewer\Cargo.toml") -DisplayRelPath "src/viewer/Cargo.toml" -ExpectedVersion $Version
-Assert-WorkspaceOrExplicitCargoVersion -CargoTomlPath (Join-Path $ProjectRoot "src\ui_gpui\gpui_host\Cargo.toml") -DisplayRelPath "src/ui_gpui/gpui_host/Cargo.toml" -ExpectedVersion $Version
-Assert-WorkspaceOrExplicitCargoVersion -CargoTomlPath (Join-Path $ProjectRoot "src\cli\Cargo.toml") -DisplayRelPath "src/cli/Cargo.toml" -ExpectedVersion $Version
+# 2. 校验全部 src/**/Cargo.toml 子包及全部 crates/* 成员 Cargo.toml 继承自根 Workspace 或与 VERSION 严格一致
+$SrcDir = Join-Path $ProjectRoot "src"
+if (Test-Path -LiteralPath $SrcDir) {
+    $SrcCargoTomls = @(Get-ChildItem -Path $SrcDir -Recurse -Filter "Cargo.toml" -File | Where-Object {
+        $_.FullName -notmatch '(?:^|[\\/])target(?:[\\/]|$)'
+    } | Sort-Object FullName)
+    if ($SrcCargoTomls.Count -eq 0) {
+        throw "在 src/ 下未扫描到任何 Cargo.toml，拒绝空扫描放行"
+    }
+    foreach ($SrcCargo in $SrcCargoTomls) {
+        $SrcRaw = [System.IO.File]::ReadAllText($SrcCargo.FullName, [System.Text.Encoding]::UTF8)
+        if ($SrcRaw -notmatch '(?m)^\[package\]\s*$') {
+            continue
+        }
+        $RelDisplay = $SrcCargo.FullName.Substring($ProjectRoot.Length + 1).Replace('\', '/')
+        Assert-WorkspaceOrExplicitCargoVersion -CargoTomlPath $SrcCargo.FullName -DisplayRelPath $RelDisplay -ExpectedVersion $Version
+    }
+}
 $CratesDir = Join-Path $ProjectRoot "crates"
 if (Test-Path -LiteralPath $CratesDir) {
     foreach ($CrateCargo in (Get-ChildItem -Path $CratesDir -Recurse -Depth 2 -Filter "Cargo.toml" | Sort-Object FullName)) {
@@ -112,6 +126,20 @@ if (-not $ManifestMatch.Success) {
 }
 if ($ManifestMatch.Groups[1].Value -ne $ExpectedQuadDot) {
     throw "src/viewer/viewer.manifest assemblyIdentity 版本 ($($ManifestMatch.Groups[1].Value)) 与根目录 VERSION ($ExpectedQuadDot) 不一致"
+}
+
+# 4b. 校验主宿主 uiAccess 清单文件 packaging/installer/Tools3000.uiaccess.manifest
+$UiAccessManifest = Join-Path $ProjectRoot "packaging\installer\Tools3000.uiaccess.manifest"
+if (-not (Test-Path -LiteralPath $UiAccessManifest)) {
+    throw "缺少主宿主 uiAccess 清单文件: $UiAccessManifest"
+}
+$UiAccessManifestRaw = [System.IO.File]::ReadAllText($UiAccessManifest, [System.Text.Encoding]::UTF8)
+$UiAccessMatch = [regex]::Match($UiAccessManifestRaw, '<assemblyIdentity\s+version="([^"]+)"[^>]*name="Yy1\.Tools3000\.Host"')
+if (-not $UiAccessMatch.Success) {
+    throw "无法从 packaging/installer/Tools3000.uiaccess.manifest 解析 Yy1.Tools3000.Host assemblyIdentity version"
+}
+if ($UiAccessMatch.Groups[1].Value -ne $ExpectedQuadDot) {
+    throw "packaging/installer/Tools3000.uiaccess.manifest assemblyIdentity 版本 ($($UiAccessMatch.Groups[1].Value)) 与根目录 VERSION ($ExpectedQuadDot) 不一致"
 }
 
 # 5. 校验 Tag 参数（如传入）

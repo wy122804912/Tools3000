@@ -34,8 +34,8 @@ use crate::maximize_guard::{
     should_heal_shrunken_maximized_window, window_resize_frame_thickness, PhysicalRect,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRoundRectRgn, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, SetWindowRgn,
-    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow,
+    SetWindowRgn, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::MARGINS;
@@ -420,7 +420,10 @@ fn apply_win10_round_region(hwnd: HWND, radius_dip: f32) {
         let diam = ((radius_dip * window_dpi_scale(hwnd) * 2.0).round() as i32).max(2);
         let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, diam, diam);
         if !rgn.0.is_null() {
-            let _ = SetWindowRgn(hwnd, Some(rgn), false);
+            // Win32 约定：仅当 SetWindowRgn 成功（非 0）时由系统接管 HRGN 所有权；失败必须 DeleteObject 释放
+            if SetWindowRgn(hwnd, Some(rgn), false) == 0 {
+                let _ = DeleteObject(rgn.into());
+            }
         }
     }
 }

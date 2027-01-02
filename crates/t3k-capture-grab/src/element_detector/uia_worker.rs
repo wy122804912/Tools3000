@@ -27,7 +27,9 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
     IDispatch,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::Variant::{VARIANT, VT_DISPATCH, VT_I4};
 use windows::Win32::UI::Accessibility::{
@@ -85,7 +87,9 @@ fn resolve_accessible_object_from_window() -> Option<FnAccessibleObjectFromWindo
         let dll_w: Vec<u16> = "oleacc.dll\0".encode_utf16().collect();
         let hmod = unsafe {
             GetModuleHandleW(PCWSTR(dll_w.as_ptr()))
-                .or_else(|_| LoadLibraryW(PCWSTR(dll_w.as_ptr())))
+                .or_else(|_| {
+                    LoadLibraryExW(PCWSTR(dll_w.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                })
                 .ok()?
         };
         let proc =

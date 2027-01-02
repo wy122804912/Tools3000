@@ -16,28 +16,59 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use t3k_logging::{t3k_info, t3k_warn};
 use t3k_system::atomic_write_str;
 use windows::Win32::Foundation::HMODULE;
+#[cfg(feature = "full")]
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
 };
 use windows::Win32::System::LibraryLoader::{
-    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows::core::{GUID, HRESULT, Interface, PCSTR, PCWSTR};
+#[cfg(feature = "full")]
+use windows::core::{GUID, HRESULT, Interface, PCSTR};
+use windows::core::PCWSTR;
 
 use crate::constants::{
     ENCODER_BLOCK_TTL_SECONDS, ENCODER_CACHE_FILE_NAME, ENCODER_CACHE_SCHEMA_VERSION,
     HIGH_RES_HEVC_UPGRADE_AREA_PX, MF_D3D11_H264_ENCODER_ID, MF_D3D11_HEVC_ENCODER_ID,
+    REC_INIT_TIMEOUT_MS, TOTAL_HW_PROBE_BUDGET_MS,
 };
+#[cfg(feature = "full")]
 use crate::mf_d3d11::probe_mf_d3d11_hardware_encoders;
 use crate::wasapi_capture::{AudioDeviceInfo, enumerate_audio_devices};
 use crate::worker_protocol::RecProbeStatusSlot;
+
+#[cfg(not(feature = "full"))]
+#[derive(Debug, Clone, Default)]
+struct ClientMfProbeFallback {
+    mf_runtime_available: bool,
+    d3d11_available: bool,
+    d3d11_feature_level: u32,
+    h264_hardware_mft_available: bool,
+    hevc_hardware_mft_available: bool,
+    h264_mft_names: Vec<String>,
+    hevc_mft_names: Vec<String>,
+    detail_error: String,
+}
+
+#[cfg(not(feature = "full"))]
+fn probe_mf_hardware_summary() -> ClientMfProbeFallback {
+    ClientMfProbeFallback {
+        detail_error: "client_mode_no_mf_d3d11".to_string(),
+        ..ClientMfProbeFallback::default()
+    }
+}
+
+#[cfg(feature = "full")]
+fn probe_mf_hardware_summary() -> crate::mf_d3d11::MfHardwareEncoderProbeResult {
+    probe_mf_d3d11_hardware_encoders()
+}
 
 /// 录屏目标容器与编码格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -422,6 +453,7 @@ impl Default for GpuProbeIdentity {
     }
 }
 
+#[cfg(feature = "full")]
 type FnCreateDxgiFactory1 = unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT;
 
 fn load_system_dll_no_preload(dll_name: &str) -> Option<HMODULE> {
@@ -430,12 +462,11 @@ fn load_system_dll_no_preload(dll_name: &str) -> Option<HMODULE> {
     if let Ok(existing) = unsafe { GetModuleHandleW(PCWSTR(wide.as_ptr())) } {
         return Some(existing);
     }
-    // SAFETY: 仅在真正需要探测 GPU 时按需动态加载系统目录 DLL，冷启动零预载。
-    unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
-        .or_else(|_| unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) })
-        .ok()
+    // SAFETY: 仅在真正需要探测 GPU 时按需动态加载系统目录 DLL，冷启动零预载且不搜索当前目录。
+    unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()
 }
 
+#[cfg(feature = "full")]
 fn wide_buf_to_string(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
@@ -448,6 +479,7 @@ pub fn detect_primary_gpu_identity() -> GpuProbeIdentity {
 }
 
 /// 执行一次无缓存的真实 DXGI 适配器枚举（兼容双显卡笔记本：优先选独立显存更大的独显并记录全部在场厂商）。
+#[cfg(feature = "full")]
 pub fn probe_primary_gpu_identity_uncached() -> GpuProbeIdentity {
     let os_build = t3k_isolation::HostOsSnapshot::probe_current().build;
     let mut id = GpuProbeIdentity {
@@ -524,6 +556,223 @@ pub fn probe_primary_gpu_identity_uncached() -> GpuProbeIdentity {
         }
     }
 
+    id
+}
+
+#[cfg(not(feature = "full"))]
+fn parse_pci_ven_dev(matching_id: &str) -> Option<(u32, u32)> {
+    let upper = matching_id.to_ascii_uppercase();
+    let ven_idx = upper.find("VEN_")?;
+    let ven_hex = upper.get(ven_idx + 4..ven_idx + 8)?;
+    let vendor_id = u32::from_str_radix(ven_hex, 16).ok()?;
+    let device_id = upper
+        .find("DEV_")
+        .and_then(|di| upper.get(di + 4..di + 8))
+        .and_then(|h| u32::from_str_radix(h, 16).ok())
+        .unwrap_or(0);
+    Some((vendor_id, device_id))
+}
+
+#[cfg(not(feature = "full"))]
+fn parse_driver_version_str(ver: &str) -> u64 {
+    let mut acc: u64 = 0;
+    for part in ver.trim().split('.').take(4) {
+        let num = part.trim().parse::<u64>().unwrap_or(0) & 0xFFFF;
+        acc = (acc << 16) | num;
+    }
+    acc
+}
+
+/// 轻量 `client` 模式纯注册表显卡身份探测（0 `dxgi.dll` / `d3d11.dll` / `mfplat.dll` 加载，杜绝 P1 DLL 污染）。
+#[cfg(not(feature = "full"))]
+pub fn probe_primary_gpu_identity_uncached() -> GpuProbeIdentity {
+    let os_build = t3k_isolation::HostOsSnapshot::probe_current().build;
+    let mut id = GpuProbeIdentity {
+        env_key: format!("generic_os{os_build}"),
+        ..GpuProbeIdentity::default()
+    };
+
+    let Some(advapi) = load_system_dll_no_preload("advapi32.dll") else {
+        return id;
+    };
+    type FnRegOpenKeyExW =
+        unsafe extern "system" fn(isize, *const u16, u32, u32, *mut isize) -> i32;
+    type FnRegEnumKeyExW = unsafe extern "system" fn(
+        isize,
+        u32,
+        *mut u16,
+        *mut u32,
+        *const u32,
+        *mut u16,
+        *mut u32,
+        *mut c_void,
+    ) -> i32;
+    type FnRegQueryValueExW = unsafe extern "system" fn(
+        isize,
+        *const u16,
+        *const u32,
+        *mut u32,
+        *mut u8,
+        *mut u32,
+    ) -> i32;
+    type FnRegCloseKey = unsafe extern "system" fn(isize) -> i32;
+
+    let (Some(p_open), Some(p_enum), Some(p_query), Some(p_close)) = (
+        unsafe { GetProcAddress(advapi, windows::core::PCSTR(c"RegOpenKeyExW".as_ptr().cast())) },
+        unsafe { GetProcAddress(advapi, windows::core::PCSTR(c"RegEnumKeyExW".as_ptr().cast())) },
+        unsafe { GetProcAddress(advapi, windows::core::PCSTR(c"RegQueryValueExW".as_ptr().cast())) },
+        unsafe { GetProcAddress(advapi, windows::core::PCSTR(c"RegCloseKey".as_ptr().cast())) },
+    ) else {
+        return id;
+    };
+
+    let reg_open: FnRegOpenKeyExW = unsafe { std::mem::transmute(p_open) };
+    let reg_enum: FnRegEnumKeyExW = unsafe { std::mem::transmute(p_enum) };
+    let reg_query: FnRegQueryValueExW = unsafe { std::mem::transmute(p_query) };
+    let reg_close: FnRegCloseKey = unsafe { std::mem::transmute(p_close) };
+
+    const HKEY_LOCAL_MACHINE: isize = -2147483646isize; // 0x80000002
+    const KEY_READ: u32 = 0x0002_0019;
+    const REG_SZ: u32 = 1;
+    const REG_BINARY: u32 = 3;
+    const REG_DWORD: u32 = 4;
+    const REG_QWORD: u32 = 11;
+
+    let read_reg_string = |hkey: isize, value_name: &str| -> Option<String> {
+        let name_w: Vec<u16> = value_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut reg_ty = 0u32;
+        let mut buf = [0u16; 260];
+        let mut cb = (buf.len() * 2) as u32;
+        let st = unsafe {
+            reg_query(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null(),
+                &mut reg_ty,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut cb,
+            )
+        };
+        if st != 0 || reg_ty != REG_SZ || cb < 2 {
+            return None;
+        }
+        let words = ((cb as usize) / 2).min(buf.len());
+        let nul = buf[..words].iter().position(|&c| c == 0).unwrap_or(words);
+        Some(String::from_utf16_lossy(&buf[..nul]))
+    };
+
+    let read_reg_u64 = |hkey: isize, value_name: &str| -> u64 {
+        let name_w: Vec<u16> = value_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut reg_ty = 0u32;
+        let mut buf = [0u8; 16];
+        let mut cb = buf.len() as u32;
+        let st = unsafe {
+            reg_query(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null(),
+                &mut reg_ty,
+                buf.as_mut_ptr(),
+                &mut cb,
+            )
+        };
+        if st != 0 {
+            return 0;
+        }
+        match (reg_ty, cb) {
+            (REG_QWORD | REG_BINARY, 8..) => u64::from_le_bytes(buf[0..8].try_into().unwrap_or([0; 8])),
+            (REG_DWORD | REG_BINARY, 4..8) => {
+                u32::from_le_bytes(buf[0..4].try_into().unwrap_or([0; 4])) as u64
+            }
+            _ => 0,
+        }
+    };
+
+    let class_path: Vec<u16> =
+        r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+    let mut class_key: isize = 0;
+    if unsafe { reg_open(HKEY_LOCAL_MACHINE, class_path.as_ptr(), 0, KEY_READ, &mut class_key) }
+        != 0
+        || class_key == 0
+    {
+        return id;
+    }
+
+    let mut best_vram: u64 = 0;
+    let mut best_is_discrete = false;
+    let mut found_any = false;
+
+    for idx in 0..32u32 {
+        let mut sub_name = [0u16; 64];
+        let mut sub_len = sub_name.len() as u32;
+        if unsafe {
+            reg_enum(
+                class_key,
+                idx,
+                sub_name.as_mut_ptr(),
+                &mut sub_len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } != 0
+        {
+            break;
+        }
+        let sub_str = String::from_utf16_lossy(&sub_name[..(sub_len as usize).min(sub_name.len())]);
+        if !sub_str.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let sub_w: Vec<u16> = sub_str.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sub_key: isize = 0;
+        if unsafe { reg_open(class_key, sub_w.as_ptr(), 0, KEY_READ, &mut sub_key) } != 0
+            || sub_key == 0
+        {
+            continue;
+        }
+
+        if let Some(matching_id) = read_reg_string(sub_key, "MatchingDeviceId")
+            && let Some((vendor_id, device_id)) = parse_pci_ven_dev(&matching_id)
+            && vendor_id != 0
+            && vendor_id != 0x1414
+        {
+            let vendor = GpuVendor::from_vendor_id(vendor_id);
+            if vendor != GpuVendor::Unknown && !id.present_vendors.contains(&vendor) {
+                id.present_vendors.push(vendor);
+            }
+            let vram = read_reg_u64(sub_key, "HardwareInformation.qwMemorySize");
+            let is_discrete =
+                matches!(vendor, GpuVendor::Nvidia | GpuVendor::Amd) && vram >= 256 * 1024 * 1024;
+            let is_better = !found_any
+                || (is_discrete && !best_is_discrete)
+                || (is_discrete == best_is_discrete && vram > best_vram);
+            if is_better {
+                let adapter_name = read_reg_string(sub_key, "DriverDesc").unwrap_or_default();
+                let drv_ver = read_reg_string(sub_key, "DriverVersion")
+                    .map(|v| parse_driver_version_str(&v))
+                    .unwrap_or(0);
+                id.vendor = vendor;
+                id.vendor_id = vendor_id;
+                id.device_id = device_id;
+                id.adapter_name = adapter_name;
+                id.driver_version = drv_ver;
+                id.env_key = format!(
+                    "v{:x}_d{:x}_drv{:x}_os{}",
+                    vendor_id, device_id, drv_ver, os_build
+                );
+                best_vram = vram;
+                best_is_discrete = is_discrete;
+                found_any = true;
+            }
+        }
+        unsafe { reg_close(sub_key) };
+    }
+
+    unsafe { reg_close(class_key) };
     id
 }
 
@@ -919,42 +1168,233 @@ pub fn assemble_honest_encoder_capability_report(
     }
 }
 
-/// 执行实机诚实录屏编码器能力探测（动态加载 MF/DXGI，绝不静态预载，绝不伪报软编为硬编）。
-pub fn probe_recording_encoder_capabilities(
+/// 执行带严格超时预算的同步探测任务；超时立即返回 `timed_out = true`，防驱动挂起阻塞录屏。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedBudgetOutcome<T> {
+    pub value: Option<T>,
+    pub timed_out: bool,
+    pub elapsed_ms: u64,
+}
+
+pub fn run_with_timeout_budget<T, F>(budget_ms: u64, task: F) -> TimedBudgetOutcome<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let started = Instant::now();
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("t3k-rec-budget-probe".to_string())
+        .spawn(move || {
+            let res = task();
+            let _ = tx.send(res);
+        });
+    match rx.recv_timeout(Duration::from_millis(budget_ms.max(1))) {
+        Ok(val) => TimedBudgetOutcome {
+            value: Some(val),
+            timed_out: false,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        },
+        Err(_) => TimedBudgetOutcome {
+            value: None,
+            timed_out: true,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        },
+    }
+}
+
+/// 在 `REC_INIT_TIMEOUT_MS` (6000ms) 默认总超时预算内执行硬件初始化，超时或失败立即降级软编。
+pub fn resolve_encoder_init_with_default_timeout<T, F, S>(hw_init: F, sw_fallback: S) -> (T, bool)
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    S: FnOnce() -> T,
+{
+    resolve_encoder_init_with_timeout_budget(REC_INIT_TIMEOUT_MS as u64, hw_init, sw_fallback)
+}
+
+/// 在 `total_budget_ms`（生产默认 `REC_INIT_TIMEOUT_MS = 6000ms`）预算内执行硬件初始化；
+/// 若超时或失败则立即降级调用 `sw_fallback()`，返回 `(result, timed_out_or_failed)`。
+pub fn resolve_encoder_init_with_timeout_budget<T, F, S>(
+    total_budget_ms: u64,
+    hw_init: F,
+    sw_fallback: S,
+) -> (T, bool)
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    S: FnOnce() -> T,
+{
+    let outcome = run_with_timeout_budget(total_budget_ms, hw_init);
+    match outcome.value {
+        Some(Ok(v)) => (v, false),
+        Some(Err(err)) => {
+            t3k_warn!("硬编初始化失败，降级软编: {}", err);
+            (sw_fallback(), false)
+        }
+        None => {
+            t3k_warn!(
+                "硬编初始化超出总预算 {}ms（实耗 {}ms），熔断降级软编",
+                total_budget_ms,
+                outcome.elapsed_ms
+            );
+            (sw_fallback(), true)
+        }
+    }
+}
+
+/// 独立窗口录屏采集后端选择策略（SSOT）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowCaptureBackendKind {
+    WgcDirect3D11,
+    PrintWindow,
+    GdiRegionFallback,
+}
+
+/// 统一判定独立窗口录制的实际采集后端：
+/// - 窗口模式且目标 `HWND` 有效时，优先 `WgcDirect3D11`（Win10 1903+ 抗遮挡），其次 `PrintWindow`，最后回退区域 GDI；
+/// - 非窗口模式或 `HWND` 无效时直接走区域采集。
+pub const fn select_window_capture_backend(
+    window_capture_mode: bool,
+    has_valid_hwnd: bool,
+    wgc_supported: bool,
+    print_window_supported: bool,
+) -> WindowCaptureBackendKind {
+    if !window_capture_mode || !has_valid_hwnd {
+        return WindowCaptureBackendKind::GdiRegionFallback;
+    }
+    if wgc_supported {
+        WindowCaptureBackendKind::WgcDirect3D11
+    } else if print_window_supported {
+        WindowCaptureBackendKind::PrintWindow
+    } else {
+        WindowCaptureBackendKind::GdiRegionFallback
+    }
+}
+
+/// 过滤可独立录制的顶层窗口（排除瞬态覆盖层、录屏指示条、桌面壳及不可见/最小化/Cloaked 窗口）。
+pub fn is_capturable_window_filter_allowed(
+    class_name: &str,
+    title: &str,
+    is_visible: bool,
+    is_minimized: bool,
+    is_cloaked: bool,
+    width: i32,
+    height: i32,
+) -> bool {
+    if !is_visible || is_minimized || is_cloaked || width < 64 || height < 64 {
+        return false;
+    }
+    if title.trim().is_empty() || class_name.trim().is_empty() {
+        return false;
+    }
+    if matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+    ) {
+        return false;
+    }
+    if class_name.starts_with("Tools3000_")
+        && matches!(
+            class_name,
+            "Tools3000_CaptureOverlay"
+                | "Tools3000_RecordingIndicator"
+                | "Tools3000_RecordingIndicatorBorder"
+                | "Tools3000_RecordingCountdown"
+                | "Tools3000_ScrollCaptureOverlay"
+                | "Tools3000_ScrollCaptureControlBar"
+                | "Tools3000_ScrollCaptureDock"
+                | "Tools3000_GestureTrailOverlay"
+                | "Tools3000_GestureToastOverlay"
+                | "Tools3000_KeycastOverlay"
+                | "Tools3000_SpotlightOverlay"
+                | "Tools3000_ShortcutHintOverlay"
+                | "Tools3000_PinGroupBarOverlay"
+                | "Tools3000_DialogRibbonOverlay"
+                | "Tools3000_PasteQueueOverlay"
+                | "Tools3000_MessageWindow"
+                | "Tools3000_HiddenMessageWindow"
+                | "Tools3000_StudioPrepBackdrop"
+        )
+    {
+        return false;
+    }
+    true
+}
+
+/// 带 `budget_ms` 探测超时保护的录屏编码器能力探测（超时自动降级纯软编列表，绝不卡死）。
+pub fn probe_recording_encoder_capabilities_with_budget(
     cache: Option<&RecordEncoderProbeCache>,
+    budget_ms: u64,
 ) -> RecordingEncoderCapabilityReport {
     let gpu = detect_primary_gpu_identity();
-    let mf_probe = probe_mf_d3d11_hardware_encoders();
     let blocked = cache
         .map(|c| c.get_blocked_codecs(&gpu.env_key, current_unix_epoch_seconds()))
         .unwrap_or_default();
 
-    let mut mft_names = mf_probe.h264_mft_names.clone();
-    for name in &mf_probe.hevc_mft_names {
-        if !mft_names.contains(name) {
-            mft_names.push(name.clone());
+    let probe_outcome = run_with_timeout_budget(budget_ms, || {
+        let mf_probe = probe_mf_hardware_summary();
+        let ff_probe = crate::ffmpeg_ffi::probe_dynamic_ffmpeg_codecs();
+        (mf_probe, ff_probe)
+    });
+
+    if let Some((mf_probe, ff_probe)) = probe_outcome.value {
+        let mut mft_names = mf_probe.h264_mft_names.clone();
+        for name in &mf_probe.hevc_mft_names {
+            if !mft_names.contains(name) {
+                mft_names.push(name.clone());
+            }
         }
+        return assemble_honest_encoder_capability_report(
+            &gpu,
+            mf_probe.h264_hardware_mft_available,
+            mf_probe.hevc_hardware_mft_available,
+            mft_names,
+            &ff_probe.hardware_codecs,
+            &ff_probe.software_codecs,
+            blocked,
+            mf_probe.detail_error,
+            TargetArch::current(),
+        );
     }
 
-    let ff_probe = crate::ffmpeg_ffi::probe_dynamic_ffmpeg_codecs();
+    t3k_warn!(
+        "编码器能力探测超出 {}ms 预算，主动降级软编列表",
+        budget_ms
+    );
     assemble_honest_encoder_capability_report(
         &gpu,
-        mf_probe.h264_hardware_mft_available,
-        mf_probe.hevc_hardware_mft_available,
-        mft_names,
-        &ff_probe.hardware_codecs,
-        &ff_probe.software_codecs,
+        false,
+        false,
+        Vec::new(),
+        &[],
+        &[
+            "libx264".to_string(),
+            "libopenh264".to_string(),
+            "libvpx-vp9".to_string(),
+        ],
         blocked,
-        mf_probe.detail_error,
+        format!("probe_timeout_exceeded_{}ms", budget_ms),
         TargetArch::current(),
     )
+}
+
+/// 执行实机诚实录屏编码器能力探测（遵循 `TOTAL_HW_PROBE_BUDGET_MS = 4500ms` 预算，绝不伪报软编为硬编）。
+pub fn probe_recording_encoder_capabilities(
+    cache: Option<&RecordEncoderProbeCache>,
+) -> RecordingEncoderCapabilityReport {
+    probe_recording_encoder_capabilities_with_budget(cache, TOTAL_HW_PROBE_BUDGET_MS)
 }
 
 /// 构造 `recording.getCapabilities` 完整响应报告。
 pub fn probe_full_recording_capabilities(
     cache: Option<&RecordEncoderProbeCache>,
 ) -> RecordingCapabilitiesReport {
-    let mf_probe = probe_mf_d3d11_hardware_encoders();
+    let mf_probe = probe_mf_hardware_summary();
     let enc_caps = probe_recording_encoder_capabilities(cache);
     let mut encoders = Vec::new();
     for codec in &enc_caps.ffmpeg_hardware_codecs {
@@ -1055,5 +1495,155 @@ mod tests {
         assert_eq!(v["audioDevices"][0]["id"], "dev_1");
         assert_eq!(v["audioDevices"][0]["systemAudio"], true);
         assert_eq!(v["audioDevices"][0]["defaultDevice"], true);
+    }
+
+    #[test]
+    fn encoder_init_timeout_budget_triggers_soft_encoder_fallback() {
+        assert_eq!(TOTAL_HW_PROBE_BUDGET_MS, 4_500);
+        assert_eq!(REC_INIT_TIMEOUT_MS, 6_000);
+
+        let (chosen, timed_out) = resolve_encoder_init_with_timeout_budget(
+            40,
+            || {
+                std::thread::sleep(Duration::from_millis(180));
+                Ok::<_, String>("h264_nvenc".to_string())
+            },
+            || "libx264".to_string(),
+        );
+        assert!(timed_out, "hung hardware init must trigger timeout fallback");
+        assert_eq!(chosen, "libx264");
+
+        let (fast_chosen, fast_timed_out) = resolve_encoder_init_with_timeout_budget(
+            REC_INIT_TIMEOUT_MS as u64,
+            || Ok::<_, String>("h264_d3d11_mf".to_string()),
+            || "libx264".to_string(),
+        );
+        assert!(!fast_timed_out);
+        assert_eq!(fast_chosen, "h264_d3d11_mf");
+    }
+
+    #[test]
+    fn window_capture_filter_and_backend_selection_policy() {
+        assert_eq!(
+            select_window_capture_backend(true, true, true, true),
+            WindowCaptureBackendKind::WgcDirect3D11
+        );
+        assert_eq!(
+            select_window_capture_backend(true, true, false, true),
+            WindowCaptureBackendKind::PrintWindow
+        );
+        assert_eq!(
+            select_window_capture_backend(true, false, true, true),
+            WindowCaptureBackendKind::GdiRegionFallback
+        );
+        assert_eq!(
+            select_window_capture_backend(false, true, true, true),
+            WindowCaptureBackendKind::GdiRegionFallback
+        );
+        assert!(!is_capturable_window_filter_allowed(
+            "Tools3000_RecordingIndicator",
+            "Recording",
+            true,
+            false,
+            false,
+            400,
+            80
+        ));
+        assert!(is_capturable_window_filter_allowed(
+            "Notepad",
+            "notes.txt - Notepad",
+            true,
+            false,
+            false,
+            1024,
+            768
+        ));
+        assert!(!is_capturable_window_filter_allowed(
+            "Notepad",
+            "notes.txt - Notepad",
+            true,
+            true,
+            false,
+            1024,
+            768
+        ));
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn raw_dxgi_com_abi_matches_windows_crate_definitions() {
+        #[repr(C)]
+        struct ExpectedLuid {
+            low_part: u32,
+            high_part: i32,
+        }
+        #[repr(C)]
+        struct ExpectedDesc1 {
+            description: [u16; 128],
+            vendor_id: u32,
+            device_id: u32,
+            sub_sys_id: u32,
+            revision: u32,
+            dedicated_video_memory: usize,
+            dedicated_system_memory: usize,
+            shared_system_memory: usize,
+            adapter_luid: ExpectedLuid,
+            flags: u32,
+        }
+        assert_eq!(
+            std::mem::size_of::<DXGI_ADAPTER_DESC1>(),
+            std::mem::size_of::<ExpectedDesc1>()
+        );
+        assert_eq!(
+            IDXGIFactory1::IID,
+            GUID::from_u128(0x770aae78_f26f_4dba_a829_253c83d1b387)
+        );
+        assert_eq!(
+            IDXGIDevice::IID,
+            GUID::from_u128(0x54ec77fa_1377_44e6_8c32_88fd5f44c84c)
+        );
+        assert_eq!(DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 2);
+    }
+
+    #[cfg(not(feature = "full"))]
+    #[test]
+    fn client_mode_gpu_probe_never_loads_dxgi_d3d11_or_mfplat() {
+        let is_loaded = |dll: &str| -> bool {
+            let w: Vec<u16> = dll.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe { GetModuleHandleW(PCWSTR(w.as_ptr())) }
+                .map(|m| !m.is_invalid())
+                .unwrap_or(false)
+        };
+        let dxgi_before = is_loaded("dxgi.dll");
+        let d3d11_before = is_loaded("d3d11.dll");
+        let mfplat_before = is_loaded("mfplat.dll");
+
+        let id = probe_primary_gpu_identity_uncached();
+        assert!(!id.env_key.is_empty());
+
+        if !dxgi_before {
+            assert!(
+                !is_loaded("dxgi.dll"),
+                "client mode probe_primary_gpu_identity_uncached must NEVER load dxgi.dll"
+            );
+        }
+        if !d3d11_before {
+            assert!(
+                !is_loaded("d3d11.dll"),
+                "client mode probe_primary_gpu_identity_uncached must NEVER load d3d11.dll"
+            );
+        }
+        if !mfplat_before {
+            assert!(
+                !is_loaded("mfplat.dll"),
+                "client mode probe_primary_gpu_identity_uncached must NEVER load mfplat.dll"
+            );
+        }
+
+        assert_eq!(
+            parse_pci_ven_dev(r"PCI\VEN_10DE&DEV_2684&SUBSYS_000010DE"),
+            Some((0x10DE, 0x2684))
+        );
+        assert!(parse_driver_version_str("32.0.15.6636") > 0);
     }
 }

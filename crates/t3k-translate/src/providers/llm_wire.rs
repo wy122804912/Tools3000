@@ -2,11 +2,11 @@ use super::*;
 
 // ── 12-16. LLM 引擎协议（Gemini / Ollama / OpenAI / Index-Translate / Claude）──
 
-/// 规范化 Google Gemini `generateContent` / `streamGenerateContent` URL。
+/// 规范化 Google Gemini `generateContent` / `streamGenerateContent` URL（严禁在查询串拼接 `key=`，密钥统一走 `x-goog-api-key` 请求头）。
 pub fn normalize_gemini_generate_url(
     base_url: &str,
     model: &str,
-    api_key: &str,
+    _api_key: &str,
     stream: bool,
 ) -> Option<String> {
     let base = if base_url.trim().is_empty() {
@@ -29,19 +29,13 @@ pub fn normalize_gemini_generate_url(
     } else {
         "generateContent"
     };
-    let mut url = if low.contains(":generatecontent") || low.contains(":streamgeneratecontent") {
+    let url = if low.contains(":generatecontent") || low.contains(":streamgeneratecontent") {
         base.to_string()
     } else if low.ends_with("/v1beta") || low.ends_with("/v1") {
         format!("{base}/models/{clean_model}:{method}")
     } else {
         format!("{base}/v1beta/models/{clean_model}:{method}")
     };
-    if !api_key.trim().is_empty() {
-        let sep = if url.contains('?') { '&' } else { '?' };
-        url.push(sep);
-        url.push_str("key=");
-        url.push_str(&percent_encode_utf8(api_key.trim()));
-    }
     Some(url)
 }
 
@@ -366,5 +360,98 @@ pub fn strip_think_and_fences(raw: &str) -> String {
         }
     }
     plain
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_url_omits_query_key_and_request_uses_x_goog_api_key_header_only() {
+        let fake_gkey = concat!("AIza", "SySecretKey999");
+        let url_unary = normalize_gemini_generate_url(
+            "https://generativelanguage.googleapis.com/v1beta",
+            "gemini-2.0-flash",
+            fake_gkey,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            url_unary,
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
+        );
+        assert!(!url_unary.contains("key="));
+
+        let url_stream = normalize_gemini_generate_url(
+            "https://generativelanguage.googleapis.com/v1beta",
+            "gemini-2.0-flash",
+            fake_gkey,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            url_stream,
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse"
+        );
+        assert!(!url_stream.contains("key="));
+
+        let req = build_gemini_translate_request(
+            "https://generativelanguage.googleapis.com/v1beta",
+            "gemini-2.0-flash",
+            fake_gkey,
+            "sys",
+            "hello",
+            true,
+            10_000,
+        )
+        .unwrap();
+        assert!(!req.url.contains(fake_gkey));
+        assert!(!req.url.contains("key="));
+        assert!(
+            req.headers
+                .iter()
+                .any(|(k, v)| k == "x-goog-api-key" && v == fake_gkey)
+        );
+    }
+
+    #[test]
+    fn gemini_and_ollama_builders_enforce_safe_endpoint_url() {
+        let fake_gkey = concat!("AIza", "SySecretKey999");
+        let bad_gem = build_gemini_translate_request(
+            "http://api.example.com/v1beta",
+            "gemini-2.0-flash",
+            fake_gkey,
+            "sys",
+            "hello",
+            false,
+            10_000,
+        )
+        .unwrap_err();
+        assert_eq!(bad_gem.0, "invalid_endpoint");
+
+        let bad_ssrf = build_gemini_translate_request(
+            "https://169.254.169.254/v1beta",
+            "gemini-2.0-flash",
+            fake_gkey,
+            "sys",
+            "hello",
+            false,
+            10_000,
+        )
+        .unwrap_err();
+        assert_eq!(bad_ssrf.0, "invalid_endpoint");
+
+        let bad_ollama = build_ollama_translate_request(
+            "http://169.254.169.254:11434",
+            "qwen2.5:7b",
+            "",
+            "sys",
+            "hello",
+            false,
+            10_000,
+        )
+        .unwrap_err();
+        assert_eq!(bad_ollama.0, "invalid_endpoint");
+    }
 }
 

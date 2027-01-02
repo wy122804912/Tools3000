@@ -746,8 +746,15 @@ impl SettingsAppView {
                     }
                 } else {
                     let err_raw = val
-                        .get("error")
+                        .get("errorMessage")
                         .and_then(Value::as_str)
+                        .or_else(|| {
+                            val.get("error").and_then(|e| {
+                                e.as_str()
+                                    .or_else(|| e.get("message").and_then(Value::as_str))
+                                    .or_else(|| e.get("code").and_then(Value::as_str))
+                            })
+                        })
                         .unwrap_or("auto_theme_update_failed");
                     if let Ok(mut g) = q_toast.lock() {
                         g.push((crate::ipc_errors::friendly_backend_error(err_raw), true));
@@ -766,18 +773,20 @@ impl SettingsAppView {
             .get(AUTO_THEME_UI_KEY)
             .map(parse_auto_theme_state)
             .unwrap_or_default();
-        if needs_system_registry_confirmation(&state.scope, state.system_registry_confirmed) {
+        let scope = state.scope;
+        let confirmed = state.system_registry_confirmed;
+        if needs_system_registry_confirmation(&scope, confirmed) {
             self.open_auto_theme_registry_confirm_modal(
                 AutoThemeRegistryConfirmAction::ApplyNow {
-                    scope: state.scope.clone(),
+                    scope: scope.clone(),
                 },
-                state.scope,
+                scope,
                 state.current_system_color_prevalence == Some(true),
                 cx,
             );
             return;
         }
-        self.trigger_apply_auto_theme_now_with_options(None, false, cx);
+        self.trigger_apply_auto_theme_now_with_options(Some(scope), confirmed, cx);
     }
 
     pub(super) fn trigger_apply_auto_theme_now_with_options(
@@ -876,8 +885,15 @@ impl SettingsAppView {
                     }
                 } else {
                     let err_raw = val
-                        .get("error")
+                        .get("errorMessage")
                         .and_then(Value::as_str)
+                        .or_else(|| {
+                            val.get("error").and_then(|e| {
+                                e.as_str()
+                                    .or_else(|| e.get("message").and_then(Value::as_str))
+                                    .or_else(|| e.get("code").and_then(Value::as_str))
+                            })
+                        })
                         .unwrap_or("auto_theme_apply_failed");
                     if let Ok(mut g) = q_toast.lock() {
                         g.push((crate::ipc_errors::friendly_backend_error(err_raw), true));

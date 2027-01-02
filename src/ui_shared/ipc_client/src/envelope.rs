@@ -3,12 +3,13 @@
 // 全双工非阻塞统一信封总线 (OCP 多态分发 + 异步 RPC 响应关联 + 崩溃隔离)
 // ─────────────────────────────────────────────────────────────────────────────
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+pub use t3k_protocol::{HostEnvelope, should_handoff_foreground_for_rpc};
 
 #[cfg(windows)]
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -16,40 +17,6 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId, ASFW_ANY,
 };
-
-/// 判断该 RPC 是否可能由 C++ 宿主或其短命子进程弹出系统文件对话框或独立原生窗口，
-/// 需要在发送前将当前活跃 UI 进程的 Windows 前台激活权合法移交给宿主进程链。
-pub fn should_handoff_foreground_for_rpc(method: &str) -> bool {
-    if matches!(
-        method,
-        "tray.action"
-            | "windowManager.execAction"
-            | "windowManager.previewBorderStyle"
-            | "feedback.submit"
-    ) {
-        return true;
-    }
-    let Some((_, action)) = method.split_once('.') else {
-        return false;
-    };
-    const PREFIXES: &[&str] = &[
-        "browse",
-        "pick",
-        "export",
-        "import",
-        "open",
-        "show",
-        "start",
-        "launch",
-        "capture",
-        "execute",
-        "run",
-        "saveHistoryItemAs",
-        "print",
-        "restart",
-    ];
-    PREFIXES.iter().any(|p| action.starts_with(p))
-}
 
 /// 当且仅当前台焦点位于当前 UI 进程内时，调用 Windows 官方 `AllowSetForegroundWindow(ASFW_ANY)`，
 /// 合法将本次用户点击产生的 Foreground Quota 移交给主进程 `Tools3000.exe` 及它派生的文件对话框 / 工具子进程。
@@ -73,22 +40,6 @@ fn handoff_foreground_if_own_process_active(method: &str) {
 
 #[cfg(not(windows))]
 fn handoff_foreground_if_own_process_active(_method: &str) {}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HostEnvelope {
-    pub kind: String, // "hello" | "ping" | "pong" | "cmd" | "rpc" | "rpc_resp" | "event" | "shutdown"
-    #[serde(default)]
-    pub id: u64,
-    #[serde(default)]
-    pub target: String,
-    #[serde(default)]
-    pub method: String,
-    #[serde(default)]
-    pub payload: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trace_id: Option<String>,
-}
 
 pub type OutboundSendFn = Arc<dyn Fn(&str) + Send + Sync + 'static>;
 pub type RpcResponseFn = Box<dyn FnOnce(Value) + Send + 'static>;

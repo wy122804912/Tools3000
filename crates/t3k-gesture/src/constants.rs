@@ -12,6 +12,8 @@ pub const GESTURE_SHAPE_SAMPLE_COUNT: usize = 32;
 /// 自由形状协议前缀。
 pub const GESTURE_SHAPE_CODE_PREFIX: &str = "SHAPE:";
 pub const DEFAULT_NAMED_SHAPE_MATCH_THRESHOLD: i32 = 72;
+/// 方向曲线相似度默认阈值（1:1 对齐 `v1.7.25` `GestureEngine.h:525` `m_shapeMatchThreshold = 75`）。
+pub const DEFAULT_SHAPE_MATCH_THRESHOLD: i32 = 75;
 pub const MAX_CUSTOM_GESTURE_SHAPES: usize = 64;
 
 /// 轨迹点缓冲硬上限（预分配 4096 点，超限时原地 2x 保极值降采样）。

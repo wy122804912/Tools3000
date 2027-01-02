@@ -3,24 +3,20 @@
 //! `superpanel.showQuickTranslate` / `workflow.setHotkey` 及 R3 新增
 //! `clipboard.startOleDrag` / `workflow.{approveDraft,rejectDraft,approvalStatus}` 路由。
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use t3k_extension_sdk::{RpcError, RpcRequest};
 use t3k_hooks::build_emergency_flush_plan;
-use t3k_ipc::resolve_action_code;
 
 use crate::composition::HostCompositionRoot;
 use crate::managed_registry::{ResidentRole, WorkerMode};
-use crate::settings_compat_rpc::{
-    enumerate_open_windows, enumerate_system_monitors, query_virtual_desktops,
-};
 
 use super::{
-    check_and_set_pointer, dispatch_p4_worker_job, l3_approval_queue, monotonic_now_ms,
-    notify_resident, open_whitelisted_url, submit_l3_approval_draft,
+    check_and_set_pointer, compute_l3_workflow_payload_hash, dispatch_p4_worker_job,
+    l3_approval_queue, monotonic_now_ms, notify_resident, open_whitelisted_url,
+    submit_l3_approval_draft_with_binding,
 };
 
 pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
@@ -110,42 +106,17 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         Ok(dispatch_p4_worker_job(&reg_bf, &dir_bf, WorkerMode::ShellDialog, job))
     })?;
 
-    let cfg_cw = root.config();
-    let sync_cw = root.domain_sync();
     let coord_cw = root.coordinator();
     root.register_host_fn("windowManager.captureWorkspace", move |req| {
         let name = req
             .payload
             .get("name")
             .and_then(Value::as_str)
-            .unwrap_or("Workspace")
-            .trim()
-            .to_string();
-        let monitors = enumerate_system_monitors();
-        let windows = enumerate_open_windows();
-        let id = format!("ws_{}", monotonic_now_ms());
-        let workspace = json!({
-            "version": 2,
-            "id": id,
-            "name": name,
-            "capturedAtMs": monotonic_now_ms(),
-            "monitorSignature": monitors.iter().filter_map(|m| m.get("id").and_then(Value::as_str)).collect::<Vec<_>>().join("+"),
-            "monitors": monitors,
-            "apps": windows,
-        });
-        let mut items = cfg_cw
-            .get_value("/windowManager/workspaces/items")
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
-        items.push(workspace.clone());
-        let _ = cfg_cw.set_value("/windowManager/workspaces/items", Value::Array(items));
-        sync_cw.on_config_key_changed("/windowManager/workspaces/items");
-        crate::runtime_inbound::push_window_manager_config_to_overlay(&coord_cw);
-        Ok(json!({ "success": true, "workspace": workspace }))
+            .unwrap_or("")
+            .trim();
+        crate::window_manager_ctrl::capture_workspace_snapshot(&coord_cw, name)
     })?;
 
-    let cfg_csb = root.config();
-    let sync_csb = root.domain_sync();
     let coord_csb = root.coordinator();
     root.register_host_fn("windowManager.cleanStaleBindings", move |req| {
         let clean_mon = req
@@ -158,66 +129,11 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             .get("cleanRemovedDesktops")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-
-        let active_mons: BTreeSet<String> = enumerate_system_monitors()
-            .into_iter()
-            .filter_map(|m| m.get("id").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()))
-            .collect();
-        let active_vds: BTreeSet<String> = query_virtual_desktops()
-            .get("desktops")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|d| d.get("id").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mut removed_mons = 0usize;
-        if clean_mon
-            && let Some(Value::Object(mut map)) = cfg_csb.get_value("/windowManager/snapZones/monitorBindings")
-        {
-            let before = map.len();
-            map.retain(|k, _| active_mons.contains(&k.to_ascii_lowercase()));
-            removed_mons = before.saturating_sub(map.len());
-            let _ = cfg_csb.set_value("/windowManager/snapZones/monitorBindings", Value::Object(map));
-            sync_csb.on_config_key_changed("/windowManager/snapZones/monitorBindings");
-        }
-
-        let mut removed_vds = 0usize;
-        if clean_vd
-            && let Some(Value::Object(mut map)) = cfg_csb.get_value("/windowManager/snapZones/desktopBindings")
-        {
-            let before = map.len();
-            // 严格按 "monitorId|desktopId" 双段拆分核验，避免把有效 monitorId|activeDesktopId 误判清理
-            map.retain(|k, _| {
-                if let Some((mon_part, vd_part)) = k.split_once('|') {
-                    let mon_ok = !clean_mon
-                        || mon_part.is_empty()
-                        || active_mons.contains(&mon_part.to_ascii_lowercase());
-                    let vd_ok = vd_part.is_empty()
-                        || active_vds.is_empty()
-                        || active_vds.contains(&vd_part.to_ascii_lowercase());
-                    mon_ok && vd_ok
-                } else {
-                    active_vds.is_empty() || active_vds.contains(&k.to_ascii_lowercase())
-                }
-            });
-            removed_vds = before.saturating_sub(map.len());
-            let _ = cfg_csb.set_value("/windowManager/snapZones/desktopBindings", Value::Object(map));
-            sync_csb.on_config_key_changed("/windowManager/snapZones/desktopBindings");
-        }
-
-        let removed_total = removed_mons + removed_vds;
-        if removed_total > 0 {
-            crate::runtime_inbound::push_window_manager_config_to_overlay(&coord_csb);
-        }
-        Ok(json!({
-            "success": true,
-            "removedMonitors": removed_mons,
-            "removedDesktops": removed_vds,
-            "removedCount": removed_total,
-        }))
+        Ok(crate::window_manager_ctrl::clean_stale_window_manager_bindings(
+            &coord_csb,
+            clean_mon,
+            clean_vd,
+        ))
     })?;
 
     let dir_cws = data_dir.clone();
@@ -267,34 +183,39 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         }))
     })?;
 
-    let reg_wm_act = root.registry();
-    let br_wm_act = root.bridge();
+    let coord_wm_act = root.coordinator();
     root.register_host_fn("windowManager.execAction", move |req| {
         let action = req
             .payload
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::new("INVALID_PARAMS", "missing 'action'"))?;
-        let code = resolve_action_code(action).unwrap_or(0);
-        let mut forward_payload = req.payload.clone();
-        if let Some(obj) = forward_payload.as_object_mut() {
-            obj.insert("actionCode".to_string(), json!(code));
-        }
-        let ov = notify_resident(
-            &reg_wm_act,
-            &br_wm_act,
-            ResidentRole::OverlayHost,
-            "windowManager",
-            "execAction",
-            forward_payload,
+        crate::window_manager_ctrl::exec_window_manager_action(
+            &coord_wm_act,
+            action,
+            req.payload.clone(),
             true,
-            true,
-        );
-        Ok(json!({ "success": true, "action": action, "actionCode": code, "overlay": ov }))
+        )
     })?;
 
-    let cfg_pt = root.config();
-    let sync_pt = root.domain_sync();
+    let coord_lws = root.coordinator();
+    root.register_host_fn("windowManager.launchWorkspace", move |req| {
+        let ws_id = req
+            .payload
+            .get("workspaceId")
+            .or_else(|| req.payload.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| RpcError::new("INVALID_PARAMS", "missing 'workspaceId'"))?;
+        crate::window_manager_ctrl::exec_window_manager_action(
+            &coord_lws,
+            "launch_workspace",
+            json!({ "workspaceId": ws_id }),
+            true,
+        )
+    })?;
+
     let coord_pt = root.coordinator();
     root.register_host_fn("windowManager.importPowerToysLayouts", move |req| {
         let src = req
@@ -306,7 +227,11 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
                 let local_app = std::env::var_os("LOCALAPPDATA")
                     .map(PathBuf::from)
                     .unwrap_or_default();
-                local_app.join("Microsoft").join("PowerToys").join("FancyZones").join("custom-layouts.json")
+                local_app
+                    .join("Microsoft")
+                    .join("PowerToys")
+                    .join("FancyZones")
+                    .join("custom-layouts.json")
             });
         if !src.is_file() {
             return Ok(json!({ "success": false, "importedCount": 0, "path": src.display().to_string() }));
@@ -315,52 +240,31 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             .map_err(|e| RpcError::new("POWERTOYS_READ_FAILED", e.to_string()))?;
         let converted = convert_powertoys_fancyzones_layouts(&raw)
             .map_err(|e| RpcError::new("POWERTOYS_INVALID_JSON", e))?;
-        let count = converted.len();
-        let mut existing = cfg_pt
-            .get_value("/windowManager/snapZones/layouts")
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
-        for lay in converted {
-            let new_id = lay.get("id").and_then(Value::as_str).unwrap_or("");
-            if !new_id.is_empty() {
-                existing.retain(|e| e.get("id").and_then(Value::as_str) != Some(new_id));
-            }
-            existing.push(lay);
-        }
-        let _ = cfg_pt.set_value("/windowManager/snapZones/layouts", Value::Array(existing));
-        sync_pt.on_config_key_changed("/windowManager/snapZones/layouts");
-        crate::runtime_inbound::push_window_manager_config_to_overlay(&coord_pt);
+        let count = crate::window_manager_ctrl::import_powertoys_layouts_into_state(
+            &coord_pt,
+            converted,
+        )?;
         Ok(json!({ "success": true, "importedCount": count }))
     })?;
 
-    let reg_pbs = root.registry();
-    let br_pbs = root.bridge();
+    let coord_pbs = root.coordinator();
     root.register_host_fn("windowManager.previewBorderStyle", move |req| {
-        Ok(notify_resident(
-            &reg_pbs,
-            &br_pbs,
-            ResidentRole::OverlayHost,
-            "windowManager",
-            "previewBorderStyle",
+        crate::window_manager_ctrl::exec_window_manager_action(
+            &coord_pbs,
+            "preview_border_style",
             req.payload.clone(),
             true,
-            true,
-        ))
+        )
     })?;
 
-    let reg_swc = root.registry();
-    let br_swc = root.bridge();
+    let coord_swc = root.coordinator();
     root.register_host_fn("windowManager.startWorkspaceCapture", move |req| {
-        Ok(notify_resident(
-            &reg_swc,
-            &br_swc,
-            ResidentRole::OverlayHost,
-            "windowManager",
-            "startWorkspaceCapture",
+        crate::window_manager_ctrl::exec_window_manager_action(
+            &coord_swc,
+            "start_workspace_capture",
             req.payload.clone(),
-            false,
             true,
-        ))
+        )
     })?;
 
     // ── 3. picasaViewer.* (5 条) ─────────────────────────────────────────────
@@ -473,9 +377,39 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     let cfg_rr = root.config();
     let sync_rr = root.domain_sync();
     let comp_rr = root.compliance();
+    let coord_rr = root.coordinator();
+    let reg_rr = root.registry();
     root.register_host_fn("remote.resetDefaults", move |_req| {
         check_and_set_pointer(&comp_rr, &cfg_rr, &sync_rr, "remote.resetDefaults", "/remote_boost", json!({}))?;
-        Ok(json!({ "success": true }))
+        if comp_rr.check_write_pointer("/plugins/remote_boost/enabled").is_ok() {
+            let _ = cfg_rr.set_value("/plugins/remote_boost/enabled", json!(false));
+            let _ = cfg_rr.set_value("/plugins/remote/enabled", json!(false));
+            let _ = cfg_rr.set_value("/remote_boost/enabled", json!(false));
+            sync_rr.on_config_key_changed("/plugins/remote_boost/enabled");
+            sync_rr.on_config_key_changed("/plugins/remote/enabled");
+            sync_rr.on_config_key_changed("/remote_boost");
+        }
+        sync_rr.flush_pending();
+        crate::runtime_inbound::input_bridges::sync_remote_master_from_config(&coord_rr);
+        let _ = reg_rr.send_resident_envelope(
+            ResidentRole::GpuiHost,
+            &t3k_ipc::HostEnvelope::event(
+                "remote",
+                "remote:stateChanged",
+                json!({ "enabled": false, "reset": true }),
+            ),
+            t3k_ipc::OutboundPriority::Normal,
+        );
+        let _ = reg_rr.send_resident_envelope(
+            ResidentRole::GpuiHost,
+            &t3k_ipc::HostEnvelope::event(
+                "plugins",
+                "plugins:changed",
+                json!({ "id": "remote_boost", "enabled": false }),
+            ),
+            t3k_ipc::OutboundPriority::Normal,
+        );
+        Ok(json!({ "success": true, "enabled": false }))
     })?;
 
     // ── 5. screenAnnotator.clear / spotlight.resetDefaults / superPanel.* / workflow.setHotkey ──
@@ -497,8 +431,12 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     let cfg_srd = root.config();
     let sync_srd = root.domain_sync();
     let comp_srd = root.compliance();
+    let coord_srd = root.coordinator();
     root.register_host_fn("spotlight.resetDefaults", move |_req| {
         check_and_set_pointer(&comp_srd, &cfg_srd, &sync_srd, "spotlight.resetDefaults", "/spotlight", json!({}))?;
+        coord_srd.sync_overlays_module_from_config();
+        coord_srd.sync_overlay_tool_settings_from_config();
+        sync_srd.flush_pending();
         Ok(json!({ "success": true }))
     })?;
 
@@ -509,7 +447,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             &reg_sps,
             &br_sps,
             ResidentRole::GpuiHost,
-            "superPanel",
+            "superpanel",
             "show",
             req.payload.clone(),
             false,
@@ -713,8 +651,34 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
                 }
             })
             .collect();
+        let wf_id = req
+            .payload
+            .get("workflowId")
+            .or_else(|| req.payload.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if actions.len() == 1 {
+                    let target = actions[0].target.trim();
+                    if !target.is_empty() && target != "workflow" {
+                        return target.to_string();
+                    }
+                }
+                String::new()
+            });
+        let payload_hash = compute_l3_workflow_payload_hash(&wf_id, &req.payload);
         comp_prop.record_audit("workflow.proposeDraft", summary, "queued", "L3");
-        submit_l3_approval_draft(&reg_prop, &br_prop, summary, actions, &req.trace_id)
+        submit_l3_approval_draft_with_binding(
+            &reg_prop,
+            &br_prop,
+            summary,
+            actions,
+            &req.trace_id,
+            (!wf_id.is_empty()).then_some(wf_id.as_str()),
+            Some(&payload_hash),
+        )
     })?;
 
     let br_app = root.bridge();
@@ -739,11 +703,28 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         out.insert("draftId".to_string(), json!(draft_id));
         out.insert("status".to_string(), json!("approved"));
         out.insert("summary".to_string(), json!(approved_summary));
-        if let Some(wf_id) = req.payload.get("workflowId").and_then(Value::as_str) {
+        if let Some(wf_id) = req
+            .payload
+            .get("workflowId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut exec_payload = json!({
+                "id": wf_id,
+                "approvedDraftId": draft_id,
+                "requireApproval": true,
+            });
+            if let Some(input) = req.payload.get("input") {
+                exec_payload["input"] = input.clone();
+            }
+            if let Some(ctx) = req.payload.get("context") {
+                exec_payload["context"] = ctx.clone();
+            }
             let exec_resp = br_app.dispatch_sync(RpcRequest {
                 method: "workflow.execute".to_string(),
                 trace_id: req.trace_id.clone(),
-                payload: json!({ "id": wf_id, "approvedDraftId": draft_id }),
+                payload: exec_payload,
             });
             out.insert("executionOk".to_string(), json!(exec_resp.ok));
         }
@@ -897,6 +878,385 @@ pub(crate) fn sync_picasa_preferences_to_hkcu(prefs: &Value) {
     }
 }
 
+/// 从 `HKCU\Software\Tools3000\PicasaViewer\Preferences` 反向读取独立看图器最新偏好设置。
+pub(crate) fn read_picasa_preferences_from_hkcu() -> Map<String, Value> {
+    let mut out = Map::new();
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn RegOpenKeyExW(
+                h_key: *mut c_void,
+                lp_sub_key: *const u16,
+                ul_options: u32,
+                sam_desired: u32,
+                phk_result: *mut *mut c_void,
+            ) -> i32;
+            fn RegEnumValueW(
+                h_key: *mut c_void,
+                dw_index: u32,
+                lp_value_name: *mut u16,
+                lpcch_value_name: *mut u32,
+                lp_reserved: *mut u32,
+                lp_type: *mut u32,
+                lp_data: *mut u8,
+                lpcb_data: *mut u32,
+            ) -> i32;
+            fn RegCloseKey(h_key: *mut c_void) -> i32;
+        }
+        const HKEY_CURRENT_USER: isize = -2147483647;
+        const KEY_READ: u32 = 0x20019;
+        const REG_SZ: u32 = 1;
+        const REG_DWORD: u32 = 4;
+
+        let subkey: Vec<u16> = r"Software\Tools3000\PicasaViewer\Preferences"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut hkey: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER as *mut c_void,
+                subkey.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if rc != 0 || hkey.is_null() {
+            return out;
+        }
+
+        let is_bool_pref_key = |name: &str| -> bool {
+            matches!(
+                name,
+                "enabled"
+                    | "smoothZoom"
+                    | "singleInstance"
+                    | "confirmDelete"
+                    | "escapeToExit"
+                    | "contextMenuOpenImage"
+                    | "contextMenuEnabled"
+                    | "shellContextMenu"
+                    | "showToolbar"
+                    | "showStatusBar"
+                    | "rememberWindowPos"
+                    | "fitToWindow"
+                    | "loopNavigation"
+            )
+        };
+
+        let mut idx = 0u32;
+        loop {
+            let mut name_buf = [0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let mut val_type = 0u32;
+            let mut data_buf = [0u8; 2048];
+            let mut data_len = data_buf.len() as u32;
+            let enum_rc = unsafe {
+                RegEnumValueW(
+                    hkey,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    &mut val_type,
+                    data_buf.as_mut_ptr(),
+                    &mut data_len,
+                )
+            };
+            if enum_rc != 0 {
+                break;
+            }
+            idx += 1;
+            let name = String::from_utf16_lossy(&name_buf[..(name_len as usize)]);
+            if name.trim().is_empty() {
+                continue;
+            }
+            if val_type == REG_DWORD && data_len >= 4 {
+                let dw = u32::from_le_bytes([data_buf[0], data_buf[1], data_buf[2], data_buf[3]]);
+                if is_bool_pref_key(&name) {
+                    out.insert(name, json!(dw != 0));
+                } else {
+                    out.insert(name, json!(dw));
+                }
+            } else if val_type == REG_SZ && data_len >= 2 {
+                let u16_len = (data_len as usize) / 2;
+                let mut units = Vec::with_capacity(u16_len);
+                for c in data_buf[..(u16_len * 2)].as_chunks::<2>().0 {
+                    units.push(u16::from_le_bytes(*c));
+                }
+                while units.last() == Some(&0) {
+                    units.pop();
+                }
+                out.insert(name, json!(String::from_utf16_lossy(&units)));
+            }
+        }
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+    }
+    out
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PicasaAssocStats {
+    pub supported_count: usize,
+    pub registered_count: usize,
+    pub effective_default_count: usize,
+    pub user_choice_locked_count: usize,
+    pub unregistered_count: usize,
+    pub registered_extensions: Vec<String>,
+    pub effective_default_extensions: Vec<String>,
+    pub user_choice_locked_extensions: Vec<String>,
+}
+
+pub(crate) fn probe_picasa_association_stats(dry_run: bool) -> PicasaAssocStats {
+    let supported = t3k_system::PICASA_MANAGED_EXTENSIONS;
+    let mut stats = PicasaAssocStats {
+        supported_count: supported.len(),
+        unregistered_count: supported.len(),
+        ..Default::default()
+    };
+    if dry_run {
+        return stats;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn RegOpenKeyExW(
+                h_key: *mut c_void,
+                lp_sub_key: *const u16,
+                ul_options: u32,
+                sam_desired: u32,
+                phk_result: *mut *mut c_void,
+            ) -> i32;
+            fn RegQueryValueExW(
+                h_key: *mut c_void,
+                lp_value_name: *const u16,
+                lp_reserved: *mut u32,
+                lp_type: *mut u32,
+                lp_data: *mut u8,
+                lpcb_data: *mut u32,
+            ) -> i32;
+            fn RegCloseKey(h_key: *mut c_void) -> i32;
+        }
+        const HKEY_CURRENT_USER: isize = -2147483647;
+        const KEY_READ: u32 = 0x20019;
+        const REG_SZ: u32 = 1;
+        const LEGACY_PICASA_PROG_ID: &str = "Tools3000.PicasaViewer.Image";
+        let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        let hkcu_has_value = |subkey: &str, val_name: &str| -> bool {
+            let sk = to_wide(subkey);
+            let vn = to_wide(val_name);
+            let mut hkey: *mut c_void = std::ptr::null_mut();
+            if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER as *mut c_void, sk.as_ptr(), 0, KEY_READ, &mut hkey) } != 0
+                || hkey.is_null()
+            {
+                return false;
+            }
+            let mut vtype = 0u32;
+            let mut cb = 0u32;
+            let exists = unsafe {
+                RegQueryValueExW(hkey, vn.as_ptr(), std::ptr::null_mut(), &mut vtype, std::ptr::null_mut(), &mut cb)
+            } == 0;
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            exists
+        };
+        let hkcu_read_str = |subkey: &str, val_name: Option<&str>| -> Option<String> {
+            let sk = to_wide(subkey);
+            let vn = val_name.map(to_wide);
+            let mut hkey: *mut c_void = std::ptr::null_mut();
+            if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER as *mut c_void, sk.as_ptr(), 0, KEY_READ, &mut hkey) } != 0
+                || hkey.is_null()
+            {
+                return None;
+            }
+            let mut vtype = 0u32;
+            let mut buf = [0u8; 512];
+            let mut cb = buf.len() as u32;
+            let rc = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    vn.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                    std::ptr::null_mut(),
+                    &mut vtype,
+                    buf.as_mut_ptr(),
+                    &mut cb,
+                )
+            };
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            if rc != 0 || vtype != REG_SZ || cb < 2 {
+                return None;
+            }
+            let n = (cb as usize) / 2;
+            let mut u16s = Vec::with_capacity(n);
+            for c in buf[..(n * 2)].as_chunks::<2>().0 {
+                u16s.push(u16::from_le_bytes(*c));
+            }
+            while u16s.last() == Some(&0) {
+                u16s.pop();
+            }
+            let s = String::from_utf16_lossy(&u16s).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        };
+        let is_picasa_prog_id = |s: &str| {
+            s.eq_ignore_ascii_case(t3k_system::PICASA_PROG_ID)
+                || s.eq_ignore_ascii_case(LEGACY_PICASA_PROG_ID)
+        };
+
+        let fa_subkey = r"Software\Tools3000\PicasaViewer\Capabilities\FileAssociations";
+        for &dot_ext in supported {
+            let clean = dot_ext.trim_start_matches('.').to_ascii_lowercase();
+            let owp_subkey = format!(r"Software\Classes\.{clean}\OpenWithProgids");
+            let registered = hkcu_has_value(&owp_subkey, t3k_system::PICASA_PROG_ID)
+                || hkcu_has_value(&owp_subkey, LEGACY_PICASA_PROG_ID)
+                || hkcu_read_str(fa_subkey, Some(dot_ext)).is_some_and(|v| is_picasa_prog_id(&v));
+            if registered {
+                stats.registered_extensions.push(clean.clone());
+            }
+
+            let uc_subkey = format!(
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.{clean}\UserChoice"
+            );
+            if let Some(pid) = hkcu_read_str(&uc_subkey, Some("ProgId")) {
+                if is_picasa_prog_id(&pid) {
+                    stats.effective_default_extensions.push(clean);
+                } else {
+                    stats.user_choice_locked_extensions.push(clean);
+                }
+            } else {
+                let cls_subkey = format!(r"Software\Classes\.{clean}");
+                if hkcu_read_str(&cls_subkey, None).is_some_and(|v| is_picasa_prog_id(&v)) {
+                    stats.effective_default_extensions.push(clean);
+                }
+            }
+        }
+        stats.registered_count = stats.registered_extensions.len();
+        stats.effective_default_count = stats.effective_default_extensions.len();
+        stats.user_choice_locked_count = stats.user_choice_locked_extensions.len();
+        stats.unregistered_count = stats.supported_count.saturating_sub(stats.registered_count);
+    }
+    stats
+}
+
+/// 展平 `picasaViewer.updateSettings` 入参（同时兼容顶层与 `settings.*` 嵌套结构，统一 `contextMenuOpenImage` 三方别名）。
+pub(crate) fn flatten_picasa_update_payload(payload: &Value) -> (Value, Option<bool>) {
+    let mut flat = Map::new();
+    if let Some(nested) = payload.get("settings").and_then(Value::as_object) {
+        for (k, v) in nested {
+            flat.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(top) = payload.as_object() {
+        for (k, v) in top {
+            if k == "settings" || k == "dryRunForTest" {
+                continue;
+            }
+            flat.insert(k.clone(), v.clone());
+        }
+    }
+    let ctx_menu_opt = flat
+        .get("contextMenuOpenImage")
+        .and_then(Value::as_bool)
+        .or_else(|| flat.get("contextMenuEnabled").and_then(Value::as_bool))
+        .or_else(|| flat.get("shellContextMenu").and_then(Value::as_bool));
+    if let Some(b) = ctx_menu_opt {
+        flat.insert("contextMenuOpenImage".to_string(), json!(b));
+        flat.insert("contextMenuEnabled".to_string(), json!(b));
+        flat.insert("shellContextMenu".to_string(), json!(b));
+    }
+    (Value::Object(flat), ctx_menu_opt)
+}
+
+/// 构造完整 `picasaViewer.getStatus` 响应（含 6 项关联统计、HKCU 偏好反向同步与顶层+`settings` 双态展平）。
+pub(crate) fn build_picasa_status_json(
+    cfg: &t3k_config::ConfigStore,
+    ns_prefix: &str,
+    dry_run_override: Option<bool>,
+) -> Value {
+    let dry_run = dry_run_override
+        .unwrap_or_else(|| ns_prefix != t3k_isolation::constants::PROD_NAMESPACE_PREFIX);
+    let viewer_exe = crate::supervisor::resolve_host_bin_dir().join("Tools3000_Picasa_Viewer.exe");
+    let viewer_exists = viewer_exe.is_file();
+    let exe_path_str = if viewer_exists {
+        viewer_exe.display().to_string()
+    } else {
+        String::new()
+    };
+
+    let mut settings_map = cfg
+        .get_value("/picasa_viewer")
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    if !dry_run {
+        let hkcu_prefs = read_picasa_preferences_from_hkcu();
+        if !hkcu_prefs.is_empty() {
+            let mut changed = false;
+            for (k, v) in hkcu_prefs {
+                if settings_map.get(&k) != Some(&v) {
+                    settings_map.insert(k, v);
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = cfg.set_value("/picasa_viewer", Value::Object(settings_map.clone()));
+            }
+        }
+    }
+
+    let ctx_open = cfg
+        .get_value("/picasa/contextMenuOpenImage")
+        .and_then(|v| v.as_bool())
+        .or_else(|| settings_map.get("contextMenuOpenImage").and_then(Value::as_bool))
+        .or_else(|| settings_map.get("contextMenuEnabled").and_then(Value::as_bool))
+        .or_else(|| settings_map.get("shellContextMenu").and_then(Value::as_bool))
+        .unwrap_or(false);
+    settings_map
+        .entry("defaultZoomMode".to_string())
+        .or_insert_with(|| json!("auto_dpi"));
+    settings_map
+        .entry("defaultWindowMode".to_string())
+        .or_insert_with(|| json!("overlay"));
+    settings_map.insert("contextMenuOpenImage".to_string(), json!(ctx_open));
+    settings_map.insert("contextMenuEnabled".to_string(), json!(ctx_open));
+
+    let assoc = probe_picasa_association_stats(dry_run);
+    let settings_val = Value::Object(settings_map.clone());
+    let mut out = json!({
+        "available": viewer_exists,
+        "installed": viewer_exists,
+        "binary": "Tools3000_Picasa_Viewer.exe",
+        "exePath": exe_path_str,
+        "binaryPath": exe_path_str,
+        "associated": assoc.registered_count > 0,
+        "supportedCount": assoc.supported_count,
+        "registeredCount": assoc.registered_count,
+        "effectiveDefaultCount": assoc.effective_default_count,
+        "userChoiceLockedCount": assoc.user_choice_locked_count,
+        "unregisteredCount": assoc.unregistered_count,
+        "registeredExtensions": assoc.registered_extensions,
+        "effectiveDefaultExtensions": assoc.effective_default_extensions,
+        "userChoiceLockedExtensions": assoc.user_choice_locked_extensions,
+        "settings": settings_val,
+    });
+    if let Some(obj) = out.as_object_mut() {
+        for (k, v) in settings_map {
+            obj.entry(k).or_insert(v);
+        }
+    }
+    out
+}
+
 /// 将 PowerToys FancyZones `custom-layouts.json`（支持 `canvas` 与 `grid` 类型）转换为 Tools3000 `ZoneLayout` JSON 列表。
 fn convert_powertoys_fancyzones_layouts(raw: &str) -> Result<Vec<Value>, String> {
     let parsed: Value = serde_json::from_str(raw).map_err(|e| format!("invalid JSON: {e}"))?;
@@ -1036,4 +1396,72 @@ fn convert_powertoys_fancyzones_layouts(raw: &str) -> Result<Vec<Value>, String>
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_and_spotlight_reset_defaults_sync_runtime_and_plugin_flags() {
+        let tmp = std::env::temp_dir().join(format!(
+            "t3k_win_picasa_rpc_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut ns = t3k_isolation::RuntimeNamespace::from_lookup(|_| None);
+        ns.prefix = format!("WinPicasaResetTest_{}", std::process::id());
+        ns.allow_scm_service = false;
+        let root = HostCompositionRoot::bootstrap(
+            crate::composition::HostBootConfig::for_probe(ns, tmp.clone()),
+        )
+        .expect("bootstrap");
+
+        root.config()
+            .set_value("/plugins/remote_boost/enabled", json!(true))
+            .unwrap();
+        root.config()
+            .set_value("/remote_boost/customApp", json!("mstsc.exe"))
+            .unwrap();
+        let rr = root.dispatch_rpc(RpcRequest {
+            method: "remote.resetDefaults".to_string(),
+            trace_id: "rr-1".to_string(),
+            payload: json!({}),
+        });
+        assert!(rr.ok, "{rr:?}");
+        assert_eq!(
+            root.config().get_value("/plugins/remote_boost/enabled"),
+            Some(json!(false))
+        );
+        assert_eq!(
+            root.config().get_value("/plugins/remote/enabled"),
+            Some(json!(false))
+        );
+        assert_eq!(root.config().get_value("/remote_boost/customApp"), None);
+
+        // spotlight.updateSettings -> spotlight.resetDefaults clears both config & OverlaysFeatureModule state
+        let su = root.dispatch_rpc(RpcRequest {
+            method: "spotlight.updateSettings".to_string(),
+            trace_id: "su-1".to_string(),
+            payload: json!({ "doubleCtrlMode": "cinema_zoom", "dimOpacity": 0.72 }),
+        });
+        assert!(su.ok, "{su:?}");
+        let sr = root.dispatch_rpc(RpcRequest {
+            method: "spotlight.resetDefaults".to_string(),
+            trace_id: "sr-1".to_string(),
+            payload: json!({}),
+        });
+        assert!(sr.ok, "{sr:?}");
+        let sg = root.dispatch_rpc(RpcRequest {
+            method: "spotlight.getSettings".to_string(),
+            trace_id: "sg-1".to_string(),
+            payload: json!({}),
+        });
+        assert!(sg.ok);
+        let sdata = sg.data.unwrap();
+        assert_ne!(sdata.get("doubleCtrlMode").and_then(Value::as_str), Some("cinema_zoom"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

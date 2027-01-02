@@ -21,7 +21,7 @@ use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use t3k_graphics::{RectF, RectI};
+use t3k_graphics::{RectF, RectI, rect_from_win32};
 use t3k_overlays::quick_translate::{
     ZH_CONVERT_TARGET_AUTO, ZH_CONVERT_TARGET_SIMP, ZH_CONVERT_TARGET_TRAD,
 };
@@ -1872,7 +1872,7 @@ pub(super) unsafe extern "system" fn quick_translate_wnd_proc(
                     && suggested.bottom > suggested.top
                     && let Ok(mut g) = global_quick_translate_popup().try_lock()
                 {
-                    g.rect = RectI::from(suggested);
+                    g.rect = rect_from_win32(suggested);
                     if g.state != QuickTranslatePopupState::Hidden {
                         let _ = g.render_popup();
                     }

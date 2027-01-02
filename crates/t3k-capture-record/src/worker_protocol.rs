@@ -17,6 +17,7 @@ use crate::constants::{
     EXPORT_MAX_ERROR_DETAIL_BYTES, REC_MAX_AUDIO_CHUNK_BYTES, REC_MAX_IPC_STRING_BYTES,
     REC_MIN_FRAME_SLOT_BYTES, REC_PROBE_STATUS_SLOT_BYTES, REC_PROTO_MAGIC, REC_PROTO_VERSION,
 };
+#[cfg(feature = "full")]
 use crate::studio_timeline::{StudioExportOptions, StudioRenderConfig, StudioTimelineData};
 
 /// `T3RE v1` 录屏编码指令枚举。
@@ -783,6 +784,7 @@ impl ExportProgressPacket {
 }
 
 /// 演播室导出作业 JSON 载荷契约（与 C++ `StudioExportJobPayload` 100% 兼容）。
+#[cfg(feature = "full")]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StudioExportJobPayload {
@@ -798,6 +800,7 @@ pub struct StudioExportJobPayload {
     pub export_opts: StudioExportOptions,
 }
 
+#[cfg(feature = "full")]
 impl StudioExportJobPayload {
     pub fn to_json_string(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)

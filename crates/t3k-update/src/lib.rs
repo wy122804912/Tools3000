@@ -56,6 +56,22 @@ pub use trust_policy::{
     evaluate_update_trust_policy, is_terminal_update_failure, needs_manifest_or_signature_fetch,
 };
 
+/// 流式计算已打开只读句柄的 64 位小写 SHA-256 十六进制摘要（避免二次按路径重开导致 TOCTOU）。
+pub fn compute_reader_sha256_hex<R: std::io::Read>(reader: &mut R) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

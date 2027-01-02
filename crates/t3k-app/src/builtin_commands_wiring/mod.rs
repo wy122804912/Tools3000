@@ -118,15 +118,128 @@ pub(super) fn show_osd_toast(coord: &P1RuntimeCoordinator, text: &str, duration_
     );
 }
 
+/// 统一实时居中 OSD 通道（1:1 对标 `v1.7.25` `BuiltinCommandBus::emitFeedbackToast -> GestureTrailOverlay::showStandaloneToast`）：
+/// 走 P3 独立高优 DComp 渲染线程，大号 24dp 胶囊 + 纯矢量图标 + 0 重绘硬件淡出，不受截图/Toast 状态干扰。
+pub(crate) fn show_standalone_osd(
+    coord: &P1RuntimeCoordinator,
+    text: &str,
+    icon: &str,
+    hold_ms: u32,
+) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let env = HostEnvelope::cmd(
+        "gesture",
+        "standaloneToast",
+        json!({
+            "text": text,
+            "icon": icon,
+            "holdMs": hold_ms.clamp(150, 3_000),
+            "fadeOutMs": 160u32,
+        }),
+    );
+    let reg = coord.registry();
+    if !reg.send_resident_envelope(ResidentRole::OverlayHost, &env, OutboundPriority::ControlHigh) {
+        let reg_bg = Arc::clone(reg);
+        let br_bg = Arc::clone(coord.bridge());
+        std::thread::spawn(move || {
+            let now = crate::rpc_domains::monotonic_now_ms();
+            if reg_bg
+                .ensure_resident(ResidentRole::OverlayHost, Some(br_bg), None, true, now)
+                .is_ok()
+            {
+                let _ = reg_bg.send_resident_envelope(
+                    ResidentRole::OverlayHost,
+                    &env,
+                    OutboundPriority::ControlHigh,
+                );
+            }
+        });
+    }
+}
+
+/// 供 `P1RuntimeCoordinator` 装配音频内置命令（`AppVolumeUp/Down/Mute`）的居中独立 OSD 与提示音联动回调。
+pub(crate) fn build_audio_standalone_osd_callback(
+    cfg: Arc<t3k_config::ConfigStore>,
+    bus: Arc<BuiltinCommandBus>,
+    reg: Arc<crate::managed_registry::ManagedChildRegistry>,
+    br: Arc<t3k_ipc::MessageBridge>,
+) -> crate::audio_bridge::AudioOsdFeedbackCallback {
+    Arc::new(move |text: String| {
+        if text.trim().is_empty() {
+            return;
+        }
+        let low = text.to_ascii_lowercase();
+        let is_unavail = text.contains("不可用")
+            || text.contains("无音频")
+            || low.contains("unavailable")
+            || low.contains("no audio");
+        let is_muted = text.contains("已静音") || (low.contains("muted") && !low.contains("unmuted"));
+        let icon = if is_unavail {
+            "blocked"
+        } else if is_muted {
+            "volume_muted"
+        } else {
+            "volume"
+        };
+        let env = HostEnvelope::cmd(
+            "gesture",
+            "standaloneToast",
+            json!({
+                "text": text,
+                "icon": icon,
+                "holdMs": 900u32,
+                "fadeOutMs": 160u32,
+            }),
+        );
+        if reg.resident_pid(ResidentRole::OverlayHost).is_some()
+            || reg
+                .ensure_resident(
+                    ResidentRole::OverlayHost,
+                    Some(Arc::clone(&br)),
+                    None,
+                    true,
+                    crate::rpc_domains::monotonic_now_ms(),
+                )
+                .is_ok()
+        {
+            let _ = reg.send_resident_envelope(
+                ResidentRole::OverlayHost,
+                &env,
+                OutboundPriority::ControlHigh,
+            );
+        }
+        // 1:1 对齐 v1.7.25 `BuiltinCommandBus.cpp:940`：调应用音量成功且非静音/非 0% 时同步播放节流提示音
+        let is_unmute_toggle = text.contains("已取消静音") || low.contains("unmuted");
+        let is_zero_pct = text.ends_with(" 0%") || text.ends_with("- 0%");
+        if !is_unavail && !is_muted && !is_unmute_toggle && !is_zero_pct {
+            let sound_on = cfg.get_or("/general/volumeFeedbackSound", false)
+                || cfg.get_or("/gesture/volumeFeedbackSound", false);
+            bus.set_volume_feedback_sound_enabled(sound_on);
+            if sound_on {
+                let now_ms = crate::rpc_domains::monotonic_now_ms();
+                if bus.try_consume_volume_sound_quota(false, now_ms) {
+                    win_actions::play_volume_feedback_cue_async();
+                }
+            }
+        }
+    })
+}
+
 pub(super) fn build_quicklook_adapter_settings(
     cfg: &t3k_config::ConfigStore,
 ) -> t3k_dialog::QuickLookAdapterSettings {
-    let ql = cfg.get_value("/quickLook").unwrap_or_else(|| json!({}));
-    let adapters = ql.get("adapters").unwrap_or(&ql);
+    let legacy = cfg.get_value("/quickLook").unwrap_or_else(|| json!({}));
+    let primary = cfg.get_value("/quicklook").unwrap_or_else(|| json!({}));
+    let legacy_adapters = legacy.get("adapters").unwrap_or(&legacy);
+    let primary_adapters = primary.get("adapters").unwrap_or(&primary);
     let read_flag = |k: &str| -> bool {
-        adapters
+        primary_adapters
             .get(k)
-            .or_else(|| ql.get(k))
+            .or_else(|| primary.get(k))
+            .or_else(|| legacy_adapters.get(k))
+            .or_else(|| legacy.get(k))
             .and_then(Value::as_bool)
             .unwrap_or(true)
     };
@@ -763,6 +876,13 @@ mod win_actions {
             });
     }
 
+    /// 立即异步播放音量反馈提示音（用于 WASAPI 应用音量调节生效后无延迟反馈）。
+    pub fn play_volume_feedback_cue_async() {
+        let _ = std::thread::Builder::new()
+            .name("t3k-appvol-cue".to_string())
+            .spawn(play_system_volume_feedback_cue_now);
+    }
+
     fn play_system_volume_feedback_cue_now() {
         let win_root = std::env::var_os("SystemRoot")
             .or_else(|| std::env::var_os("WINDIR"))
@@ -814,6 +934,7 @@ mod win_actions {
         false
     }
     pub fn schedule_volume_feedback_sound_delayed() {}
+    pub fn play_volume_feedback_cue_async() {}
 }
 
 // ── 64 项 BuiltinCommand 完整注册器 ──────────────────────────────────────────
@@ -851,7 +972,7 @@ fn dispatch_window_kit_action(
     action: &str,
     ctx: &CommandExecutionContext,
 ) {
-    let code = t3k_ipc::resolve_action_code(action).unwrap_or(0);
+    let code = t3k_protocol::resolve_action_code(action).unwrap_or(0);
     let mut payload = json!({
         "action": action,
         "actionCode": code,
@@ -987,21 +1108,32 @@ pub fn register_all_62_builtin_commands(
             let zh = is_zh_ui(c);
             match outcome {
                 win_actions::ToggleTopmostOutcome::Pinned => {
-                    show_osd_toast(c, if zh { "窗口已置顶" } else { "Window pinned on top" }, 900);
+                    show_standalone_osd(
+                        c,
+                        if zh { "窗口已置顶" } else { "Window pinned on top" },
+                        "info",
+                        900,
+                    );
                     true
                 }
                 win_actions::ToggleTopmostOutcome::Unpinned => {
-                    show_osd_toast(c, if zh { "已取消窗口置顶" } else { "Window unpinned" }, 900);
+                    show_standalone_osd(
+                        c,
+                        if zh { "已取消窗口置顶" } else { "Window unpinned" },
+                        "info",
+                        900,
+                    );
                     true
                 }
                 win_actions::ToggleTopmostOutcome::FailedElevation => {
-                    show_osd_toast(
+                    show_standalone_osd(
                         c,
                         if zh {
                             "无法置顶该窗口（可能为管理员权限）"
                         } else {
                             "Cannot pin this window (requires elevation)"
                         },
+                        "blocked",
                         1_400,
                     );
                     false
@@ -1146,7 +1278,7 @@ pub fn register_all_62_builtin_commands(
             Some(Arc::new(move |pct| {
                 if let Some(coord) = cw.upgrade() {
                     let label = format_brightness_osd_label(pct, is_zh_ui(&coord));
-                    show_osd_toast(&coord, &label, 750);
+                    show_standalone_osd(&coord, &label, "brightness", 750);
                 }
             })),
         )
@@ -1161,7 +1293,7 @@ pub fn register_all_62_builtin_commands(
             Some(Arc::new(move |pct| {
                 if let Some(coord) = cw.upgrade() {
                     let label = format_brightness_osd_label(pct, is_zh_ui(&coord));
-                    show_osd_toast(&coord, &label, 750);
+                    show_standalone_osd(&coord, &label, "brightness", 750);
                 }
             })),
         )
@@ -1191,34 +1323,93 @@ pub fn register_all_62_builtin_commands(
         crate::rpc_domains::open_whitelisted_url(&url).is_ok()
     });
 
-    // ── 手势控制 ─────────────────────────────────────────────────────────────
+    // ── 手势控制（1:1 对齐 v1.7.25 会话级暂停 + /gesture/scopeRules 幂等免打扰 + 居中 OSD） ──
     reg!(BuiltinCommand::PauseGestures, |c, _ctx| {
-        let cur = c.config_store().get_or("/gesture/enabled", true);
-        let _ = c.config_store().set_value("/gesture/enabled", json!(!cur));
-        crate::runtime_inbound::sync_gesture_and_hotcorner_from_config(c);
+        let paused = c.gesture_shared().toggle_paused();
+        c.sync_gesture_runtime_from_shared();
+        let zh = is_zh_ui(c);
+        let (msg, icon) = if paused {
+            (
+                if zh { "鼠标手势已暂停" } else { "Mouse gestures paused" },
+                "blocked",
+            )
+        } else {
+            (
+                if zh { "鼠标手势已恢复" } else { "Mouse gestures resumed" },
+                "check",
+            )
+        };
+        show_standalone_osd(c, msg, icon, 1_200);
         true
     });
-    reg!(BuiltinCommand::DisableGesturesForCurrentApp, |c, _ctx| {
-        let exe = c.foreground_process_name();
-        if exe.is_empty() {
-            return false;
+    reg!(BuiltinCommand::DisableGesturesForCurrentApp, |c, ctx| {
+        let zh = is_zh_ui(c);
+        let exe = if !ctx.target_process_exe.trim().is_empty() {
+            ctx.target_process_exe.trim().to_string()
+        } else {
+            c.foreground_process_name()
+        };
+        let status = c.gesture_shared().disable_gestures_for_process(&exe);
+        match status {
+            t3k_gesture::QuickDisableAppStatus::Added
+            | t3k_gesture::QuickDisableAppStatus::Updated => {
+                c.sync_gesture_runtime_from_shared();
+                let rules_json: Vec<Value> = c
+                    .gesture_shared()
+                    .scope_engine()
+                    .get_rules()
+                    .iter()
+                    .map(t3k_gesture::ScopeRule::to_compat_json)
+                    .collect();
+                let _ = c.registry().send_resident_envelope(
+                    ResidentRole::GpuiHost,
+                    &HostEnvelope::event("gesture", "scopeRulesChanged", Value::Array(rules_json)),
+                    OutboundPriority::Normal,
+                );
+                let msg = if zh {
+                    format!("已将 {exe} 加入手势免打扰")
+                } else {
+                    format!("Added {exe} to gesture do-not-disturb")
+                };
+                show_standalone_osd(c, &msg, "blocked", 1_500);
+                true
+            }
+            t3k_gesture::QuickDisableAppStatus::AlreadyDisabled => {
+                let msg = if zh {
+                    format!("{exe} 已在手势免打扰列表中")
+                } else {
+                    format!("{exe} is already in gesture do-not-disturb")
+                };
+                show_standalone_osd(c, &msg, "info", 1_200);
+                true
+            }
+            t3k_gesture::QuickDisableAppStatus::ProtectedWindow => {
+                show_standalone_osd(
+                    c,
+                    if zh {
+                        "当前系统窗口不可加入手势免打扰"
+                    } else {
+                        "System shell window cannot be added to gesture blacklist"
+                    },
+                    "blocked",
+                    1_200,
+                );
+                false
+            }
+            t3k_gesture::QuickDisableAppStatus::UnknownWindow => {
+                show_standalone_osd(
+                    c,
+                    if zh {
+                        "未能识别当前应用窗口"
+                    } else {
+                        "Failed to identify current application window"
+                    },
+                    "blocked",
+                    1_200,
+                );
+                false
+            }
         }
-        let mut bl = c
-            .config_store()
-            .get_value("/gesture/blacklist")
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
-        if !bl
-            .iter()
-            .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&exe)))
-        {
-            bl.push(json!(exe));
-            let _ = c
-                .config_store()
-                .set_value("/gesture/blacklist", Value::Array(bl));
-            crate::runtime_inbound::sync_gesture_and_hotcorner_from_config(c);
-        }
-        true
     });
 
     // ── 截图 / 录屏 / 贴图 / OCR / 屏幕画笔（含手势包围盒 spatial 上下文） ──
@@ -1477,5 +1668,82 @@ mod tests {
         }
         assert!(bus.has_handler(BuiltinCommand::FileLocksmith));
         assert!(bus.has_handler(BuiltinCommand::QuickLook));
+    }
+
+    #[test]
+    fn quicklook_adapter_settings_prefers_lowercase_quicklook_over_legacy() {
+        let cfg = t3k_config::ConfigStore::new();
+        let _ = cfg.set_value(
+            "/quickLook",
+            json!({
+                "totalCommander": false,
+                "coodesker": false,
+                "adapters": { "xyplorer": false }
+            }),
+        );
+
+        let fallback = build_quicklook_adapter_settings(&cfg);
+        assert!(!fallback.total_commander);
+        assert!(!fallback.coodesker);
+        assert!(!fallback.xyplorer);
+        assert!(fallback.file_dialog);
+
+        let _ = cfg.set_value(
+            "/quicklook",
+            json!({
+                "totalCommander": true,
+                "adapters": { "xyplorer": true }
+            }),
+        );
+        let overridden = build_quicklook_adapter_settings(&cfg);
+        assert!(overridden.total_commander);
+        assert!(overridden.xyplorer);
+        // Unspecified keys in /quicklook still inherit legacy /quickLook fallback
+        assert!(!overridden.coodesker);
+    }
+
+    #[test]
+    fn pause_gestures_keeps_persisted_enabled_and_disable_app_writes_scope_rules() {
+        let root = make_test_root("GestureControlBuiltins");
+        let coord = root.coordinator();
+        let bus = coord.actions_bus();
+        let _ = coord.config_store().set_value("/gesture/enabled", json!(true));
+        assert!(!coord.gesture_shared().is_paused_atomic());
+
+        // 1. PauseGestures 只切换会话暂停态，绝不污染持久化 /gesture/enabled 主开关
+        let r1 = bus.execute(BuiltinCommand::PauseGestures, &CommandExecutionContext::default());
+        assert!(r1.dispatched);
+        assert!(coord.gesture_shared().is_paused_atomic());
+        assert_eq!(coord.config_store().get_value("/gesture/enabled"), Some(json!(true)));
+        let r2 = bus.execute(BuiltinCommand::PauseGestures, &CommandExecutionContext::default());
+        assert!(r2.dispatched);
+        assert!(!coord.gesture_shared().is_paused_atomic());
+
+        // 2. DisableGesturesForCurrentApp 写入 /gesture/scopeRules 并幂等保护系统壳/自身
+        let ctx_app = CommandExecutionContext {
+            target_process_exe: "demo_cad_app.exe".to_string(),
+            ..Default::default()
+        };
+        let d1 = bus.execute(BuiltinCommand::DisableGesturesForCurrentApp, &ctx_app);
+        assert!(d1.dispatched);
+        assert!(
+            coord.gesture_shared().scope_engine().get_rules().iter().any(|r| {
+                r.process_name.eq_ignore_ascii_case("demo_cad_app.exe")
+                    && r.effect == t3k_gesture::RuleEffect::Disable
+            }),
+            "DisableGesturesForCurrentApp 必须幂等写入 ScopeRule(Disable)"
+        );
+        // 重复加入不产生重复规则
+        let before_len = coord.gesture_shared().scope_engine().get_rules().len();
+        let _ = bus.execute(BuiltinCommand::DisableGesturesForCurrentApp, &ctx_app);
+        assert_eq!(coord.gesture_shared().scope_engine().get_rules().len(), before_len);
+
+        // 系统壳进程必须拒绝加入免打扰
+        let ctx_shell = CommandExecutionContext {
+            target_process_exe: "explorer.exe".to_string(),
+            ..Default::default()
+        };
+        let d_shell = bus.execute(BuiltinCommand::DisableGesturesForCurrentApp, &ctx_shell);
+        assert!(!d_shell.dispatched);
     }
 }

@@ -33,6 +33,9 @@ pub const WM_TOOLS3000_QUIT: u32 = 0x8000 + 102;
 /// 后台 IPC 线程向主消息泵线程安全投递截图/录屏模态热键挂起同步消息号（`WM_APP + 103`）。
 pub const WM_TOOLS3000_SYNC_CAPTURE_MODAL: u32 = 0x8000 + 103;
 
+/// 跨线程向主消息泵线程安全同步派发热键 Win32 API (`RegisterHotKey` / `UnregisterHotKey` / 探测) 消息号（`WM_APP + 104`）。
+pub const WM_TOOLS3000_HOTKEY_DISPATCH: u32 = 0x8000 + 104;
+
 /// 宿主激活转发动作码（经 `WM_TOOLS3000_ACTIVATE` 的 `wParam` 传递）。
 pub const ACTIVATE_ACTION_SHOW_SETTINGS: usize = 1;
 pub const ACTIVATE_ACTION_SHOW_SEARCH: usize = 2;
@@ -50,17 +53,17 @@ pub const HUNG_HOST_STARTUP_GRACE_MS: u64 = 3_000;
 pub const HUNG_HOST_RECOVERY_COOLDOWN_MS: u64 = 15_000;
 pub const HUNG_HOST_PROBE_TIMEOUT_MS: u32 = 150;
 
-/// 方案 A+ 隔离域对应子进程可执行文件名。
-pub const EXE_HOST_CORE: &str = "Tools3000.exe";
-pub const EXE_GPUI_HOST: &str = "Tools3000_GpuiHost.exe";
-pub const EXE_OVERLAY_HOST: &str = "Tools3000_Overlay.exe";
-pub const EXE_WORKER: &str = "Tools3000_Worker.exe";
+/// 方案 A+ 隔离域对应子进程可执行文件名（复用 `t3k-protocol` 单一事实源）。
+pub const EXE_HOST_CORE: &str = t3k_protocol::constants::HOST_CORE_EXE_NAME;
+pub const EXE_GPUI_HOST: &str = t3k_protocol::constants::GPUI_HOST_EXE_NAME;
+pub const EXE_OVERLAY_HOST: &str = t3k_protocol::constants::OVERLAY_HOST_EXE_NAME;
+pub const EXE_WORKER: &str = t3k_protocol::constants::WORKER_EXE_NAME;
 /// 兼容别名：原 WindowKit 已退役并并入 P3 `Tools3000_Overlay.exe` (`EXE_OVERLAY_HOST`)。
-pub const EXE_WINDOW_KIT: &str = EXE_OVERLAY_HOST;
+pub const EXE_WINDOW_KIT: &str = t3k_protocol::constants::WINDOW_KIT_EXE_NAME;
 /// 兼容别名：指向终局 P4 工作进程 `Tools3000_Worker.exe`。
 pub const EXE_MEDIA_WORKER: &str = EXE_WORKER;
-pub const EXE_SEARCH_SERVICE: &str = "Tools3000_Service.exe";
-pub const EXE_VIEWER: &str = "Tools3000_Picasa_Viewer.exe";
+pub const EXE_SEARCH_SERVICE: &str = t3k_protocol::constants::SEARCH_SERVICE_EXE_NAME;
+pub const EXE_VIEWER: &str = t3k_protocol::constants::PICASA_VIEWER_EXE_NAME;
 
 /// 域 1 常驻主宿主严禁静态导入或冷启预载的重型 DLL 关键字前缀（小写匹配）。
 ///

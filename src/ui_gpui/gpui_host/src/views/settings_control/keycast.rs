@@ -147,7 +147,8 @@ impl SettingsAppView {
     pub(in crate::views::settings_view) fn render_keycast_stage(
         &mut self,
         pal: GpuiPalette,
-        is_narrow: bool,
+        _is_narrow: bool,
+        card_container_w: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -803,9 +804,22 @@ impl SettingsAppView {
             // 真实物理比例阳极氧化铝合金显示器：3x3 九宫格交互式锚点定位沙盘
             .child({
                 let (pw, ph) = crate::window_shell::primary_monitor_physical_resolution();
-                let max_mon_w = if is_narrow { 380.0 } else { 520.0 };
-                let max_mon_h = if is_narrow { 236.0 } else { 296.0 };
-                let (mon_w, mon_h) = compute_monitor_mockup_size(pw, ph, max_mon_w, max_mon_h);
+                let stage_layout = crate::responsive_primitives::solve_monitor_stage_layout(
+                    card_container_w,
+                    pw,
+                    ph,
+                    520.0,
+                    200.0,
+                    296.0,
+                    10.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                );
+                let (mon_w, mon_h) = (
+                    stage_layout.stage_inner_width.round().max(160.0),
+                    stage_layout.stage_inner_height.round().max(100.0),
+                );
                 let aspect = format_monitor_aspect_badge(pw, ph);
                 let caption = Some(i18n::tr_zh_fmt_str(
                     "主显示器比例 · {{pw}}×{{ph}} ({{aspect}})",

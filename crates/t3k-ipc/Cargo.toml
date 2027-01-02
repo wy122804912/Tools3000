@@ -13,19 +13,17 @@ crate-type = ["rlib"]
 
 [dependencies]
 t3k-isolation = { path = "../t3k-isolation" }
+t3k-protocol = { path = "../t3k-protocol", features = ["serde"] }
 t3k-extension-sdk = { path = "../t3k-extension-sdk" }
 t3k-logging = { path = "../t3k-logging" }
-t3k-system = { path = "../t3k-system" }
-t3k-config = { path = "../t3k-config" }
 serde.workspace = true
 serde_json.workspace = true
-windows = { package = "windows", version = "0.101.0", features = [
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
-    "Win32_System_JobObjects",
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_SystemInformation",

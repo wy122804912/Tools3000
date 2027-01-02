@@ -1,30 +1,262 @@
 //! `ocr.*` 15 条全量路由（P1 0 onnxruntime 链接；模型管理由 `ocr_models_mgr` 承载，推理委托 P4 `ocr` Worker，结果窗委托 P3）。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
+use t3k_config::{ConfigDomainSyncBridge, ConfigStore};
 use t3k_extension_sdk::RpcError;
 use t3k_ocr::policy::probe_cache::OcrProbeCache;
+use t3k_translate::{
+    is_loopback_http_url, is_pure_mask_placeholder_secret, mask_api_key_for_ui,
+    protect_secret_for_storage, unprotect_secret_from_storage,
+};
 
+use crate::compliance_guard::ComplianceGuard;
 use crate::composition::HostCompositionRoot;
 use crate::managed_registry::{ResidentRole, WorkerMode};
+use crate::translate_gateway::{extract_url_origin, migrate_legacy_vlm_api_key, resolve_vlm_config};
 
 use super::ocr_models_mgr::{
-    OCR_SCRIPT_PACK_SPECS, OcrDownloadManager, V6_BASE_SPECS, V6_SERVER_SPEC,
+    OCR_SCRIPT_PACK_SPECS, ORT_DML_NUPKG_SPEC, OcrDownloadManager, V6_BASE_SPECS, V6_SERVER_SPEC,
     build_ocr_model_status, delete_script_pack_files, delete_server_model_files,
-    find_script_pack_spec, import_offline_pack_sources,
+    find_script_pack_spec, import_offline_pack_sources, is_v4_base_bundle_present,
+    is_v6_base_bundle_present, ocr_model_dir, resolve_ocr_runtime_dll_path,
 };
 use super::{
-    check_airgap, check_and_set_pointer, dispatch_p4_worker_job, notify_resident,
-    probe_local_path_nonblocking,
+    check_airgap, check_and_set_pointer, copy_unicode_text_safely, dispatch_p4_worker_job,
+    notify_resident, probe_local_path_nonblocking,
 };
 
 static VLM_FB_SEQ: AtomicU64 = AtomicU64::new(1);
 
+fn resolve_vlm_configured_flag(cfg: &ConfigStore) -> bool {
+    let resolved = resolve_vlm_config(cfg, &json!({}));
+    !resolved.base_url.trim().is_empty()
+        && !resolved.model.trim().is_empty()
+        && (!resolved.api_key.trim().is_empty()
+            || is_loopback_http_url(&resolved.base_url)
+            || resolved.reuse_translate_creds)
+}
+
+fn resolve_effective_ocr_engine(cfg: &ConfigStore, data_dir: &Path) -> &'static str {
+    let engine_cfg = cfg
+        .get_value("/ocr/engine")
+        .and_then(|v| v.as_str().map(str::trim).map(str::to_ascii_lowercase))
+        .unwrap_or_else(|| "auto".to_string());
+    let custom_vlm_enabled = cfg.get_or("/ocr/customVlmEnabled", false);
+    if (engine_cfg == "custom_vlm" || (engine_cfg != "windows" && custom_vlm_enabled))
+        && resolve_vlm_configured_flag(cfg)
+    {
+        return "custom_vlm";
+    }
+    if engine_cfg == "windows" {
+        return "windows";
+    }
+    let model_dir = ocr_model_dir(data_dir);
+    let ort_ready =
+        resolve_ocr_runtime_dll_path(&crate::supervisor::resolve_host_bin_dir(), &model_dir)
+            .is_some();
+    if ort_ready && is_v6_base_bundle_present(&model_dir) {
+        "ppocr_v6"
+    } else if ort_ready && is_v4_base_bundle_present(&model_dir) {
+        "ppocr_v4"
+    } else {
+        "windows"
+    }
+}
+
+/// 读取脱敏后的 `/ocr` 配置快照（自动迁移旧明文密钥至 DPAPI `/ocr/customVlmApiKeyEnc`，绝不回传明文或密文）。
+pub(crate) fn handle_ocr_get_settings(cfg: &ConfigStore, data_dir: &Path) -> Value {
+    migrate_legacy_vlm_api_key(cfg);
+    let mut map = match cfg.get_value("/ocr") {
+        Some(Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    let enc = map
+        .get("customVlmApiKeyEnc")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let plain_key = if enc.is_empty() {
+        String::new()
+    } else {
+        unprotect_secret_from_storage(&enc)
+    };
+    map.remove("customVlmApiKey");
+    map.remove("customVlmApiKeyEnc");
+
+    map.entry("engine".to_string())
+        .or_insert_with(|| json!("auto"));
+    map.entry("modelTier".to_string())
+        .or_insert_with(|| json!("mobile"));
+    map.entry("scriptMode".to_string())
+        .or_insert_with(|| json!("auto"));
+    map.entry("computeBackend".to_string())
+        .or_insert_with(|| json!("auto"));
+    map.entry("safeCpuMode".to_string())
+        .or_insert_with(|| json!(false));
+    map.entry("language".to_string())
+        .or_insert_with(|| json!("auto"));
+    map.entry("capturePresentation".to_string())
+        .or_insert_with(|| json!("workbench"));
+    map.entry("lineBreakMode".to_string())
+        .or_insert_with(|| json!("preserve"));
+    map.entry("customVlmEnabled".to_string())
+        .or_insert_with(|| json!(false));
+    map.entry("customVlmReuseTranslateCreds".to_string())
+        .or_insert_with(|| json!(false));
+    map.entry("customVlmFallbackLocal".to_string())
+        .or_insert_with(|| json!(true));
+    map.entry("customVlmTimeoutMs".to_string())
+        .or_insert_with(|| json!(30_000));
+
+    let vlm_configured = resolve_vlm_configured_flag(cfg);
+    let effective_engine = resolve_effective_ocr_engine(cfg, data_dir);
+    map.insert(
+        "hasCustomVlmApiKey".to_string(),
+        json!(!plain_key.trim().is_empty()),
+    );
+    map.insert(
+        "customVlmApiKeyMasked".to_string(),
+        json!(mask_api_key_for_ui(&plain_key)),
+    );
+    map.insert("customVlmConfigured".to_string(), json!(vlm_configured));
+    map.insert("effectiveEngine".to_string(), json!(effective_engine));
+    Value::Object(map)
+}
+
+/// 更新 `/ocr` 配置（RFC 7396 Merge Patch + DPAPI 加密 VLM API Key + 禁止明文写 `/ocr/customVlmApiKey`）。
+pub(crate) fn handle_ocr_update_settings(
+    comp: &ComplianceGuard,
+    cfg: &ConfigStore,
+    sync: &ConfigDomainSyncBridge,
+    payload: &Value,
+    data_dir: &Path,
+) -> Result<Value, RpcError> {
+    if let Err(err) = comp.check_write_pointer("/ocr") {
+        comp.record_audit("ocr.updateSettings", "/ocr", err.error_code(), "L2");
+        return Err(RpcError::new(err.error_code(), err.to_string()));
+    }
+    let Some(req_obj) = payload.as_object() else {
+        return Err(RpcError::new(
+            "INVALID_PARAMS",
+            "ocr.updateSettings payload must be an object",
+        ));
+    };
+    for key in req_obj.keys() {
+        let child_ptr = format!("/ocr/{key}");
+        if let Err(err) = comp.check_write_pointer(&child_ptr) {
+            comp.record_audit("ocr.updateSettings", &child_ptr, err.error_code(), "L2");
+            return Err(RpcError::new(err.error_code(), err.to_string()));
+        }
+    }
+
+    migrate_legacy_vlm_api_key(cfg);
+
+    let prev_base_url = cfg.get_or("/ocr/customVlmBaseUrl", String::new());
+    let prev_enc = cfg.get_or("/ocr/customVlmApiKeyEnc", String::new());
+    let prev_plain = if prev_enc.is_empty() {
+        String::new()
+    } else {
+        unprotect_secret_from_storage(&prev_enc)
+    };
+    let prev_masked = mask_api_key_for_ui(&prev_plain);
+
+    let clear_key = req_obj
+        .get("clearCustomVlmApiKey")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || req_obj
+            .get("clearApiKey")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+    let new_plain_key = req_obj
+        .get("customVlmApiKey")
+        .or_else(|| req_obj.get("apiKey"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !is_pure_mask_placeholder_secret(s)
+                && (prev_masked.is_empty() || *s != prev_masked)
+        })
+        .map(str::to_string);
+
+    let mut clean_patch = req_obj.clone();
+    clean_patch.remove("customVlmApiKey");
+    clean_patch.remove("customVlmApiKeyEnc");
+    clean_patch.remove("apiKey");
+    clean_patch.remove("clearCustomVlmApiKey");
+    clean_patch.remove("clearApiKey");
+
+    if !clean_patch.is_empty() {
+        cfg.merge_patch(&json!({ "ocr": Value::Object(clean_patch) }), "/ocr")
+            .map_err(|e| RpcError::new("CONFIG_PATCH_FAILED", e))?;
+    }
+
+    if clear_key {
+        let _ = cfg.remove("/ocr/customVlmApiKeyEnc");
+        let _ = cfg.remove("/ocr/customVlmApiKey");
+    } else if let Some(ref plain) = new_plain_key {
+        let encrypted = protect_secret_for_storage(plain);
+        if encrypted.is_empty() {
+            return Err(RpcError::new(
+                "DPAPI_PROTECT_FAILED",
+                "failed to encrypt custom VLM API key",
+            ));
+        }
+        cfg.set_value("/ocr/customVlmApiKeyEnc", json!(encrypted))
+            .map_err(|e| RpcError::new("CONFIG_SET_FAILED", e))?;
+        let _ = cfg.remove("/ocr/customVlmApiKey");
+    } else if let Some(new_base) = req_obj
+        .get("customVlmBaseUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let prev_origin = extract_url_origin(&prev_base_url);
+        let new_origin = extract_url_origin(new_base);
+        if prev_origin != new_origin || new_origin.is_none() {
+            let _ = cfg.remove("/ocr/customVlmApiKeyEnc");
+            let _ = cfg.remove("/ocr/customVlmApiKey");
+        }
+    }
+    let _ = cfg.remove("/ocr/customVlmApiKey");
+
+    sync.on_config_key_changed("/ocr");
+    comp.record_audit("ocr.updateSettings", "/ocr", "ok", "L2");
+
+    let mut out = handle_ocr_get_settings(cfg, data_dir);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("ok".to_string(), json!(true));
+        obj.insert("success".to_string(), json!(true));
+    }
+    Ok(out)
+}
+
+pub(crate) fn register_ocr_settings_routes(root: &HostCompositionRoot) -> Result<(), String> {
+    let cfg_get = root.config();
+    let dir_get = root.supervisor().data_dir().to_path_buf();
+    root.register_host_fn("ocr.getSettings", move |_req| {
+        Ok(handle_ocr_get_settings(&cfg_get, &dir_get))
+    })?;
+
+    let comp_upd = root.compliance();
+    let cfg_upd = root.config();
+    let sync_upd = root.domain_sync();
+    let dir_upd = root.supervisor().data_dir().to_path_buf();
+    root.register_host_fn("ocr.updateSettings", move |req| {
+        handle_ocr_update_settings(&comp_upd, &cfg_upd, &sync_upd, &req.payload, &dir_upd)
+    })?;
+    Ok(())
+}
+
 fn maybe_push_ocr_result_to_overlay(
     reg: &std::sync::Arc<crate::managed_registry::ManagedChildRegistry>,
     br: &std::sync::Arc<t3k_ipc::MessageBridge>,
+    cfg: &ConfigStore,
     req_payload: &Value,
     result: &Value,
 ) {
@@ -43,6 +275,17 @@ fn maybe_push_ocr_result_to_overlay(
             if let Some(v) = req_payload.get(key) {
                 obj.entry(key.to_string()).or_insert_with(|| v.clone());
             }
+        }
+        obj.entry("copyResult".to_string())
+            .or_insert_with(|| json!(cfg.get_or("/ocr/copyResult", true)));
+        obj.entry("capturePresentation".to_string()).or_insert_with(|| {
+            json!(cfg.get_or("/ocr/capturePresentation", "workbench".to_string()))
+        });
+        obj.entry("engine".to_string())
+            .or_insert_with(|| json!(cfg.get_or("/ocr/engine", "auto".to_string())));
+        if let Some(style) = cfg.get_value("/ocr/inPlaceCanvasStyle") {
+            obj.entry("inPlaceCanvasStyle".to_string())
+                .or_insert(style);
         }
     }
     let _ = notify_resident(
@@ -95,6 +338,29 @@ fn crop_png_bytes_optional(png_bytes: &[u8], rect_val: Option<&Value>) -> Option
     crate::clipboard_win32::encode_rgba_to_png(cw, ch, &cropped)
 }
 
+#[cfg(any(test, not(feature = "test-hooks")))]
+fn validate_production_ocr_download_payload(payload: &Value) -> Result<(), RpcError> {
+    let has_custom_url = payload
+        .get("url")
+        .is_some_and(|v| !v.is_null() && v.as_str().map(str::trim).is_none_or(|s| !s.is_empty()));
+    if has_custom_url {
+        return Err(RpcError::new(
+            "E_FORBIDDEN_CUSTOM_OCR_URL",
+            "custom 'url' override is forbidden in production OCR downloads",
+        ));
+    }
+    let has_custom_sha = payload
+        .get("sha256")
+        .is_some_and(|v| !v.is_null() && v.as_str().map(str::trim).is_none_or(|s| !s.is_empty()));
+    if has_custom_sha {
+        return Err(RpcError::new(
+            "E_FORBIDDEN_CUSTOM_OCR_URL",
+            "custom 'sha256' override is forbidden in production OCR downloads",
+        ));
+    }
+    Ok(())
+}
+
 fn configured_http_proxy(cfg: &t3k_config::ConfigStore) -> Option<String> {
     cfg.get_value("/network/proxyUrl")
         .or_else(|| cfg.get_value("/general/proxyUrl"))
@@ -103,6 +369,11 @@ fn configured_http_proxy(cfg: &t3k_config::ConfigStore) -> Option<String> {
 
 pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     let data_dir = root.supervisor().data_dir().to_path_buf();
+
+    // 当 settings_compat_rpc.rs 移除旧通用 ocr.{getSettings,updateSettings} 后由本域接管 DPAPI + effectiveEngine 实现
+    if !root.bridge().has_method("ocr.getSettings") {
+        register_ocr_settings_routes(root)?;
+    }
 
     // 1. ocr.cancelModelDownload -> 真实置位 AtomicBool 取消后台下载线程
     let dir_c = data_dir.clone();
@@ -177,17 +448,21 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         }))
     })?;
 
-    // 5. ocr.downloadModel（支持 tier="mobile"|"server" + 兼容 custom url/name/sha256，多镜像异步容灾）
+    // 5. ocr.downloadModel（支持 tier="mobile"|"server"|"runtime" + 自动按需补齐 onnxruntime.dll 运行时；生产禁自定义 url/sha256）
     let comp_dm = root.compliance();
     let cfg_dm = root.config();
     let dir_dm = data_dir.clone();
     root.register_host_fn("ocr.downloadModel", move |req| {
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        validate_production_ocr_download_payload(&req.payload)?;
+
         let tier = req
             .payload
             .get("tier")
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("mobile");
+        let is_runtime_only = tier.eq_ignore_ascii_case("runtime");
         let is_server = tier.eq_ignore_ascii_case("server");
         let custom_url = req
             .payload
@@ -206,7 +481,9 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
 
         let audit_url = custom_url
             .as_deref()
-            .unwrap_or(if is_server {
+            .unwrap_or(if is_runtime_only {
+                ORT_DML_NUPKG_SPEC.mirrors[0].url
+            } else if is_server {
                 V6_SERVER_SPEC.mirrors[0].url
             } else {
                 V6_BASE_SPECS[0].mirrors[0].url
@@ -224,22 +501,42 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             return Ok(json!({
                 "success": true,
                 "dryRun": true,
-                "tier": if is_server { "server" } else { "mobile" },
+                "tier": if is_runtime_only { "runtime" } else if is_server { "server" } else { "mobile" },
                 "url": audit_url,
                 "status": st,
                 "modelStatus": st,
             }));
         }
 
-        let specs: Vec<(String, u64, u64, Vec<String>)> = if let Some(url) = custom_url {
+        let include_runtime = req
+            .payload
+            .get("includeRuntime")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let runtime_missing = resolve_ocr_runtime_dll_path(
+            &crate::supervisor::resolve_host_bin_dir(),
+            &ocr_model_dir(&dir_dm),
+        )
+        .is_none();
+
+        let mut specs: Vec<(String, u64, u64, Vec<String>)> = if let Some(url) = custom_url {
             let fname = custom_name.unwrap_or_else(|| {
-                if is_server {
+                if is_runtime_only {
+                    ORT_DML_NUPKG_SPEC.file_name.to_string()
+                } else if is_server {
                     V6_SERVER_SPEC.file_name.to_string()
                 } else {
                     V6_BASE_SPECS[2].file_name.to_string()
                 }
             });
             vec![(fname, 16, 1024, vec![url])]
+        } else if is_runtime_only {
+            vec![(
+                ORT_DML_NUPKG_SPEC.file_name.to_string(),
+                ORT_DML_NUPKG_SPEC.min_valid_bytes,
+                ORT_DML_NUPKG_SPEC.estimated_bytes,
+                ORT_DML_NUPKG_SPEC.mirrors.iter().map(|m| m.url.to_string()).collect(),
+            )]
         } else if is_server {
             vec![(
                 V6_SERVER_SPEC.file_name.to_string(),
@@ -260,6 +557,19 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
                 })
                 .collect()
         };
+
+        if !is_runtime_only
+            && include_runtime
+            && runtime_missing
+            && req.payload.get("url").is_none()
+        {
+            specs.push((
+                ORT_DML_NUPKG_SPEC.file_name.to_string(),
+                ORT_DML_NUPKG_SPEC.min_valid_bytes,
+                ORT_DML_NUPKG_SPEC.estimated_bytes,
+                ORT_DML_NUPKG_SPEC.mirrors.iter().map(|m| m.url.to_string()).collect(),
+            ));
+        }
 
         let expected_sha = req
             .payload
@@ -296,11 +606,14 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         }))
     })?;
 
-    // 6. ocr.downloadScriptPack（4 官方小语种 korean/cyrillic/arabic/thai 或 "all"）
+    // 6. ocr.downloadScriptPack（4 官方小语种 korean/cyrillic/arabic/thai 或 "all"；生产禁自定义 url/sha256）
     let comp_ds = root.compliance();
     let cfg_ds = root.config();
     let dir_ds = data_dir.clone();
     root.register_host_fn("ocr.downloadScriptPack", move |req| {
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        validate_production_ocr_download_payload(&req.payload)?;
+
         let raw_id = req
             .payload
             .get("packId")
@@ -526,11 +839,12 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         ))
     })?;
 
-    // 10. ocr.recognizeImageFile -> P4 WorkerMode::Ocr（完整透传 computeBackend / safeCpuMode / modelTier / scriptMode）
+    // 10. ocr.recognizeImageFile -> P4 WorkerMode::Ocr / VLM / WinRT (engine="windows") 全参数透传
     let reg_rec = root.registry();
     let br_rec = root.bridge();
     let dir_rec = data_dir.clone();
     let cfg_rec = root.config();
+    let comp_rec = root.compliance();
     root.register_host_fn("ocr.recognizeImageFile", move |req| {
         let raw = req
             .payload
@@ -539,12 +853,19 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::new("INVALID_PARAMS", "missing 'path'"))?;
         let p = probe_local_path_nonblocking(raw)?;
-        let model_dir = dir_rec.join("models").join("ocr").display().to_string();
+        let engine = req
+            .payload
+            .get("engine")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| cfg_rec.get_or("/ocr/engine", "auto".to_string()).to_ascii_lowercase());
         let language = req
             .payload
             .get("language")
             .cloned()
-            .unwrap_or_else(|| json!("auto"));
+            .unwrap_or_else(|| json!(cfg_rec.get_or("/ocr/language", "auto".to_string())));
         let compute_backend = req
             .payload
             .get("computeBackend")
@@ -568,12 +889,49 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| cfg_rec.get_or("/ocr/scriptMode", "auto".to_string()));
+
+        if engine != "windows"
+            && (engine == "custom_vlm"
+                || (engine == "auto"
+                    && cfg_rec.get_or("/ocr/customVlmEnabled", false)
+                    && resolve_vlm_configured_flag(&cfg_rec)))
+        {
+            let mut vlm_payload = req.payload.clone();
+            if let Some(obj) = vlm_payload.as_object_mut() {
+                obj.insert("imagePath".to_string(), json!(p.display().to_string()));
+            }
+            let outcome = crate::translate_gateway::execute_vlm_recognize(
+                &cfg_rec,
+                Some(&comp_rec),
+                &vlm_payload,
+            );
+            if outcome.success {
+                let val = serde_json::to_value(&outcome)
+                    .map_err(|e| RpcError::new("SERIALIZE_FAILED", e.to_string()))?;
+                maybe_push_ocr_result_to_overlay(&reg_rec, &br_rec, &cfg_rec, &req.payload, &val);
+                return Ok(val);
+            }
+            if !outcome.fallback_recommended {
+                return serde_json::to_value(&outcome)
+                    .map_err(|e| RpcError::new("SERIALIZE_FAILED", e.to_string()));
+            }
+        }
+
+        let model_dir = if engine == "windows" {
+            dir_rec
+                .join("__winrt_only_no_models")
+                .display()
+                .to_string()
+        } else {
+            dir_rec.join("models").join("ocr").display().to_string()
+        };
         let res = dispatch_p4_worker_job(
             &reg_rec,
             &dir_rec,
             WorkerMode::Ocr,
             json!({
                 "imagePath": p.display().to_string(),
+                "engine": engine,
                 "language": language,
                 "modelDir": model_dir,
                 "computeBackend": compute_backend,
@@ -582,15 +940,16 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
                 "scriptMode": script_mode,
             }),
         );
-        maybe_push_ocr_result_to_overlay(&reg_rec, &br_rec, &req.payload, &res);
+        maybe_push_ocr_result_to_overlay(&reg_rec, &br_rec, &cfg_rec, &req.payload, &res);
         Ok(res)
     })?;
 
-    // 10b. ocr.recognizeRegion -> 支持路径/Base64 + 可选 rect 裁切，经 P4 WorkerMode::Ocr 识别并可回推 OCR 结果窗
+    // 10b. ocr.recognizeRegion -> 支持路径/Base64 + 可选 rect 裁切，经 VLM/WinRT/P4 WorkerMode::Ocr 识别并可回推 OCR 结果窗
     let reg_rgn = root.registry();
     let br_rgn = root.bridge();
     let dir_rgn = data_dir.clone();
     let cfg_rgn = root.config();
+    let comp_rgn = root.compliance();
     root.register_host_fn("ocr.recognizeRegion", move |req| {
         let mut temp_file_to_clean: Option<PathBuf> = None;
         let image_path: PathBuf = if let Some(b64_raw) =
@@ -639,12 +998,19 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             ));
         };
 
-        let model_dir = dir_rgn.join("models").join("ocr").display().to_string();
+        let engine = req
+            .payload
+            .get("engine")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| cfg_rgn.get_or("/ocr/engine", "auto".to_string()).to_ascii_lowercase());
         let language = req
             .payload
             .get("language")
             .cloned()
-            .unwrap_or_else(|| json!("auto"));
+            .unwrap_or_else(|| json!(cfg_rgn.get_or("/ocr/language", "auto".to_string())));
         let compute_backend = req
             .payload
             .get("computeBackend")
@@ -668,12 +1034,55 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| cfg_rgn.get_or("/ocr/scriptMode", "auto".to_string()));
+
+        if engine != "windows"
+            && (engine == "custom_vlm"
+                || (engine == "auto"
+                    && cfg_rgn.get_or("/ocr/customVlmEnabled", false)
+                    && resolve_vlm_configured_flag(&cfg_rgn)))
+        {
+            let mut vlm_payload = req.payload.clone();
+            if let Some(obj) = vlm_payload.as_object_mut() {
+                obj.insert("imagePath".to_string(), json!(image_path.display().to_string()));
+            }
+            let outcome = crate::translate_gateway::execute_vlm_recognize(
+                &cfg_rgn,
+                Some(&comp_rgn),
+                &vlm_payload,
+            );
+            if outcome.success {
+                if let Some(tmp) = temp_file_to_clean {
+                    let _ = std::fs::remove_file(tmp);
+                }
+                let val = serde_json::to_value(&outcome)
+                    .map_err(|e| RpcError::new("SERIALIZE_FAILED", e.to_string()))?;
+                maybe_push_ocr_result_to_overlay(&reg_rgn, &br_rgn, &cfg_rgn, &req.payload, &val);
+                return Ok(val);
+            }
+            if !outcome.fallback_recommended {
+                if let Some(tmp) = temp_file_to_clean {
+                    let _ = std::fs::remove_file(tmp);
+                }
+                return serde_json::to_value(&outcome)
+                    .map_err(|e| RpcError::new("SERIALIZE_FAILED", e.to_string()));
+            }
+        }
+
+        let model_dir = if engine == "windows" {
+            dir_rgn
+                .join("__winrt_only_no_models")
+                .display()
+                .to_string()
+        } else {
+            dir_rgn.join("models").join("ocr").display().to_string()
+        };
         let res = dispatch_p4_worker_job(
             &reg_rgn,
             &dir_rgn,
             WorkerMode::Ocr,
             json!({
                 "imagePath": image_path.display().to_string(),
+                "engine": engine,
                 "language": language,
                 "modelDir": model_dir,
                 "computeBackend": compute_backend,
@@ -685,7 +1094,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         if let Some(tmp) = temp_file_to_clean {
             let _ = std::fs::remove_file(tmp);
         }
-        maybe_push_ocr_result_to_overlay(&reg_rgn, &br_rgn, &req.payload, &res);
+        maybe_push_ocr_result_to_overlay(&reg_rgn, &br_rgn, &cfg_rgn, &req.payload, &res);
         Ok(res)
     })?;
 
@@ -709,7 +1118,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         if outcome.success {
             let val = serde_json::to_value(&outcome)
                 .map_err(|e| RpcError::new("SERIALIZE_FAILED", e.to_string()))?;
-            maybe_push_ocr_result_to_overlay(&reg_vlm, &br_vlm, &req.payload, &val);
+            maybe_push_ocr_result_to_overlay(&reg_vlm, &br_vlm, &cfg_vlm, &req.payload, &val);
             return Ok(val);
         }
         if matches!(
@@ -721,12 +1130,31 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         }
 
         if outcome.fallback_recommended || explicit_fallback {
+            let engine = req
+                .payload
+                .get("engine")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| {
+                    cfg_vlm
+                        .get_or("/ocr/engine", "auto".to_string())
+                        .to_ascii_lowercase()
+                });
             let language = req
                 .payload
                 .get("language")
                 .cloned()
-                .unwrap_or_else(|| json!("auto"));
-            let model_dir = dir_vlm.join("models").join("ocr").display().to_string();
+                .unwrap_or_else(|| json!(cfg_vlm.get_or("/ocr/language", "auto".to_string())));
+            let model_dir = if engine == "windows" {
+                dir_vlm
+                    .join("__winrt_only_no_models")
+                    .display()
+                    .to_string()
+            } else {
+                dir_vlm.join("models").join("ocr").display().to_string()
+            };
             let compute_backend = cfg_vlm.get_or("/ocr/computeBackend", "auto".to_string());
             let safe_cpu_mode = cfg_vlm.get_or("/ocr/safeCpuMode", false);
             let model_tier = cfg_vlm.get_or("/ocr/modelTier", "mobile".to_string());
@@ -746,6 +1174,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
                     WorkerMode::Ocr,
                     json!({
                         "imagePath": p.display().to_string(),
+                        "engine": engine,
                         "language": language,
                         "modelDir": model_dir,
                         "computeBackend": compute_backend,
@@ -759,7 +1188,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
                     obj.insert("fallbackReason".to_string(), json!(outcome.error_detail));
                     obj.insert("vlmErrorCode".to_string(), json!(outcome.error_code));
                 }
-                maybe_push_ocr_result_to_overlay(&reg_vlm, &br_vlm, &req.payload, &local);
+                maybe_push_ocr_result_to_overlay(&reg_vlm, &br_vlm, &cfg_vlm, &req.payload, &local);
                 return Ok(local);
             }
             if let Some(b64_raw) = req.payload.get("imageBase64").and_then(Value::as_str)
@@ -776,6 +1205,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
                         WorkerMode::Ocr,
                         json!({
                             "imagePath": tmp_path.display().to_string(),
+                            "engine": engine,
                             "language": language,
                             "modelDir": model_dir,
                             "computeBackend": compute_backend,
@@ -790,7 +1220,7 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
                         obj.insert("fallbackReason".to_string(), json!(outcome.error_detail));
                         obj.insert("vlmErrorCode".to_string(), json!(outcome.error_code));
                     }
-                    maybe_push_ocr_result_to_overlay(&reg_vlm, &br_vlm, &req.payload, &local);
+                    maybe_push_ocr_result_to_overlay(&reg_vlm, &br_vlm, &cfg_vlm, &req.payload, &local);
                     return Ok(local);
                 }
             }
@@ -932,6 +1362,63 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
         Ok(json!({ "ok": true, "dismissed": dismissed }))
     })?;
 
+    // 19. ocr.resultReady -> 处理/转发 OCR 结果就绪信号至 P3 OverlayHost（按 /ocr/copyResult 自动复制）
+    let reg_rr = root.registry();
+    let br_rr = root.bridge();
+    let cfg_rr = root.config();
+    root.register_host_fn("ocr.resultReady", move |req| {
+        let mut out = req.payload.clone();
+        let copy_result = req
+            .payload
+            .get("copyResult")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| cfg_rr.get_or("/ocr/copyResult", true));
+        let text = req
+            .payload
+            .get("mergedText")
+            .or_else(|| req.payload.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut copied = false;
+        if copy_result
+            && !text.is_empty()
+            && !req
+                .payload
+                .get("dryRunForTest")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            copied = copy_unicode_text_safely(text).is_ok();
+        }
+        if let Some(obj) = out.as_object_mut() {
+            obj.entry("copyResult".to_string())
+                .or_insert_with(|| json!(copy_result));
+            obj.entry("capturePresentation".to_string()).or_insert_with(|| {
+                json!(cfg_rr.get_or("/ocr/capturePresentation", "workbench".to_string()))
+            });
+            if let Some(style) = cfg_rr.get_value("/ocr/inPlaceCanvasStyle") {
+                obj.entry("inPlaceCanvasStyle".to_string())
+                    .or_insert(style);
+            }
+        }
+        let notify = notify_resident(
+            &reg_rr,
+            &br_rr,
+            ResidentRole::OverlayHost,
+            "ocr",
+            "resultReady",
+            out,
+            true,
+            false,
+        );
+        Ok(json!({
+            "success": true,
+            "ok": true,
+            "copied": copied,
+            "notify": notify,
+        }))
+    })?;
+
     Ok(())
 }
 
@@ -963,4 +1450,126 @@ fn decode_base64_image_bytes(raw: &str) -> Option<Vec<u8>> {
         }
     }
     if out.is_empty() { None } else { Some(out) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_ocr_download_validator_blocks_custom_url_and_sha256() {
+        let err_url = validate_production_ocr_download_payload(&json!({
+            "tier": "mobile",
+            "url": "https://attacker.example/evil.onnx",
+        }))
+        .unwrap_err();
+        assert_eq!(err_url.code, "E_FORBIDDEN_CUSTOM_OCR_URL");
+
+        let err_sha = validate_production_ocr_download_payload(&json!({
+            "tier": "runtime",
+            "sha256": "0123456789abcdef",
+        }))
+        .unwrap_err();
+        assert_eq!(err_sha.code, "E_FORBIDDEN_CUSTOM_OCR_URL");
+
+        let err_non_str = validate_production_ocr_download_payload(&json!({
+            "packId": "korean",
+            "url": 123,
+        }))
+        .unwrap_err();
+        assert_eq!(err_non_str.code, "E_FORBIDDEN_CUSTOM_OCR_URL");
+
+        assert!(validate_production_ocr_download_payload(&json!({ "tier": "mobile" })).is_ok());
+        assert!(validate_production_ocr_download_payload(&json!({ "tier": "server" })).is_ok());
+        assert!(validate_production_ocr_download_payload(&json!({ "tier": "runtime" })).is_ok());
+        assert!(validate_production_ocr_download_payload(&json!({ "packId": "korean", "url": "" })).is_ok());
+        assert!(validate_production_ocr_download_payload(&json!({ "tier": "mobile", "sha256": null })).is_ok());
+    }
+
+    #[test]
+    fn ocr_settings_dpapi_encrypts_vlm_key_migrates_legacy_and_clears_ciphertext() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!("t3k_ocr_dpapi_{nanos}"));
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let cfg = ConfigStore::new();
+        let sync = ConfigDomainSyncBridge::new();
+        let comp = ComplianceGuard::open(None, true);
+
+        // 1. Update with plaintext customVlmApiKey -> stored only in DPAPI customVlmApiKeyEnc, never in customVlmApiKey
+        let upd = handle_ocr_update_settings(
+            &comp,
+            &cfg,
+            &sync,
+            &json!({
+                "engine": "windows",
+                "customVlmEnabled": true,
+                "customVlmBaseUrl": "https://api.openai.com/v1",
+                "customVlmModel": "gpt-4o-mini",
+                "customVlmApiKey": "sk-secret-vlm-987654",
+                "modelTier": "server",
+                "scriptMode": "korean",
+                "computeBackend": "cpu",
+                "safeCpuMode": true,
+                "language": "ko"
+            }),
+            &data_dir,
+        )
+        .unwrap();
+
+        assert!(cfg.get_value("/ocr/customVlmApiKey").is_none());
+        let stored_enc = cfg.get_or("/ocr/customVlmApiKeyEnc", String::new());
+        assert!(stored_enc.starts_with("dpapi:"));
+        assert!(!stored_enc.contains("sk-secret-vlm-987654"));
+
+        assert_eq!(upd["hasCustomVlmApiKey"], json!(true));
+        assert_eq!(upd["customVlmApiKeyMasked"], json!("sk-s****7654"));
+        assert_eq!(upd["customVlmConfigured"], json!(true));
+        assert_eq!(upd["effectiveEngine"], json!("windows"));
+        assert!(upd.get("customVlmApiKey").is_none());
+        assert!(upd.get("customVlmApiKeyEnc").is_none());
+
+        // 2. Switching engine back to auto with VLM enabled & configured -> effectiveEngine = custom_vlm
+        let upd2 = handle_ocr_update_settings(
+            &comp,
+            &cfg,
+            &sync,
+            &json!({ "engine": "auto" }),
+            &data_dir,
+        )
+        .unwrap();
+        assert_eq!(upd2["effectiveEngine"], json!("custom_vlm"));
+        assert_eq!(upd2["hasCustomVlmApiKey"], json!(true));
+
+        // 3. clearCustomVlmApiKey deletes stored ciphertext
+        let cleared = handle_ocr_update_settings(
+            &comp,
+            &cfg,
+            &sync,
+            &json!({ "clearCustomVlmApiKey": true }),
+            &data_dir,
+        )
+        .unwrap();
+        assert!(cfg.get_value("/ocr/customVlmApiKeyEnc").is_none());
+        assert!(cfg.get_value("/ocr/customVlmApiKey").is_none());
+        assert_eq!(cleared["hasCustomVlmApiKey"], json!(false));
+        assert_eq!(cleared["customVlmApiKeyMasked"], json!(""));
+        assert_eq!(cleared["customVlmConfigured"], json!(false));
+        assert_eq!(cleared["effectiveEngine"], json!("windows"));
+
+        // 4. Legacy plaintext /ocr/customVlmApiKey is auto-migrated & encrypted on ocr.getSettings
+        cfg.set_value("/ocr/customVlmApiKey", json!("sk-legacy-plain-123456"))
+            .unwrap();
+        let migrated = handle_ocr_get_settings(&cfg, &data_dir);
+        assert!(cfg.get_value("/ocr/customVlmApiKey").is_none());
+        assert!(cfg.get_or("/ocr/customVlmApiKeyEnc", String::new()).starts_with("dpapi:"));
+        assert_eq!(migrated["hasCustomVlmApiKey"], json!(true));
+        assert_eq!(migrated["customVlmApiKeyMasked"], json!("sk-l****3456"));
+        assert!(migrated.get("customVlmApiKey").is_none());
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
 }

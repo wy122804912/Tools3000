@@ -631,16 +631,94 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     let cfg_apply = root.config();
     let coord_apply = root.coordinator();
     let comp_apply = root.compliance();
+    let sync_apply = root.domain_sync();
     root.register_host_fn("general.applyAutoThemeNow", move |req| {
         if let Err(err) = comp_apply.check_write_pointer("/general/theme") {
+            return Err(RpcError::new(err.error_code(), err.to_string()));
+        }
+        if let Err(err) = comp_apply.check_write_pointer(CFG_AUTO_THEME_ROOT) {
             return Err(RpcError::new(err.error_code(), err.to_string()));
         }
         let dry_run = req
             .payload
             .get("dryRun")
             .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || is_auto_theme_dry_run_env_enabled();
+        let confirm_system_registry = req
+            .payload
+            .get("confirmSystemRegistry")
+            .and_then(Value::as_bool)
             .unwrap_or(false);
+        let requested_scope = req
+            .payload
+            .get("scope")
+            .or_else(|| req.payload.get("autoThemeScope"))
+            .and_then(Value::as_str)
+            .and_then(AutoThemeScope::parse);
+
+        let prev = load_auto_theme_config(&cfg_apply);
+        let effective_scope = requested_scope.unwrap_or(prev.scope);
+        if effective_scope.writes_windows_registry()
+            && !prev.system_registry_confirmed
+            && !confirm_system_registry
+            && !dry_run
+        {
+            t3k_warn!(
+                "[WARN] AutoTheme applyNow 拦截未确认的系统注册表写入请求: scope={}",
+                effective_scope.as_str()
+            );
+            let dt = current_local_hms_and_date();
+            let eval = evaluate_auto_theme_schedule(&prev, &dt);
+            let snap = ApplyOutcome {
+                config: prev,
+                evaluation: eval,
+                probe: probe_windows_personalize_theme(),
+                has_pre_enable_snapshot: load_pre_enable_snapshot(&cfg_apply).valid,
+                deferred_by_fullscreen: false,
+                last_applied_dark: None,
+                applied: false,
+                changed: false,
+                dry_run,
+                system_registry_applied: false,
+            };
+            let mut out = build_state_json(&snap, false);
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("success".to_string(), json!(false));
+                obj.insert("requiresRegistryConfirmation".to_string(), json!(true));
+                obj.insert(
+                    "error".to_string(),
+                    json!("system_registry_confirmation_required"),
+                );
+                obj.insert("requestedScope".to_string(), json!(effective_scope.as_str()));
+            }
+            return Ok(out);
+        }
+
+        let mut cfg_touched = false;
+        if let Some(sc) = requested_scope {
+            let _ = cfg_apply.set_value("/general/autoTheme/scope", json!(sc.as_str()));
+            cfg_touched = true;
+        }
+        if confirm_system_registry {
+            if !dry_run && !load_pre_enable_snapshot(&cfg_apply).valid {
+                let snap = capture_current_theme_snapshot(&cfg_apply);
+                persist_pre_enable_snapshot(&cfg_apply, &snap);
+            }
+            let _ = cfg_apply.set_value("/general/autoTheme/systemRegistryConfirmed", json!(true));
+            cfg_touched = true;
+        }
+        if cfg_touched {
+            sync_apply.on_config_key_changed(CFG_AUTO_THEME_ROOT);
+        }
+
         let res = evaluate_and_apply(&cfg_apply, &coord_apply, true, dry_run, false);
+        if !dry_run && (res.applied || cfg_touched) {
+            sync_apply.on_config_key_changed("/general/theme");
+            sync_apply.flush_pending();
+        } else if cfg_touched {
+            sync_apply.flush_pending();
+        }
         Ok(build_state_json(&res, true))
     })?;
 
@@ -982,4 +1060,61 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     })?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use t3k_extension_sdk::RpcRequest;
+
+    #[test]
+    fn apply_auto_theme_now_respects_scope_and_confirm_system_registry() {
+        let tmp = std::env::temp_dir().join(format!(
+            "t3k_autotheme_apply_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut ns = t3k_isolation::RuntimeNamespace::from_lookup(|_| None);
+        ns.prefix = format!("AutoThemeApplyTest_{}", std::process::id());
+        ns.allow_scm_service = false;
+        let root = crate::composition::HostCompositionRoot::bootstrap(
+            crate::composition::HostBootConfig::for_probe(ns, tmp.clone()),
+        )
+        .expect("bootstrap");
+
+        // 1. 请求写入注册表作用域但未确认且未设 dryRun，必须拦截并返回 requiresRegistryConfirmation
+        let blocked = root.dispatch_rpc(RpcRequest {
+            method: "general.applyAutoThemeNow".to_string(),
+            trace_id: "at-1".to_string(),
+            payload: json!({
+                "scope": "system_and_apps",
+                "confirmSystemRegistry": false,
+                "dryRun": false
+            }),
+        });
+        assert!(blocked.ok, "{blocked:?}");
+        let b_data = blocked.data.unwrap();
+        assert_eq!(b_data["success"], json!(false));
+        assert_eq!(b_data["requiresRegistryConfirmation"], json!(true));
+        assert_eq!(b_data["requestedScope"], json!("system_and_apps"));
+
+        // 2. 携带 confirmSystemRegistry: true + scope + dryRun 应写入并更新状态
+        let confirmed = root.dispatch_rpc(RpcRequest {
+            method: "general.applyAutoThemeNow".to_string(),
+            trace_id: "at-2".to_string(),
+            payload: json!({
+                "scope": "apps_only",
+                "confirmSystemRegistry": true,
+                "dryRun": true
+            }),
+        });
+        assert!(confirmed.ok, "{confirmed:?}");
+        let c_data = confirmed.data.unwrap();
+        assert_eq!(c_data["success"], json!(true));
+        assert_eq!(c_data["scope"], json!("apps_only"));
+        assert_eq!(c_data["systemRegistryConfirmed"], json!(true));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

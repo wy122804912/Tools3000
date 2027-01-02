@@ -12,12 +12,17 @@ use t3k_gesture::constants::{
     MOUSE_MOD_ALT, MOUSE_MOD_CTRL, MOUSE_MOD_SHIFT, MOUSE_MOD_WIN, REINJECT_CLICK_HOLD_MS,
 };
 use t3k_gesture::{
-    CloseTabFallbackPolicy, GestureBypassModifier, GestureHookFilter, GestureHookPointClass,
-    HookPlatformProbe, MouseEventType, ReinjectFailureGuard, ScreenEdgeZone, ScreenRect,
-    WindowScopeContext, is_gesture_exempt_interactive_class_name,
+    CloseTabFallbackPolicy, DoubleClickThreshold, EmptySpaceHitTarget, GestureBypassModifier,
+    GestureHookFilter, GestureHookPointClass, HookPlatformProbe, MouseEventType,
+    ReinjectFailureGuard, ScreenEdgeZone, ScreenRect, TrackPoint, WindowScopeContext,
+    is_desktop_candidate_window_chain, is_gesture_exempt_interactive_class_name,
     is_gesture_pass_through_class_name, is_productivity_toolkit_class_name,
     is_system_desktop_or_shell_class_name, is_system_transient_shell_menu_class_name,
-    is_taskbar_host_class_name, key_stroke_should_close_window_with_exe,
+    is_taskbar_candidate_window_chain, is_taskbar_host_class_name,
+    key_stroke_should_close_window_with_exe,
+};
+use t3k_system::game_policy::{
+    GameDetectionInput, GameMatchReason, RectPx as GameRectPx, evaluate_game_runtime_policy,
 };
 use t3k_hooks::constants::{TAG_INTERNAL_KB, TAG_INTERNAL_MOUSE};
 use t3k_logging::{t3k_error, t3k_warn};
@@ -25,7 +30,9 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT,
 use windows::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -39,12 +46,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, FindWindowExW, GA_ROOT, GA_ROOTOWNER,
-    GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetSystemMetrics, GetTopWindow, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    LSFW_UNLOCK, LockSetForegroundWindow, PostMessageW, SC_CLOSE, SM_SWAPBUTTON, SW_RESTORE,
-    SetForegroundWindow, ShowWindow, WM_CLOSE, WM_SYSCOMMAND, WS_CAPTION, WS_EX_LAYERED,
-    WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
+    GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetClipCursor,
+    GetCursorPos, GetForegroundWindow, GetParent, GetSystemMetrics, GetTopWindow, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, LSFW_UNLOCK, LockSetForegroundWindow, PostMessageW, SC_CLOSE,
+    SM_CXDOUBLECLK, SM_CXVIRTUALSCREEN, SM_CYDOUBLECLK, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_CLOSE,
+    WM_SYSCOMMAND, WS_CAPTION, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, s};
 
@@ -72,22 +80,84 @@ unsafe extern "system" {
     fn GetMonitorInfoW(hMonitor: *mut c_void, lpmi: *mut c_void) -> BOOL;
     fn ClientToScreen(hwnd: HWND, lp_point: *mut POINT) -> i32;
     fn GetAsyncKeyState(v_key: i32) -> i16;
+    fn GetDoubleClickTime() -> u32;
 }
 
-type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> u32;
+#[repr(C)]
+struct NtUnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
 
-fn resolve_get_dpi_for_window() -> Option<GetDpiForWindowFn> {
-    static FN_PTR: OnceLock<Option<GetDpiForWindowFn>> = OnceLock::new();
+#[repr(C)]
+struct SystemProcessIdInformation {
+    process_id: *mut c_void,
+    image_name: NtUnicodeString,
+}
+
+type NtQuerySystemInformationFn =
+    unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+
+const SYSTEM_PROCESS_ID_INFORMATION_CLASS: u32 = 88;
+
+/// 免进程句柄穿透内核反作弊（ACE/EAC/BE/Vanguard）查询进程映像路径（走已加载的 `ntdll.dll`，0 额外 DLL 预载）。
+fn query_process_image_path_via_ntdll(pid: u32) -> Option<String> {
+    static FN_PTR: OnceLock<Option<NtQuerySystemInformationFn>> = OnceLock::new();
+    let nt_query = (*FN_PTR.get_or_init(|| unsafe {
+        let dll = to_wide_null("ntdll.dll");
+        let hmod = GetModuleHandleW(PCWSTR(dll.as_ptr())).ok()?;
+        let proc = GetProcAddress(hmod, s!("NtQuerySystemInformation"))?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            NtQuerySystemInformationFn,
+        >(proc))
+    }))?;
+    let mut buf = [0u16; 512];
+    let mut info = SystemProcessIdInformation {
+        process_id: pid as usize as *mut c_void,
+        image_name: NtUnicodeString {
+            length: 0,
+            maximum_length: (buf.len() * std::mem::size_of::<u16>()) as u16,
+            buffer: buf.as_mut_ptr(),
+        },
+    };
+    let status = unsafe {
+        nt_query(
+            SYSTEM_PROCESS_ID_INFORMATION_CLASS,
+            (&mut info as *mut SystemProcessIdInformation).cast::<c_void>(),
+            std::mem::size_of::<SystemProcessIdInformation>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status < 0 || info.image_name.length == 0 {
+        return None;
+    }
+    let u16_len = (info.image_name.length as usize / 2).min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..u16_len]))
+}
+
+const MDT_EFFECTIVE_DPI: i32 = 0;
+
+type GetDpiForMonitorFn = unsafe extern "system" fn(*mut c_void, i32, *mut u32, *mut u32) -> i32;
+
+fn resolve_get_dpi_for_monitor() -> Option<GetDpiForMonitorFn> {
+    static FN_PTR: OnceLock<Option<GetDpiForMonitorFn>> = OnceLock::new();
     *FN_PTR.get_or_init(|| unsafe {
-        let user32: Vec<u16> = OsStr::new("user32.dll")
+        let shcore: Vec<u16> = OsStr::new("shcore.dll")
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let hmod = GetModuleHandleW(PCWSTR(user32.as_ptr())).ok()?;
-        let proc = GetProcAddress(hmod, s!("GetDpiForWindow"))?;
+        let hmod = LoadLibraryExW(
+            PCWSTR(shcore.as_ptr()),
+            None,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+        .ok()?;
+        let proc = GetProcAddress(hmod, s!("GetDpiForMonitor"))?;
         Some(std::mem::transmute::<
             unsafe extern "system" fn() -> isize,
-            GetDpiForWindowFn,
+            GetDpiForMonitorFn,
         >(proc))
     })
 }
@@ -123,7 +193,8 @@ pub(crate) fn get_window_title(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len as usize])
 }
 
-pub(crate) fn get_process_name_from_window(hwnd: HWND) -> String {
+/// 获取窗口所属进程完整映像路径（`OpenProcess` 被反作弊拒访时自动回退免句柄 `NtQuerySystemInformation`）。
+pub(crate) fn get_process_full_path_from_window(hwnd: HWND) -> String {
     if hwnd.0.is_null() {
         return String::new();
     }
@@ -134,22 +205,28 @@ pub(crate) fn get_process_name_from_window(hwnd: HWND) -> String {
     if pid == 0 {
         return String::new();
     }
-    let Ok(hproc) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+    if let Ok(hproc) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = unsafe {
+            QueryFullProcessImageNameW(hproc, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+        }
+        .is_ok();
+        unsafe {
+            let _ = CloseHandle(hproc);
+        }
+        if ok && len > 0 {
+            return String::from_utf16_lossy(&buf[..len as usize]);
+        }
+    }
+    query_process_image_path_via_ntdll(pid).unwrap_or_default()
+}
+
+pub(crate) fn get_process_name_from_window(hwnd: HWND) -> String {
+    let full = get_process_full_path_from_window(hwnd);
+    if full.is_empty() {
         return String::new();
-    };
-    let mut buf = [0u16; 260];
-    let mut len = buf.len() as u32;
-    let ok = unsafe {
-        QueryFullProcessImageNameW(hproc, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
     }
-    .is_ok();
-    unsafe {
-        let _ = CloseHandle(hproc);
-    }
-    if !ok || len == 0 {
-        return String::new();
-    }
-    let full = String::from_utf16_lossy(&buf[..len as usize]);
     full.rsplit(['\\', '/']).next().unwrap_or("").to_string()
 }
 
@@ -176,8 +253,8 @@ pub(crate) fn is_desktop_host_window(hwnd: HWND, cls: &str) -> bool {
     false
 }
 
-/// 检查是否存在全局模态交互浮层处于可见状态（截图 / 长截图 / 非穿透标注画板）。
-fn is_global_modal_overlay_visible() -> bool {
+/// 检查是否存在全局模态交互浮层处于可见状态（截图 / 长截图 / 非穿透标注画板 / 取窗器 / QuickLook）。
+pub(crate) fn is_global_modal_overlay_visible() -> bool {
     let check_cls = |name: &str, require_interactive: bool| -> bool {
         let wname = to_wide_null(name);
         let mut cur: Option<HWND> = None;
@@ -204,7 +281,12 @@ fn is_global_modal_overlay_visible() -> bool {
     };
     check_cls("Tools3000_CaptureOverlay", false)
         || check_cls("Tools3000_ScrollCaptureOverlay", false)
+        || check_cls("Tools3000_ScreenAnnotatorOverlay", true)
         || check_cls("Tools3000_ScreenAnnotatorCanvas", true)
+        || check_cls("Tools3000_ScreenWindowPicker", false)
+        || check_cls("Tools3000_QuickLookNativeHost", false)
+        || check_cls("Tools3000_QuickLookVideoHost", false)
+        || check_cls("Tools3000_QuickLookPreviewHost", false)
 }
 
 type DwmGetWindowAttributeFn =
@@ -393,21 +475,20 @@ pub(crate) fn classify_gesture_hook_point(x: i32, y: i32) -> GestureHookPointCla
     out
 }
 
-/// 探测指定物理坐标所在显示器的 DPI 缩放比例 (`1.0..=4.0`)。
+/// 探测指定物理坐标所在显示器的物理有效 DPI 缩放比例 (`1.0..=4.0`)。
+///
+/// 严禁使用 `GetDpiForWindow(WindowFromPoint)`：老旧 DPI-Unaware 窗口在 200% 副屏会欺骗返回 96 DPI。
 pub(crate) fn detect_dpi_scale_at_point(x: i32, y: i32) -> f64 {
-    if let Some(get_dpi) = resolve_get_dpi_for_window() {
-        let hit = unsafe { WindowFromPoint(POINT { x, y }) };
-        let root = if !hit.0.is_null() {
-            let r = unsafe { GetAncestor(hit, GA_ROOT) };
-            if !r.0.is_null() { r } else { hit }
-        } else {
-            unsafe { GetForegroundWindow() }
-        };
-        if !root.0.is_null() {
-            let dpi = unsafe { get_dpi(root) };
-            if dpi >= 96 {
-                return (f64::from(dpi) / 96.0).clamp(1.0, 4.0);
-            }
+    let hmon = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    if !hmon.is_null()
+        && let Some(get_dpi_for_mon) = resolve_get_dpi_for_monitor()
+    {
+        let mut dpi_x: u32 = 0;
+        let mut dpi_y: u32 = 0;
+        // dpi-ssot: 手势物理坐标跨屏缩放探测（规避 DPI-Unaware 窗口欺骗，直采物理显示器 EFFECTIVE_DPI）
+        let hr = unsafe { get_dpi_for_mon(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+        if hr >= 0 && dpi_x >= 96 {
+            return (f64::from(dpi_x) / 96.0).clamp(1.0, 4.0);
         }
     }
     1.0
@@ -446,48 +527,111 @@ pub(crate) fn detect_screen_edge_zone_at_point(x: i32, y: i32, tolerance_dp: i32
     ScreenEdgeZone::None
 }
 
-/// 探测窗口是否处于无标题栏铺满物理显示器的全屏独占状态（排除生产力工具包如浏览器/IDE/Qt）。
-pub(crate) fn is_window_fullscreen_game_or_exclusive(hwnd: HWND, cls: &str) -> bool {
+/// 探测窗口是否属于全屏独占或游戏进程（1:1 复接 `t3k_system::game_policy` 四重正交策略 + 无边框铺满屏）：
+/// 1. 硬排除平台启动器/工具（Steam/Epic/WeGame）与系统桌面/任务栏；
+/// 2. 命中显式游戏进程名 / 游戏库目录 / 窗口化游戏专用类名 / `ClipCursor` 鼠标限位即判定为游戏（含窗口化经典与反作弊游戏）；
+/// 3. 否则对非生产力工具包窗检查是否无标题栏铺满所属物理显示器。
+pub(crate) fn is_window_fullscreen_game_or_exclusive(
+    hwnd: HWND,
+    cls: &str,
+    exe_full_path: &str,
+) -> bool {
     if hwnd.0.is_null() || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
         return false;
     }
-    if is_taskbar_host_class_name(cls)
-        || is_desktop_host_window(hwnd, cls)
-        || is_productivity_toolkit_class_name(cls)
-    {
+    if is_taskbar_host_class_name(cls) || is_desktop_host_window(hwnd, cls) {
         return false;
     }
+
+    let mut wrc = RECT::default();
+    let has_wrc = unsafe { GetWindowRect(hwnd, &mut wrc) }.is_ok();
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
     let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
     let is_popup_or_borderless = (style & WS_POPUP.0) != 0 || !has_caption;
-    if !is_popup_or_borderless {
-        return false;
+
+    let mut covers_monitor = false;
+    if has_wrc {
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if !hmon.is_null() {
+            let mut mi = MonitorInfoW {
+                cb_size: std::mem::size_of::<MonitorInfoW>() as u32,
+                rc_monitor: RECT::default(),
+                rc_work: RECT::default(),
+                dw_flags: 0,
+            };
+            if unsafe { GetMonitorInfoW(hmon, (&mut mi as *mut MonitorInfoW).cast()) }.as_bool() {
+                let mrc = mi.rc_monitor;
+                covers_monitor = wrc.left <= mrc.left + 1
+                    && wrc.top <= mrc.top + 1
+                    && wrc.right >= mrc.right - 1
+                    && wrc.bottom >= mrc.bottom - 1;
+            }
+        }
     }
-    let mut wrc = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut wrc) }.is_err() {
-        return false;
-    }
-    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    if hmon.is_null() {
-        return false;
-    }
-    let mut mi = MonitorInfoW {
-        cb_size: std::mem::size_of::<MonitorInfoW>() as u32,
-        rc_monitor: RECT::default(),
-        rc_work: RECT::default(),
-        dw_flags: 0,
+    let is_borderless_fullscreen = is_popup_or_borderless && covers_monitor;
+
+    // 仅在前台窗口与当前探测窗口一致时才采集 GetClipCursor，避免后台非活跃窗口误命中
+    let fg = unsafe { GetForegroundWindow() };
+    let clip_rect = if has_wrc && fg == hwnd {
+        let mut crc = RECT::default();
+        if unsafe { GetClipCursor(&mut crc) }.is_ok() {
+            Some(GameRectPx {
+                left: crc.left,
+                top: crc.top,
+                right: crc.right,
+                bottom: crc.bottom,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
     };
-    if !unsafe { GetMonitorInfoW(hmon, (&mut mi as *mut MonitorInfoW).cast()) }.as_bool() {
+    let vdesk = unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        (vw > 0 && vh > 0).then_some(GameRectPx {
+            left: vx,
+            top: vy,
+            right: vx + vw,
+            bottom: vy + vh,
+        })
+    };
+    let win_rect_px = has_wrc.then_some(GameRectPx {
+        left: wrc.left,
+        top: wrc.top,
+        right: wrc.right,
+        bottom: wrc.bottom,
+    });
+
+    let reason = evaluate_game_runtime_policy(&GameDetectionInput {
+        exe_path: exe_full_path,
+        window_class: cls,
+        loaded_modules: &[],
+        clip_rect,
+        virtual_desktop_rect: vdesk,
+        window_rect: win_rect_px,
+        is_d3d_exclusive_fullscreen: is_borderless_fullscreen,
+    });
+    match reason {
+        GameMatchReason::ExplicitProcessList
+        | GameMatchReason::GameLibraryPath
+        | GameMatchReason::DedicatedWindowClass
+        | GameMatchReason::DedicatedRuntimeModule
+        | GameMatchReason::ClipCursorConfined => return true,
+        GameMatchReason::ExcludedLauncherOrUtility => return false,
+        GameMatchReason::NotGame => {}
+    }
+
+    if is_productivity_toolkit_class_name(cls) {
         return false;
     }
-    let mrc = mi.rc_monitor;
-    wrc.left <= mrc.left + 1
-        && wrc.top <= mrc.top + 1
-        && wrc.right >= mrc.right - 1
-        && wrc.bottom >= mrc.bottom - 1
+    is_borderless_fullscreen
 }
 
-/// 探测目标窗口是否运行在比当前宿主更高的完整性级别（UIPI 盲区）。
+/// 探测目标窗口是否运行在比当前宿主更高的完整性级别（UIPI 盲区，含内核反作弊/PPL `ERROR_ACCESS_DENIED`）。
 ///
 /// 严禁在 `WH_MOUSE_LL` 按下回调里调用！仅在后台看门狗/上下文线程调用。
 pub(crate) fn is_window_higher_integrity(hwnd: HWND) -> bool {
@@ -501,9 +645,15 @@ pub(crate) fn is_window_higher_integrity(hwnd: HWND) -> bool {
     if pid == 0 || pid == std::process::id() {
         return false;
     }
-    // `QUERY_LIMITED` 成功但 `QUERY_INFORMATION` / `TOKEN_QUERY` 被拒视为目标完整性更高（见 docs/gesture-input.md）
-    let Ok(h_lim) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+    if is_current_process_elevated_cached() {
         return false;
+    }
+    // `QUERY_LIMITED` 返回 ERROR_ACCESS_DENIED(5) 多见于反作弊/PPL/高权限保护进程，按高完整性处理
+    let h_lim = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => h,
+        Err(err) => {
+            return err.code().0 as u32 == 0x8007_0005;
+        }
     };
     unsafe {
         let _ = CloseHandle(h_lim);
@@ -534,7 +684,150 @@ pub(crate) fn is_window_higher_integrity(hwnd: HWND) -> bool {
     unsafe {
         let _ = CloseHandle(h_tok);
     }
-    info_ok && elev.TokenIsElevated != 0 && !is_current_process_elevated_cached()
+    info_ok && elev.TokenIsElevated != 0
+}
+
+/// 同时检查前台窗口与当前物理光标下窗口是否处于高完整性 UIPI 盲区（1:1 对齐 `v1.7.25` `GestureEngine.cpp:3153`）。
+pub(crate) fn is_point_or_foreground_higher_integrity(pt: TrackPoint) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if !fg.0.is_null() && is_window_higher_integrity(fg) {
+        return true;
+    }
+    if let Some(under) = window_from_point_skipping_gesture_overlay(pt.x, pt.y)
+        && under != fg
+        && is_window_higher_integrity(under)
+    {
+        return true;
+    }
+    false
+}
+
+/// 读取系统真实双击时间与容差半径（`GetDoubleClickTime` + `SM_CXDOUBLECLK`/`SM_CYDOUBLECLK`）。
+pub(crate) fn query_system_double_click_threshold() -> DoubleClickThreshold {
+    let ms = unsafe { GetDoubleClickTime() };
+    let dx = unsafe { GetSystemMetrics(SM_CXDOUBLECLK) };
+    let dy = unsafe { GetSystemMetrics(SM_CYDOUBLECLK) };
+    DoubleClickThreshold {
+        max_interval_ms: if ms == 0 { 500 } else { i64::from(ms) },
+        max_delta_x: (dx / 2).max(4),
+        max_delta_y: (dy / 2).max(4),
+    }
+}
+
+/// Fail-Closed 探测物理坐标 `(x, y)` 是否命中桌面或任务栏空白处（供 `#499` `LDBL` 空白处双击预设调用）。
+///
+/// 仅依赖轻量 Win32 窗口父链与跨 PID 校验，绝不误触第三方任务栏嵌入控件（TrafficMonitor/EverythingToolbar）、
+/// 开始按钮、系统托盘图标、编辑框或上下文菜单。
+pub(crate) fn probe_empty_space_double_click_target(x: i32, y: i32) -> EmptySpaceHitTarget {
+    if is_global_modal_overlay_visible() {
+        return EmptySpaceHitTarget::None;
+    }
+    let pt = POINT { x, y };
+    let hit = unsafe { WindowFromPoint(pt) };
+    if hit.0.is_null() || !unsafe { IsWindow(Some(hit)) }.as_bool() {
+        return EmptySpaceHitTarget::None;
+    }
+    let hit_cls = get_window_class_name(hit);
+    if hit_cls.is_empty() || is_gesture_pass_through_class_name(&hit_cls) {
+        return EmptySpaceHitTarget::None;
+    }
+    let mut hit_pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hit, Some(&mut hit_pid));
+    }
+
+    let mut ancestors: Vec<String> = Vec::with_capacity(8);
+    let mut cur = hit;
+    let mut root = hit;
+    for _ in 0..16 {
+        let parent = unsafe { GetParent(cur) }.unwrap_or_default();
+        if parent.0.is_null() || parent == cur {
+            break;
+        }
+        ancestors.push(get_window_class_name(parent));
+        root = parent;
+        cur = parent;
+    }
+    let mut root_pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(root, Some(&mut root_pid));
+    }
+    let anc_refs: Vec<&str> = ancestors.iter().map(String::as_str).collect();
+    let root_cls = anc_refs.last().copied().unwrap_or(hit_cls.as_str());
+
+    if is_taskbar_candidate_window_chain(&hit_cls, &anc_refs, hit_pid, root_pid) {
+        // 仅允许直接命中任务栏容器壳本体或非按钮/非图标类子窗
+        if matches!(
+            hit_cls.as_str(),
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "ReBarWindow32" | "MSTaskSwWClass"
+        ) {
+            return EmptySpaceHitTarget::Taskbar;
+        }
+        return EmptySpaceHitTarget::None;
+    }
+
+    let root_has_def_view = is_desktop_host_window(root, root_cls);
+    if is_desktop_candidate_window_chain(&hit_cls, &anc_refs, root_has_def_view, hit_pid, root_pid)
+    {
+        // SysListView32 需通过 MSAA `AccessibleObjectFromPoint` (延迟加载 oleacc.dll) 排除桌面图标项，Fail-Closed 保底
+        if hit_cls == "SysListView32" {
+            if is_desktop_listview_empty_at_point(x, y) {
+                return EmptySpaceHitTarget::Desktop;
+            }
+            return EmptySpaceHitTarget::None;
+        }
+        return EmptySpaceHitTarget::Desktop;
+    }
+    EmptySpaceHitTarget::None
+}
+
+/// 惰性延迟加载 `oleacc.dll!AccessibleObjectFromPoint` 校验桌面 `SysListView32` 指定点是否为空白区（非图标）。
+/// 严禁在冷启加载 `oleacc.dll`；若探测不可用则按 Fail-Closed 返回 `false`（绝不误触桌面图标）。
+fn is_desktop_listview_empty_at_point(x: i32, y: i32) -> bool {
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::IAccessible;
+    type AccessibleObjectFromPointFn =
+        unsafe extern "system" fn(POINT, *mut *mut c_void, *mut VARIANT) -> i32;
+
+    static FN_PTR: OnceLock<Option<AccessibleObjectFromPointFn>> = OnceLock::new();
+    let Some(fn_ptr) = *FN_PTR.get_or_init(|| unsafe {
+        let dll = to_wide_null("oleacc.dll");
+        let hmod = LoadLibraryExW(
+            PCWSTR(dll.as_ptr()),
+            None,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+        .ok()?;
+        let proc = GetProcAddress(hmod, s!("AccessibleObjectFromPoint"))?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            AccessibleObjectFromPointFn,
+        >(proc))
+    }) else {
+        return false;
+    };
+
+    let mut acc_raw: *mut c_void = std::ptr::null_mut();
+    let mut var_child = VARIANT::default();
+    let hr = unsafe { fn_ptr(POINT { x, y }, &mut acc_raw, &mut var_child) };
+    if hr < 0 || acc_raw.is_null() {
+        return false;
+    }
+    let acc: IAccessible = unsafe { std::mem::transmute(acc_raw) };
+    let child_id = unsafe { var_child.Anonymous.Anonymous.Anonymous.lVal };
+    let is_child_self = child_id == 0; // CHILDID_SELF
+    let role_var = unsafe { acc.get_accRole(&var_child) }.ok();
+    let role = role_var
+        .as_ref()
+        .map(|v| unsafe { v.Anonymous.Anonymous.Anonymous.lVal })
+        .unwrap_or(0);
+    t3k_gesture::double_click::is_desktop_empty_space_msaa_hit(
+        &t3k_gesture::MsaaDesktopSnapshot {
+            query_succeeded: true,
+            is_child_self,
+            role,
+        },
+    )
 }
 
 fn is_current_process_elevated_cached() -> bool {
@@ -581,11 +874,16 @@ pub(crate) fn probe_window_scope_context(hwnd: HWND) -> (WindowScopeContext, Scr
         hwnd
     };
     let cls = get_window_class_name(target);
-    let exe = get_process_name_from_window(target);
+    let exe_full = get_process_full_path_from_window(target);
+    let exe = exe_full
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_string();
     let title = get_window_title(target);
     let is_tb = is_taskbar_host_class_name(&cls);
     let is_desk = is_desktop_host_window(target, &cls);
-    let is_fs_game = is_window_fullscreen_game_or_exclusive(target, &cls);
+    let is_fs_game = is_window_fullscreen_game_or_exclusive(target, &cls, &exe_full);
 
     let mut wrc = RECT::default();
     let win_rect = if unsafe { GetWindowRect(target, &mut wrc) }.is_ok() {
@@ -1195,5 +1493,17 @@ pub(crate) fn send_gesture_keystroke_to_window(
             sent,
             seq.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_dpi_scale_at_point_uses_monitor_effective_dpi_without_unaware_window_spoof() {
+        let scale = detect_dpi_scale_at_point(0, 0);
+        assert!((1.0..=4.0).contains(&scale));
+        assert!(resolve_get_dpi_for_monitor().is_some());
     }
 }

@@ -8,28 +8,40 @@
 //! - 桌面底图采样强制执行 `WDA_EXCLUDEFROMCAPTURE` + 抓图前隐藏自身覆盖窗，保证 0 递归自拍；
 //! - 导出纯函数 `render_cinemazoom_scene_d2d` & `render_cinemazoom_badge_d2d` 供实机与 `--snapshot-phase4` 共享。
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use t3k_graphics::{
     FloatingOverlayStyle, GlassBackdropContext, ImageBuf, PixelFormat, RectF, RectI, ThemePalette,
     VectorIconId,
 };
 use t3k_logging::{t3k_info, t3k_warn};
-use t3k_overlays::{CinemaZoomInputPolicy, CinemaZoomInputTrack, MagnificationApi};
-use windows::Win32::Foundation::{HWND, RECT};
+use t3k_overlays::{
+    CinemaZoomConfig, CinemaZoomEngine, CinemaZoomInputPolicy, CinemaZoomInputTrack,
+    CinemaZoomPhase, MagnificationApi,
+};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, ID2D1Bitmap, ID2D1RenderTarget,
 };
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::System::Diagnostics::Debug::{
     EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, LPTOP_LEVEL_EXCEPTION_FILTER,
     SetUnhandledExceptionFilter,
 };
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsWindow, IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow,
+    GetCursorPos, GetSystemMetrics, IsWindow, IsWindowVisible, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
+    SW_SHOWNOACTIVATE, ShowWindow,
 };
 use windows::core::BOOL;
 
@@ -330,6 +342,413 @@ impl Drop for MagnificationSession {
     }
 }
 
+/// 实时查询主屏宽高与多屏虚拟桌面包围盒（1:1 对齐 `v1.7.25:CinemaZoomEngine.cpp:getPrimaryAndVirtualBounds`）。
+#[inline]
+fn query_primary_and_virtual_bounds() -> (i32, i32, RectI) {
+    let pw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1);
+    let ph = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1);
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(pw);
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(ph);
+    (pw, ph, RectI::from_xywh(vx, vy, vw, vh))
+}
+
+struct CinemaZoomWorkerCtrl {
+    engine: CinemaZoomEngine,
+    reduced_motion: bool,
+    immediate_reset: bool,
+    cursor_moved_wake: bool,
+}
+
+struct CinemaZoomWorkerShared {
+    ctrl: Mutex<CinemaZoomWorkerCtrl>,
+    cv: Condvar,
+    viewport: Mutex<Option<RectI>>,
+    running: AtomicBool,
+    mag_ready: AtomicBool,
+    settled: AtomicBool,
+    needs_virtual_cursor: AtomicBool,
+    session_ended: AtomicBool,
+    /// `f32::to_bits` 原子快照，主线程 1ns 无锁读取最新缩放倍率。
+    visible_zoom_bits: AtomicU32,
+    /// 每次 `MagSetFullscreenTransform` 或虚拟光标状态更新递增，驱动主线程按需重绘。
+    transform_seq: AtomicU64,
+}
+
+/// 独立高优 VSync (`DwmFlush`) 电影运镜工作器（1:1 复刻 `v1.7.25` `CinemaZoomEngine::workerLoop`）。
+///
+/// 核心收益：
+/// 1. 运镜物理弹簧 + `GetCursorPos` + `MagSetFullscreenTransform` 严格在独立高优线程上由
+///    `DwmFlush()` 逐帧锁相（60/120/144/240Hz 零拍频微卡顿），彻底与 P3 主线程 UI 重绘解耦；
+/// 2. 静止稳态自动切入 `Condvar::wait_timeout(16ms/33ms)` 极低功耗等待，光标移动/滚轮/退场 0ms 瞬醒；
+/// 3. 退场与 `Drop` 100% 确定性归零 `1.0x` 并恢复硬件系统光标。
+pub struct CinemaZoomWorker {
+    shared: Arc<CinemaZoomWorkerShared>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Default for CinemaZoomWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CinemaZoomWorker {
+    pub fn new() -> Self {
+        Self {
+            shared: Arc::new(CinemaZoomWorkerShared {
+                ctrl: Mutex::new(CinemaZoomWorkerCtrl {
+                    engine: CinemaZoomEngine::new(),
+                    reduced_motion: false,
+                    immediate_reset: false,
+                    cursor_moved_wake: false,
+                }),
+                cv: Condvar::new(),
+                viewport: Mutex::new(None),
+                running: AtomicBool::new(false),
+                mag_ready: AtomicBool::new(false),
+                settled: AtomicBool::new(false),
+                needs_virtual_cursor: AtomicBool::new(false),
+                session_ended: AtomicBool::new(false),
+                visible_zoom_bits: AtomicU32::new(1.0f32.to_bits()),
+                transform_seq: AtomicU64::new(0),
+            }),
+            handle: None,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.shared.running.load(Ordering::Acquire)
+    }
+
+    pub fn is_hardware_ready(&self) -> bool {
+        self.shared.running.load(Ordering::Acquire) && self.shared.mag_ready.load(Ordering::Acquire)
+    }
+
+    pub fn needs_virtual_cursor(&self) -> bool {
+        self.shared.running.load(Ordering::Acquire)
+            && self.shared.needs_virtual_cursor.load(Ordering::Acquire)
+    }
+
+    pub fn current_visible_zoom(&self) -> f32 {
+        let z = f32::from_bits(self.shared.visible_zoom_bits.load(Ordering::Acquire));
+        if z.is_finite() && z >= 1.0 { z } else { 1.0 }
+    }
+
+    pub fn visible_viewport(&self) -> Option<RectI> {
+        *self.shared.viewport.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn transform_seq(&self) -> u64 {
+        self.shared.transform_seq.load(Ordering::Acquire)
+    }
+
+    pub fn take_session_ended(&self) -> bool {
+        self.shared.session_ended.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn phase(&self) -> CinemaZoomPhase {
+        self.shared
+            .ctrl
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .engine
+            .phase()
+    }
+
+    /// 启动或续用独立 VSync 运镜线程；返回 `true` 表示硬件 `Magnification` 会话初始化成功。
+    pub fn start_or_activate(
+        &mut self,
+        anchor_pt: (i32, i32),
+        config: CinemaZoomConfig,
+        reduced_motion: bool,
+    ) -> bool {
+        if self.shared.running.load(Ordering::Acquire) {
+            if let Ok(mut c) = self.shared.ctrl.lock() {
+                c.reduced_motion = reduced_motion;
+                c.immediate_reset = false;
+                c.cursor_moved_wake = true;
+                c.engine.activate(anchor_pt, config);
+            }
+            self.shared.session_ended.store(false, Ordering::Release);
+            self.shared.cv.notify_all();
+            return self.shared.mag_ready.load(Ordering::Acquire);
+        }
+
+        // 先回收可能已自然结束但尚未 join 的旧线程句柄
+        if let Some(old) = self.handle.take() {
+            let _ = old.join();
+        }
+
+        {
+            let mut c = self.shared.ctrl.lock().unwrap_or_else(|p| p.into_inner());
+            c.engine = CinemaZoomEngine::new();
+            c.engine.activate(anchor_pt, config);
+            c.reduced_motion = reduced_motion;
+            c.immediate_reset = false;
+            c.cursor_moved_wake = true;
+        }
+        *self.shared.viewport.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.shared.mag_ready.store(false, Ordering::Release);
+        self.shared.settled.store(false, Ordering::Release);
+        self.shared.needs_virtual_cursor.store(false, Ordering::Release);
+        self.shared.session_ended.store(false, Ordering::Release);
+        self.shared.visible_zoom_bits.store(1.0f32.to_bits(), Ordering::Release);
+        self.shared.running.store(true, Ordering::Release);
+
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let shared = Arc::clone(&self.shared);
+        let Ok(handle) = thread::Builder::new()
+            .name("t3k-cinema-zoom-vsync".to_string())
+            .spawn(move || Self::worker_loop(shared, anchor_pt, init_tx))
+        else {
+            self.shared.running.store(false, Ordering::Release);
+            return false;
+        };
+        self.handle = Some(handle);
+
+        let mag_ok = init_rx
+            .recv_timeout(Duration::from_millis(1200))
+            .unwrap_or(false);
+        if !mag_ok {
+            self.stop_immediate();
+        }
+        mag_ok
+    }
+
+    pub fn request_zoom_out(&self) {
+        if !self.shared.running.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut c) = self.shared.ctrl.lock() {
+            c.engine.dismiss(false);
+        }
+        self.shared.cv.notify_all();
+    }
+
+    pub fn adjust_zoom_by_wheel(&self, wheel_delta: i32) -> f32 {
+        let mut next = 2.0;
+        if let Ok(mut c) = self.shared.ctrl.lock() {
+            c.engine.adjust_zoom_by_wheel(wheel_delta);
+            next = c.engine.current_target_zoom();
+        }
+        self.shared.cv.notify_all();
+        next
+    }
+
+    pub fn reset_zoom_to_configured(&self) -> f32 {
+        let mut next = 2.0;
+        if let Ok(mut c) = self.shared.ctrl.lock() {
+            c.engine.reset_zoom_to_configured();
+            next = c.engine.configured_target_zoom();
+        }
+        self.shared.cv.notify_all();
+        next
+    }
+
+    pub fn update_config(&self, config: CinemaZoomConfig, reduced_motion: bool) {
+        if let Ok(mut c) = self.shared.ctrl.lock() {
+            c.reduced_motion = reduced_motion;
+            c.engine.update_config(config);
+        }
+        self.shared.cv.notify_all();
+    }
+
+    pub fn set_follow_cursor_paused(&self, paused: bool) {
+        if let Ok(mut c) = self.shared.ctrl.lock() {
+            let prev = c.engine.is_follow_cursor_paused();
+            c.engine.set_follow_cursor_paused(paused);
+            if prev && !paused {
+                c.cursor_moved_wake = true;
+            }
+        }
+        if !paused {
+            self.shared.cv.notify_all();
+        }
+    }
+
+    pub fn notify_cursor_moved(&self) {
+        if !self.shared.running.load(Ordering::Relaxed) {
+            return;
+        }
+        if self.shared.settled.load(Ordering::Acquire) {
+            if let Ok(mut c) = self.shared.ctrl.try_lock() {
+                if !c.engine.is_follow_cursor_paused() {
+                    c.cursor_moved_wake = true;
+                    self.shared.cv.notify_one();
+                }
+            } else {
+                self.shared.cv.notify_one();
+            }
+        }
+    }
+
+    /// 立即中止运镜线程并同步等待 `Magnification` 复位 1.0x 与硬件光标恢复。
+    pub fn stop_immediate(&mut self) {
+        if let Ok(mut c) = self.shared.ctrl.lock() {
+            c.immediate_reset = true;
+            c.engine.dismiss(true);
+        }
+        self.shared.cv.notify_all();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        self.shared.running.store(false, Ordering::Release);
+        self.shared.mag_ready.store(false, Ordering::Release);
+        self.shared.settled.store(false, Ordering::Release);
+        self.shared.needs_virtual_cursor.store(false, Ordering::Release);
+        self.shared.visible_zoom_bits.store(1.0f32.to_bits(), Ordering::Release);
+        *self.shared.viewport.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    fn worker_loop(
+        shared: Arc<CinemaZoomWorkerShared>,
+        anchor_pt: (i32, i32),
+        init_tx: std::sync::mpsc::SyncSender<bool>,
+    ) {
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+        let mut mag = MagnificationSession::new();
+        let mag_ok = mag.begin_session();
+        shared.mag_ready.store(mag_ok, Ordering::Release);
+        let _ = init_tx.send(mag_ok);
+        if !mag_ok {
+            shared.running.store(false, Ordering::Release);
+            shared.session_ended.store(true, Ordering::Release);
+            crate::ipc_dispatch::wake_main_ui_thread();
+            return;
+        }
+
+        let mut last_applied_zoom: f32 = 1.0;
+        let mut last_applied_x: i32 = i32::MIN;
+        let mut last_applied_y: i32 = i32::MIN;
+        let mut last_cursor_pt = anchor_pt;
+        let mut last_frame = Instant::now();
+
+        loop {
+            let now = Instant::now();
+            let raw_dt = now.duration_since(last_frame).as_secs_f64();
+            last_frame = now;
+            let dt_sec = if raw_dt.is_finite() && raw_dt > 0.0 {
+                raw_dt
+            } else {
+                1.0 / 60.0
+            };
+
+            let (pw, ph, virt_bounds) = query_primary_and_virtual_bounds();
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                last_cursor_pt = (pt.x, pt.y);
+            }
+
+            let (step_out, is_settled, follow_cursor, immediate) = {
+                let mut c = shared.ctrl.lock().unwrap_or_else(|p| p.into_inner());
+                if c.immediate_reset {
+                    (None, false, false, true)
+                } else {
+                    let rm = c.reduced_motion;
+                    let step = c
+                        .engine
+                        .step_frame(dt_sec, last_cursor_pt, pw, ph, virt_bounds, rm);
+                    let settled = c.engine.is_settled();
+                    let paused = c.engine.is_follow_cursor_paused();
+                    (step, settled, !paused, false)
+                }
+            };
+
+            if immediate {
+                break;
+            }
+            let Some((origin, cur_z)) = step_out else {
+                // ZoomingOut 平滑归零 1.0x
+                break;
+            };
+
+            let changed = (cur_z - last_applied_zoom).abs() >= 0.0005
+                || origin.x != last_applied_x
+                || origin.y != last_applied_y;
+            if changed {
+                let prev_vc = mag.needs_virtual_cursor();
+                let track = mag.apply_transform(cur_z, origin.x, origin.y, pw, ph);
+                last_applied_zoom = cur_z;
+                last_applied_x = origin.x;
+                last_applied_y = origin.y;
+
+                shared
+                    .visible_zoom_bits
+                    .store(cur_z.to_bits(), Ordering::Release);
+                let vp = CinemaZoomEngine::compute_zoom_visible_viewport_rect(
+                    origin.x, origin.y, cur_z, pw, ph,
+                );
+                *shared.viewport.lock().unwrap_or_else(|p| p.into_inner()) =
+                    (cur_z > 1.01).then_some(vp);
+                let now_vc = mag.needs_virtual_cursor();
+                shared.needs_virtual_cursor.store(now_vc, Ordering::Release);
+                if let Ok(mut c) = shared.ctrl.try_lock() {
+                    c.engine.update_input_track(t3k_overlays::InputTrackDecision {
+                        track,
+                        should_try_native_input_transform: false,
+                        should_hide_system_cursor: now_vc,
+                    });
+                }
+                if now_vc || prev_vc != now_vc {
+                    shared.transform_seq.fetch_add(1, Ordering::AcqRel);
+                    crate::ipc_dispatch::wake_main_ui_thread();
+                }
+            }
+
+            if is_settled {
+                shared.settled.store(true, Ordering::Release);
+                let wait_dur = Duration::from_millis(if follow_cursor { 16 } else { 33 });
+                let c = shared.ctrl.lock().unwrap_or_else(|p| p.into_inner());
+                let (mut guard, _) = shared
+                    .cv
+                    .wait_timeout_while(c, wait_dur, |st| {
+                        !st.immediate_reset
+                            && !st.cursor_moved_wake
+                            && st.engine.phase() == CinemaZoomPhase::Active
+                    })
+                    .unwrap_or_else(|p| p.into_inner());
+                guard.cursor_moved_wake = false;
+                drop(guard);
+                shared.settled.store(false, Ordering::Release);
+            } else {
+                shared.settled.store(false, Ordering::Release);
+                let flush_t0 = Instant::now();
+                let hr = unsafe { DwmFlush() };
+                if hr.is_err() || flush_t0.elapsed() < Duration::from_micros(2000) {
+                    // RDP / Server 2016 DwmFlush 瞬时返回兜底，防空转
+                    thread::sleep(Duration::from_millis(8));
+                }
+            }
+        }
+
+        // 铁甲收尾：先恢复硬件系统光标与 1.0x，再通知主线程清理伴随光环与激光笔
+        let _ = mag.end_session();
+        *shared.viewport.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        shared.needs_virtual_cursor.store(false, Ordering::Release);
+        shared
+            .visible_zoom_bits
+            .store(1.0f32.to_bits(), Ordering::Release);
+        shared.settled.store(false, Ordering::Release);
+        shared.mag_ready.store(false, Ordering::Release);
+        shared.running.store(false, Ordering::Release);
+        shared.session_ended.store(true, Ordering::Release);
+        shared.transform_seq.fetch_add(1, Ordering::AcqRel);
+        crate::ipc_dispatch::wake_main_ui_thread();
+    }
+}
+
+impl Drop for CinemaZoomWorker {
+    fn drop(&mut self) {
+        if self.handle.is_some() || self.shared.running.load(Ordering::Acquire) {
+            self.stop_immediate();
+        }
+    }
+}
+
 /// 零自拍桌面采样：抓图前对浮层窗强制置 `WDA_EXCLUDEFROMCAPTURE` 并临时隐藏，抓完即刻恢复。
 pub fn capture_desktop_excluding_overlays(
     bounds: RectI,
@@ -563,3 +982,85 @@ pub fn render_cinemazoom_badge_d2d(
         i18n,
     );
 }
+
+impl super::SpotlightZoomHostOverlay {
+    /// `P0-A3`: 按当前配置 `/spotlight/doubleCtrlMode` 预览或平滑切换形态（绝不误 toggle 关掉预览）。
+    pub fn show_by_configured_mode(&mut self, cursor_pt: (i32, i32)) -> Result<(), String> {
+        self.cursor_pt = cursor_pt;
+        self.smooth_cursor = (cursor_pt.0 as f32, cursor_pt.1 as f32);
+        match self.mode {
+            CinemaZoomMode::Spotlight => {
+                if self.cinema_zoom_active {
+                    self.zoom_worker.stop_immediate();
+                    let _ = self.mag_session.end_session();
+                    self.cinema_zoom.dismiss(true);
+                    self.cinema_zoom_active = false;
+                    self.zoom_factor = 1.0;
+                    self.desktop_snapshot = None;
+                    crate::native_win::hide_native_window("cinema_zoom_overlay", self.zoom_hwnd_raw);
+                    self.spotlight.set_cinema_zoom_active(false);
+                }
+                if self.spotlight.is_spotlight_showing() {
+                    self.spotlight.set_target_pos(cursor_pt);
+                    self.render_spotlight()?;
+                    self.notify_state_changed();
+                    Ok(())
+                } else {
+                    self.trigger_spotlight(cursor_pt, true);
+                    Ok(())
+                }
+            }
+            CinemaZoomMode::CinemaZoom | CinemaZoomMode::CinemaZoomRing => {
+                let ts = crate::native_win::now_epoch_ms();
+                self.spotlight.enter_cinema_zoom_companion(
+                    cursor_pt,
+                    self.mode.is_ring_companion(),
+                    ts,
+                );
+                if self.cinema_zoom_active {
+                    self.spotlight.set_cinema_zoom_active(true);
+                    let _ = self.render_spotlight();
+                    let _ = self.render_cinema_zoom_frame();
+                    self.notify_state_changed();
+                    Ok(())
+                } else {
+                    let target = self.target_zoom_factor.clamp(1.2, 8.0);
+                    self.trigger_cinema_zoom(target)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::native_win::{destroy_native_window, lock_test_ui};
+    use crate::overlays::spotlight_zoom::{CinemaZoomMode, SpotlightZoomHostOverlay};
+
+    #[test]
+    fn spotlight_show_switches_smoothly_across_modes_without_toggling_off() {
+        let _ui_guard = lock_test_ui();
+        let mut ov = SpotlightZoomHostOverlay::default();
+        ov.mode = CinemaZoomMode::CinemaZoom;
+        ov.target_zoom_factor = 1.8;
+        let _ = ov.show_by_configured_mode((320, 240));
+        assert!(ov.cinema_zoom_active, "CinemaZoom mode should activate cinema_zoom_active");
+
+        // Switch smoothly to CinemaZoomRing without toggling off
+        ov.mode = CinemaZoomMode::CinemaZoomRing;
+        let _ = ov.show_by_configured_mode((340, 260));
+        assert!(ov.cinema_zoom_active, "Switching CinemaZoom -> CinemaZoomRing must stay active");
+
+        // Switch smoothly to Spotlight
+        ov.mode = CinemaZoomMode::Spotlight;
+        let _ = ov.show_by_configured_mode((360, 280));
+        assert!(!ov.cinema_zoom_active);
+        assert!(ov.spotlight.is_spotlight_showing(), "Switching to Spotlight must show spotlight");
+
+        ov.dismiss_spotlight();
+        destroy_native_window("spotlight_overlay", &mut ov.hwnd_raw);
+        destroy_native_window("cinema_zoom_overlay", &mut ov.zoom_hwnd_raw);
+    }
+}
+
+

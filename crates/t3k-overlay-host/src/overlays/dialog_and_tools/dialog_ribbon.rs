@@ -30,7 +30,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use t3k_dialog::{DialogMode, ScreenRect as DialogScreenRect, compute_safe_ribbon_placement};
-use t3k_graphics::{RectF, RectI, VectorIconId};
+use t3k_graphics::{RectF, RectI, VectorIconId, rect_from_win32};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -284,7 +284,7 @@ pub fn resolve_visual_dialog_bounds(dialog_hwnd: usize, fallback_rect: RectI) ->
         )
     };
     if ok.is_ok() && dwm_rc.right > dwm_rc.left && dwm_rc.bottom > dwm_rc.top {
-        RectI::from(dwm_rc)
+        rect_from_win32(dwm_rc)
     } else {
         fallback_rect
     }

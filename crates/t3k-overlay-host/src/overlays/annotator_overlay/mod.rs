@@ -33,20 +33,24 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GWL_EXSTYLE, GWLP_HWNDPARENT, GetForegroundWindow, GetWindowLongPtrW,
-    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IsWindow, IsWindowVisible, KillTimer,
-    MA_NOACTIVATE, SC_CONTEXTHELP, SC_KEYMENU, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WM_CLOSE, WM_HELP, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SYSCOMMAND,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    DefWindowProcW, GWLP_HWNDPARENT, GetForegroundWindow, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
+    IDC_CROSS, IsWindow, IsWindowVisible, KillTimer, MA_NOACTIVATE, SC_CONTEXTHELP, SC_KEYMENU,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_HELP, WM_MOUSEACTIVATE,
+    WM_NCHITTEST, WM_SYSCOMMAND,
 };
+#[cfg(test)]
+use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_TRANSPARENT};
 
+use crate::dcomp_surface::{
+    OverlaySurfaceTier, ensure_dcomp_popup_window, present_dcomp_or_layered_d2d_window,
+    present_dcomp_or_layered_glass_window, sync_popup_click_through_ex_style,
+};
 use crate::ipc_client::OverlayIpcClient;
 use crate::native_win::{
-    capture_virtual_screen_bgra, ensure_layered_popup_window, hide_native_window, now_epoch_ms,
-    present_layered_d2d_window, present_layered_glass_d2d_window, query_primary_work_area,
-    resolve_capture_save_dir, with_overlay_gfx, write_image_png_to_dir,
-    write_image_to_clipboard_dib,
+    capture_virtual_screen_bgra, hide_native_window, now_epoch_ms, query_primary_work_area,
+    query_virtual_screen_full_rect, release_native_presenter_for_hwnd, resolve_capture_save_dir,
+    with_overlay_gfx, write_image_png_to_dir, write_image_to_clipboard_dib,
 };
 use crate::overlay_i18n::OverlayI18n;
 use crate::overlays::shared_ui::{
@@ -233,6 +237,9 @@ impl ScreenAnnotatorHostOverlay {
         }
         if self.inner.mode() == AnnotatorMode::Inactive {
             hide_native_window("screen_annotator", self.hwnd_raw);
+            if self.hwnd_raw != 0 {
+                release_native_presenter_for_hwnd(self.hwnd_raw);
+            }
         } else {
             let _ = self.render_canvas();
         }
@@ -1254,6 +1261,7 @@ impl ScreenAnnotatorHostOverlay {
             if self.laser_trails.is_empty() && self.status_feedback.is_none() {
                 if self.hwnd_raw != 0 {
                     hide_native_window("screen_annotator", self.hwnd_raw);
+                    release_native_presenter_for_hwnd(self.hwnd_raw);
                 }
             } else if dirty {
                 let _ = self.render_canvas();
@@ -1454,7 +1462,7 @@ impl ScreenAnnotatorHostOverlay {
         let entering_drawing =
             !passthrough && (self.pending_foreground_claim || (!cfg!(test) && !was_visible));
 
-        let hwnd = ensure_layered_popup_window(
+        let hwnd = ensure_dcomp_popup_window(
             &mut self.hwnd_raw,
             CLASS_SCREEN_ANNOTATOR,
             "Tools3000 Screen Annotator",
@@ -1467,7 +1475,8 @@ impl ScreenAnnotatorHostOverlay {
             0,
         )?;
         let scene = self.build_render_scene(now_epoch_ms(), true);
-        let res = present_layered_d2d_window(
+        let res = present_dcomp_or_layered_d2d_window(
+            OverlaySurfaceTier::DynamicSwapChain,
             "screen_annotator",
             hwnd,
             rect,
@@ -1581,7 +1590,10 @@ impl ScreenAnnotatorHostOverlay {
             (tip_w + sp * 2.0).ceil() as i32,
             (tip_h + sp * 2.0).ceil() as i32,
         );
-        let Ok(tt_hwnd) = ensure_layered_popup_window(
+        let hide_tb = crate::capture_visibility::should_exclude_from_capture(
+            crate::capture_visibility::OverlayCaptureVisibilityCategory::AnnotatorToolbar,
+        );
+        let Ok(tt_hwnd) = ensure_dcomp_popup_window(
             &mut self.toolbar_tooltip_hwnd_raw,
             CLASS_ANNOTATOR_TOOLBAR_TOOLTIP,
             "Tools3000 Screen Annotator Tooltip",
@@ -1590,20 +1602,26 @@ impl ScreenAnnotatorHostOverlay {
             pop_rect,
             true,
             true,
-            false,
+            hide_tb,
             0,
         ) else {
             return;
         };
+        crate::capture_visibility::apply_category_display_affinity(
+            tt_hwnd,
+            crate::capture_visibility::OverlayCaptureVisibilityCategory::AnnotatorToolbar,
+        );
         let snap = OverlayThemeHub::global().snapshot();
         let bq = crate::native_win::make_backdrop_query(pop_rect, &snap);
-        let _ = present_layered_glass_d2d_window(
+        let _ = present_dcomp_or_layered_glass_window(
+            OverlaySurfaceTier::StaticSurface,
             "annotator_toolbar_tooltip",
             tt_hwnd,
             pop_rect,
             0,
             252,
             true,
+            Some(true),
             Some(&bq),
             |gfx, rt, palette, _, _| {
                 let local_tip = RectF::from_xywh(sp, sp, tip_w, tip_h);
@@ -1694,7 +1712,10 @@ impl ScreenAnnotatorHostOverlay {
             pos
         };
 
-        let hwnd = ensure_layered_popup_window(
+        let hide_tb = crate::capture_visibility::should_exclude_from_capture(
+            crate::capture_visibility::OverlayCaptureVisibilityCategory::AnnotatorToolbar,
+        );
+        let hwnd = ensure_dcomp_popup_window(
             &mut self.toolbar_hwnd_raw,
             CLASS_ANNOTATOR_TOOLBAR,
             "Tools3000 Screen Annotator Toolbar",
@@ -1703,9 +1724,13 @@ impl ScreenAnnotatorHostOverlay {
             rect,
             false,
             true,
-            false, // WDA_NONE：对齐 main:ScreenAnnotatorOverlay.cpp:81，允许截图/录屏捕获画板与工具栏
+            hide_tb,
             0,
         )?;
+        crate::capture_visibility::apply_category_display_affinity(
+            hwnd,
+            crate::capture_visibility::OverlayCaptureVisibilityCategory::AnnotatorToolbar,
+        );
         // 内核级 Owner Z-Order 绑定：确保工具栏恒稳浮于画布上方，绝不被画布反超遮挡
         if self.hwnd_raw != 0 {
             let canvas_h = HWND(self.hwnd_raw as *mut c_void);
@@ -1736,13 +1761,15 @@ impl ScreenAnnotatorHostOverlay {
         };
 
         let bq = crate::native_win::make_backdrop_query(rect, &OverlayThemeHub::global().snapshot());
-        let res = present_layered_glass_d2d_window(
+        let res = present_dcomp_or_layered_glass_window(
+            OverlaySurfaceTier::StaticSurface,
             "annotator_toolbar",
             hwnd,
             rect,
             layout.corner_radius.round() as i32,
             255,
             true,
+            Some(true),
             Some(&bq),
             |gfx, rt, palette, floating_style, bg_ctx| {
                 render_annotator_toolbar_scene_d2d(
@@ -1820,15 +1847,20 @@ impl ScreenAnnotatorHostOverlay {
                 continue;
             }
 
-            // 2. 电影放大活跃期 + 非持久画图态：Alt+左键瞬态激光画圈（自动锁镜 + 反向倍率线宽补偿）
+            // 2. 电影放大活跃期 + 非持久画图态：Alt+左键瞬态激光画圈（自动锁镜 + 反向倍率线宽补偿 + 实时虚拟桌面同步）
             if zoom_active && self.effective_mode() != AnnotatorMode::Drawing {
-                let cx = (slot.x - self.safe_canvas_rect.left) as f32;
-                let cy = (slot.y - self.safe_canvas_rect.top) as f32;
                 if slot.event_kind == InputStreamEventKind::MouseButtonDown as u32
                     && (slot.vk_or_button & 0x01) != 0
                 {
                     let alt_down = unsafe { GetAsyncKeyState(VK_MENU.0 as i32) < 0 };
                     if alt_down {
+                        // 1:1 对齐 v1.7.25 ScreenAnnotatorZoomBridge.cpp:117：起手必先同步真实全屏/多屏虚拟桌面，
+                        // 彻底根治高分屏（如 3456x2160）停留在 1920x1080 默认画布被裁切 3/4 的缺陷。
+                        if !cfg!(test) {
+                            self.update_virtual_desktop(query_virtual_screen_full_rect());
+                        }
+                        let cx = (slot.x - self.safe_canvas_rect.left) as f32;
+                        let cy = (slot.y - self.safe_canvas_rect.top) as f32;
                         self.zoom_quick_draw_active = true;
                         self.set_cinema_zoom_follow_paused(true);
                         for s in &mut self.laser_trails {
@@ -1860,12 +1892,21 @@ impl ScreenAnnotatorHostOverlay {
                         }
                         self.sync_animation_timer();
                         let _ = self.render_canvas();
+                        // 若处于 Track 2 虚拟光标态，立刻将光标层提到画布上方，绝不被红线盖住
+                        if let Ok(sp) =
+                            crate::overlays::spotlight_zoom::global_spotlight_overlay().try_lock()
+                            && sp.needs_virtual_cursor_sync()
+                        {
+                            sp.raise_z_order_above_annotator();
+                        }
                         count += 1;
                         continue;
                     }
                 } else if slot.event_kind == InputStreamEventKind::MouseMove as u32
                     && self.zoom_quick_draw_active
                 {
+                    let cx = (slot.x - self.safe_canvas_rect.left) as f32;
+                    let cy = (slot.y - self.safe_canvas_rect.top) as f32;
                     let pt = AnnotatorPoint::new(cx, cy, 0.5);
                     if let Some(last) = self.laser_trails.last_mut()
                         && last.drawing
@@ -1920,27 +1961,7 @@ impl ScreenAnnotatorHostOverlay {
             return;
         }
         let hwnd = HWND(self.hwnd_raw as *mut c_void);
-        if unsafe { !IsWindow(Some(hwnd)).as_bool() } {
-            return;
-        }
-        unsafe {
-            let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            let next = if passthrough {
-                cur | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0
-            } else {
-                (cur | WS_EX_LAYERED.0) & !(WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0)
-            };
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-        }
+        sync_popup_click_through_ex_style(hwnd, passthrough, Some(passthrough));
     }
 
     fn notify_host_state(&self) {

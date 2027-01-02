@@ -116,6 +116,12 @@ function checkRustLogCallSites() {
       }
     }
   }
+  if (rsFiles.length === 0 || checkedCalls === 0) {
+    console.error(
+      `[ERROR] [Fail-Closed] Rust 日志调用点扫描为空 (files=${rsFiles.length}, calls=${checkedCalls})，禁止空扫描放行！`,
+    );
+    hasError = true;
+  }
   return { fileCount: rsFiles.length, checkedCalls };
 }
 

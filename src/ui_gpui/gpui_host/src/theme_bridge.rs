@@ -866,9 +866,7 @@ pub fn apply_appearance_ui_scale_update(pref: &str, window: Option<&mut Window>,
     cx.refresh_windows();
 }
 
-#[path = "../../../color/accents.rs"]
-mod accents;
-pub use accents::{find_accent_spec, normalize_accent_id, ACCENT_PRESETS};
+pub use t3k_color::{find_accent_spec, normalize_accent_id, ACCENT_PRESETS};
 
 #[inline]
 pub fn hex_alpha(hex: u32, alpha_u8: u8) -> Hsla {

@@ -6,7 +6,7 @@
 //! 3. 分应用专属规则天然全屏放行，且全局排除名单 (`excludedApps`) 优先级严格更高；
 //! 4. 切入 / 切出全屏原子复位按住键状态机与软释放追踪器，彻底杜绝粘滞卡键。
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -912,8 +912,13 @@ impl KeyboardRemapperController {
         if !self.enabled.load(Ordering::Acquire) {
             return KeyboardHookDecision::default();
         }
-        // 1. 自身 T3RO / T3KR / T3KB / T3PQ / T3KT / T3FG 注入防自环拦截（F13..F24 显式放行）
-        if !should_accept_low_level_key_event(vk, is_injected, extra_info, false) {
+        // 1. 自身 T3RO / T3KR / T3KB / T3PQ / T3KT / T3FG 注入防自环拦截（F13..F24 显式放行；E2E 显式授权非自有注入放行）
+        if !should_accept_low_level_key_event(
+            vk,
+            is_injected,
+            extra_info,
+            allow_injected_keyboard_from_env(),
+        ) {
             return KeyboardHookDecision::default();
         }
         // 2. #537 铁律 1：全屏且零全屏豁免规则、无残留按住态 -> O(1) 原子短路直通，0 锁竞争！
@@ -1404,4 +1409,71 @@ fn parse_app_profiles(arr: &[Value]) -> Vec<AppRemapProfile> {
         });
     }
     out
+}
+
+fn parse_allow_injected_env_value(val: Option<&std::ffi::OsStr>) -> bool {
+    let Some(os) = val else {
+        return false;
+    };
+    if os.is_empty() {
+        return false;
+    }
+    match os.to_str() {
+        Some(raw) => {
+            let t = raw.trim();
+            !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+        }
+        None => true,
+    }
+}
+
+fn allow_injected_keyboard_from_env() -> bool {
+    static ALLOW_INJECTED_KBD: OnceLock<bool> = OnceLock::new();
+    *ALLOW_INJECTED_KBD.get_or_init(|| {
+        parse_allow_injected_env_value(
+            std::env::var_os("TOOLS3000_ALLOW_INJECTED_KEYBOARD").as_deref(),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn allow_injected_keyboard_guard_rejects_internal_tags_and_honors_flag() {
+        // 1. 环境变量解析逻辑（不污染进程全局 env）
+        assert!(!parse_allow_injected_env_value(None));
+        assert!(!parse_allow_injected_env_value(Some(OsStr::new(""))));
+        assert!(!parse_allow_injected_env_value(Some(OsStr::new("   "))));
+        assert!(!parse_allow_injected_env_value(Some(OsStr::new("0"))));
+        assert!(!parse_allow_injected_env_value(Some(OsStr::new("false"))));
+        assert!(!parse_allow_injected_env_value(Some(OsStr::new("FALSE"))));
+        assert!(parse_allow_injected_env_value(Some(OsStr::new("1"))));
+        assert!(parse_allow_injected_env_value(Some(OsStr::new("true"))));
+
+        // 2. 自身 T3RO 与内部合成标签即使 allow_injected=true 也必须无条件拒绝，杜绝自循环
+        for tag in [
+            TAG_REMAPPER_OUTPUT,
+            TAG_REMAPPER_INTERNAL,
+            t3k_hooks::constants::TAG_INTERNAL_KB,
+            t3k_hooks::constants::TAG_INTERNAL_PASTE_QUEUE,
+            t3k_hooks::constants::TAG_INTERNAL_TEXT_EXPANDER,
+            t3k_hooks::constants::TAG_INTERNAL_WINDOWKIT_FG,
+        ] {
+            assert!(
+                !should_accept_low_level_key_event(b'A' as u32, true, tag, true),
+                "internal tag {tag:#x} must always be rejected even when allow_injected=true"
+            );
+        }
+
+        // 3. 普通非 F13..=F24 注入按键：allow_injected=false 拒绝，allow_injected=true 放行
+        assert!(!should_accept_low_level_key_event(b'A' as u32, true, 0, false));
+        assert!(should_accept_low_level_key_event(b'A' as u32, true, 0, true));
+
+        // 4. F13..=F24 与非注入物理按键均按原契约放行
+        assert!(should_accept_low_level_key_event(0x7C, true, 0, false));
+        assert!(should_accept_low_level_key_event(b'A' as u32, false, 0, false));
+    }
 }

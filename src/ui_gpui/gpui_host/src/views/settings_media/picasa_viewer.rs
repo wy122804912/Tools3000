@@ -140,36 +140,76 @@ impl SettingsAppView {
             .unwrap_or(!is_simple_mode);
 
         let pdom = self.domains.get("picasa");
+        let pdom_settings = pdom
+            .and_then(|v| v.get("settings"))
+            .filter(|s| s.is_object())
+            .or(pdom);
         let installed = pdom
             .and_then(|v| v.get("installed"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let exe_path = pdom
-            .and_then(|v| v.get("exePath").or_else(|| v.get("binaryPath")))
+            .and_then(|v| {
+                v.get("exePath")
+                    .or_else(|| v.get("binaryPath"))
+                    .or_else(|| v.get("binary"))
+            })
+            .or_else(|| {
+                pdom_settings.and_then(|v| {
+                    v.get("exePath")
+                        .or_else(|| v.get("binaryPath"))
+                        .or_else(|| v.get("binary"))
+                })
+            })
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("")
             .to_string();
         let reg_cnt = pdom
             .and_then(|v| v.get("registeredCount"))
+            .or_else(|| pdom_settings.and_then(|v| v.get("registeredCount")))
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let supported_cnt = pdom
             .and_then(|v| v.get("supportedCount"))
+            .or_else(|| pdom_settings.and_then(|v| v.get("supportedCount")))
             .and_then(Value::as_u64)
             .filter(|&n| n > 0)
             .unwrap_or(catalog_fmt_count as u64);
+        let unassoc_cnt = pdom
+            .and_then(|v| v.get("unassociatedCount"))
+            .or_else(|| pdom_settings.and_then(|v| v.get("unassociatedCount")))
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| supported_cnt.saturating_sub(reg_cnt));
         let eff_default_cnt = pdom
             .and_then(|v| v.get("effectiveDefaultCount"))
+            .or_else(|| pdom_settings.and_then(|v| v.get("effectiveDefaultCount")))
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let locked_cnt = pdom
             .and_then(|v| v.get("userChoiceLockedCount"))
+            .or_else(|| pdom_settings.and_then(|v| v.get("userChoiceLockedCount")))
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let ctx_menu_open = pdom_settings
+            .and_then(|v| {
+                v.get("contextMenuOpenImage")
+                    .or_else(|| v.get("shellContextMenu"))
+                    .or_else(|| v.get("contextMenuEnabled"))
+            })
+            .or_else(|| {
+                pdom.and_then(|v| {
+                    v.get("contextMenuOpenImage")
+                        .or_else(|| v.get("shellContextMenu"))
+                        .or_else(|| v.get("contextMenuEnabled"))
+                })
+            })
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         let registered_set: HashSet<String> = pdom
             .and_then(|v| v.get("registeredExtensions"))
+            .or_else(|| pdom_settings.and_then(|v| v.get("registeredExtensions")))
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
@@ -295,6 +335,68 @@ impl SettingsAppView {
                                         })),
                                     ),
                             ),
+                    )
+                    // 6 项关联与右键菜单状态统计条
+                    .child(
+                        h_dir()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(6.0))
+                            .flex_wrap()
+                            .child(micro_tag(
+                                fmt_bilingual(
+                                    "支持 {{n}} 格式",
+                                    "{{n}} supported",
+                                    &[("n", &supported_cnt.to_string())],
+                                ),
+                                false,
+                                pal,
+                            ))
+                            .child(micro_tag(
+                                fmt_bilingual(
+                                    "已关联 {{n}}",
+                                    "{{n}} registered",
+                                    &[("n", &reg_cnt.to_string())],
+                                ),
+                                reg_cnt > 0,
+                                pal,
+                            ))
+                            .child(micro_tag(
+                                fmt_bilingual(
+                                    "未关联 {{n}}",
+                                    "{{n}} unassociated",
+                                    &[("n", &unassoc_cnt.to_string())],
+                                ),
+                                false,
+                                pal,
+                            ))
+                            .child(micro_tag(
+                                fmt_bilingual(
+                                    "系统默认 {{n}}",
+                                    "{{n}} system default",
+                                    &[("n", &eff_default_cnt.to_string())],
+                                ),
+                                eff_default_cnt > 0,
+                                pal,
+                            ))
+                            .child(micro_tag(
+                                fmt_bilingual(
+                                    "系统锁定 {{n}}",
+                                    "{{n}} UserChoice locked",
+                                    &[("n", &locked_cnt.to_string())],
+                                ),
+                                false,
+                                pal,
+                            ))
+                            .child(micro_tag(
+                                if ctx_menu_open {
+                                    i18n::t_or_str("", "右键打开图片: 已启用", "Context Menu: On")
+                                } else {
+                                    i18n::t_or_str("", "右键打开图片: 已关闭", "Context Menu: Off")
+                                },
+                                ctx_menu_open,
+                                pal,
+                            )),
                     )
                     // UserChoice 系统默认应用锁冲突温和提示条
                     .when(installed && locked_cnt > 0, |col| {

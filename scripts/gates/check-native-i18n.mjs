@@ -133,6 +133,13 @@ function main() {
     }
   }
 
+  if (targetCatalogs.length === 0 || (!existingOnly && checkedCatalogs === 0) || zhKeys.length === 0) {
+    console.error(
+      `[ERROR] [Fail-Closed] 原生多语言词典扫描为空 (zhKeys=${zhKeys.length}, targets=${targetCatalogs.length}, checked=${checkedCatalogs})，禁止空扫描放行！`,
+    );
+    hasError = true;
+  }
+
   if (hasError) {
     console.error('\n[ERROR] 原生多语言词典门禁未通过！');
     process.exit(1);

@@ -20,7 +20,8 @@ use std::sync::OnceLock;
 use std::sync::RwLock;
 
 use gpui_kit::{Div, SharedString, Styled, TextAlign};
-use tools3000_design_tokens::{is_rtl_locale, resolve_locale_with_hint};
+use t3k_i18n::{is_rtl_language_tag, resolve_ui_language, UiLanguage};
+use tools3000_design_tokens::resolve_locale_with_hint;
 use tools3000_settings_model::i18n::{
     format_interpolated, lookup_builtin, lookup_key_by_zh, wrap_bidi_ltr_isolate, SettingsI18n,
 };
@@ -44,7 +45,7 @@ impl Default for LocaleRuntime {
         Self {
             configured_tag: "auto".to_string(),
             resolved_code: resolved.to_string(),
-            is_rtl: is_rtl_locale(resolved),
+            is_rtl: is_rtl_language_tag(resolved),
             active_custom_pack_id: String::new(),
             custom_overrides: HashMap::new(),
             epoch: 1,
@@ -101,7 +102,7 @@ pub fn set_locale_state(
     let trimmed_cfg = configured_tag.trim();
     let effective_cfg = if trimmed_cfg.is_empty() { "auto" } else { trimmed_cfg };
     let resolved = resolve_locale_with_hint(effective_cfg, resolved_hint);
-    let next_rtl = rtl_override.unwrap_or_else(|| is_rtl_locale(resolved));
+    let next_rtl = rtl_override.unwrap_or_else(|| is_rtl_language_tag(resolved));
 
     with_runtime_write(|rt| {
         let mut changed = false;
@@ -148,7 +149,7 @@ pub fn apply_custom_overrides(
             rt.active_custom_pack_id = active_pack_id.to_string();
             changed = true;
         }
-        let target_rtl = rtl_override.unwrap_or_else(|| is_rtl_locale(&rt.resolved_code));
+        let target_rtl = rtl_override.unwrap_or_else(|| is_rtl_language_tag(&rt.resolved_code));
         if rt.is_rtl != target_rtl {
             rt.is_rtl = target_rtl;
             changed = true;
@@ -177,6 +178,18 @@ pub fn configured_tag() -> String {
 /// 当前界面是否处于 RTL（从右向左，如阿拉伯语）布局模式
 pub fn is_rtl() -> bool {
     with_runtime_read(|rt| rt.is_rtl)
+}
+
+/// 解析当前进程活跃语种对应的 `t3k_i18n::UiLanguage`（16 语种单一事实源枚举）
+#[allow(dead_code)]
+pub fn current_ui_language() -> UiLanguage {
+    with_runtime_read(|rt| resolve_ui_language(&rt.resolved_code))
+}
+
+/// 按当前语种与是否偏好 Hinting 字体返回 Windows 字族候选序列（直接收口至 `t3k_i18n`）
+#[allow(dead_code)]
+pub fn preferred_font_stack_for_current_locale(prefer_hinted_cjk: bool) -> &'static [&'static str] {
+    current_ui_language().preferred_font_stack(prefer_hinted_cjk)
 }
 
 /// 构造当前进程的 `SettingsI18n` 快照（供 `settings_model` 检索与过滤复用）

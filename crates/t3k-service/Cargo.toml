@@ -28,7 +28,7 @@ serde.workspace = true
 serde_json.workspace = true
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 windows-version.workspace = true
-windows = { package = "windows", version = "0.101.0", features = [
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Security",

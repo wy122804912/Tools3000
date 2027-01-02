@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::core::Interface;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::types::{ColorF, PointF, RectF, SizeF};
+use crate::types::{ColorF, D2dTypeExt, PointF, RectF, SizeF, Vector2Ext};
 
 /// 开发者调试预览控制开关（正式发版编译期永久锁死 `false`）。
 pub const EXPOSE_SEASONAL_DEBUG_CONTROLS: bool = false;

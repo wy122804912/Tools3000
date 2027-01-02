@@ -37,12 +37,13 @@ use t3k_extension_sdk::{
 use t3k_gesture::GestureFeatureModule;
 use t3k_hooks::{HotkeyDef, HotkeyManager, OsHotkeyBackend, ShortcutScope};
 use t3k_i18n::{I18nCatalogManager, UiLanguage, list_custom_language_packs};
-use t3k_ipc::{MessageBridge, resolve_action_code};
+use t3k_ipc::MessageBridge;
+use t3k_protocol::resolve_action_code;
 use t3k_isolation::{RuntimeNamespace, probe_current_session_identity};
 use t3k_keycast::KeycastModule;
 use t3k_ocr::OcrTranslateModule;
 use t3k_overlays::OverlaysFeatureModule;
-use t3k_protocol::{ApprovalDraftStatus, MCP_TOOL_CATALOG, PROTOCOL_VERSION};
+use t3k_protocol::{MCP_TOOL_CATALOG, PROTOCOL_VERSION};
 use t3k_remapper::RemapperModule;
 use t3k_screen_selector::SelectorFeatureFlags;
 use t3k_search::SearchFeatureModule;
@@ -83,6 +84,15 @@ impl FeatureModule for SharedSearchModule {
     fn register_rpc(&self, router: &mut RpcRouter) -> Result<(), RpcRegistrationError> {
         self.0.register_rpc(router)
     }
+}
+
+struct SharedOverlaysModule(Arc<OverlaysFeatureModule>);
+
+impl FeatureModule for SharedOverlaysModule {
+    fn descriptor(&self) -> ModuleDescriptor { self.0.descriptor() }
+    fn register_rpc(&self, router: &mut RpcRouter) -> Result<(), RpcRegistrationError> { self.0.register_rpc(router) }
+    fn on_activate(&self) -> Result<(), String> { self.0.on_activate() }
+    fn on_deactivate(&self) -> Result<(), String> { self.0.on_deactivate() }
 }
 
 /// 注入 `BackupService` 的真实剪贴板历史导出/还原提供者（严格遵循 `BackupScope` 子类型与图片配额）。
@@ -494,6 +504,7 @@ impl HostCompositionRoot {
             )
         }));
         if !boot.probe_mode {
+            crate::update_gateway::ensure_startup_pre_upgrade_cold_backup(&boot.data_dir, &config);
             backup_svc.set_config_file_path(boot.data_dir.join("config").join("config.json"));
             backup_svc.set_data_dir(boot.data_dir.clone());
         }
@@ -503,10 +514,11 @@ impl HostCompositionRoot {
         let sync_cfg_restored = Arc::clone(&domain_sync);
         let coord_cfg_restored = Arc::clone(&coordinator);
         backup_svc.set_on_config_restored(Arc::new(move || {
-            sync_cfg_restored.on_config_key_changed("/");
+            sync_cfg_restored.on_config_key_changed(t3k_config::constants::WILDCARD_NOTIFICATION_KEY);
             sync_cfg_restored.flush_pending();
             coord_cfg_restored.publish_visual_snapshot_and_broadcast();
         }));
+        crate::runtime_wiring::runtime_wiring_sync::attach_foundation_sync_bridges(&domain_sync, &translate_svc, &coordinator);
         let reg_todo_reload = supervisor.managed_registry();
         backup_svc.set_on_todo_restored(Arc::new(move || {
             let _ = reg_todo_reload.send_resident_envelope(
@@ -722,6 +734,12 @@ impl HostCompositionRoot {
                 "screenAnnotator": call("screenAnnotator.getSettings", json!({})),
             })
         }));
+        crate::runtime_wiring::runtime_wiring_sync::attach_tray_settings_persist_handler(
+            &tray_mod,
+            &self.coordinator,
+            &self.domain_sync,
+            self.compliance(),
+        );
         self.register_extension_module(Box::new(tray_mod))
             .map_err(|e| format!("注册 tray 失败: {e}"))?;
 
@@ -862,14 +880,12 @@ impl HostCompositionRoot {
         let is_isolated_ns = probe_mode
             || !self.namespace.allow_scm_service
             || self.namespace.prefix != t3k_isolation::constants::PROD_NAMESPACE_PREFIX;
-        let mut search_token = self
-            .config
-            .get_value("/search/pipeToken")
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_default();
-        if is_isolated_ns && search_token.trim().is_empty() {
-            search_token = format!("iso_{}", self.namespace.prefix);
-        }
+        let search_token = resolve_search_pipe_token(
+            &self.config,
+            &self.namespace.prefix,
+            is_isolated_ns,
+            |k| std::env::var(k).ok(),
+        );
         let bin_dir_srch = resolve_host_bin_dir();
         let search_portable = is_isolated_ns
             || (bin_dir_srch.join("portable.flag").is_file()
@@ -895,6 +911,7 @@ impl HostCompositionRoot {
             search_mod.spawn_background_local_catalog_scan();
         }
         self.coordinator.set_search_module(Arc::clone(&search_mod), search_sid, search_portable);
+        crate::window_manager_ctrl::sync_searchable_workspaces_to_search(&self.coordinator);
         self.register_extension_module(Box::new(SharedSearchModule(search_mod)))
             .map_err(|e| format!("注册 search 失败: {e}"))?;
         if !probe_mode
@@ -973,25 +990,25 @@ impl HostCompositionRoot {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "E_APPROVAL_REQUIRED: missing 'approvedDraftId'".to_string())?;
+            let payload_hash = crate::rpc_domains::compute_l3_workflow_payload_hash(wf_id, payload);
             let now = crate::rpc_domains::monotonic_now_ms();
             let mut q = crate::rpc_domains::l3_approval_queue()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let Some(draft) = q.status_of(draft_id, now) else {
-                comp_l3.record_audit("workflow.execute", wf_id, "E_APPROVAL_REQUIRED", "L3");
-                return Err(format!(
-                    "E_APPROVAL_REQUIRED: draft '{draft_id}' not found or expired"
-                ));
-            };
-            if draft.status != ApprovalDraftStatus::Approved || draft.is_expired(now) {
-                let st = draft.status.as_str();
-                comp_l3.record_audit("workflow.execute", wf_id, "E_APPROVAL_REQUIRED", "L3");
-                return Err(format!(
-                    "E_APPROVAL_REQUIRED: draft '{draft_id}' status is '{st}'"
-                ));
+            match q.consume_approved_draft(draft_id, wf_id, &payload_hash, now) {
+                Ok(()) => {
+                    comp_l3.record_audit("workflow.execute", wf_id, "approved", "L3");
+                    Ok(())
+                }
+                Err(err) => {
+                    comp_l3.record_audit("workflow.execute", wf_id, "E_APPROVAL_REQUIRED", "L3");
+                    Err(if err.message.starts_with("E_APPROVAL_REQUIRED") {
+                        err.message
+                    } else {
+                        format!("E_APPROVAL_REQUIRED: {}", err.message)
+                    })
+                }
             }
-            comp_l3.record_audit("workflow.execute", wf_id, "approved", "L3");
-            Ok(())
         });
         self.register_extension_module(Box::new(
             ActionsFeatureModule::new(
@@ -1003,7 +1020,11 @@ impl HostCompositionRoot {
         .map_err(|e| format!("注册 actions 失败: {e}"))?;
 
         // 15. Overlays（Toast / Spotlight / CinemaZoom / ScreenAnnotator / QuickLook / Locksmith）
-        self.register_extension_module(Box::new(OverlaysFeatureModule::new()))
+        let overlays_mod = crate::runtime_wiring::runtime_wiring_sync::build_overlays_module_with_bridges(
+            &self.coordinator,
+            &self.domain_sync,
+        );
+        self.register_extension_module(Box::new(SharedOverlaysModule(overlays_mod)))
             .map_err(|e| format!("注册 overlays 失败: {e}"))?;
 
         // 16. CaptureGrab（多屏 DirectComposition 硬件采图与智能选区几何底座）
@@ -1018,7 +1039,8 @@ impl HostCompositionRoot {
                 std::process::id()
             ))
         } else {
-            self.data_dir.join("editable_layers")
+            self.data_dir
+                .join(t3k_capture_markup::constants::SIDECAR_SUBDIR_NAME)
         };
         let sidecar_store = Arc::new(MarkupSidecarStore::new(sidecar_dir, Arc::clone(&self.config)));
         self.register_extension_module(Box::new(CaptureMarkupModule::new(
@@ -1163,6 +1185,7 @@ impl HostCompositionRoot {
                 .set_value(&normalized, value)
                 .map_err(|e| RpcError::new("CONFIG_SET_FAILED", e))?;
             if changed {
+                sync_set.on_config_key_changed(&normalized);
                 sync_set.flush_pending();
             }
             Ok(json!({ "ok": true, "success": true, "changed": changed, "version": cfg_set.version() }))
@@ -1183,6 +1206,15 @@ impl HostCompositionRoot {
                     .merge_patch(patch, t3k_config::constants::WILDCARD_NOTIFICATION_KEY)
                     .map_err(|e| RpcError::new("CONFIG_PATCH_FAILED", e))?;
                 if changed {
+                    if let Some(obj) = patch.as_object() {
+                        for k in obj.keys() {
+                            sync_patch.on_config_key_changed(&format!("/{k}"));
+                        }
+                    } else {
+                        sync_patch.on_config_key_changed(
+                            t3k_config::constants::WILDCARD_NOTIFICATION_KEY,
+                        );
+                    }
                     sync_patch.flush_pending();
                     if patch.get("general").is_some() {
                         coord_patch.publish_visual_snapshot_and_broadcast();
@@ -1316,6 +1348,11 @@ impl HostCompositionRoot {
                     .unwrap_or_default()
             };
 
+            crate::autostart_manager::enrich_general_settings_with_autostart(
+                &mut obj,
+                &ns_gen_get.prefix,
+                &bin_dir,
+            );
             obj.insert("elevated".to_string(), json!(caps_snap.is_elevated));
             obj.insert("dark".to_string(), json!(effective_dark));
             obj.insert("systemLanguage".to_string(), json!(resolved_lang));
@@ -1356,11 +1393,15 @@ impl HostCompositionRoot {
             let mut lang_changed = false;
             if let Some(lang) = req.payload.get("language").and_then(Value::as_str) {
                 i18n_gen_upd.set_language(lang);
-                coord_gen_upd.broadcast_language_change_to_residents(
-                    i18n_gen_upd.effective_language().canonical_tag(),
-                    i18n_gen_upd.is_rtl(),
-                );
                 lang_changed = true;
+            }
+            if let Err(err) = crate::autostart_manager::apply_explicit_autostart_patch_if_present(
+                &req.payload,
+                &cfg_gen_upd,
+                &ns_gen_upd,
+            ) {
+                comp_gen_upd.record_audit("general.updateSettings", "/general/autoStart", err.error_code(), "L2");
+                return Err(RpcError::new(err.error_code(), err.to_string()));
             }
             let changed = cfg_gen_upd
                 .merge_patch(&patch, "/general")
@@ -1371,6 +1412,11 @@ impl HostCompositionRoot {
                 t3k_logging::set_global_log_level(cfg_gen_upd.effective_log_level());
             }
             if lang_changed {
+                crate::runtime_wiring::runtime_wiring_sync::broadcast_general_language_update(
+                    &coord_gen_upd,
+                    i18n_gen_upd.effective_language().canonical_tag(),
+                    i18n_gen_upd.is_rtl(),
+                );
                 let _ = crate::rpc_domains::shell_menu_ops::sync_shell_integration_from_config(
                     &cfg_gen_upd,
                     &ns_gen_upd,
@@ -1389,25 +1435,16 @@ impl HostCompositionRoot {
                     crate::elevation::ElevationRestartAction::DropElevation => "dropElevation",
                     crate::elevation::ElevationRestartAction::None => "none",
                 };
-                // 若已开启开机自启，同步刷新计划任务 HighestAvailable / Limited 权限等级
-                if cfg_gen_upd
-                    .get_value("/general/autoStart")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                {
-                    let exe_path = std::env::current_exe().unwrap_or_else(|_| {
-                        resolve_host_bin_dir().join(crate::constants::EXE_HOST_CORE)
-                    });
-                    let _ = crate::input_exec::apply_windows_autostart_with_privilege(
-                        true,
-                        &exe_path,
-                        &ns_gen_upd,
-                        false,
-                        want_admin,
-                    );
-                }
+                crate::autostart_manager::sync_autostart_after_admin_toggle(
+                    &req.payload,
+                    &cfg_gen_upd,
+                    &ns_gen_upd,
+                    want_admin,
+                    currently_elevated,
+                );
             }
             if changed {
+                sync_gen_upd.on_config_key_changed("/general");
                 sync_gen_upd.flush_pending();
                 coord_gen_upd.publish_visual_snapshot_and_broadcast();
             }
@@ -1441,24 +1478,12 @@ impl HostCompositionRoot {
             Ok(json!({ "paused": hk_list.is_paused(), "hotkeys": items }))
         })?;
 
-        let hk_pause = Arc::clone(&self.hotkeys);
-        let arb_pause = Arc::clone(self.coordinator.arbitrator());
+        let coord_hk_pause = Arc::clone(&self.coordinator);
         self.register_host_fn("hotkey.setPaused", move |req| {
-            let paused = req
-                .payload
-                .get("paused")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            arb_pause.set_context_bit(
-                t3k_hooks::input_context_bits::UI_RECORDING_HOTKEY,
-                paused,
-            );
-            let summary = hk_pause.set_paused(paused);
-            Ok(json!({
-                "paused": hk_pause.is_paused(),
-                "attempted": summary.attempted,
-                "recovered": summary.recovered,
-            }))
+            Ok(crate::runtime_inbound::input_bridges::handle_hotkey_set_paused_rpc(
+                &coord_hk_pause,
+                &req.payload,
+            ))
         })?;
 
         let hk_reconcile = Arc::clone(&self.hotkeys);
@@ -1646,31 +1671,36 @@ impl HostCompositionRoot {
             Ok(json!({ "action": format!("{action:?}") }))
         })?;
 
-        let reg_win_act = Arc::clone(self.coordinator.registry());
-        let br_win_act = Arc::clone(&self.bridge);
+        let coord_win_act = Arc::clone(&self.coordinator);
         self.register_host_fn("window.execAction", move |req| {
             let action_name = req
                 .payload
                 .get("action")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("INVALID_PARAMS", "missing 'action'"))?;
-            let code = resolve_action_code(action_name).ok_or_else(|| {
+            let _code = resolve_action_code(action_name).ok_or_else(|| {
                 RpcError::new(
                     "UNKNOWN_WINDOW_ACTION",
                     format!("unknown window action: {action_name}"),
                 )
             })?;
-            let ov = crate::rpc_domains::notify_resident(
-                &reg_win_act,
-                &br_win_act,
-                crate::managed_registry::ResidentRole::OverlayHost,
-                "window",
-                "execAction",
+            let from_ui = req
+                .payload
+                .get("fromInteractiveUi")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut res = crate::window_manager_ctrl::exec_window_manager_action(
+                &coord_win_act,
+                action_name,
                 req.payload.clone(),
-                true,
-                true,
-            );
-            Ok(json!({ "action": action_name, "actionCode": code, "overlay": ov }))
+                from_ui,
+            )?;
+            if let Some(obj) = res.as_object_mut()
+                && !obj.contains_key("success")
+            {
+                return Ok(json!({ "success": false, "action": action_name }));
+            }
+            Ok(res)
         })?;
 
         Ok(())
@@ -1716,7 +1746,7 @@ impl HostCompositionRoot {
         Arc::clone(&self.resource_profile)
     }
 
-    /// 按需获取含 DXGI 显卡能力的完整资源画像（`probe_mode` 下保持 0 GPU DLL，正式运行期懒加载一次）。
+    /// 按需获取完整硬件资源画像（基于纯注册表 `HostHardwareSnapshot::probe()`，P1 保持 0 `dxgi.dll` 负载）。
     pub fn full_resource_profile(&self) -> Arc<ResourceProfileSnapshot> {
         if self.probe_mode {
             return Arc::clone(&self.resource_profile);
@@ -1826,6 +1856,22 @@ impl HostCompositionRoot {
     }
 }
 
+fn resolve_search_pipe_token<F>(
+    config: &ConfigStore,
+    ns_prefix: &str,
+    is_isolated_ns: bool,
+    mut env_lookup: F,
+) -> String
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let non_empty = |s: Option<String>| s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    non_empty(config.get_value("/search/pipeToken").and_then(|v| v.as_str().map(str::to_string)))
+        .or_else(|| non_empty(env_lookup("TOOLS3000_SEARCH_PIPE_TOKEN")))
+        .or_else(|| non_empty(env_lookup("TOOLS3000_PIPE_TOKEN")))
+        .unwrap_or_else(|| if is_isolated_ns { format!("iso_{ns_prefix}") } else { String::new() })
+}
+
 fn normalize_json_pointer(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "/" {
@@ -1885,6 +1931,12 @@ pub(crate) fn build_resident_resource_profile_envelopes(
     }
 }
 
+impl Drop for HostCompositionRoot {
+    fn drop(&mut self) {
+        self.coordinator.cleanup_probe_temp_dir();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -1918,10 +1970,18 @@ mod tests {
     }
 
     fn make_probe_root(tag: &str) -> HostCompositionRoot {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let mut ns = RuntimeNamespace::from_lookup(|_| None);
-        ns.prefix = format!("Tools3000RustCompTest_{tag}_{}", std::process::id());
+        ns.prefix = format!("Tools3000RustCompTest_{tag}_{}_{}_{}", std::process::id(), nanos, seq);
         ns.allow_scm_service = false;
         let data_dir = std::env::temp_dir().join(&ns.prefix);
+        let _ = std::fs::remove_dir_all(&data_dir);
         HostCompositionRoot::bootstrap(HostBootConfig::for_probe(ns, data_dir))
             .expect("composition root bootstrap should succeed with zero RPC conflict")
     }
@@ -2063,66 +2123,37 @@ mod tests {
     fn p1_shared_state_unification_eliminates_split_brain() {
         let root = make_probe_root("SplitBrain");
         let coord = root.coordinator();
+        let call = |method: &str, payload| {
+            root.dispatch_rpc(RpcRequest { method: method.into(), trace_id: method.into(), payload })
+        };
 
         // 1. HotkeyManager 与 RPC 共享唯一 Arc：RPC 切换暂停状态，coordinator 立即感知
-        let _ = root.dispatch_rpc(RpcRequest {
-            method: "hotkey.setPaused".to_string(),
-            trace_id: "sb-hk".to_string(),
-            payload: json!({ "paused": true }),
-        });
+        let _ = call("hotkey.setPaused", json!({ "paused": true }));
         assert!(coord.hotkey_manager().unwrap().is_paused());
 
         // 2. GestureSharedState 与 RPC 共享：gesture.setPaused 立即反映到 1000Hz 热路径
-        let _ = root.dispatch_rpc(RpcRequest {
-            method: "gesture.setPaused".to_string(),
-            trace_id: "sb-gest".to_string(),
-            payload: json!({ "paused": true }),
-        });
+        let _ = call("gesture.setPaused", json!({ "paused": true }));
         assert!(coord.gesture_shared().is_paused_atomic());
 
         // 3. KeycastStateMachine 与 RPC 共享
-        let _ = root.dispatch_rpc(RpcRequest {
-            method: "keycast.updateSettings".to_string(),
-            trace_id: "sb-kc".to_string(),
-            payload: json!({ "enabled": true, "fontSize": 22 }),
-        });
+        let _ = call("keycast.updateSettings", json!({ "enabled": true, "fontSize": 22 }));
         assert!(coord.keycast_state().lock().unwrap().settings().enabled);
 
         // 4. TextExpanderManager 与 RPC 共享
-        let _ = root.dispatch_rpc(RpcRequest {
-            method: "textExpander.updateSettings".to_string(),
-            trace_id: "sb-te".to_string(),
-            payload: json!({ "enabled": true }),
-        });
+        let _ = call("textExpander.updateSettings", json!({ "enabled": true }));
         assert!(coord.text_expander_mgr().get_settings().enabled);
 
         // 5. Keyboard & Mouse Remapper 与 RPC 共享
-        let _ = root.dispatch_rpc(RpcRequest {
-            method: "keyboardRemapper.updateSettings".to_string(),
-            trace_id: "sb-kb".to_string(),
-            payload: json!({ "enabled": true }),
-        });
+        let _ = call("keyboardRemapper.updateSettings", json!({ "enabled": true }));
         assert!(coord.kbd_remapper().is_enabled());
-        let _ = root.dispatch_rpc(RpcRequest {
-            method: "mouseRemapper.updateSettings".to_string(),
-            trace_id: "sb-ms".to_string(),
-            payload: json!({ "enabled": true }),
-        });
+        let _ = call("mouseRemapper.updateSettings", json!({ "enabled": true }));
         assert!(coord.mouse_remapper().is_enabled());
 
         // 6. ClipboardManager 与 WM_CLIPBOARDUPDATE 唯一共享
-        let clip_id = coord
-            .clipboard_mgr()
-            .ingest_text("shared-clip-item", "", None, None);
+        let clip_id = coord.clipboard_mgr().ingest_text("shared-clip-item", "", None, None);
         assert!(clip_id > 0);
-        let pin_resp = root.dispatch_rpc(RpcRequest {
-            method: "clipboard.togglePin".to_string(),
-            trace_id: "sb-cb".to_string(),
-            payload: json!({ "id": clip_id }),
-        });
-        assert!(pin_resp.ok);
-        let item_json = coord.clipboard_mgr().get_item_json(clip_id).unwrap();
-        assert_eq!(item_json["pinned"], json!(true));
+        assert!(call("clipboard.togglePin", json!({ "id": clip_id })).ok);
+        assert_eq!(coord.clipboard_mgr().get_item_json(clip_id).unwrap()["pinned"], json!(true));
 
         // 7. M1 修复：HostSupervisor 与 P1RuntimeCoordinator 共享唯一 ManagedChildRegistry
         assert!(Arc::ptr_eq(&root.supervisor().managed_registry(), coord.registry()));
@@ -2131,17 +2162,31 @@ mod tests {
         assert!(Arc::ptr_eq(&root.registry(), coord.registry()));
 
         // 8. general.getSettings 默认 logLevel 必须与全仓 SSOT ("trace") 严格一致
-        let gen_resp = root.dispatch_rpc(RpcRequest {
-            method: "general.getSettings".to_string(),
-            trace_id: "sb-gen-log".to_string(),
-            payload: json!({}),
-        });
+        let gen_resp = call("general.getSettings", json!({}));
         assert!(gen_resp.ok);
         let gen_data = gen_resp.data.unwrap();
-        assert_eq!(
-            gen_data.get("logLevel").and_then(Value::as_str),
-            Some(t3k_config::DEFAULT_LOG_LEVEL_STR)
-        );
+        assert_eq!(gen_data.get("logLevel").and_then(Value::as_str), Some(t3k_config::DEFAULT_LOG_LEVEL_STR));
         assert_eq!(gen_data.get("logLevel").and_then(Value::as_str), Some("trace"));
+    }
+
+    #[test]
+    fn search_pipe_token_prefers_config_then_env_vars_then_isolated_fallback() {
+        let cfg = ConfigStore::new();
+        assert_eq!(resolve_search_pipe_token(&cfg, "NsE2E", true, |_| None), "iso_NsE2E");
+        assert_eq!(resolve_search_pipe_token(&cfg, "NsProd", false, |_| None), "");
+        assert_eq!(
+            resolve_search_pipe_token(&cfg, "NsE2E", true, |k| (k == "TOOLS3000_PIPE_TOKEN").then(|| "tok_pipe".into())),
+            "tok_pipe"
+        );
+        assert_eq!(
+            resolve_search_pipe_token(&cfg, "NsE2E", true, |k| match k {
+                "TOOLS3000_SEARCH_PIPE_TOKEN" => Some("tok_search".into()),
+                "TOOLS3000_PIPE_TOKEN" => Some("tok_pipe".into()),
+                _ => None,
+            }),
+            "tok_search"
+        );
+        cfg.set_value("/search/pipeToken", json!("tok_cfg")).unwrap();
+        assert_eq!(resolve_search_pipe_token(&cfg, "NsE2E", true, |_| Some("tok_env".into())), "tok_cfg");
     }
 }

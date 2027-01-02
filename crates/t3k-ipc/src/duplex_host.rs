@@ -13,9 +13,10 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use t3k_isolation::{
@@ -92,6 +93,10 @@ pub enum OutboundPriority {
 }
 
 const MAX_OUTBOUND_QUEUE_FRAMES: usize = 1024;
+/// CLI 控制管道服务端最大并发客户端连接数上限（防慢连接句柄/线程耗尽）。
+pub const MAX_CLI_PIPE_CLIENTS: usize = 16;
+/// CLI 控制管道服务端单帧读取超时（毫秒，防慢loris半帧占用工作槽位）。
+pub const CLI_PIPE_READ_TIMEOUT_MS: u32 = 15_000;
 
 struct OwnedHandle(HANDLE);
 unsafe impl Send for OwnedHandle {}
@@ -230,8 +235,18 @@ fn wait_overlapped_io(
     io_evt: &ManualResetEvent,
     stop_evt: &ManualResetEvent,
 ) -> Result<u32, FramingError> {
+    wait_overlapped_io_timeout(pipe, ov, io_evt, stop_evt, INFINITE)
+}
+
+fn wait_overlapped_io_timeout(
+    pipe: HANDLE,
+    ov: &mut OVERLAPPED,
+    io_evt: &ManualResetEvent,
+    stop_evt: &ManualResetEvent,
+    timeout_ms: u32,
+) -> Result<u32, FramingError> {
     let handles = [io_evt.raw(), stop_evt.raw()];
-    let wait_res = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+    let wait_res = unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) };
     if wait_res.0 == WAIT_OBJECT_0.0 {
         let mut transferred: u32 = 0;
         let ok = unsafe { GetOverlappedResult(pipe, ov, &mut transferred, false).is_ok() };
@@ -308,13 +323,27 @@ fn write_exact_overlapped(
     Ok(())
 }
 
-fn read_exact_overlapped(
+fn read_exact_overlapped_until(
     pipe: HANDLE,
     mut buf: &mut [u8],
     io_evt: &ManualResetEvent,
     stop_evt: &ManualResetEvent,
+    deadline: Option<Instant>,
 ) -> Result<(), FramingError> {
     while !buf.is_empty() {
+        let timeout_ms = match deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now()).as_millis();
+                if rem == 0 {
+                    return Err(FramingError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "CLI pipe frame read timed out",
+                    )));
+                }
+                rem.min(u32::MAX as u128) as u32
+            }
+            None => INFINITE,
+        };
         let chunk = buf.len().min(PIPE_IO_CHUNK_BYTES);
         io_evt.reset();
         let mut ov = OVERLAPPED {
@@ -328,7 +357,7 @@ fn read_exact_overlapped(
             Err(_) => {
                 let gle = unsafe { GetLastError() };
                 if gle == ERROR_IO_PENDING {
-                    wait_overlapped_io(pipe, &mut ov, io_evt, stop_evt)?
+                    wait_overlapped_io_timeout(pipe, &mut ov, io_evt, stop_evt, timeout_ms)?
                 } else {
                     return Err(FramingError::PipeClosed);
                 }
@@ -348,8 +377,29 @@ fn read_frame_overlapped(
     io_evt: &ManualResetEvent,
     stop_evt: &ManualResetEvent,
 ) -> Result<Vec<u8>, FramingError> {
+    read_frame_overlapped_inner(pipe, limit, io_evt, stop_evt, None)
+}
+
+fn read_frame_overlapped_with_timeout(
+    pipe: HANDLE,
+    limit: FrameLimit,
+    io_evt: &ManualResetEvent,
+    stop_evt: &ManualResetEvent,
+    timeout_ms: u32,
+) -> Result<Vec<u8>, FramingError> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    read_frame_overlapped_inner(pipe, limit, io_evt, stop_evt, Some(deadline))
+}
+
+fn read_frame_overlapped_inner(
+    pipe: HANDLE,
+    limit: FrameLimit,
+    io_evt: &ManualResetEvent,
+    stop_evt: &ManualResetEvent,
+    deadline: Option<Instant>,
+) -> Result<Vec<u8>, FramingError> {
     let mut header = [0u8; 4];
-    read_exact_overlapped(pipe, &mut header, io_evt, stop_evt)?;
+    read_exact_overlapped_until(pipe, &mut header, io_evt, stop_evt, deadline)?;
     let len = decode_frame_header(header, limit)? as usize;
 
     let mut body = Vec::with_capacity(len.min(PIPE_IO_CHUNK_BYTES));
@@ -357,7 +407,13 @@ fn read_frame_overlapped(
     let mut chunk_buf = vec![0u8; remaining.min(PIPE_IO_CHUNK_BYTES)];
     while remaining > 0 {
         let want = remaining.min(chunk_buf.len());
-        read_exact_overlapped(pipe, &mut chunk_buf[..want], io_evt, stop_evt)?;
+        read_exact_overlapped_until(
+            pipe,
+            &mut chunk_buf[..want],
+            io_evt,
+            stop_evt,
+            deadline,
+        )?;
         body.extend_from_slice(&chunk_buf[..want]);
         remaining -= want;
     }
@@ -727,11 +783,40 @@ impl Drop for DuplexPipeHostSession {
 
 pub type CliRequestHandler = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static>;
 
+struct ActiveClientGuard(Arc<AtomicUsize>);
+
+impl ActiveClientGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// 多客户端并发 CLI 控制管道服务端 (`\\.\pipe\<ns>_cli_s<sid>_u<tag>`，`PIPE_UNLIMITED_INSTANCES` + OVERLAPPED)。
 pub struct CliControlPipeServer {
     names: CliControlPipeNames,
     running: Arc<AtomicBool>,
     stop_event: Arc<ManualResetEvent>,
+    active_clients: Arc<AtomicUsize>,
     accept_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -741,21 +826,42 @@ impl CliControlPipeServer {
         frame_limit: FrameLimit,
         handler: CliRequestHandler,
     ) -> Result<Self, String> {
-        // 先创建首个实例以保证立即可连接（Fail-Closed SDDL + PIPE_UNLIMITED_INSTANCES）
+        Self::start_with_limits(
+            names,
+            frame_limit,
+            handler,
+            MAX_CLI_PIPE_CLIENTS,
+            CLI_PIPE_READ_TIMEOUT_MS,
+        )
+    }
+
+    pub fn start_with_limits(
+        names: CliControlPipeNames,
+        frame_limit: FrameLimit,
+        handler: CliRequestHandler,
+        max_clients: usize,
+        read_timeout_ms: u32,
+    ) -> Result<Self, String> {
+        let max_clients = max_clients.max(1);
+        let read_timeout_ms = read_timeout_ms.max(10);
+
+        // 先创建首个实例以保证立即可连接（Fail-Closed SDDL + FILE_FLAG_FIRST_PIPE_INSTANCE 防抢注 + PIPE_UNLIMITED_INSTANCES）
         let first_pipe = create_overlapped_pipe(
             &names.pipe_name,
             &names.sddl,
-            PIPE_ACCESS_DUPLEX,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_UNLIMITED_INSTANCES,
         )?;
 
         let running = Arc::new(AtomicBool::new(true));
         let stop_event = Arc::new(ManualResetEvent::new(false)?);
+        let active_clients = Arc::new(AtomicUsize::new(0));
         let pipe_name = names.pipe_name.clone();
         let sddl = names.sddl.clone();
 
         let r_flag = Arc::clone(&running);
         let stop_c = Arc::clone(&stop_event);
+        let active_c = Arc::clone(&active_clients);
         let accept_thread = thread::Builder::new()
             .name("t3k-cli-pipe-accept".to_string())
             .spawn(move || {
@@ -797,6 +903,19 @@ impl CliControlPipeServer {
                         )
                         .ok();
                     }
+                    client_workers.retain(|j| !j.is_finished());
+
+                    let Some(client_guard) =
+                        ActiveClientGuard::try_acquire(&active_c, max_clients)
+                    else {
+                        // 超出有界并发连接上限，立即拒绝断开该连接防线程/句柄耗尽
+                        unsafe {
+                            let _ = DisconnectNamedPipe(pipe.raw());
+                        }
+                        drop(pipe);
+                        continue;
+                    };
+
                     // 立即在独立线程服务该客户端，同时主循环立刻监听备用实例服务并发 CLI 客户端
                     let h_cb = Arc::clone(&handler);
                     let stop_cli = Arc::clone(&stop_c);
@@ -804,22 +923,29 @@ impl CliControlPipeServer {
                     if let Ok(wh) = thread::Builder::new()
                         .name("t3k-cli-pipe-conn".to_string())
                         .spawn(move || {
+                            let _active_guard = client_guard;
                             let Ok(c_io_evt) = ManualResetEvent::new(false) else {
+                                unsafe {
+                                    let _ = DisconnectNamedPipe(pipe.raw());
+                                }
                                 return;
                             };
                             while r_cli.load(Ordering::Acquire) {
-                                let req = match read_frame_overlapped(
+                                let req = match read_frame_overlapped_with_timeout(
                                     pipe.raw(),
                                     frame_limit,
                                     &c_io_evt,
                                     &stop_cli,
+                                    read_timeout_ms,
                                 ) {
                                     Ok(b) => b,
                                     Err(_) => break,
                                 };
                                 let resp = match catch_unwind(AssertUnwindSafe(|| h_cb(&req))) {
                                     Ok(r) => r,
-                                    Err(_) => br#"{"ok":false,"errorCode":"E_TRANSPORT_IO"}"#.to_vec(),
+                                    Err(_) => {
+                                        br#"{"ok":false,"errorCode":"E_TRANSPORT_IO"}"#.to_vec()
+                                    }
                                 };
                                 if write_frame_overlapped(
                                     pipe.raw(),
@@ -838,7 +964,6 @@ impl CliControlPipeServer {
                             }
                         })
                     {
-                        client_workers.retain(|j| !j.is_finished());
                         client_workers.push(wh);
                     }
                 }
@@ -852,8 +977,13 @@ impl CliControlPipeServer {
             names,
             running,
             stop_event,
+            active_clients,
             accept_thread: Mutex::new(Some(accept_thread)),
         })
+    }
+
+    pub fn active_client_count(&self) -> usize {
+        self.active_clients.load(Ordering::Acquire)
     }
 
     pub fn names(&self) -> &CliControlPipeNames {
@@ -1158,6 +1288,120 @@ mod tests {
         for j in joins {
             j.join().unwrap();
         }
+        srv.stop();
+    }
+
+    #[test]
+    fn cli_control_pipe_server_first_instance_rejects_duplicate_squatter() {
+        let ns = RuntimeNamespace::from_lookup(|_| None);
+        let id = probe_current_session_identity().unwrap();
+        let seq = HOST_SEQ.fetch_add(1, Ordering::AcqRel);
+        let mut names = CliControlPipeNames::for_session(&ns, &id, true);
+        names.pipe_name = format!("{}_first_inst_{}", names.pipe_name, seq);
+
+        let srv = CliControlPipeServer::start(
+            names.clone(),
+            FrameLimit::Request1MiB,
+            Arc::new(|req| req.to_vec()),
+        )
+        .expect("first CLI control pipe server must start");
+
+        let dup = CliControlPipeServer::start(
+            names,
+            FrameLimit::Request1MiB,
+            Arc::new(|req| req.to_vec()),
+        );
+        assert!(dup.is_err(), "duplicate CliControlPipeServer must fail closed");
+
+        srv.stop();
+    }
+
+    #[test]
+    fn cli_control_pipe_server_enforces_client_cap_and_read_timeout() {
+        assert_eq!(MAX_CLI_PIPE_CLIENTS, 16);
+
+        let ns = RuntimeNamespace::from_lookup(|_| None);
+        let id = probe_current_session_identity().unwrap();
+        let seq = HOST_SEQ.fetch_add(1, Ordering::AcqRel);
+        let mut names = CliControlPipeNames::for_session(&ns, &id, true);
+        names.pipe_name = format!("{}_cap_timeout_{}", names.pipe_name, seq);
+
+        // 上限 2 个并发连接 + 300ms 读取超时，验证慢连接不永久占用工作线程
+        let srv = CliControlPipeServer::start_with_limits(
+            names.clone(),
+            FrameLimit::Request1MiB,
+            Arc::new(|req| req.to_vec()),
+            2,
+            300,
+        )
+        .unwrap();
+
+        let open_raw_client = |pipe_name: &str| -> OwnedHandle {
+            let wide = to_wide_null(pipe_name);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let res = unsafe {
+                    CreateFileW(
+                        PCWSTR(wide.as_ptr()),
+                        FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                        FILE_SHARE_NONE,
+                        None,
+                        OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL,
+                        None,
+                    )
+                };
+                if let Ok(h) = res
+                    && h != INVALID_HANDLE_VALUE
+                    && !h.0.is_null()
+                {
+                    return OwnedHandle(h);
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out opening raw client pipe"
+                );
+                let _ = unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), 50) };
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // 占用全部 2 个名额且故意不发送数据（模拟慢连接）
+        let c1 = open_raw_client(&names.pipe_name);
+        let c2 = open_raw_client(&names.pipe_name);
+
+        // 等服务端接收并进入 worker 计数
+        let wait_start = Instant::now();
+        while srv.active_client_count() < 2 && wait_start.elapsed() < Duration::from_millis(500) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(srv.active_client_count(), 2);
+
+        // 第 3 个客户端连入在上限内立即被拒，绝不突破上限
+        let c3 = open_raw_client(&names.pipe_name);
+        let mut probe_buf = [0u8; 4];
+        let mut got = 0u32;
+        let r3 = unsafe { ReadFile(c3.raw(), Some(&mut probe_buf), Some(&mut got), None) };
+        assert!(r3.is_err() || got == 0);
+        assert!(srv.active_client_count() <= 2);
+        drop(c3);
+
+        // 等待超过 300ms 读超时，慢连接 c1/c2 必须被自动断开回收槽位
+        let drain_start = Instant::now();
+        while srv.active_client_count() > 0 && drain_start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(srv.active_client_count(), 0);
+        drop(c1);
+        drop(c2);
+
+        // 回收槽位后新正常客户端可立即请求成功
+        let transport = Win32CliPipeTransport::new(names.pipe_name.clone());
+        let resp = transport
+            .request_raw(b"after-timeout", FrameLimit::Request1MiB)
+            .unwrap();
+        assert_eq!(resp, b"after-timeout");
+
         srv.stop();
     }
 }

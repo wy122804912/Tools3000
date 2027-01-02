@@ -393,6 +393,49 @@ pub(crate) fn try_handle_recording_inbound(
         return true;
     }
 
+    if method == "recording.configPatch" || (target == "recording" && method == "configPatch") {
+        let patch_obj = env
+            .payload
+            .get("patch")
+            .and_then(Value::as_object)
+            .or_else(|| env.payload.as_object());
+        if let Some(map) = patch_obj {
+            let cfg = coord.config_store();
+            let mut applied = 0usize;
+            for (k, v) in map {
+                let key = k.trim();
+                if key.is_empty()
+                    || matches!(key, "traceId" | "requestId" | "source" | "patch" | "windowId")
+                {
+                    continue;
+                }
+                let ptr = if key.starts_with('/') {
+                    key.to_string()
+                } else {
+                    format!("/recording/{key}")
+                };
+                if v.is_null() {
+                    let _ = cfg.remove(&ptr);
+                } else {
+                    let _ = cfg.set_value(&ptr, v.clone());
+                }
+                applied += 1;
+            }
+            if applied > 0 {
+                coord.flush_persisted_config_now();
+                if coord.registry().resident_pid(ResidentRole::GpuiHost).is_some() {
+                    let _ = coord.registry().send_resident_envelope(
+                        ResidentRole::GpuiHost,
+                        &HostEnvelope::event("recording", "recording:configChanged", env.payload.clone()),
+                        OutboundPriority::Normal,
+                    );
+                }
+            }
+        }
+        reply_overlay_rpc_if_needed(coord, env, json!({ "success": true }));
+        return true;
+    }
+
     if method == "recording.syncStart" || (target == "recording" && method == "syncStart") {
         coord.audio_bridge().reset_and_resume_for_sync_start();
         recording_env_guard().keep_hidden_if_active();
@@ -903,9 +946,11 @@ fn dispatch_record_encode_pipe_worker(
         .unwrap_or_else(|| json!({}));
     let init_params =
         build_record_encode_init_params(ns_prefix, coord.data_dir(), &rec_cfg, job_payload);
-    let shm_guard =
-        SharedMemoryMapping::create_named_rw(&init_params.shm_name, init_params.shm_total_bytes)
-            .ok();
+    let shm_guard = SharedMemoryMapping::create_named_rw_exclusive(
+        &init_params.shm_name,
+        init_params.shm_total_bytes,
+    )
+    .ok();
 
     let sid = t3k_isolation::query_current_process_user_sid().unwrap_or_default();
     let sddl = if sid.is_empty() {

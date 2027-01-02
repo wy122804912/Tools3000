@@ -180,10 +180,19 @@ impl SettingsAppView {
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default();
         for v in items {
-            if v.get("cancelled").and_then(Value::as_bool).unwrap_or(false) {
+            if v.get("canceled")
+                .or_else(|| v.get("cancelled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
                 continue;
             }
-            let Some(raw_path) = v.get("path").and_then(Value::as_str) else {
+            let Some(raw_path) = v
+                .get("selectedPath")
+                .or_else(|| v.get("path"))
+                .or_else(|| v.get("filePath"))
+                .and_then(Value::as_str)
+            else {
                 continue;
             };
             let Some(norm_path) = normalize_indexed_folder_path(raw_path) else {

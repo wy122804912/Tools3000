@@ -280,6 +280,17 @@ impl ToastOverlay {
         now_ms: u64,
         caps: &RuntimeCapabilitiesSnapshot,
     ) -> bool {
+        self.show_toast_with_duration(raw_text, now_ms, None, caps)
+    }
+
+    /// 触发轻提示并允许按调用方语义自定义停留时长（`None` 沿用 1800ms，否则钳位至 `[300, 10000]` ms）。
+    pub fn show_toast_with_duration(
+        &mut self,
+        raw_text: &str,
+        now_ms: u64,
+        duration_ms: Option<u64>,
+        caps: &RuntimeCapabilitiesSnapshot,
+    ) -> bool {
         if !self.enabled {
             return false;
         }
@@ -288,6 +299,9 @@ impl ToastOverlay {
             return false;
         }
         self.display_text = cleaned.to_string();
+        self.hold_ms = duration_ms
+            .map(|ms| ms.clamp(300, 10_000))
+            .unwrap_or(Self::DEFAULT_HOLD_MS);
         self.phase_start_ms = now_ms;
         if caps.reduced_motion {
             self.phase = ToastAnimPhase::Holding;

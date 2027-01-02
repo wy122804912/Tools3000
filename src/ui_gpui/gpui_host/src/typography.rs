@@ -755,7 +755,7 @@ mod tests {
     #[test]
     fn t3k_input_bare_and_textarea_primitives_enforce_height_padding_and_typography_contracts() {
         let _guard = lock_ui_scale_for_test();
-        let prim_src = include_str!("ui_primitives.rs");
+        let prim_src = include_str!("ui_primitives/mod.rs");
 
         // 1. t3k_input 必须清除 gpui-component 默认 input_py(8px) 挤压并显式走 Styled::h 锁定高度与居中
         let t3k_input_fn = prim_src

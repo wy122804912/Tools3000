@@ -600,7 +600,13 @@ server.listen(0, '127.0.0.1', () => {
     }
 
     function Start-SandboxExe([string]$DataDir, [string]$CurrentVer, [bool]$PortableSim = $false, [string]$CustomExePath = "") {
-        $targetExe = if (-not [string]::IsNullOrWhiteSpace($CustomExePath)) { $CustomExePath } else { $ExePath }
+        $targetExe = if (-not [string]::IsNullOrWhiteSpace($CustomExePath)) {
+            $CustomExePath
+        } elseif ($PortableSim) {
+            $PortableExePath
+        } else {
+            $ExePath
+        }
         $psi = [System.Diagnostics.ProcessStartInfo]::new()
         $psi.FileName = $targetExe
         $psi.Arguments = "--no-elevate --lifecycle-test-instance --namespace $Namespace"
@@ -625,8 +631,99 @@ server.listen(0, '127.0.0.1', () => {
     }
 
     # ═══════════════════════════════════════════════════════════════════════════
-    # Stage 1: 老客户端零泄漏 + 新客户端零 PII 盲分桶种子不出机 + GPUI 设置窗实机零阻塞
+    # Stage 1: 构建独立 test-hooks 沙箱二进制 + 老客户端零泄漏 + 零 PII 盲分桶种子
     # ═══════════════════════════════════════════════════════════════════════════
+    $TestBinDir = Join-Path $WorkRoot "test_bin"
+    New-Item -ItemType Directory -Path $TestBinDir -Force | Out-Null
+    Get-ChildItem -LiteralPath $BinDir -File -ErrorAction SilentlyContinue | Where-Object {
+        $_.Extension -in @(".exe", ".dll") -or $_.Name -in @("VERSION", "LICENSE", "LICENSE-EXCEPTION.md")
+    } | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $TestBinDir $_.Name) -Force
+    }
+    $binResourcesDir = Join-Path $BinDir "resources"
+    $srcResourcesDir = if (Test-Path -LiteralPath $binResourcesDir -PathType Container) { $binResourcesDir } else { Join-Path $ProjectRoot "resources" }
+    if (Test-Path -LiteralPath $srcResourcesDir -PathType Container) {
+        $dstResourcesDir = Join-Path $TestBinDir "resources"
+        New-Item -ItemType Directory -Path $dstResourcesDir -Force | Out-Null
+        Copy-Item -Path (Join-Path $srcResourcesDir "*") -Destination $dstResourcesDir -Recurse -Force
+    }
+
+    $appCargoToml = Join-Path $ProjectRoot "crates\t3k-app\Cargo.toml"
+    if ((Test-Path -LiteralPath $appCargoToml -PathType Leaf) -and (Get-Command "cargo" -ErrorAction SilentlyContinue)) {
+        $hostIsArm64 = ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64)
+        $targetIsArm64 = $hostIsArm64
+        $exeBytes = [System.IO.File]::ReadAllBytes($ExePath)
+        if ($exeBytes.Length -ge 64) {
+            $peOff = [BitConverter]::ToInt32($exeBytes, 0x3c)
+            if ($peOff -ge 0 -and ($peOff + 6) -le $exeBytes.Length) {
+                $peMachine = [BitConverter]::ToUInt16($exeBytes, $peOff + 4)
+                if ($peMachine -eq 0xAA64) { $targetIsArm64 = $true }
+                elseif ($peMachine -eq 0x8664) { $targetIsArm64 = $false }
+            }
+        }
+        $isCrossArm64 = ($targetIsArm64 -and -not $hostIsArm64)
+        $deployDistNorm = [System.IO.Path]::GetFullPath((Join-Path $ProjectRoot "deploy_dist")).TrimEnd('\')
+        $binDirNorm = [System.IO.Path]::GetFullPath($BinDir).TrimEnd('\')
+        $useProdNamespace = ($binDirNorm.Equals($deployDistNorm, [System.StringComparison]::OrdinalIgnoreCase)) -or
+            (-not [System.Text.Encoding]::ASCII.GetString($exeBytes).Contains("Tools3000RustDev"))
+
+        $builtTargetExe = if ($isCrossArm64) {
+            Join-Path $ProjectRoot "target\aarch64-pc-windows-msvc\release\Tools3000.exe"
+        } else {
+            Join-Path $ProjectRoot "target\release\Tools3000.exe"
+        }
+        $origExeBackup = Join-Path $WorkRoot "orig_target_Tools3000.exe"
+        $hadOrigBuiltExe = Test-Path -LiteralPath $builtTargetExe -PathType Leaf
+        if ($hadOrigBuiltExe) {
+            Copy-Item -LiteralPath $builtTargetExe -Destination $origExeBackup -Force
+        }
+
+        Write-Host "`n[Stage 1] 编译隔离 test-hooks 沙箱 Tools3000.exe（不污染 deploy_dist 与 target\\release）..." -ForegroundColor Yellow
+        try {
+            $cargoArgs = [System.Collections.Generic.List[string]]@("build", "-p", "t3k-app", "--release")
+            if ($isCrossArm64) {
+                $cargoArgs.Add("--target")
+                $cargoArgs.Add("aarch64-pc-windows-msvc")
+            }
+            if ($targetIsArm64) {
+                $cargoArgs.Add("--no-default-features")
+            }
+            $cargoFeatures = if ($useProdNamespace) { "test-hooks,prod-namespace" } else { "test-hooks" }
+            $cargoArgs.Add("--features")
+            $cargoArgs.Add($cargoFeatures)
+
+            Push-Location $ProjectRoot
+            try {
+                & cargo @cargoArgs
+                if ($LASTEXITCODE -ne 0) {
+                    throw "[ERROR] cargo build -p t3k-app --release --features $cargoFeatures 失败 (exit=$LASTEXITCODE)"
+                }
+            } finally {
+                Pop-Location
+            }
+            if (-not (Test-Path -LiteralPath $builtTargetExe -PathType Leaf)) {
+                throw "[ERROR] 未找到 test-hooks 编译产物: $builtTargetExe"
+            }
+            Copy-Item -LiteralPath $builtTargetExe -Destination (Join-Path $TestBinDir "Tools3000.exe") -Force
+        } finally {
+            if ($hadOrigBuiltExe -and (Test-Path -LiteralPath $origExeBackup -PathType Leaf)) {
+                Move-Item -LiteralPath $origExeBackup -Destination $builtTargetExe -Force
+            } elseif (-not $hadOrigBuiltExe -and (Test-Path -LiteralPath $builtTargetExe -PathType Leaf)) {
+                Remove-Item -LiteralPath $builtTargetExe -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    $ExePath = Join-Path $TestBinDir "Tools3000.exe"
+    $BinDir = $TestBinDir
+    $GpuiExePath = Join-Path $TestBinDir "Tools3000_GpuiHost.exe"
+    $PortableTestBinDir = Join-Path $WorkRoot "test_bin_portable"
+    New-Item -ItemType Directory -Path $PortableTestBinDir -Force | Out-Null
+    Copy-Item -Path (Join-Path $TestBinDir "*") -Destination $PortableTestBinDir -Recurse -Force
+    [System.IO.File]::WriteAllText((Join-Path $PortableTestBinDir "portable.flag"), "Tools3000 Portable Edition", [System.Text.UTF8Encoding]::new($false))
+    $PortableExePath = Join-Path $PortableTestBinDir "Tools3000.exe"
+    Write-Host "[INFO] 沙箱隔离二进制: $ExePath | 便携仿真: $PortableExePath" -ForegroundColor Gray
+
     Write-Host "`n[Stage 1] 验证老客户端隔离、零 PII 本地盲分桶种子与 GPUI 设置窗实机渲染..." -ForegroundColor Yellow
     Set-GwState @{
         corruptBetaSig = $false
@@ -701,11 +798,11 @@ server.listen(0, '127.0.0.1', () => {
         beta = @{ targetTag = "v9.9.0-beta.1"; halted = $false }
     }
     $Data2 = Join-Path $WorkRoot "sandbox_s2"
-    [void](Write-SandboxConfig $Data2 @{
+    $Cfg2Path = Write-SandboxConfig $Data2 @{
         app = @{ firstSeenUnix = ($NowUnix - 20 * 86400); lastSeenVersion = "1.7.21"; onboardingCompleted = $true }
         general = @{ checkUpdates = $true; autoDownloadUpdates = $true; receiveBetaUpdates = $true; updateMirrorEnabled = $false }
-    })
-    $p2 = Start-SandboxExe -DataDir $Data2 -CurrentVer "1.7.21"
+    }
+    $p2 = Start-SandboxExe -DataDir $Data2 -CurrentVer "1.7.21" -PortableSim $true
     $stagedBeta1 = Join-Path $Data2 "updates\Tools3000-v9.9.0-beta.1-win-x64-portable.zip"
     $dlBeta1Ok = Wait-Until {
         (Test-Path -LiteralPath $stagedBeta1) -and
@@ -726,7 +823,9 @@ server.listen(0, '127.0.0.1', () => {
     $log2Ready = Wait-Until {
         $allLogs = @(Get-ChildItem -LiteralPath (Join-Path $Data2 "logs") -Filter "*.log" -ErrorAction SilentlyContinue)
         foreach ($lf in $allLogs) {
-            if ((Read-LogTextSafe $lf.FullName) -match 'update package verified and ready.*Tools3000-v9\.9\.0-beta\.1-win-x64-portable\.zip.*ed25519_verified') {
+            $t = Read-LogTextSafe $lf.FullName
+            if (($t -match '自动更新包断点续传并完成 Ed25519 \+ SHA-256 验签.*Tools3000-v9\.9\.0-beta\.1-win-x64-portable\.zip') -or
+                ($t -match 'update package verified and ready.*Tools3000-v9\.9\.0-beta\.1-win-x64-portable\.zip.*ed25519_verified')) {
                 return $true
             }
         }
@@ -734,6 +833,8 @@ server.listen(0, '127.0.0.1', () => {
     } 10000 150
     Assert-True $log2Ready "真实 Ed25519 验签通过（trustMode=ed25519_verified）并进入 readyToInstall 状态"
     Stop-Tools3000Sandbox $p2
+    $cfg2After = Get-Content -LiteralPath $Cfg2Path -Raw | ConvertFrom-Json
+    Assert-True ([string]$cfg2After.update.stagedInstallerTrustMode -eq "ed25519_verified") "config.json 已持久化 /update/stagedInstallerTrustMode = ed25519_verified"
     Assert-NoCriticalLogs (Join-Path $Data2 "logs") "Stage 2a"
 
     # 2b: 网关 5 秒紧急熔断 beta.halted=true -> 下一次启动检测必须拒绝并绝不放行
@@ -748,7 +849,7 @@ server.listen(0, '127.0.0.1', () => {
         general = @{ checkUpdates = $true; autoDownloadUpdates = $true; receiveBetaUpdates = $true; updateMirrorEnabled = $false }
     })
     Reset-GwRequests
-    $p2h = Start-SandboxExe -DataDir $Data2Halt -CurrentVer "1.7.21"
+    $p2h = Start-SandboxExe -DataDir $Data2Halt -CurrentVer "1.7.21" -PortableSim $true
     Assert-True (Wait-Until {
         ((Get-GwRequests) | Where-Object { $_.path -like "/v1/latest*ch=beta*" }).Count -ge 1
     } 10000 150) "熔断态客户端已向网关完成 ch=beta 策略拉取"
@@ -771,12 +872,12 @@ server.listen(0, '127.0.0.1', () => {
         app = @{ firstSeenUnix = ($NowUnix - 20 * 86400); lastSeenVersion = "1.7.21"; onboardingCompleted = $true }
         general = @{ checkUpdates = $true; autoDownloadUpdates = $true; receiveBetaUpdates = $true; updateMirrorEnabled = $false }
     }
-    $p3 = Start-SandboxExe -DataDir $Data3 -CurrentVer "1.7.21"
+    $p3 = Start-SandboxExe -DataDir $Data3 -CurrentVer "1.7.21" -PortableSim $true
     $tamperBlocked = Wait-Until {
         $allLogs = @(Get-ChildItem -LiteralPath (Join-Path $Data3 "logs") -Filter "*.log" -ErrorAction SilentlyContinue)
         foreach ($lf in $allLogs) {
             $t = Read-LogTextSafe $lf.FullName
-            if ($t -match 'ed25519_invalid|signatureInvalid|verification failed') { return $true }
+            if ($t -match '更新清单 Ed25519 验签失败|ed25519_invalid|signatureInvalid|verification failed') { return $true }
         }
         return $false
     } 15000 150
@@ -802,7 +903,7 @@ server.listen(0, '127.0.0.1', () => {
         general = @{ checkUpdates = $true; autoDownloadUpdates = $true; receiveBetaUpdates = $false; updateMirrorEnabled = $false }
     })
     Reset-GwRequests
-    $p4a = Start-SandboxExe -DataDir $Data4 -CurrentVer "9.9.0-beta.1"
+    $p4a = Start-SandboxExe -DataDir $Data4 -CurrentVer "9.9.0-beta.1" -PortableSim $true
     Assert-True (Wait-Until {
         ((Get-GwRequests) | Where-Object { $_.path -like "/v1/latest*cap=rollout1*" }).Count -ge 1
     } 10000 150) "运行 9.9.0-beta.1 且退订 Beta 的进程已完成策略检查"
@@ -826,7 +927,7 @@ server.listen(0, '127.0.0.1', () => {
         general = @{ checkUpdates = $true; autoDownloadUpdates = $true; receiveBetaUpdates = $false; updateMirrorEnabled = $false }
     })
     Reset-GwRequests
-    $p4b = Start-SandboxExe -DataDir $Data4b -CurrentVer "9.9.0-beta.1"
+    $p4b = Start-SandboxExe -DataDir $Data4b -CurrentVer "9.9.0-beta.1" -PortableSim $true
     $stagedGrad990 = Join-Path $Data4b "updates\Tools3000-v9.9.0-win-x64-portable.zip"
     $gradOk = Wait-Until {
         (Test-Path -LiteralPath $stagedGrad990) -and

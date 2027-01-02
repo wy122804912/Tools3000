@@ -239,9 +239,11 @@ pub(crate) fn apply_shell_menu_patch_and_sync(
             sync.on_config_key_changed("/picasa_viewer/contextMenuEnabled");
         }
         if let Some(b) = obj.get("quickLookPreview").and_then(Value::as_bool) {
+            let _ = cfg.set_value("/quicklook/contextMenuPreview", json!(b));
+            let _ = cfg.set_value("/quicklook/adapters/contextMenuPreview", json!(b));
             let _ = cfg.set_value("/quickLook/contextMenuPreview", json!(b));
             let _ = cfg.set_value("/quickLook/adapters/contextMenuPreview", json!(b));
-            sync.on_config_key_changed("/quickLook/contextMenuPreview");
+            sync.on_config_key_changed("/quicklook/contextMenuPreview");
         }
         if let Some(b) = obj.get("dialogAddFavorite").and_then(Value::as_bool) {
             let _ = cfg.set_value("/dialog/contextMenuAddFavorite", json!(b));
@@ -292,6 +294,13 @@ pub(crate) fn apply_shell_menu_patch_and_sync(
 /// 并挂载 7 域配置键与 `/general/language` 自动增量同步监听。
 pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     let data_dir = root.supervisor().data_dir().to_path_buf();
+
+    crate::runtime_inbound::dialog_sync::attach_dialog_bidirectional_sync(
+        root.config(),
+        root.bridge(),
+        root.coordinator(),
+        &data_dir,
+    );
 
     // 全局监听 7 域右键菜单配置键及语言切换：无论由宿主 RPC 还是子模块内部修改（如 t3k-search / t3k-dialog），均自动单源聚合同步
     let cfg_watch = root.config();
@@ -391,4 +400,52 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     })?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use t3k_config::ConfigDomainSyncBridge;
+
+    #[test]
+    fn quick_look_preview_writes_both_cases_and_notifies_lowercase_domain() {
+        let dir = std::env::temp_dir().join(format!("t3k_shell_menu_ql_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let comp = ComplianceGuard::open(Some(&dir), true);
+        let cfg = ConfigStore::new();
+        let sync = ConfigDomainSyncBridge::new();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_cb = Arc::clone(&seen);
+        sync.start(
+            || {},
+            || true,
+            move |domains| {
+                seen_cb.lock().unwrap().extend(domains.iter().cloned());
+            },
+        );
+
+        let res = apply_shell_menu_patch_and_sync(
+            &comp,
+            &cfg,
+            &sync,
+            "T3kShellMenuTest",
+            &json!({ "quickLookPreview": true, "dryRunForTest": true }),
+        );
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(cfg.get_value("/quicklook/contextMenuPreview"), Some(json!(true)));
+        assert_eq!(
+            cfg.get_value("/quicklook/adapters/contextMenuPreview"),
+            Some(json!(true))
+        );
+        assert_eq!(cfg.get_value("/quickLook/contextMenuPreview"), Some(json!(true)));
+        assert_eq!(
+            cfg.get_value("/quickLook/adapters/contextMenuPreview"),
+            Some(json!(true))
+        );
+        sync.flush_pending();
+        let domains = seen.lock().unwrap();
+        assert!(domains.iter().any(|d| d == "quicklook"), "domains={domains:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

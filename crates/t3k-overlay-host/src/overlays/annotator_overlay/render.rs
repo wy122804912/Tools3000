@@ -608,6 +608,9 @@ pub fn render_single_stroke_d2d(
     draw_stroke_primitive_d2d(rt, factory, brush, round_style, stroke, eff_w, 0.0);
 }
 
+/// 1:1 复刻 `v1.7.25` `ScreenAnnotatorZoomBridge.cpp:250-264` 演示级 2 层激光笔渲染：
+/// - 外层柔和发光晕 (`stroke_width + 4.5`, `alpha = 0.28 * op`)，浅色/深色屏幕下均清晰立挺；
+/// - 主高对比矢量笔芯 (`stroke_width`, `alpha = 0.96 * op`)，彻底消除高分/放大下畸形粗白柱与巨型笔尖球。
 fn render_laser_trail_d2d(
     rt: &ID2D1RenderTarget,
     factory: &ID2D1Factory,
@@ -615,13 +618,18 @@ fn render_laser_trail_d2d(
     round_style: Option<&ID2D1StrokeStyle>,
     stroke: &AnnotatorStroke,
     opacity: f32,
-    scale: f32,
+    _scale: f32,
 ) {
     let op = opacity.clamp(0.0, 1.0);
     let base_c = stroke.color;
-    // 外层辉光脉冲
+    // 1. 外圈柔和发光晕
     unsafe {
-        brush.SetColor(&color_to_d2d(ColorF::rgba(base_c.r, base_c.g, base_c.b, op * 0.32)));
+        brush.SetColor(&color_to_d2d(ColorF::rgba(
+            base_c.r,
+            base_c.g,
+            base_c.b,
+            0.28 * op,
+        )));
     }
     draw_freehand_stroke_d2d(
         rt,
@@ -629,12 +637,17 @@ fn render_laser_trail_d2d(
         brush,
         round_style,
         stroke,
-        stroke.stroke_width + 7.5 * scale,
+        stroke.stroke_width + 4.5,
         0.0,
     );
-    // 中层霓虹光柱
+    // 2. 主高对比矢量笔芯
     unsafe {
-        brush.SetColor(&color_to_d2d(ColorF::rgba(base_c.r, base_c.g, base_c.b, op * 0.88)));
+        brush.SetColor(&color_to_d2d(ColorF::rgba(
+            base_c.r,
+            base_c.g,
+            base_c.b,
+            0.96 * op,
+        )));
     }
     draw_freehand_stroke_d2d(
         rt,
@@ -642,45 +655,9 @@ fn render_laser_trail_d2d(
         brush,
         round_style,
         stroke,
-        stroke.stroke_width + 1.5 * scale,
+        stroke.stroke_width,
         0.0,
     );
-    // 内层高亮白芯
-    unsafe {
-        brush.SetColor(&color_to_d2d(ColorF::rgba(1.0, 0.96, 0.96, op * 0.95)));
-    }
-    draw_freehand_stroke_d2d(
-        rt,
-        factory,
-        brush,
-        round_style,
-        stroke,
-        (stroke.stroke_width * 0.42).max(1.6 * scale),
-        0.0,
-    );
-
-    if let Some(tip) = stroke.points.last() {
-        unsafe {
-            brush.SetColor(&color_to_d2d(ColorF::rgba(base_c.r, base_c.g, base_c.b, op * 0.45)));
-            rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: v2(tip.x, tip.y),
-                    radiusX: 11.0 * scale,
-                    radiusY: 11.0 * scale,
-                },
-                brush,
-            );
-            brush.SetColor(&color_to_d2d(ColorF::rgba(1.0, 1.0, 1.0, op)));
-            rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: v2(tip.x, tip.y),
-                    radiusX: 4.5 * scale,
-                    radiusY: 4.5 * scale,
-                },
-                brush,
-            );
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

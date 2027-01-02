@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 use t3k_config::ConfigStore;
 
 use crate::constants::{
-    CONFIG_MARKUP_ROOT, DEFAULT_TEXT_LOGICAL_FONT_SIZE, MAGNIFIER_MAX_RADIUS, MAGNIFIER_MAX_SCALE,
+    CONFIG_LEGACY_WATERMARK_ENABLED, CONFIG_MARKUP_ROOT, CONFIG_WATERMARK_ENABLED,
+    DEFAULT_TEXT_LOGICAL_FONT_SIZE, MAGNIFIER_MAX_RADIUS, MAGNIFIER_MAX_SCALE,
     MAGNIFIER_MIN_RADIUS, MAGNIFIER_MIN_SCALE, MARKUP_PREFS_SCHEMA_VERSION,
 };
 use crate::tool_profiles::{ToolProfileKey, ToolProfileTable, ToolStyleProfile};
@@ -1526,4 +1527,35 @@ impl MarkupPreferences {
         s.apply_tool_profile(s.current_tool);
         s
     }
+}
+
+/// 读取全局静态截图水印启用开关（兼容旧键 `/capture/watermark/enabled` 并叠加 `policy_forced`）。
+pub fn is_global_watermark_enabled(config: &ConfigStore, policy_forced: bool) -> bool {
+    if policy_forced {
+        return true;
+    }
+    if config.has(CONFIG_WATERMARK_ENABLED) {
+        return config.get_or(CONFIG_WATERMARK_ENABLED, false);
+    }
+    if config.has(CONFIG_LEGACY_WATERMARK_ENABLED) {
+        let legacy = config.get_or(CONFIG_LEGACY_WATERMARK_ENABLED, false);
+        let _ = config.set_value(CONFIG_WATERMARK_ENABLED, Value::Bool(legacy));
+        let _ = config.remove(CONFIG_LEGACY_WATERMARK_ENABLED);
+        return legacy;
+    }
+    false
+}
+
+/// 写入全局静态截图水印启用开关（同步清理历史错键；若受企业组策略强制锁定时拒绝关闭并返回 `false`）。
+pub fn set_global_watermark_enabled(
+    config: &ConfigStore,
+    enabled: bool,
+    policy_forced: bool,
+) -> bool {
+    if policy_forced && !enabled {
+        return false;
+    }
+    let _ = config.set_value(CONFIG_WATERMARK_ENABLED, Value::Bool(enabled));
+    let _ = config.remove(CONFIG_LEGACY_WATERMARK_ENABLED);
+    true
 }

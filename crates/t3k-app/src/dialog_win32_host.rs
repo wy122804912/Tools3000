@@ -332,10 +332,17 @@ impl DialogWin32HostHandle {
             return;
         }
         let cfg = self.runtime.module.memory().config_snapshot();
-        if !cfg.enabled || !cfg.ribbon_enabled {
+        if !cfg.enabled {
+            sync_dynamic_hooks_wanted(&self.runtime, false);
             hide_ribbon_if_active(&self.runtime);
         } else {
-            self.refresh_active_overlay();
+            let has_sessions = self.tracked_dialog_count() > 0;
+            sync_dynamic_hooks_wanted(&self.runtime, has_sessions);
+            if !cfg.ribbon_enabled {
+                hide_ribbon_if_active(&self.runtime);
+            } else {
+                self.refresh_active_overlay();
+            }
         }
     }
 
@@ -766,6 +773,10 @@ unsafe extern "system" fn win_event_proc(
     let hwnd_val = hwnd.0 as usize;
     if !should_process_dialog_win_event(event, hwnd_val, id_object, id_child) {
         return;
+    }
+    if event == EVENT_SYSTEM_FOREGROUND {
+        // 0ms 前台窗口切换唤醒手势绕行掩码刷新（无需额外 WinEvent 线程，消除切入游戏/CAD/VM 的 80ms 盲窗）
+        crate::gesture_runtime::notify_global_foreground_changed();
     }
     let rt_opt = active_runtime_slot()
         .lock()

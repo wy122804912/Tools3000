@@ -16,7 +16,7 @@
 //!    - 高精度触控板 `< 120` 微 delta 同向累积与 `70ms` 方向节流防高频闪烁；
 //!    - `Alt + 左键` 拖拽定位态自动屏蔽本轮左键点亮自干扰。
 
-use t3k_graphics::{ColorF, PointF, RectF, ThemePalette};
+use t3k_graphics::{ColorF, PointF, RectF, ThemePalette, Vector2Ext};
 use t3k_ipc::InputStreamEventKind;
 use t3k_ipc::shm_ring::InputStreamSlot;
 use t3k_keycast::{KeycastCapsuleMetrics, KeycastSettings, KeycastStyleTokens, RgbaColor};

@@ -9,6 +9,7 @@
 //!    自动原地锁定以让用户从容点击胶囊按钮。
 
 use serde::{Deserialize, Serialize};
+pub use t3k_system::geom_types::MonitorWorkArea;
 
 use crate::types::RectF;
 
@@ -167,20 +168,6 @@ impl HudAnchorEdge {
             Self::OuterRightTop => BASE_COST_OUTER_RIGHT_TOP,
             Self::OuterRightCenter => BASE_COST_OUTER_RIGHT_CENTER,
         }
-    }
-}
-
-/// 单块物理显示器工作区描述符（含任意负坐标边界与独立混合 DPI 缩放）。
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct MonitorWorkArea {
-    pub bounds: RectF,
-    pub dpi_scale: f32,
-}
-
-impl MonitorWorkArea {
-    #[inline]
-    pub const fn new(bounds: RectF, dpi_scale: f32) -> Self {
-        Self { bounds, dpi_scale }
     }
 }
 

@@ -654,6 +654,8 @@ impl BuiltinCommand {
                 | Self::AppVolumeUp
                 | Self::AppVolumeDown
                 | Self::AppVolumeMute
+                | Self::ToggleAlwaysOnTop
+                | Self::PauseGestures
                 | Self::DisableGesturesForCurrentApp
         )
     }

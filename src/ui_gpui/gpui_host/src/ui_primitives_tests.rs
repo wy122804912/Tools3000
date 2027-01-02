@@ -217,7 +217,7 @@ fn microcrystal_button_metrics_and_shadow_stacks_meet_design_floors() {
     }
     assert!((BTN_SIZE_TOKEN_PX * 0.75 - 14.25).abs() < 0.01);
     assert!((BTN_SIZE_TOKEN_COMPACT_PX * 0.75 - 13.5).abs() < 0.01);
-    let prim_src = include_str!("ui_primitives.rs");
+    let prim_src = include_str!("ui_primitives/mod.rs");
     assert!(prim_src.contains(".text_size(fpx(TYPE_BODY))"));
     assert!(prim_src.contains("gpui_kit::Styled::h(input, spx(height))"));
     assert!(prim_src.contains("gpui_kit::Styled::h_full(input)"));
