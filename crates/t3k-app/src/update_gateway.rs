@@ -87,6 +87,24 @@ fn api_release(
         .map(|v| (v.clone(), doc.clone()));
     Some(doc)
 }
+fn redirect_release_doc(location: &str) -> Option<Value> {
+    let tag = personal::tag_from_location(location)?;
+    let pkg = personal::package_name(tag);
+    let assets = [pkg.as_str(), personal::SUMS, personal::SIGNATURE]
+        .into_iter()
+        .map(|name| {
+            json!({
+                "name": name,
+                "browser_download_url": personal::asset_url(tag, name),
+            })
+        })
+        .collect::<Vec<_>>();
+    Some(json!({
+        "tag_name": tag,
+        "html_url": format!("{}/tag/{tag}", personal::RELEASES),
+        "assets": assets,
+    }))
+}
 fn latest(opts: &HttpRequestOptions, cache: &mut Option<(String, Value)>) -> Option<Value> {
     let mut headers = vec![("Accept", "application/vnd.github+json")];
     if let Some((etag, _)) = cache.as_ref() {
@@ -110,8 +128,7 @@ fn latest(opts: &HttpRequestOptions, cache: &mut Option<(String, Value)>) -> Opt
     if !matches!(response.status_code, 301 | 302 | 303 | 307 | 308) {
         return None;
     }
-    let tag = personal::tag_from_location(&response.location)?;
-    Some(json!({"tag_name":tag,"html_url":format!("{}/tag/{tag}",personal::RELEASES),"assets":[]}))
+    redirect_release_doc(&response.location)
 }
 pub(crate) fn still_latest(tag: &str, proxy: Option<String>) -> bool {
     let opts = HttpRequestOptions {
@@ -577,5 +594,28 @@ mod personal_tests {
             "https://github.com/yuan278501381/Tools3000/releases/download/v1.7.25/Tools3000.exe"
         );
         assert!(find_asset_url(&doc, &name).is_none());
+    }
+    #[test]
+    fn redirect_fallback_derives_trusted_portable_and_signature_assets() {
+        let tag = "v1.7.26-custom.4";
+        let loc = format!("{}/tag/{tag}", personal::RELEASES);
+        let doc = redirect_release_doc(&loc).expect("valid fork redirect");
+        let pkg = personal::package_name(tag);
+        assert_eq!(
+            find_asset_url(&doc, &pkg).as_deref(),
+            Some(personal::asset_url(tag, &pkg).as_str())
+        );
+        assert_eq!(
+            find_asset_url(&doc, personal::SUMS).as_deref(),
+            Some(personal::asset_url(tag, personal::SUMS).as_str())
+        );
+        assert_eq!(
+            find_asset_url(&doc, personal::SIGNATURE).as_deref(),
+            Some(personal::asset_url(tag, personal::SIGNATURE).as_str())
+        );
+        assert!(
+            redirect_release_doc("https://github.com/yuan278501381/Tools3000/releases/tag/v1.7.26")
+                .is_none()
+        );
     }
 }

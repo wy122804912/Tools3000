@@ -32,6 +32,10 @@ use crate::telemetry::{
 };
 use crate::compute_file_sha256_hex;
 
+fn default_updates_enabled_for_build() -> bool {
+    true
+}
+
 /// 更新状态快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,6 +44,8 @@ pub struct UpdateStateSnapshot {
     pub has_update: bool,
     #[serde(default)]
     pub ready_to_install: bool,
+    #[serde(default = "default_updates_enabled_for_build")]
+    pub updates_enabled_for_build: bool,
     pub is_portable: bool,
     pub current_version: String,
     #[serde(default)]
@@ -102,6 +108,7 @@ impl Default for UpdateStateSnapshot {
             status: "idle".to_string(),
             has_update: false,
             ready_to_install: false,
+            updates_enabled_for_build: true,
             is_portable: true,
             current_version: CURRENT_APP_VERSION.to_string(),
             current_is_pre_release: is_strict_prerelease_semver(CURRENT_APP_VERSION),
@@ -915,6 +922,7 @@ mod tests {
         assert!(snap.current_is_pre_release);
 
         let json_val = serde_json::to_value(&snap).expect("serialize UpdateStateSnapshot");
+        assert_eq!(json_val["updatesEnabledForBuild"], json!(true));
         assert_eq!(json_val["currentIsPreRelease"], json!(true));
         assert_eq!(json_val["stableLatestVersion"], json!("v1.7.26"));
         assert_eq!(
@@ -972,6 +980,15 @@ mod tests {
         let sys_data = sys_resp.data.unwrap();
         assert_eq!(sys_data["isPortable"], json!(true));
         assert!(!sys_data["buildDate"].as_str().unwrap_or("").is_empty());
+
+        let upd_resp = router.dispatch(&t3k_extension_sdk::RpcRequest {
+            method: "app.getUpdateState".to_string(),
+            trace_id: "u-state-1".to_string(),
+            payload: json!({}),
+        });
+        assert!(upd_resp.ok);
+        let upd_data = upd_resp.data.unwrap();
+        assert_eq!(upd_data["updatesEnabledForBuild"], json!(true));
 
         let dis_resp = router.dispatch(&t3k_extension_sdk::RpcRequest {
             method: "app.dismissUpdate".to_string(),

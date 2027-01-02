@@ -4,7 +4,7 @@
 pub const UPDATE_MODULE_ID: &str = "update";
 
 /// 当前软件包语义版本号（与工作区单一事实源对齐）。
-pub const CURRENT_APP_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-custom.3");
+pub const CURRENT_APP_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-custom.4");
 
 /// Ed25519 清单签名方案标识。
 pub const ED25519_SIGNATURE_SCHEME: &str = "tools3000-ed25519-v1";
