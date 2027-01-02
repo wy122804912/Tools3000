@@ -420,7 +420,7 @@ pub fn render_top_bar(
     let bar_h = view.sc(48.0);
     let show_preview = view.show_preview_pane_effective();
     let narrow_mode = view.window_width <= 540.0;
-    let has_clearable = !view.trash.trash_mode && view.total_count > view.pinned_count;
+    let has_clearable = false;
     let search_focused = view.search_input.read(cx).focus_handle(cx).is_focused(window);
     let show_minimal_trash = view.settings.minimal_mode
         && (view.trash.retention_days > 0 || view.trash.trash_count > 0 || view.trash.trash_mode);
@@ -428,7 +428,7 @@ pub fn render_top_bar(
         view.window_width,
         view.effective_ui_scale,
         !narrow_mode,
-        view.clear_history_confirm,
+        false,
         has_clearable,
         show_minimal_trash,
         view.trash.trash_count,
@@ -439,7 +439,6 @@ pub fn render_top_bar(
     let show_fixed_btn = plan.show_fixed_btn;
 
     let tip_clear_search = view.tr("clearSearch");
-    let tip_clear = view.tr("clearHistoryBtn");
     let tip_trash = view.tr(if view.trash.trash_mode {
         "trashExitTooltip"
     } else {
@@ -643,52 +642,8 @@ pub fn render_top_bar(
                         .items_center()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(header_icon_btn("clip-vault","lock",false,false,pal,btn_sz)
-                            .tooltip(|w,cx| Tooltip::new("密码库").build(w,cx))
+                            .tooltip(|w,cx| Tooltip::new("密码库 (Ctrl+Alt+P)").build(w,cx))
                             .on_click(cx.listener(|_,_,_,_|emit_clipboard_action("openVault",json!({})))))
-                        // 清空历史二段确认
-                        .when(has_clearable, |row| {
-                            if view.clear_history_confirm {
-                                let confirm_lbl = view.tr("confirmClearHistoryBtn");
-                                row.child(
-                                    div()
-                                        .id("clip-btn-clear-confirm")
-                                        .h(px(btn_sz))
-                                        .max_w(px(plan.confirm_clear_max_w))
-                                        .min_w_0()
-                                        .truncate()
-                                        .px(spx(6.0))
-                                        .rounded(px(R_CONTROL))
-                                        .bg(pal.danger)
-                                        .text_color(pal.text_on_accent)
-                                        .text_size(fpx(TYPE_CAPTION))
-                                        .font_weight(WEIGHT_STRONG)
-                                        .flex()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.click_clear_history(cx);
-                                        }))
-                                        .child(confirm_lbl),
-                                )
-                            } else {
-                                row.child(
-                                    header_icon_btn(
-                                        "clip-btn-clear",
-                                        "trash-2",
-                                        false,
-                                        false,
-                                        pal,
-                                        btn_sz,
-                                    )
-                                    .tooltip(move |w, cx| {
-                                        Tooltip::new(tip_clear.clone()).build(w, cx)
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.click_clear_history(cx);
-                                    })),
-                                )
-                            }
-                        })
                         // 简洁模式下的紧凑回收站入口（完整模式下回收站位于筛选栏最右侧）
                         .when(show_minimal_trash, |row| {
                             let badge = trash_badge.to_string();

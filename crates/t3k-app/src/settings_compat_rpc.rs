@@ -1985,6 +1985,7 @@ pub(crate) fn build_hotkey_get_all_rows(
         "Quick Fullscreen Capture",
         "Quick Window Capture",
         "Toggle Clipboard",
+        "Open Password Vault",
         "Toggle Search",
         "Search In Current Folder",
         "Takeover Win+S Search",
@@ -2160,6 +2161,7 @@ pub(crate) fn build_hotkey_get_all_rows(
             (t3k_hooks::HOTKEY_QUICK_TRANSLATE_ZH_CONVERT, None, ""),
             (t3k_hooks::HOTKEY_DIALOG_QUICK_JUMP, Some("/dialog/quickJumpHotkey"), "Ctrl+Alt+G"),
             (t3k_hooks::HOTKEY_DIALOG_INLINE_SEARCH, Some("/dialog/inlineSearchHotkey"), ""),
+            (crate::personal::VAULT_HOTKEY, None, crate::personal::VAULT_HOTKEY_DEFAULT),
         ] {
             let shortcut = cfg
                 .get_value(&format!("/hotkeys/{ext_name}"))

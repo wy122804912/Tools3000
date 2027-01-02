@@ -3,6 +3,8 @@ use serde_json::{Value, json};
 use t3k_config::ConfigStore;
 use t3k_extension_sdk::RpcError;
 pub(crate) const HOTKEY: &str = "Open Developer Toolbox";
+pub(crate) const VAULT_HOTKEY: &str = "Open Password Vault";
+pub(crate) const VAULT_HOTKEY_DEFAULT: &str = "Ctrl+Alt+P";
 const TOOLS: &[&str] = &[
     "Json",
     "Table",

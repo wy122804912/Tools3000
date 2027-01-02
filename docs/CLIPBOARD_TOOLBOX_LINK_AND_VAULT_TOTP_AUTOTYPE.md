@@ -123,3 +123,14 @@
    - `vault` 旧版 `passwords.dpapi` 与 `T3KVAULT v1` 向后兼容单测；
    - 全量 `AGENTS.md` 回归测试套件。
 2. 增量编译验证 `t3k-app` 与 `tools3000_gpui_host` 零错误、无新增编译警告。
+
+---
+
+## 四、后续交互微调（v1.7.26-custom.3）
+
+1. **移除剪贴板顶栏「清空历史」按钮**：
+   - 删除 `header_bars.rs` 顶栏右侧的清空历史图标按钮及二段确认按钮，消除密码库图标旁误触风险（单条/批量删除、回收站与设置页清理均保持不变）；
+   - `header_bars.rs` 与 `clipboard/mod.rs` 传入 `has_clearable = false` 对齐顶栏宽度预算，保留原 `clip-vault` 密码库入口。
+2. **新增密码库全局快捷键（`Open Password Vault`，默认 `Ctrl+Alt+P`）**：
+   - `crates/t3k-app/src/personal.rs`、`runtime_wiring.rs`、`settings_compat_rpc.rs` 与 `src/ui_shared/settings_model/src/catalog.rs` 接入 `Open Password Vault` 全局热键，可在「快捷键一览」自由修改或解绑；
+   - 按 `Ctrl+Alt+P` 直接捕获当前前台窗口并呼出密码库，与 Auto-Type 自动键入无缝衔接。

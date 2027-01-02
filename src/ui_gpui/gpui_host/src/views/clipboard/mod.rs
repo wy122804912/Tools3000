@@ -1021,7 +1021,7 @@ impl Render for ClipboardAppView {
         // 实时同步顶栏搜索框 + 右侧只读文本区客户区物理矩形与模态打字态给 WM_MOUSEACTIVATE 及 P1 WH_MOUSE_LL
         let win32_dpi_scale = (win32_bridge::query_window_dpi(active_hwnd) as f32 / 96.0).max(scale);
         let narrow_mode = w <= 540.0;
-        let has_clearable = !self.trash.trash_mode && self.total_count > self.pinned_count;
+        let has_clearable = false;
         let show_minimal_trash = self.settings.minimal_mode
             && (self.trash.retention_days > 0
                 || self.trash.trash_count > 0
@@ -1030,7 +1030,7 @@ impl Render for ClipboardAppView {
             w,
             self.effective_ui_scale,
             !narrow_mode,
-            self.clear_history_confirm,
+            false,
             has_clearable,
             show_minimal_trash,
             self.trash.trash_count,

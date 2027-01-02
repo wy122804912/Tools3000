@@ -1547,6 +1547,17 @@ impl P1RuntimeCoordinator {
             false,
             false,
         );
+        let vault_name = crate::personal::VAULT_HOTKEY;
+        hk_mgr.set_hotkey_feature_enabled(vault_name, true);
+        hk_mgr.register_hotkey(
+            vault_name,
+            self.vault_hotkey(),
+            Arc::new(move || {
+                crate::vault::open();
+            }),
+            false,
+            false,
+        );
         for spec in &NAMED_GLOBAL_HOTKEY_CATALOG {
             let cfg_ptr = format!("/hotkeys/{}", spec.name);
             let configured = self
@@ -1597,6 +1608,13 @@ impl P1RuntimeCoordinator {
         HotkeyDef::from_str_def(value.as_str().unwrap_or("")).unwrap_or_default()
     }
 
+    fn vault_hotkey(&self) -> HotkeyDef {
+        let value = self.config_store
+            .get_value(&format!("/hotkeys/{}", crate::personal::VAULT_HOTKEY))
+            .unwrap_or_else(|| json!(crate::personal::VAULT_HOTKEY_DEFAULT));
+        HotkeyDef::from_str_def(value.as_str().unwrap_or("")).unwrap_or_default()
+    }
+
     pub fn sync_hotkeys_from_config(&self) {
         if let Some(hk) = self.hotkey_manager() {
             hk.sync_policies_from_config(&self.config_store);
@@ -1605,6 +1623,12 @@ impl P1RuntimeCoordinator {
             let def = self.toolbox_hotkey();
             if hk.snapshot_entry(name).is_some_and(|s| s.def != def) {
                 let _ = hk.rebind_hotkey(name, def, false);
+            }
+            let vault_name = crate::personal::VAULT_HOTKEY;
+            hk.set_hotkey_feature_enabled(vault_name, true);
+            let vault_def = self.vault_hotkey();
+            if hk.snapshot_entry(vault_name).is_some_and(|s| s.def != vault_def) {
+                let _ = hk.rebind_hotkey(vault_name, vault_def, false);
             }
         }
     }
