@@ -413,6 +413,65 @@ fn validate_staged_portable(tag: &str, path: &Path, cfg: &ConfigStore) -> Result
     Ok(digest)
 }
 
+fn resolve_system_powershell_exe() -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+    {
+        let candidate = root
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("powershell.exe")
+}
+
+/// 脱离父进程 Job Object 静默启动 PowerShell 脚本。
+/// 注意：Windows PowerShell 5.1 不可同时传入 `DETACHED_PROCESS | CREATE_NO_WINDOW`，
+/// 否则控制台宿主会静默返回退出码 0 而不执行任何脚本语句。
+fn spawn_portable_powershell_script(script_path: &Path) -> Result<std::process::Child, String> {
+    let ps_exe = resolve_system_powershell_exe();
+    let script_arg = script_path.display().to_string();
+    let build_cmd = |flags: u32| {
+        let mut cmd = std::process::Command::new(&ps_exe);
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &script_arg,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(flags);
+        }
+        #[cfg(not(windows))]
+        let _ = flags;
+        cmd
+    };
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    match build_cmd(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB).spawn() {
+        Ok(child) => Ok(child),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => build_cmd(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("spawn portable PowerShell updater failed: {e}")),
+        Err(err) => Err(format!("spawn portable PowerShell updater failed: {err}")),
+    }
+}
+
 /// 脱离父进程 Job Object 启动便携版 PowerShell 就地更新脚本。
 fn launch_portable_in_place_updater(
     zip_path: &Path,
@@ -428,28 +487,7 @@ fn launch_portable_in_place_updater(
     atomic_write_str(&script_path, &script)
         .map_err(|e| format!("write portable updater script failed: {e}"))?;
 
-    let mut cmd = std::process::Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-WindowStyle",
-        "Hidden",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        &script_path.display().to_string(),
-    ]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
-    }
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn portable PowerShell updater failed: {e}"))?;
+    let child = spawn_portable_powershell_script(&script_path)?;
     Ok(child.id())
 }
 
@@ -1245,4 +1283,33 @@ pub(crate) fn register(root: &HostCompositionRoot) -> Result<(), String> {
     })?;
 
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod personal_tests {
+    use super::*;
+
+    #[test]
+    fn portable_powershell_updater_executes_script_body() {
+        let dir = std::env::temp_dir().join(format!("t3k_ps_upd_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("probe.ps1");
+        let marker = dir.join("marker.txt");
+        let body = format!(
+            "Set-Content -LiteralPath '{}' -Value 'EXECUTED' -NoNewline\r\n",
+            escape_ps_single_quoted(&marker.display().to_string())
+        );
+        atomic_write_str(&script, &body).unwrap();
+
+        let mut child = spawn_portable_powershell_script(&script).expect("spawn updater");
+        let status = child.wait().expect("wait updater");
+        assert!(status.success(), "updater exited with {status}");
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap_or_default(),
+            "EXECUTED",
+            "PowerShell updater must actually execute script body (no DETACHED_PROCESS conflict)"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
