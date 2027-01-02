@@ -1,9 +1,11 @@
 //! Native, local-only password vault. No plaintext is carried by the settings IPC.
 mod archive;
 mod auth;
+mod autotype;
 mod clipboard;
 mod dialog;
 mod import;
+mod totp;
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -41,6 +43,10 @@ struct Entry {
     match_tag: String,
     #[serde(default)]
     category: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    username: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    totp_encrypted: String,
     #[serde(default)]
     pinned: bool,
     #[serde(default)]
@@ -116,6 +122,19 @@ fn valid(desc: &str, cat: &str, secret: &str) -> bool {
         && !desc.contains(secret)
         && !cat.contains(secret)
 }
+fn valid_username(username: &str, secret: &str) -> bool {
+    valid_label(username, 256) && (username.is_empty() || !username.contains(secret))
+}
+fn totp_secret(row: &Entry) -> Result<Option<Zeroizing<String>>> {
+    if row.totp_encrypted.is_empty() {
+        return Ok(None);
+    }
+    let s = Zeroizing::new(dpapi_unprotect_utf8(&row.totp_encrypted).map_err(|_| INVALID)?);
+    if s.is_empty() || s.contains('\0') {
+        return Err(INVALID);
+    }
+    Ok(Some(s))
+}
 fn secret(row: &Entry) -> Result<Zeroizing<String>> {
     let s = Zeroizing::new(dpapi_unprotect_utf8(&row.encrypted).map_err(|_| INVALID)?);
     if s.is_empty() || s.contains('\0') {
@@ -163,10 +182,13 @@ impl Vault {
         for row in &mut index.entries {
             row.pinned &= !row.hidden;
             row.category = row.category.trim().to_owned();
+            row.username = row.username.trim().to_owned();
             if row.description.is_empty()
                 || row.description.contains('\0')
                 || !valid_label(&row.category, 64)
+                || !valid_label(&row.username, 256)
                 || !row.encrypted.starts_with("dpapi:v1:")
+                || (!row.totp_encrypted.is_empty() && !row.totp_encrypted.starts_with("dpapi:v1:"))
             {
                 return Err(INVALID);
             }
@@ -311,14 +333,29 @@ fn remove(rows: &mut Vec<Entry>, ids: &[usize]) -> Result<()> {
     });
     Ok(())
 }
-fn save(index: Option<usize>, desc: &str, cat: &str, new_value: &str) -> Result<String> {
+fn save(
+    index: Option<usize>,
+    desc: &str,
+    cat: &str,
+    username: &str,
+    new_value: &str,
+    totp_input: &str,
+    clear_totp: bool,
+) -> Result<String> {
     let desc = desc.trim();
     let cat = cat.trim();
+    let username = username.trim();
+    let totp_trimmed = totp_input.trim();
+    let validated_totp = if !clear_totp && !totp_trimmed.is_empty() {
+        Some(totp::validate_raw(totp_trimmed)?)
+    } else {
+        None
+    };
     change(|rows, key| {
         if let Some(i) = index {
             let entry = rows.get(i).ok_or(INVALID)?;
             let old = secret(entry)?;
-            if !valid(desc, cat, &old) {
+            if !valid(desc, cat, &old) || !valid_username(username, &old) {
                 return Err(BAD_ENTRY);
             }
             if desc != entry.description
@@ -330,15 +367,28 @@ fn save(index: Option<usize>, desc: &str, cat: &str, new_value: &str) -> Result<
             }
             rows[i].description = desc.to_owned();
             rows[i].category = cat.to_owned();
+            rows[i].username = username.to_owned();
+            if clear_totp {
+                rows[i].totp_encrypted.clear();
+            } else if let Some(ref raw_totp) = validated_totp {
+                rows[i].totp_encrypted = dpapi_protect_utf8(raw_totp).map_err(|_| IO_ERROR)?;
+            }
         } else {
-            if !valid(desc, cat, new_value) {
+            if !valid(desc, cat, new_value) || !valid_username(username, new_value) {
                 return Err(BAD_ENTRY);
             }
+            let totp_encrypted = if let Some(ref raw_totp) = validated_totp {
+                dpapi_protect_utf8(raw_totp).map_err(|_| IO_ERROR)?
+            } else {
+                String::new()
+            };
             rows.insert(
                 0,
                 Entry {
                     description: desc.to_owned(),
                     category: cat.to_owned(),
+                    username: username.to_owned(),
+                    totp_encrypted,
                     encrypted: dpapi_protect_utf8(new_value).map_err(|_| IO_ERROR)?,
                     match_tag: tag(key, new_value),
                     pinned: false,
@@ -409,6 +459,8 @@ mod tests {
             .map(|n| Entry {
                 description: n.to_string(),
                 category: String::new(),
+                username: String::new(),
+                totp_encrypted: String::new(),
                 encrypted: String::new(),
                 match_tag: String::new(),
                 pinned: false,

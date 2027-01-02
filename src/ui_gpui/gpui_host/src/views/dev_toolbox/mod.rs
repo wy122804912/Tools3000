@@ -240,6 +240,7 @@ impl Toolbox {
             .and_then(|b| serde_json::from_slice::<Options>(&b).ok())
             .unwrap_or_default();
         let pending_diff = diff_view::read_and_consume_pending_diff(&root);
+        let pending_open = read_and_consume_pending_open(&root);
 
         let mut stamp = None;
         let config = runtime::Config::read(&root, &mut stamp)
@@ -249,7 +250,7 @@ impl Toolbox {
         if !config.allows(options.tool) {
             options.tool = config.first_tool().unwrap_or_default();
         }
-        if pid != 0 && !config.enabled && !diff_launch_override {
+        if pid != 0 && !config.enabled && !diff_launch_override && pending_open.is_none() {
             cx.defer(|cx| cx.quit());
         }
         let folder = root.clone();
@@ -257,13 +258,14 @@ impl Toolbox {
         cx.spawn_in(w, async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let path = folder.clone();
-            let (alive, changed, modified, incoming_diff) = cx
+            let (alive, changed, modified, incoming_diff, incoming_open) = cx
                 .background_executor()
                 .spawn(async move {
                     let alive = pid == 0 || runtime::owner(pid).is_some();
                     let cfg = runtime::Config::read(&path, &mut stamp);
                     let incoming_diff = diff_view::read_and_consume_pending_diff(&path);
-                    (alive, cfg, stamp, incoming_diff)
+                    let incoming_open = read_and_consume_pending_open(&path);
+                    (alive, cfg, stamp, incoming_diff, incoming_open)
                 })
                 .await;
             stamp = modified;
@@ -272,6 +274,8 @@ impl Toolbox {
                     if let Some(payload) = incoming_diff.filter(|_| changed.as_ref().unwrap_or(&this.config).allows(Tool::Diff)) {
                         this.diff_launch_override = true;
                         this.apply_pending_diff(payload, w, cx);
+                    } else if let Some(payload) = incoming_open {
+                        this.apply_pending_open(payload, w, cx);
                     }
                     if !alive
                         || (pid != 0
@@ -399,6 +403,8 @@ impl Toolbox {
         this.prune(cx);
         if let Some(payload) = pending_diff {
             this.apply_pending_diff(payload, w, cx);
+        } else if let Some(payload) = pending_open {
+            this.apply_pending_open(payload, w, cx);
         } else {
             if this.options.auto_detect_clipboard {
                 if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
@@ -683,5 +689,97 @@ impl Toolbox {
             self.copy_text(text, cx);
             cx.notify();
         }
+    }
+
+    fn apply_pending_open(
+        &mut self,
+        payload: PendingOpenPayload,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if payload.text.trim().is_empty() {
+            return;
+        }
+        let desired = engine::clip_detect::detect_tool_for_open(&payload.text, &payload.tool);
+        let Some(target) = self
+            .config
+            .allows(desired)
+            .then_some(desired)
+            .or_else(|| self.config.first_tool())
+        else {
+            return;
+        };
+        self.sysenv.detected_clip = None;
+        self.show_history = false;
+        self.switch(target, w, cx);
+        match target {
+            Tool::Cron => {
+                self.backend
+                    .cron_input
+                    .update(cx, |ed, cx| ed.set_value(&payload.text, w, cx));
+                self.backend.cron_result = engine::cron::analyze_cron(&payload.text);
+            }
+            Tool::Regex => {
+                self.backend
+                    .regex_text
+                    .update(cx, |ed, cx| ed.set_value(&payload.text, w, cx));
+            }
+            Tool::BackendConvert => {
+                self.backend
+                    .convert_input
+                    .update(cx, |ed, cx| ed.set_value(&payload.text, w, cx));
+            }
+            _ => {
+                // Source::Paste keeps cURL as an unsent draft and never records history automatically.
+                self.submit(Source::Paste(payload.text), w, cx);
+            }
+        }
+        self.focus_input(w, cx);
+        cx.notify();
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct PendingOpenPayload {
+    tool: String,
+    text: String,
+    label: String,
+    created_at_ms: i64,
+}
+
+fn read_and_consume_pending_open(root: &Path) -> Option<PendingOpenPayload> {
+    let path = root.join("dev_toolbox_pending_open.json");
+    if !path.is_file() {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    serde_json::from_slice::<PendingOpenPayload>(&bytes).ok()
+}
+
+#[cfg(test)]
+mod pending_open_tests {
+    use super::*;
+
+    #[test]
+    fn read_and_consume_pending_open_reads_once_and_removes_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "t3k_dev_pending_open_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("dev_toolbox_pending_open.json");
+        fs::write(
+            &path,
+            r##"{"tool":"auto","text":"curl https://example.com","label":"#42 ","createdAtMs":123}"##,
+        )
+        .unwrap();
+        let first = read_and_consume_pending_open(&dir).expect("should read pending open");
+        assert_eq!(first.tool, "auto");
+        assert_eq!(first.text, "curl https://example.com");
+        assert!(!path.exists());
+        assert!(read_and_consume_pending_open(&dir).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

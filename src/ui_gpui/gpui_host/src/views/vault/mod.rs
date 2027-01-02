@@ -3,6 +3,7 @@ mod browse;
 mod forms;
 use crate::{
     assets_icons::lucide_svg, i18n::tr_zh as tr, theme_bridge::GpuiPalette,
+    typography::{TYPE_BODY, TYPE_CAPTION, fpx},
     ui_primitives::t3k_input,
 };
 use gpui_kit::component::{
@@ -19,7 +20,7 @@ use gpui_kit::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     io::{BufRead, Write},
     sync::mpsc,
     time::{Duration, Instant},
@@ -27,12 +28,26 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Row {
     id: usize,
     name: String,
     category: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    has_totp: bool,
     pinned: bool,
     hidden: bool,
+}
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TotpEntry {
+    id: usize,
+    code: String,
+    remaining_secs: u64,
+    #[allow(dead_code)]
+    period: u64,
 }
 #[derive(Clone, PartialEq, Eq)]
 enum Filter {
@@ -54,6 +69,7 @@ struct Reply {
     ok: bool,
     message: String,
     rows: Option<Vec<Row>>,
+    codes: Option<Vec<TotpEntry>>,
     transfer: bool,
     unlocked: bool,
     close: bool,
@@ -69,6 +85,7 @@ struct Vault {
     hwnd: usize,
     focus: gpui_kit::FocusHandle,
     rows: Vec<Row>,
+    totp_codes: HashMap<usize, TotpEntry>,
     selected: BTreeSet<usize>,
     filter: Filter,
     anchor: Option<usize>,
@@ -76,7 +93,10 @@ struct Vault {
     search: Entity<InputState>,
     name: Entity<InputState>,
     category: Entity<InputState>,
+    username: Entity<InputState>,
     password: Entity<InputState>,
+    totp: Entity<InputState>,
+    clear_totp: bool,
     folder: Entity<InputState>,
     master: Entity<InputState>,
     confirm: Entity<InputState>,
@@ -94,6 +114,7 @@ struct Vault {
     tx: mpsc::Sender<Zeroizing<Vec<u8>>>,
     rx: mpsc::Receiver<Reply>,
     poll: Instant,
+    totp_poll: Instant,
 }
 fn secret_input(w: &mut Window, cx: &mut Context<Vault>) -> Entity<InputState> {
     cx.new(|cx| InputState::new(w, cx).masked(true).context_menu(false))
@@ -155,7 +176,7 @@ impl Vault {
         cx: &mut Context<Self>,
     ) -> Self {
         let (tx, rx) = start_io();
-        let search = cx.new(|cx| InputState::new(w, cx).placeholder(tr("搜索描述或分类")));
+        let search = cx.new(|cx| InputState::new(w, cx).placeholder(tr("搜索描述、账号或分类")));
         cx.subscribe_in(&search, w, |this, _, e: &InputEvent, _, cx| {
             if matches!(e, InputEvent::Change) {
                 this.search_changed(cx)
@@ -175,7 +196,7 @@ impl Vault {
                 && matches!(k.key.as_str(), "z" | "y" | "x" | "c" | "insert")
                 && me
                     .read_with(cx, |v, cx| {
-                        [&v.password, &v.master, &v.confirm]
+                        [&v.password, &v.totp, &v.master, &v.confirm]
                             .iter()
                             .any(|s| s.read(cx).focus_handle(cx).is_focused(w))
                     })
@@ -206,6 +227,7 @@ impl Vault {
             tx,
             rx,
             rows: vec![],
+            totp_codes: HashMap::new(),
             selected: BTreeSet::new(),
             anchor: None,
             filter: Filter::All,
@@ -214,8 +236,12 @@ impl Vault {
             name: cx.new(|cx| InputState::new(w, cx).placeholder(tr("例如：工作邮箱"))),
             category: cx
                 .new(|cx| InputState::new(w, cx).placeholder(tr("输入新分类，或选择已有分类"))),
+            username: cx
+                .new(|cx| InputState::new(w, cx).placeholder(tr("例如：name@example.com（可选）"))),
             folder: cx.new(|cx| InputState::new(w, cx).placeholder(tr("选择本地目录或同步目录"))),
             password: secret_input(w, cx),
+            totp: secret_input(w, cx),
+            clear_totp: false,
             master: secret_input(w, cx),
             confirm: secret_input(w, cx),
             busy: true,
@@ -230,6 +256,7 @@ impl Vault {
             notice: String::new(),
             page: Page::Browse,
             poll: Instant::now(),
+            totp_poll: Instant::now() - Duration::from_secs(10),
         }
     }
     fn tick(&mut self, w: &mut Window, cx: &mut Context<Self>) -> u64 {
@@ -251,6 +278,14 @@ impl Vault {
                 }
             } else if self.initialized
                 && self.unlocked
+                && self.page == Page::Browse
+                && self.rows.iter().any(|r| r.has_totp)
+                && self.totp_poll.elapsed() >= Duration::from_secs(1)
+            {
+                self.totp_poll = Instant::now();
+                self.send("totpCodes", json!({}), cx);
+            } else if self.initialized
+                && self.unlocked
                 && self.poll.elapsed() > Duration::from_secs(10)
             {
                 self.send("status", json!({}), cx);
@@ -266,7 +301,7 @@ impl Vault {
         req["op"] = json!(op);
         req["hwnd"] = json!(self.hwnd);
         let mut bytes = Zeroizing::new(serde_json::to_vec(&req).unwrap_or_default());
-        for k in ["password", "master", "confirm"] {
+        for k in ["password", "totp", "master", "confirm"] {
             if let Some(Value::String(s)) = req.get_mut(k) {
                 s.zeroize()
             }
@@ -278,7 +313,7 @@ impl Vault {
         }
         self.pending = Some(op);
         self.poll = Instant::now();
-        self.busy = op != "status";
+        self.busy = !matches!(op, "status" | "totpCodes");
         if self.busy {
             self.notice.clear();
             self.failed = false;
@@ -287,6 +322,7 @@ impl Vault {
     }
     fn wipe(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.password = secret_input(w, cx);
+        self.totp = secret_input(w, cx);
         self.master = secret_input(w, cx);
         self.confirm = secret_input(w, cx);
     }
@@ -306,6 +342,7 @@ impl Vault {
         if op == "status" {
             if was_unlocked && !self.unlocked {
                 self.wipe(w, cx);
+                self.totp_codes.clear();
                 self.prompt = None;
                 if self.page == Page::Archive {
                     self.page = Page::Browse
@@ -314,6 +351,20 @@ impl Vault {
                 cx.notify();
             }
             return;
+        }
+        if op == "totpCodes" {
+            if !self.unlocked {
+                self.totp_codes.clear();
+            } else if let Some(codes) = reply.codes {
+                self.totp_codes = codes.into_iter().map(|c| (c.id, c)).collect();
+            }
+            cx.notify();
+            return;
+        }
+        if !self.unlocked {
+            self.totp_codes.clear();
+        } else if !was_unlocked {
+            self.totp_poll = Instant::now() - Duration::from_secs(10);
         }
         if reply.close {
             cx.quit();
@@ -367,6 +418,7 @@ impl Vault {
                 let follow = matches!(self.filter, Filter::Category(_) | Filter::Uncategorized);
                 let cat = self.category.read(cx).value().trim().to_owned();
                 self.reset_selection(w, cx);
+                self.totp_poll = Instant::now() - Duration::from_secs(10);
                 if op == "save" && follow {
                     self.filter = if cat.is_empty() {
                         Filter::Uncategorized
@@ -377,13 +429,20 @@ impl Vault {
                 self.back(w, cx);
             }
             "delete" | "hide" | "pin" => {
+                if op == "delete" {
+                    self.totp_codes.clear();
+                    self.totp_poll = Instant::now() - Duration::from_secs(10);
+                }
                 if let Filter::Category(ref cat) = self.filter
                     && !self.rows.iter().any(|r| r.category == *cat)
                 {
                     self.filter = Filter::All
                 }
             }
-            "lock" => self.back(w, cx),
+            "lock" => {
+                self.totp_codes.clear();
+                self.back(w, cx);
+            }
             "disable" => self.backup_enabled = false,
             "configure" => self.backup_enabled = true,
             _ => {}
@@ -409,11 +468,14 @@ impl Vault {
         }
         let name = row.map_or(String::new(), |r| r.name.clone());
         let cat = row.map_or_else(|| self.fallback(), |r| r.category.clone());
+        let user = row.map_or(String::new(), |r| r.username.clone());
         self.name.update(cx, |s, cx| {
             s.set_value(name, w, cx);
             s.focus(w, cx)
         });
         self.category.update(cx, |s, cx| s.set_value(cat, w, cx));
+        self.username.update(cx, |s, cx| s.set_value(user, w, cx));
+        self.clear_totp = false;
         self.wipe(w, cx);
         self.editing = id;
         self.page = Page::Edit;
@@ -479,9 +541,13 @@ impl Vault {
                 body["ids"] = json!(self.editing.into_iter().collect::<Vec<_>>());
                 body["name"] = json!(self.name.read(cx).value().as_str());
                 body["category"] = json!(self.category.read(cx).value().as_str());
+                body["username"] = json!(self.username.read(cx).value().as_str());
+                body["totp"] = json!(self.totp.read(cx).value().as_str());
+                body["clearTotp"] = json!(self.clear_totp);
                 if !self.transfer && self.editing.is_none() {
                     body["password"] = json!(self.password.read(cx).value().as_str());
                 }
+                self.clear_totp = false;
                 self.wipe(w, cx);
             }
             "delete" => {
@@ -568,7 +634,14 @@ impl Vault {
             } else if key.key == "delete" && !self.selected.is_empty() {
                 self.action("delete", self.selected.iter().copied().collect(), w, cx)
             } else if key.key == "enter" && self.selected.len() == 1 {
-                self.action("copy", self.selected.iter().copied().collect(), w, cx)
+                let ids: Vec<usize> = self.selected.iter().copied().collect();
+                if ctrl && key.modifiers.shift {
+                    self.action("typeLogin", ids, w, cx)
+                } else if ctrl {
+                    self.action("typePassword", ids, w, cx)
+                } else {
+                    self.action("copy", ids, w, cx)
+                }
             } else {
                 return;
             }
@@ -628,7 +701,7 @@ impl Render for Vault {
                             .gap(px(8.))
                             .pl(px(14.))
                             .child(lucide_svg("shield-check", 16.).text_color(p.accent_text))
-                            .child(div().text_size(px(13.)).child(self.title.clone())),
+                            .child(div().text_size(fpx(TYPE_BODY)).child(self.title.clone())),
                     ),
             )
             .child(body)
@@ -653,7 +726,7 @@ impl Render for Vault {
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(fpx(TYPE_CAPTION))
                             .text_color(p.text_secondary)
                             .child(tr(if self.unlocked {
                                 "已解锁"
@@ -665,7 +738,7 @@ impl Render for Vault {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(12.))
+                            .text_size(fpx(TYPE_CAPTION))
                             .text_color(status)
                             .child(notice),
                     )
@@ -679,7 +752,7 @@ impl Render for Vault {
                                     .rounded(px(6.))
                                     .px(px(10.))
                                     .py(px(5.))
-                                    .text_size(px(12.))
+                                    .text_size(fpx(TYPE_CAPTION))
                                     .text_color(p.accent_text)
                                     .hover(move |s| s.bg(p.accent_soft))
                                     .child(tr("立即锁定"))

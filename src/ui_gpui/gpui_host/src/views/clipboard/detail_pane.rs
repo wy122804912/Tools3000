@@ -1242,6 +1242,7 @@ fn developer_bar(
             buttons.push(("decode", "解码", "link"));
             buttons.push(("escape", "转义", "code"));
             buttons.push(("unescape", "反转义", "code"));
+            buttons.push(("toolbox", "开发工具箱", "terminal"));
         }
     } else {
         return div().into_any_element();
@@ -1274,6 +1275,10 @@ impl ClipboardAppView {
             return;
         };
         let id = item.id;
+        if action == "toolbox" {
+            emit_clipboard_action("openInToolbox", serde_json::json!({"id": id, "tool": "auto"}));
+            return;
+        }
         let stamp = item.updated_at;
         if action == "copy" {
             if let Some((i, s, result)) = &self.dev_result

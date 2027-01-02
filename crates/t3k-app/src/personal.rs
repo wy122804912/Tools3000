@@ -315,6 +315,44 @@ pub(crate) fn clip_action(coord: &std::sync::Arc<P1RuntimeCoordinator>, method: 
                 }
             }
         }
+        "openInToolbox" => {
+            let cfg = coord.config_store();
+            if !enabled(cfg) {
+                coord.show_toast_best_effort("请先启用开发工具箱");
+                return;
+            }
+            let Some(item) = mgr.get_item_json(id) else {
+                return;
+            };
+            if !matches!(item["kind"].as_str(), Some("text" | "color"))
+                || item["deletedAtMs"].as_u64().unwrap_or(0) > 0
+            {
+                return;
+            }
+            let Some(text) = item["text"].as_str() else {
+                return;
+            };
+            if text.trim().is_empty() || mgr.is_protected(text) || text.len() > (10 << 20) {
+                return;
+            }
+            let tool = p["tool"].as_str().unwrap_or("auto");
+            let payload = json!({
+                "tool": tool,
+                "text": text,
+                "label": format!("#{id} {}", item["note"].as_str().unwrap_or("")),
+                "createdAtMs": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64,
+            });
+            let path = coord.data_dir().join("dev_toolbox_pending_open.json");
+            if t3k_system::fs_atomic::atomic_write_str(&path, &payload.to_string()).is_ok() {
+                crate::clipboard_ui_bridge::hide_clipboard_window_and_mark(coord, "dev_toolbox");
+                if !open(coord) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
         _ => {}
     }
 }

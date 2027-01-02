@@ -1,5 +1,5 @@
 use super::*;
-use crate::typography::{TYPE_CAPTION, TYPE_TITLE, fpx};
+use crate::typography::{TYPE_BODY, TYPE_CAPTION, TYPE_TITLE, fpx};
 use gpui_kit::{Div, FontWeight};
 
 fn field(label: &str, input: &Entity<InputState>, p: &GpuiPalette) -> Div {
@@ -87,7 +87,7 @@ impl Vault {
             .border_color(border)
             .bg(bg)
             .text_color(fg)
-            .text_size(px(13.))
+            .text_size(fpx(TYPE_BODY))
             .hover(move |s| s.bg(hover))
             .when(!icon.is_empty(), |s| {
                 s.child(lucide_svg(icon, 15.).text_color(fg))
@@ -169,13 +169,18 @@ impl Vault {
                     "仅保留纯文本。保存后删除原普通记录，系统历史、同步和备份里可能仍有副本。",
                 )
             } else if self.editing.is_some() {
-                ("编辑条目", "仅修改描述和分类，已保存的密码保持不变。")
+                ("编辑条目", "可修改描述、分类、账号与 2FA 密钥，已保存的密码保持不变。")
             } else {
-                ("新建密码", "密码在本机加密保存，列表只显示描述和分类。")
+                ("新建密码", "密码与 2FA 密钥在本机加密保存，列表只显示描述、账号和分类。")
             };
+            let editing_has_totp = self
+                .editing
+                .and_then(|id| self.rows.iter().find(|r| r.id == id))
+                .is_some_and(|r| r.has_totp);
             card = card
                 .child(heading(title, desc, "shield-check", p))
                 .child(field("描述", &self.name, p))
+                .child(field("账号（可选，用于自动键入）", &self.username, p))
                 .child(field("分类（可选）", &self.category, p));
             let categories: BTreeSet<_> = self
                 .rows
@@ -196,7 +201,7 @@ impl Vault {
                             .text_ellipsis()
                             .px(px(9.))
                             .py(px(4.))
-                            .text_size(px(12.))
+                            .text_size(fpx(TYPE_CAPTION))
                             .text_color(p.text_secondary)
                             .hover(move |s| s.bg(hover))
                             .cursor_pointer()
@@ -216,7 +221,39 @@ impl Vault {
                 );
             }
             if !self.transfer && self.editing.is_none() {
-                card = card.child(field("密码", &self.password, p))
+                card = card.child(field("密码", &self.password, p));
+            }
+            if !self.transfer {
+                let totp_label = if editing_has_totp {
+                    "更新 2FA 密钥 / otpauth://（留空保持不变）"
+                } else {
+                    "2FA 密钥 / otpauth://（可选）"
+                };
+                card = card.child(field(totp_label, &self.totp, p));
+                if editing_has_totp {
+                    let clearing = self.clear_totp;
+                    card = card.child(
+                        h_flex()
+                            .id("vault-clear-totp")
+                            .items_center()
+                            .gap(px(6.))
+                            .cursor_pointer()
+                            .text_size(fpx(TYPE_CAPTION))
+                            .text_color(if clearing { p.danger } else { p.text_secondary })
+                            .child(
+                                lucide_svg(
+                                    if clearing { "square-check" } else { "square" },
+                                    14.,
+                                )
+                                .text_color(if clearing { p.danger } else { p.text_muted }),
+                            )
+                            .child(tr("保存时清除已绑定的 2FA 验证码"))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.clear_totp = !v.clear_totp;
+                                cx.notify();
+                            })),
+                    );
+                }
             }
             card = card.child(
                 h_flex()
@@ -261,7 +298,7 @@ impl Vault {
                 .child(field("确认主密码（仅设置备份时填写）", &self.confirm, p))
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(fpx(TYPE_CAPTION))
                         .text_color(p.text_secondary)
                         .child(tr(
                             "请妥善保存主密码，遗忘后无法找回。恢复时合并去重，不覆盖现有条目。",

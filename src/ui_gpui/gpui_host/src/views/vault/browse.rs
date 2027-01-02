@@ -31,6 +31,7 @@ fn visible_rows(rows: &[Row], filter: &Filter, query: &str) -> Vec<usize> {
         if matches_filter(row, filter)
             && (query.is_empty()
                 || row.name.to_lowercase().contains(&query)
+                || row.username.to_lowercase().contains(&query)
                 || row.category.to_lowercase().contains(&query))
         {
             if row.pinned {
@@ -287,12 +288,21 @@ impl Vault {
         let id = row.id;
         let selected = self.selected.contains(&id);
         let name = row.name.clone();
-        let category = if row.category.is_empty() {
+        let category: SharedString = if row.category.is_empty() {
             tr("未分类")
         } else {
             row.category.clone().into()
         };
-        let hint = format!("{}  ·  {}", name, category);
+        let sub_text: SharedString = if row.username.is_empty() {
+            category.clone()
+        } else {
+            format!("{}  ·  {}", category, row.username).into()
+        };
+        let hint = if row.username.is_empty() {
+            format!("{}  ·  {}", name, category)
+        } else {
+            format!("{}  ·  {}  ·  {}", name, row.username, category)
+        };
         let mut label = h_flex().min_w_0().w_full().gap(px(6.)).items_center();
         if row.pinned {
             label = label.child(
@@ -324,7 +334,7 @@ impl Vault {
                     .truncate()
                     .text_size(fpx(TYPE_CAPTION))
                     .text_color(p.text_muted)
-                    .child(category),
+                    .child(sub_text),
             )
             .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
             .on_mouse_down(
@@ -383,6 +393,51 @@ impl Vault {
                 })),
             )
             .child(body);
+        if row.has_totp {
+            let live = self.totp_codes.get(&id);
+            let urgent = live.is_some_and(|c| c.remaining_secs <= 5);
+            let chip_text: SharedString = match live {
+                Some(c) if c.code.len() == 6 => {
+                    format!("{} {} · {}s", &c.code[..3], &c.code[3..], c.remaining_secs).into()
+                }
+                Some(c) => format!("{} · {}s", c.code, c.remaining_secs).into(),
+                None => "2FA".into(),
+            };
+            card = card.child(
+                h_flex()
+                    .id(("vault-totp", id))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .gap(px(5.))
+                    .rounded(px(7.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .cursor_pointer()
+                    .bg(if urgent {
+                        p.danger.opacity(0.14)
+                    } else {
+                        p.accent_soft
+                    })
+                    .text_size(fpx(TYPE_CAPTION))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if urgent { p.danger } else { p.accent_text })
+                    .hover(move |s| s.opacity(0.88))
+                    .child(
+                        lucide_svg("shield-check", 13.)
+                            .text_color(if urgent { p.danger } else { p.accent_text }),
+                    )
+                    .child(chip_text)
+                    .tooltip(|w, cx| Tooltip::new(tr("点击复制 2FA 验证码（Shift+点击自动键入）")).build(w, cx))
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, w, cx| {
+                        let op = if ev.modifiers().shift {
+                            "typeTotp"
+                        } else {
+                            "copyTotp"
+                        };
+                        this.action(op, vec![id], w, cx);
+                    })),
+            );
+        }
         for (op, icon, tip) in [
             if row.pinned {
                 ("pin", "pin-off", "取消置顶")
@@ -406,6 +461,22 @@ impl Vault {
                     .on_click(cx.listener(move |this, _, w, cx| this.action(op, vec![id], w, cx))),
             );
         }
+        if !row.username.is_empty() {
+            card = card.child(
+                button(("vault-type-login", id), "user-check", "", p)
+                    .tooltip(|w, cx| Tooltip::new(tr("安全键入账号 + Tab + 密码（不经剪贴板）")).build(w, cx))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.action("typeLogin", vec![id], w, cx)
+                    })),
+            );
+        }
+        card = card.child(
+            button(("vault-type-pw", id), "keyboard", "", p)
+                .tooltip(|w, cx| Tooltip::new(tr("安全键入密码（不经剪贴板）")).build(w, cx))
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.action("typePassword", vec![id], w, cx)
+                })),
+        );
         card = card.child(
             button(("vault-copy", id), "copy", "复制", p)
                 .bg(if selected {
@@ -535,7 +606,7 @@ impl Vault {
                     div()
                         .flex_1()
                         .truncate()
-                        .child(tr("双击条目复制密码，按住 Ctrl 或 Shift 多选")),
+                        .child(tr("双击复制密码，Ctrl+Enter 安全键入，Ctrl/Shift 多选")),
                 );
             }
         }
@@ -634,6 +705,8 @@ mod tests {
             id,
             name: name.to_owned(),
             category: category.to_owned(),
+            username: String::new(),
+            has_totp: false,
             pinned,
             hidden,
         };

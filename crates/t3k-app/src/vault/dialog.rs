@@ -58,6 +58,7 @@ fn activate() {
 struct Reset;
 impl Drop for Reset {
     fn drop(&mut self) {
+        autotype::clear_target();
         WINDOW.store(0, Ordering::Release);
         PID.store(0, Ordering::Release);
     }
@@ -84,6 +85,7 @@ pub(super) fn show(transfer: Option<Transfer>) -> bool {
         }
         return transfer.is_none();
     }
+    autotype::capture_target();
     let guard = Reset;
     std::thread::Builder::new()
         .name("vault-host".into())
@@ -158,7 +160,13 @@ struct Request {
     #[serde(default)]
     category: String,
     #[serde(default)]
+    username: String,
+    #[serde(default)]
     password: String,
+    #[serde(default)]
+    totp: String,
+    #[serde(default, rename = "clearTotp")]
+    clear_totp: bool,
     #[serde(default)]
     folder: String,
     #[serde(default)]
@@ -170,6 +178,7 @@ struct Request {
 impl Drop for Request {
     fn drop(&mut self) {
         self.password.zeroize();
+        self.totp.zeroize();
         self.master.zeroize();
         self.confirm.zeroize();
     }
@@ -220,8 +229,15 @@ fn metadata(entries: &[Entry]) -> Value {
             .iter()
             .enumerate()
             .map(|(id, e)| {
-                json!({"id":id,"name":e.description,"category":e.category,
-            "pinned":e.pinned,"hidden":e.hidden})
+                json!({
+                    "id": id,
+                    "name": e.description,
+                    "category": e.category,
+                    "username": e.username,
+                    "hasTotp": !e.totp_encrypted.is_empty(),
+                    "pinned": e.pinned,
+                    "hidden": e.hidden,
+                })
             })
             .collect(),
     )
@@ -291,7 +307,7 @@ impl Session {
         if auth::require().is_err()
             || !matches!(
                 req.op.as_str(),
-                "status" | "restoreConfirm" | "importConfirm"
+                "status" | "totpCodes" | "restoreConfirm" | "importConfirm"
             )
         {
             self.pending = None;
@@ -303,6 +319,27 @@ impl Session {
         match req.op.as_str() {
             "init" => return listing("", self.transfer.is_some()),
             "status" => return ok(),
+            "totpCodes" => {
+                if auth::require().is_err() {
+                    return Ok(json!({"ok":true,"codes":[]}));
+                }
+                return read(|v| {
+                    let mut codes = Vec::new();
+                    for (id, row) in v.index.entries.iter().enumerate() {
+                        if let Ok(Some(raw_totp)) = totp_secret(row)
+                            && let Ok(generated) = totp::generate_now(&raw_totp)
+                        {
+                            codes.push(json!({
+                                "id": id,
+                                "code": generated.code,
+                                "remainingSecs": generated.remaining_secs,
+                                "period": generated.period,
+                            }));
+                        }
+                    }
+                    Ok(json!({"ok":true,"codes":codes}))
+                });
+            }
             "cancel" => return ok(),
             "lock" => {
                 auth::lock();
@@ -332,9 +369,17 @@ impl Session {
                 }
             }
             "importConfirm" => auth::require()?,
-            "copy" | "edit" | "save" | "hide" | "pin" | "delete" | "import" => {
-                auth::authorize(hwnd, false)?
-            }
+            "copy"
+            | "copyTotp"
+            | "typePassword"
+            | "typeLogin"
+            | "typeTotp"
+            | "edit"
+            | "save"
+            | "hide"
+            | "pin"
+            | "delete"
+            | "import" => auth::authorize(hwnd, false)?,
             _ => return Err(SELECTION),
         }
         if !owns(hwnd) || c.personal_shutdown() {
@@ -356,7 +401,15 @@ impl Session {
                 if self.transfer.as_ref().is_some_and(|t| !(t.can_save)(value)) {
                     return Err("原条目已变化或正在粘贴中，请关闭本窗口后重试。");
                 }
-                let msg = save(index, &req.name, &req.category, value)?;
+                let msg = save(
+                    index,
+                    &req.name,
+                    &req.category,
+                    &req.username,
+                    value,
+                    &req.totp,
+                    req.clear_totp,
+                )?;
                 if let Some(t) = self.transfer.take() {
                     let cleared = clipboard::clear_original(hwnd, &t.value);
                     (t.on_saved)();
@@ -370,6 +423,99 @@ impl Session {
                     return Ok(json!({"ok":true,"message":msg,"close":true}));
                 }
                 listing(&msg, false)
+            }
+            "copyTotp" => {
+                let [i] = req.ids.as_slice() else {
+                    return Err(SELECTION);
+                };
+                let rem = read(|v| {
+                    v.current()?;
+                    let row = v.index.entries.get(*i).ok_or(SELECTION)?;
+                    let Some(raw_totp) = totp_secret(row)? else {
+                        return Err("该条目未配置 2FA 验证码。");
+                    };
+                    let generated = totp::generate_now(&raw_totp)?;
+                    let owner = c.bound_hwnd_raw() as HWND;
+                    if owner.is_null() {
+                        return Err(WINDOW_ERROR);
+                    }
+                    auth::require()?;
+                    clipboard::copy(owner, &generated.code)?;
+                    Ok(generated.remaining_secs)
+                })?;
+                c.show_toast_best_effort(&format!("2FA 验证码已复制（剩余 {rem} 秒）。"));
+                Ok(json!({"ok":true,"close":true}))
+            }
+            "typePassword" | "typeLogin" | "typeTotp" => {
+                let [i] = req.ids.as_slice() else {
+                    return Err(SELECTION);
+                };
+                let vault_pid = PID.load(Ordering::Acquire);
+                let toast = read(|v| {
+                    v.current()?;
+                    let row = v.index.entries.get(*i).ok_or(SELECTION)?;
+                    match op {
+                        "typeTotp" => {
+                            let Some(raw_totp) = totp_secret(row)? else {
+                                return Err("该条目未配置 2FA 验证码。");
+                            };
+                            let generated = totp::generate_now(&raw_totp)?;
+                            auth::require()?;
+                            autotype::send_to_captured(
+                                hwnd,
+                                vault_pid,
+                                &[autotype::Segment::Text(&generated.code)],
+                            )?;
+                            Ok("已安全键入 2FA 验证码。")
+                        }
+                        "typeLogin" => {
+                            if row.username.trim().is_empty() {
+                                return Err("该条目未填写账号，请先编辑补充或改用「键入密码」。");
+                            }
+                            let text = secret(row)?;
+                            if tag(&v.index.match_key, &text) != row.match_tag {
+                                return Err(INVALID);
+                            }
+                            auth::require()?;
+                            autotype::send_to_captured(
+                                hwnd,
+                                vault_pid,
+                                &[
+                                    autotype::Segment::Text(&row.username),
+                                    autotype::Segment::Tab,
+                                    autotype::Segment::Text(&text),
+                                ],
+                            )?;
+                            Ok("已安全键入账号与密码。")
+                        }
+                        _ => {
+                            let text = secret(row)?;
+                            if tag(&v.index.match_key, &text) != row.match_tag {
+                                return Err(INVALID);
+                            }
+                            auth::require()?;
+                            autotype::send_to_captured(
+                                hwnd,
+                                vault_pid,
+                                &[autotype::Segment::Text(&text)],
+                            )?;
+                            Ok("已安全键入密码。")
+                        }
+                    }
+                });
+                match toast {
+                    Ok(msg) => {
+                        c.show_toast_best_effort(msg);
+                        Ok(json!({"ok":true,"close":true}))
+                    }
+                    Err(err) => {
+                        unsafe {
+                            ShowWindowAsync(hwnd, SW_SHOW);
+                            SetForegroundWindow(hwnd);
+                        }
+                        Err(err)
+                    }
+                }
             }
             "copy" | "edit" | "hide" | "pin" | "delete" => {
                 let Some(&i) = req.ids.first() else {
@@ -500,6 +646,8 @@ mod tests {
         let row = Entry {
             description: "示例".into(),
             category: "分类".into(),
+            username: "user@example.com".into(),
+            totp_encrypted: "dpapi:v1:NOT_PUBLIC".into(),
             pinned: true,
             hidden: false,
             encrypted: "NOT_PUBLIC".into(),
@@ -508,7 +656,13 @@ mod tests {
         assert_eq!(
             metadata(&[row]),
             json!([{
-                "id":0,"name":"示例","category":"分类","pinned":true,"hidden":false
+                "id":0,
+                "name":"示例",
+                "category":"分类",
+                "username":"user@example.com",
+                "hasTotp":true,
+                "pinned":true,
+                "hidden":false
             }])
         );
     }

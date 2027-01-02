@@ -315,7 +315,7 @@ fn render_context_menu(
                             .child(ctx_menu_row("clip-phone","smartphone","发送到手机".into(),None,false,false,pal,row_h)
                                 .on_click(cx.listener(|this,_,w,cx|this.execute_context_menu_action("sendPhone",w,cx))))
                             .when(view.items.iter().any(|i|i.id==cm.item_id&&i.kind=="text"),|mut col|{
-                                for (key,icon,label) in [("protectText","lock","转为密码"),("maskCopy","copy","脱敏复制"),("maskPaste","clipboard","脱敏粘贴")]{
+                                for (key,icon,label) in [("openInToolbox","terminal","在开发工具箱打开"),("protectText","lock","转为密码"),("maskCopy","copy","脱敏复制"),("maskPaste","clipboard","脱敏粘贴")]{
                                     col=col.child(ctx_menu_row(key,icon,label.into(),None,false,false,pal,row_h)
                                         .on_click(cx.listener(move|this,_,w,cx|this.execute_context_menu_action(key,w,cx))));
                                 }

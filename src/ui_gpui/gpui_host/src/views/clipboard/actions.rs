@@ -756,6 +756,7 @@ impl ClipboardAppView {
         }
         match action {
             "sendPhone"=>emit_clipboard_action("sendPhone",json!({"id":id})),
+            "openInToolbox"=>emit_clipboard_action("openInToolbox",json!({"id":id,"tool":"auto"})),
             "protectText"=>if let Some(item)=self.items.iter().find(|i|i.id==id&&i.kind=="text"){
                 emit_clipboard_action("protectText",json!({"id":id,"updatedAt":item.updated_at}));
             },

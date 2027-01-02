@@ -8,6 +8,10 @@ pub(super) struct Item {
     pub secret: String,
     #[serde(default)]
     pub category: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub totp: String,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -15,7 +19,8 @@ pub(super) struct Item {
 }
 impl Drop for Item {
     fn drop(&mut self) {
-        self.secret.zeroize()
+        self.secret.zeroize();
+        self.totp.zeroize();
     }
 }
 const BAD: &str = "导入文件格式无效。请使用 UTF-8 的 CSV 或 JSON 文件。";
@@ -52,6 +57,16 @@ const URL: &[&str] = &["url", "uri", "website", "login_uri", "网址", "链接"]
 const CATEGORY: &[&str] = &["category", "folder", "group", "tag", "分类", "分组", "标签"];
 const PINNED: &[&str] = &["pinned", "favorite", "fav", "置顶", "收藏"];
 const HIDDEN: &[&str] = &["hidden", "archived", "隐藏"];
+const TOTP: &[&str] = &[
+    "totp",
+    "otp",
+    "otpauth",
+    "login_totp",
+    "2fa",
+    "mfa",
+    "动态码",
+    "二步验证",
+];
 fn flag(s: &str) -> bool {
     matches!(
         s.trim().to_ascii_lowercase().as_str(),
@@ -79,11 +94,14 @@ fn title(desc: &str, url: &str, user: &str) -> String {
     }
 }
 fn item<'a>(get: impl Fn(&[&str]) -> &'a str) -> Item {
+    let user = get(USER).trim();
     Item {
         id: String::new(),
-        description: title(get(TITLE), get(URL), get(USER)),
+        description: title(get(TITLE), get(URL), user),
         secret: get(SECRET).into(),
         category: get(CATEGORY).into(),
+        username: user.into(),
+        totp: get(TOTP).trim().into(),
         pinned: flag(get(PINNED)),
         hidden: flag(get(HIDDEN)),
     }
@@ -131,21 +149,29 @@ fn json(text: &str) -> Result<Vec<Item>> {
                     field(TITLE)
                 };
                 let hidden = flag(&field(HIDDEN));
+                let user = field(USER);
                 let mut out = Item {
                     id: String::new(),
-                    description: title(&desc, &field(URL), &field(USER)),
+                    description: title(&desc, &field(URL), &user),
                     category: field(CATEGORY),
+                    username: user.trim().to_owned(),
+                    totp: field(TOTP).trim().to_owned(),
                     secret: field(SECRET),
                     pinned: !hidden && flag(&field(PINNED)),
                     hidden,
                 };
                 if let Some(login) = row.get("login") {
+                    let login_user = login["username"].as_str().unwrap_or_default().trim();
                     out.description = title(
                         row["name"].as_str().unwrap_or_default(),
                         login["uris"][0]["uri"].as_str().unwrap_or_default(),
-                        login["username"].as_str().unwrap_or_default(),
+                        login_user,
                     );
+                    out.username = login_user.to_owned();
                     out.secret = login["password"].as_str().unwrap_or_default().to_owned();
+                    if let Some(t) = login["totp"].as_str() {
+                        out.totp = t.trim().to_owned();
+                    }
                     out.category = doc["folders"]
                         .as_array()
                         .and_then(|folders| folders.iter().find(|f| f["id"] == row["folderId"]))
@@ -283,9 +309,25 @@ pub(super) fn merge(items: Vec<Item>, fallback: &str, strict: bool) -> Result<St
                 skipped += 1;
                 continue;
             }
+            let username = r.username.trim();
+            if !valid_username(username, &r.secret) {
+                skipped += 1;
+                continue;
+            }
+            let totp_encrypted = if r.totp.trim().is_empty() {
+                String::new()
+            } else {
+                let Ok(clean_totp) = totp::validate_raw(&r.totp) else {
+                    skipped += 1;
+                    continue;
+                };
+                dpapi_protect_utf8(&clean_totp).map_err(|_| IO_ERROR)?
+            };
             added.push(Entry {
                 description: r.description.clone(),
                 category: cat.to_owned(),
+                username: username.to_owned(),
+                totp_encrypted,
                 pinned: r.pinned && !r.hidden,
                 hidden: r.hidden,
                 encrypted: dpapi_protect_utf8(&r.secret).map_err(|_| IO_ERROR)?,

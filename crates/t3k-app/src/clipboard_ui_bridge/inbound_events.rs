@@ -68,7 +68,7 @@ pub(crate) fn handle_gpui_inbound_event(coord: &Arc<P1RuntimeCoordinator>, env: 
     }
 
     match method {
-        "openVault"|"protectText"|"sendPhone"|"diffItems"=>crate::personal::clip_action(coord,method,p),
+        "openVault"|"protectText"|"sendPhone"|"diffItems"|"openInToolbox"=>crate::personal::clip_action(coord,method,p),
         // ── 1. 查询 / 回收站 / 全文详情 ──
         "query" | "queryItems" => {
             let query = p.get("query").and_then(Value::as_str).unwrap_or("");

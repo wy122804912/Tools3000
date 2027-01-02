@@ -134,10 +134,13 @@ fn payload(v: &Vault, ms: u64) -> Result<Zeroizing<Vec<u8>>> {
         if !valid(&row.description, &row.category, &clear) {
             return Err(BAD);
         }
+        let totp_plain = totp_secret(row)?.map(|z| z.to_string()).unwrap_or_default();
         data.entries.push(import::Item {
             id: sha256_hex(row.encrypted.as_bytes()),
             description: row.description.clone(),
             category: row.category.clone(),
+            username: row.username.clone(),
+            totp: totp_plain,
             pinned: row.pinned,
             hidden: row.hidden,
             secret: clear.to_string(),

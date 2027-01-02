@@ -76,6 +76,55 @@ fn is_jwt_or_bearer(t: &str) -> bool {
     false
 }
 
+pub fn parse_tool_name(name: &str) -> Option<Tool> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "json" => Some(Tool::Json),
+        "table" => Some(Tool::Table),
+        "diff" => Some(Tool::Diff),
+        "curl" => Some(Tool::Curl),
+        "cron" => Some(Tool::Cron),
+        "regex" => Some(Tool::Regex),
+        "backend_convert" | "backendconvert" => Some(Tool::BackendConvert),
+        "calculator" => Some(Tool::Calculator),
+        "statistics" => Some(Tool::Statistics),
+        "delimiter" => Some(Tool::Delimiter),
+        "sets" => Some(Tool::Sets),
+        "text" => Some(Tool::Text),
+        "time" => Some(Tool::Time),
+        "image" => Some(Tool::Image),
+        "qr" => Some(Tool::Qr),
+        "token" => Some(Tool::Token),
+        "password" => Some(Tool::Password),
+        "hosts" => Some(Tool::Hosts),
+        "env" => Some(Tool::Env),
+        _ => None,
+    }
+}
+
+pub fn detect_tool_for_open(raw: &str, explicit_tool: &str) -> Tool {
+    if !explicit_tool.trim().is_empty() && !explicit_tool.eq_ignore_ascii_case("auto") {
+        if let Some(tool) = parse_tool_name(explicit_tool) {
+            return tool;
+        }
+    }
+    if let Some(det) = detect(raw) {
+        return det.tool;
+    }
+    let trimmed = raw.trim();
+    if trimmed.len() <= MAX_DETECT_BYTES && trimmed.contains("\\\"") {
+        if let Ok(serde_json::Value::String(inner)) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            let inner_t = inner.trim();
+            if ((inner_t.starts_with('{') && inner_t.ends_with('}'))
+                || (inner_t.starts_with('[') && inner_t.ends_with(']')))
+                && serde_json::from_str::<serde_json::Value>(inner_t).is_ok()
+            {
+                return Tool::Json;
+            }
+        }
+    }
+    Tool::Text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,6 +141,17 @@ mod tests {
             Tool::Token
         );
         assert!(detect("normal plain text").is_none());
+    }
+
+    #[test]
+    fn detect_tool_for_open_supports_explicit_escaped_json_and_fallback() {
+        assert_eq!(detect_tool_for_open("anything", "regex"), Tool::Regex);
+        assert_eq!(detect_tool_for_open("curl -X POST https://a.test", "auto"), Tool::Curl);
+        assert_eq!(
+            detect_tool_for_open(r#""{\"ok\":true,\"n\":1}""#, "auto"),
+            Tool::Json
+        );
+        assert_eq!(detect_tool_for_open("hello world", "auto"), Tool::Text);
     }
 
     #[test]
